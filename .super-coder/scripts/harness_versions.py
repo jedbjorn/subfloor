@@ -20,12 +20,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import socket
 import subprocess
 import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
+
+import harness_cli
 
 # Probe order = the order the harness picker lists them.
 HARNESSES = ("claude", "codex", "opencode", "vibe", "kimi")
@@ -98,10 +99,11 @@ def probe(name: str) -> str | None:
 
 def _probe(name: str) -> str | None:
     command = PROBE_COMMANDS.get(name, name)
-    if not shutil.which(command):
+    executable = harness_cli.command(command)
+    if not executable:
         return None
     try:
-        proc = subprocess.run([command, "--version"], capture_output=True, text=True,
+        proc = subprocess.run([executable, "--version"], capture_output=True, text=True,
                               timeout=TIMEOUT)
     except (OSError, subprocess.SubprocessError):
         return None

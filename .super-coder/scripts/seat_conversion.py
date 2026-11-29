@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import harness_versions
+import process_identity
 
 EVIDENCE_DIR = Path(__file__).resolve().parents[1] / "logs" / "seat_conversion"
 OUTPUT_LIMIT = 256 * 1024
@@ -110,6 +111,13 @@ def _tool_results(transcript: str) -> list[str]:
 
 
 def _process_identity(pid: int) -> dict | None:
+    if process_identity.DARWIN:
+        try:
+            process = process_identity.read(pid)
+        except ProcessLookupError:
+            return None
+        return {"pid": pid, "start_ticks": process.start_ticks,
+                "process_group": process.group, "state": "Z" if process.zombie else "?"}
     try:
         fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     except FileNotFoundError:
@@ -120,11 +128,13 @@ def _process_identity(pid: int) -> dict | None:
 
 def _group_snapshot(pgid: int) -> dict:
     members, unreadable = [], 0
-    for path in Path("/proc").iterdir():
-        if not path.name.isdigit():
-            continue
+    try:
+        pids = process_identity.pids(group=pgid)
+    except OSError:
+        return {"members": members, "unreadable_count": 1}
+    for pid in pids:
         try:
-            identity = _process_identity(int(path.name))
+            identity = _process_identity(pid)
         except (OSError, ValueError, IndexError):
             unreadable += 1
             continue

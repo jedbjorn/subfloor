@@ -1,0 +1,58 @@
+"""Native Codex and Claude executable and sign-in discovery."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+import install
+
+_NATIVE_AUTH_COMMANDS = {
+    "codex": ("login", "status"),
+    "claude": ("auth", "status", "--json"),
+}
+
+
+def command(name: str) -> str | None:
+    """Prefer the caller's PATH, then the native installer's path on Darwin."""
+    if shutil.which(name):
+        return name
+    if sys.platform == "darwin" and not os.environ.get("SC_SANDBOX"):
+        if name in _NATIVE_AUTH_COMMANDS:
+            candidate = install.HARNESS_BIN[name]
+            if shutil.which(candidate):
+                return str(candidate)
+    return None
+
+
+def login_status(name: str, executable: str) -> bool | None:
+    """Ask the harness to check its own credentials, including the Keychain.
+
+    Only a login verdict leaves this function. Raw output may contain account
+    identifiers and is never written to the terminal, logs or the catalogue.
+    """
+    try:
+        result = subprocess.run(
+            [executable, *_NATIVE_AUTH_COMMANDS[name]], stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, errors="replace", timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if name == "claude":
+        try:
+            payload = json.loads(result.stdout)
+        except ValueError:
+            return None
+        if isinstance(payload, dict):
+            logged_in = payload.get("loggedIn")
+            if type(logged_in) is bool and result.returncode == int(not logged_in):
+                return logged_in
+        return None
+    if result.returncode == 0:
+        return True
+    lines = result.stdout.splitlines() + result.stderr.splitlines()
+    if result.returncode == 1 and any(line.strip().lower() == "not logged in" for line in lines):
+        return False
+    return None

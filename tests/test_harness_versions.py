@@ -204,7 +204,7 @@ def test_non_semver_runtime_still_requires_a_valid_adapter_contract() -> None:
 
 def test_failed_version_command_is_unavailable_not_non_semver_evidence() -> None:
     with (
-        mock.patch.object(harness_versions.shutil, "which", return_value="/bin/codex"),
+        mock.patch.object(harness_versions.harness_cli.shutil, "which", return_value="/bin/codex"),
         mock.patch.object(
             harness_versions.subprocess,
             "run",

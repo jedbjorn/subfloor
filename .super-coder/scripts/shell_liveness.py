@@ -82,8 +82,8 @@ NAMED hold (`browser_conversation`, `browser_sessions`, and `session_state`'s
 shell with nothing to show. `lingering` marks the process whose run already
 finished — alive past its own terminal.
 
-Non-Linux: /proc is absent; compute() returns supported=False. Fall back to
-`lsof -a +D <worktree>` / `ps`. The substrate host is Linux.
+Darwin gets the same process identity, command name and cwd from libproc.
+An adopted process without a controlling terminal is a detached candidate.
 
 Run standalone:
     python3 .super-coder/scripts/shell_liveness.py            # JSON
@@ -102,6 +102,7 @@ import time
 from pathlib import Path
 
 import instance_state
+import process_identity
 
 ENGINE = Path(__file__).resolve().parents[1]
 REPO_ROOT = ENGINE.parent
@@ -173,6 +174,11 @@ def _stat_fields(pid: int) -> "list[str]":
 
 
 def _ppid(pid: int) -> int | None:
+    if process_identity.DARWIN:
+        try:
+            return process_identity.read(pid).ppid
+        except OSError:
+            return None
     rest = _stat_fields(pid)
     try:
         return int(rest[1])              # rest[0]=state, rest[1]=ppid
@@ -190,6 +196,11 @@ def _is_zombie(pid: int) -> bool:
     unreadable-cwd honesty gap this scan does own is about LIVE processes; a
     zombie is not that case. Container PID 1 is often not a reaper (here it is
     the engine server), so these accumulate and never clear on their own."""
+    if process_identity.DARWIN:
+        try:
+            return process_identity.read(pid).zombie
+        except OSError:
+            return False
     rest = _stat_fields(pid)
     return bool(rest) and rest[0] == "Z"
 
@@ -206,6 +217,8 @@ def _start_ticks(pid: int) -> int | None:
     """Field 22 of /proc/<pid>/stat — when this process started. Pairs with the
     pid to form an identity a recycled pid number cannot inherit. None for a
     pid that is gone, which is the answer a stale claim needs."""
+    if process_identity.DARWIN:
+        return process_identity.start_ticks(pid)
     rest = _stat_fields(pid)
     try:
         return int(rest[19])             # rest[0]=state (field 3) → rest[19]=field 22
@@ -350,6 +363,12 @@ def classify_orphan(tty_nr: "int | None", ppid: "int | None",
 def _orphan_verdict(pid: int) -> "str | None":
     """One process's orphan state, reading every input from /proc for that pid.
     The seam that keeps classify_orphan pure and namespace-blind."""
+    if process_identity.DARWIN:
+        try:
+            process = process_identity.read(pid)
+        except OSError:
+            return None
+        return classify_orphan(process.tty, process.ppid, None)
     tty_fd = _tty_fd(pid)
     return classify_orphan(_tty_nr(pid), _ppid(pid), tty_fd,
                            _tty_exists(pid, tty_fd),
@@ -459,6 +478,12 @@ def _browser_processes() -> dict[tuple[int, int], dict]:
     return tagged
 
 
+def _cwd(pid: int) -> str:
+    if process_identity.DARWIN:
+        return process_identity.cwd(pid)
+    return os.readlink(PROC / str(pid) / "cwd")
+
+
 def claim_live(claim: dict) -> bool:
     """Is the process a launch claim names still the one that was launched, and
     does it still hold that shell's worktree?
@@ -479,25 +504,48 @@ def claim_live(claim: dict) -> bool:
     pid = claim.get("pid")
     if not pid or _is_zombie(pid):
         return False
-    if _start_ticks(pid) != claim.get("start_ticks"):
+    ticks = _start_ticks(pid)
+    if ticks is None or ticks != claim.get("start_ticks"):
         return False
     worktree = claim.get("worktree")
     if not worktree:
         return True
     try:
-        cwd = Path(os.readlink(PROC / str(pid) / "cwd")).resolve()
+        cwd = Path(_cwd(pid)).resolve()
     except OSError:
         return True                      # unreadable → no refutation
     try:
         cwd.relative_to(Path(worktree).resolve())
     except ValueError:
         return False
-    return True
+    return _start_ticks(pid) == ticks
+
+
+def _harness_processes(bins: set[str]) -> list[tuple[int, str, int | None]]:
+    if process_identity.DARWIN:
+        processes = []
+        for pid in process_identity.pids():
+            try:
+                process = process_identity.read(pid)
+            except OSError:
+                continue
+            if process.comm[:15] in bins and not process.zombie:
+                processes.append((pid, process.comm, process.start_ticks))
+        return processes
+    processes = []
+    for entry in PROC.iterdir():
+        if not entry.name.isdigit():
+            continue
+        comm = _read(entry / "comm").strip()
+        pid = int(entry.name)
+        if comm in bins and not _is_zombie(pid):
+            processes.append((pid, comm, _start_ticks(pid)))
+    return processes
 
 
 def compute() -> dict:
     """Live shell-liveness snapshot. Pure read — never mutates."""
-    if not PROC.is_dir():
+    if not process_identity.DARWIN and not PROC.is_dir():
         return {
             "supported": False,
             "note": "/proc unavailable (non-Linux) — fall back to "
@@ -513,21 +561,8 @@ def compute() -> dict:
     browser = _browser_processes()
 
     # First pass: every harness process and its raw pid/comm (cwd resolved next).
-    harness_pids: set[int] = set()
-    raw: list[tuple[int, str]] = []
-    for entry in PROC.iterdir():
-        if not entry.name.isdigit():
-            continue
-        comm = _read(entry / "comm").strip()
-        if not comm or comm not in bins:
-            continue
-        pid = int(entry.name)
-        if _is_zombie(pid):
-            continue                 # already exited — holds no shell, no slot
-        harness_pids.add(pid)
-        raw.append((pid, comm))
-
-    self_pid = _self_harness_pid(harness_pids)
+    raw = _harness_processes(bins)
+    self_pid = _self_harness_pid({pid for pid, _, _ in raw})
 
     processes: list[dict] = []
     worktree_sessions: dict[str, list[int]] = {}
@@ -535,11 +570,14 @@ def compute() -> dict:
     indeterminate_pids: list[int] = []
     admin_root_pids: list[int] = []
 
-    for pid, comm in raw:
+    for pid, comm, ticks in raw:
         try:
-            cwd = os.readlink(PROC / str(pid) / "cwd")        # absolute target
-        except (PermissionError, FileNotFoundError, OSError):
+            cwd = _cwd(pid)
+        except OSError:
             indeterminate_pids.append(pid)                    # foreign user / gone
+            continue
+        if _start_ticks(pid) != ticks:
+            indeterminate_pids.append(pid)
             continue
         cwdp = Path(cwd).resolve()
         try:
@@ -547,7 +585,7 @@ def compute() -> dict:
         except ValueError:
             continue                                          # another repo — ignore
         parts = rel.parts
-        tag = browser.get((pid, _start_ticks(pid))) if browser else None
+        tag = browser.get((pid, ticks))
         if len(parts) >= 2 and parts[0] == ".sc-worktrees":
             shortname = parts[1]                              # worktree dir = shortname.lower()
             region = "worktree"
@@ -561,7 +599,7 @@ def compute() -> dict:
             admin_root_pids.append(pid)
         processes.append({
             "pid": pid,
-            "start_ticks": _start_ticks(pid),
+            "start_ticks": ticks,
             "comm": comm,
             "cwd": str(cwdp),
             "region": region,
@@ -768,6 +806,9 @@ def terminate(identities: list[tuple[int, int]], *,
     exec`, `./sc enter`, or browser-turn process does), never a group it merely
     belongs to, which could be the operator's own terminal shell. An identity
     that already exited is skipped."""
+    if process_identity.DARWIN:
+        return process_identity.terminate_darwin(
+            identities, term_grace=term_grace, kill_grace=kill_grace)
     opened: list[int] = []
     try:
         leaders: dict[int, tuple[int, int]] = {}     # pidfd -> (pid, start_ticks)
