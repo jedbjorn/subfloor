@@ -2404,6 +2404,8 @@ def main() -> None:
     try:
         adapter = load_adapter(harness)
         require_harness_surface(adapter, "one_shot" if headless else "terminal")
+        if host_admin:
+            require_host_harness(adapter, harness)
         if not os.environ.get("RENDER_ONLY"):
             binary = str((adapter.get("launch") or [harness])[0])
             notice = harness_cli.native_login_notice(harness, binary)
@@ -2413,14 +2415,11 @@ def main() -> None:
         con.close()
         prefix = "sc run" if headless else "session launch"
         sys.exit(f"{prefix}: {exc}")
-    if host_admin:
-        try:
-            require_host_harness(adapter, harness)
-        except LaunchError as exc:
-            con.close()
-            sys.exit(f"sc admin: {exc}")
-        if not os.environ.get("RENDER_ONLY"):
-            global_pointer.reconcile()
+    except LaunchError as exc:
+        con.close()
+        sys.exit(f"sc admin: {exc}")
+    if host_admin and not os.environ.get("RENDER_ONLY"):
+        global_pointer.reconcile()
     controlled_opencode_route = None
     terminal_effort_args: list[str] = []
     if headless:
