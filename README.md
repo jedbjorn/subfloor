@@ -56,10 +56,11 @@ ongoing work and durable records.
 
 ## Install
 
-Use Linux: Arch Linux (including CachyOS) or Ubuntu LTS, Git, curl,
+The Linux steps below use Arch Linux (including CachyOS) or Ubuntu LTS, Git, curl,
 Python 3.14.x with `sqlite3`, and a reachable Docker daemon for the default sandbox.
-Select `./sc install --runtime host` for the systemd-supervised host runtime
-without Docker. On macOS or Windows, create a Linux VM; keep the checkout on guest storage.
+Select `./sc install --runtime host` for the systemd-supervised Linux host runtime.
+For an Apple Silicon Mac, see the [native macOS CLI quick start and tested combinations](docs/macos-quick-start.md).
+On Windows, use a Linux VM and keep the checkout on guest storage.
 Set `SC_PYTHON` to an absolute interpreter path if needed.
 Claude Code 2.1.304 or later is the supported minimum; older versions are not
 supported (and are not blocked).
@@ -138,6 +139,7 @@ for setup, boundaries, and the separate operator-run real-extension acceptance.
 | Start here | Purpose |
 |---|---|
 | [Quick start](docs/quick-start.md) | Installation through the first reviewed PR |
+| [macOS CLI quick start](docs/macos-quick-start.md) | Native install, terminal sessions, maintenance and tested combinations |
 | [User and operator guide](docs/README.md) | Everyday concepts, Sprints, browser conversations and lifecycle |
 | [Dev kit reference](docs/dev-kit.md) | The `.subfloor/dev-kit.json` schema: hooks, provisioning and sandbox extension |
 | [Environment variables](docs/environment.md) | Every variable the engine reads, by audience |

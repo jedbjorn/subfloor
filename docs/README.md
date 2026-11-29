@@ -93,20 +93,21 @@ an existing Git repository. Use a host terminal for installation and account
 sign-in. The installer seeds ten shells after asking for your operator
 username. Commit the install before entering a shell worktree.
 
-Supported hosts are Arch Linux (including CachyOS) and Ubuntu LTS with Python
-3.14.x and `sqlite3`, Git and curl. `SC_PYTHON` selects an absolute interpreter
-path. On macOS or Windows, use a Linux VM and prefer guest-owned storage.
+Use Python 3.14.x with `sqlite3`, Git and curl on Arch Linux (including CachyOS),
+Ubuntu LTS or macOS. `SC_PYTHON` selects an absolute interpreter path. For Apple
+Silicon native CLI setup and tested combinations, see the [macOS quick start](macos-quick-start.md).
+On Windows, use a Linux VM and prefer guest-owned storage.
 
 The default **sandbox** runtime requires a reachable Docker daemon.
-`./sc install --runtime host` selects a systemd-user-supervised host server and
-host shell processes instead. `./sc doctor` reports prerequisites and the selected runtime.
+`./sc install --runtime host` selects native shell processes and a host server
+supervised by systemd on Linux or launchd on macOS. `./sc doctor` reports
+prerequisites and the selected runtime.
 Both runtimes drive the same lifecycle verbs — `launch`, `enter`, `down`,
 `restart`, `logs`, `build`, `update-harnesses`, `harness-status`, `doctor` and
 `update` all follow the selection, and `./sc runtime [mode]` shows or changes it
 for the next launch. `subfloor admin` is the host maintenance entry. The host
-runtime supervises the review server as a transient systemd user service, so it
-requires a working systemd user manager; it provides no container boundary,
-so choose it with that execution reach in mind.
+runtime requires a systemd user manager on Linux or a signed-in macOS desktop
+session on the Mac. Harness processes have the launch account's host access.
 
 ### Installer internals
 
@@ -119,7 +120,12 @@ inherits the **system** (schema + the skill catalogue + the render chain), never
 subfloor's own memory or roadmap.
 
 > [!class4]
-> **Requirements: Python 3.14.x with `sqlite3`, plus `docker`.** The default run mode is a sandbox container, so the harness's "allow everything" is safe — the kernel is the boundary, and the container sees only this repo + your harness creds. The image bakes the rest: `python3`, `sqlite3`, `git`, `curl`, and the harness CLIs. No docker? Select the host runtime (`./sc install --runtime host`, or `./sc runtime host` on an existing install): `./sc launch` + `./sc enter` then run on the host with the selected Python 3.14.x interpreter, `sqlite3`, a systemd user manager, and a harness on `PATH`. Set `SC_PYTHON` to select that interpreter explicitly.
+> **Requirements: Python 3.14.x with `sqlite3`.** Docker supplies the default
+> sandbox's container boundary. The image includes Python, SQLite, Git, curl
+> and the harness CLIs. For native operation, choose `./sc install --runtime host`
+> or `./sc runtime host` on an existing install. `./sc launch` and `./sc enter`
+> then use the host interpreter, supervisor and harness. Set `SC_PYTHON` to
+> select the interpreter explicitly.
 
 **Docker mode — rootless is the default.** `./sc doctor` checks your docker.
 Both modes work (the launcher's `duser()` adapts), and **rootless is the chosen
@@ -977,7 +983,7 @@ dependency — code, schema, migrations, skills; your `.sc-state/`, DB, and
 live DB, **applies pending migrations in place** (never a rebuild-from-snapshot —
 your unsnapshotted in-session writes survive), syncs the skills catalogue
 (id-stable, so grants stay valid), re-grants any new common skills, refreshes the
-repo map, re-installs the `subfloor` shell function for bash and fish, and
+repo map, re-installs the `subfloor` shell function for bash, fish and macOS zsh, and
 re-snapshots the live state. Nothing under `.super-coder/` is
 committed — the engine lands the bumped pin itself (above); you commit only
 deliberately authored project changes. Generated snapshots and `_sc` renders
