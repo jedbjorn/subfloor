@@ -2479,9 +2479,10 @@ class AuditedCliCallers(GateCase):
             "scripts/snapshot.py": ["/api/", "/api/health", "/api/scripts/snapshot"],
             # GET /api/models?refresh=1 through `mem._api` (shell Bearer).
             "scripts/models.py": ["/api/models?refresh=1"],
-            # GET /api/health (open).
+            # GET /api/health (open), including native launchd readiness.
             "scripts/update.py": ["/api/health"],
             "scripts/dispatch.sh": ["/api/health"],
+            "scripts/launchd_services.py": ["/api/health"],
         }
         not_requests = {
             # Links and URLs handed to the GUI as data.

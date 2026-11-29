@@ -72,14 +72,16 @@ sc_engine_db() {
 
 sc_require_supported_host() {
   SC_PLATFORM_KERNEL="$(command -p uname -s 2>/dev/null || true)"
-  [ "$SC_PLATFORM_KERNEL" = Linux ] || sc_platform_unsupported
+  case "$SC_PLATFORM_KERNEL" in Linux|Darwin) ;; *) sc_platform_unsupported ;; esac
 }
+
+sc_darwin() { [ "${SC_PLATFORM_KERNEL:-}" = Darwin ]; }
 
 sc_platform_unsupported() {
   {
     echo '✗ subfloor refused: unsupported host.'
     echo "  detected kernel: ${SC_PLATFORM_KERNEL:-unknown}"
-    echo '  subfloor runs on Linux.'
+    echo '  subfloor runs on Linux and macOS.'
     echo '  Create a Linux VM, keep the checkout on the guest filesystem, then run ./sc install inside the guest.'
     echo '  The rejected command was not run and no native compatibility path exists.'
   } >&2
@@ -94,21 +96,8 @@ sc_python_recovery() {
   echo '            export SC_PYTHON=/absolute/path/to/python3' >&2
 }
 
-sc_python_probe() {
-  requested="$PY"
-  resolved="$(command -v "$requested" 2>/dev/null || true)"
-  if [ -z "$resolved" ] || [ ! -x "$resolved" ]; then
-    if [ -n "${SC_PYTHON:-}" ]; then
-      echo "✗ host Python preflight: $SC_PYTHON_BASELINE" >&2
-      echo "  SC_PYTHON '$SC_PYTHON' is not executable." >&2
-    else
-      echo "✗ host Python preflight: $SC_PYTHON_BASELINE" >&2
-      echo "  python3 is not executable on PATH." >&2
-    fi
-    sc_python_recovery
-    exit 1
-  fi
-  probe="$("$resolved" -c '
+sc_python_version() {
+  "$1" -c '
 import os
 import platform
 import sys
@@ -124,13 +113,48 @@ except ImportError:
     print("{} ({}) cannot import sqlite3".format(executable, version))
     raise SystemExit(3)
 print("{}|{}|{}".format(executable, version, sqlite3.sqlite_version))
-' 2>&1)" || {
-    echo "✗ host Python preflight: $SC_PYTHON_BASELINE" >&2
-    echo "  '$requested' ($resolved) failed the probe:" >&2
-    printf '  %s\n' "$probe" >&2
-    sc_python_recovery
-    exit 1
-  }
+' 2>&1
+}
+
+sc_python_probe() {
+  requested="$PY"
+  resolved=""
+  if sc_darwin && [ -z "${SC_PYTHON:-}" ]; then
+    for candidate in python3.14 /opt/homebrew/opt/python@3.14/bin/python3.14 \
+        /usr/local/opt/python@3.14/bin/python3.14 python3; do
+      resolved="$(command -v "$candidate" 2>/dev/null || true)"
+      [ -n "$resolved" ] && [ -x "$resolved" ] || continue
+      if probe="$(sc_python_version "$resolved")"; then
+        break
+      fi
+      resolved=""
+    done
+    if [ -z "$resolved" ]; then
+      echo "✗ host Python preflight: no Python 3.14 with sqlite3 found on PATH or in Homebrew." >&2
+      echo '  Install it with brew install python@3.14 or select a working interpreter:' >&2
+      sc_python_recovery
+      exit 1
+    fi
+  else
+    resolved="$(command -v "$requested" 2>/dev/null || true)"
+    if [ -z "$resolved" ] || [ ! -x "$resolved" ]; then
+      echo "✗ host Python preflight: $SC_PYTHON_BASELINE" >&2
+      if [ -n "${SC_PYTHON:-}" ]; then
+        echo "  SC_PYTHON '$SC_PYTHON' is not executable." >&2
+      else
+        echo "  python3 is not executable on PATH." >&2
+      fi
+      sc_python_recovery
+      exit 1
+    fi
+    if ! probe="$(sc_python_version "$resolved")"; then
+      echo "✗ host Python preflight: $SC_PYTHON_BASELINE" >&2
+      echo "  '$requested' ($resolved) failed the probe:" >&2
+      printf '  %s\n' "$probe" >&2
+      sc_python_recovery
+      exit 1
+    fi
+  fi
   SC_PYTHON_EXECUTABLE="${probe%%|*}"
   SC_PYTHON_RUNTIME="${probe#*|}"
   PY="$resolved"
@@ -253,6 +277,11 @@ devport() { "$PY" "$S/ports.py" devport; }
 # `./sc install --runtime host` or `./sc runtime host` selects it.
 sc_runtime() { "$PY" "$S/runtime.py" get 2>/dev/null || echo sandbox; }
 sc_host_runtime() { [ "$(sc_runtime)" = host ]; }
+sc_launchd() {
+  sc_refuse_linked "$cmd" "the launchd services of $LIVE_ROOT"
+  sc_refuse_sandbox "$cmd"
+  "$PY" "$S/launchd_services.py" "$@"
+}
 
 HOST_SERVER_PID="$ENGINE/run/server.pid"
 HOST_SERVER_LOG="$ENGINE/run/server.log"
@@ -273,6 +302,10 @@ sc_host_server_pid() {
 }
 sc_host_server_alive() { sc_host_server_pid >/dev/null; }
 sc_host_server_up() {
+  if sc_darwin; then
+    sc_launchd review up
+    return
+  fi
   "$PY" "$S/ports.py" ensure >/dev/null
   # The review server names this port in its CSP when it starts.
   sc_engine_ops_port >/dev/null 2>&1 || true
@@ -339,6 +372,7 @@ sc_host_server_up() {
 # port without our pidfile — a foreground `./sc serve`, a systemd unit — is
 # reported and left alone, the same contract the brokers keep.
 sc_host_server_down() {
+  if sc_darwin; then sc_launchd review down; return; fi
   host_pid="$(sc_host_server_pid || true)"
   if [ -n "$host_pid" ]; then
     systemctl --user stop "$HOST_SERVER_UNIT" >/dev/null 2>&1 || \
@@ -473,6 +507,11 @@ SC_PG_SHM="${SC_PG_SHM:-1g}"
 # `./sc install` — it needs sudo + a re-login, so it can't fold into launch.
 dcheck() {
   if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+    if sc_darwin; then
+      echo "✗ Mac Docker daemon unavailable. Start Docker Desktop or your selected local provider and check docker info." >&2
+      echo "  For native use: ./sc runtime host, then ./sc launch from a signed-in macOS session." >&2
+      exit 1
+    fi
     echo "✗ docker daemon not reachable — the sandbox needs it." >&2
     echo "  Setup (one-time):  ./sc doctor      No docker:  ./sc runtime host, then ./sc launch" >&2
     exit 1
@@ -735,6 +774,10 @@ sc_vm_broker_up() {
     echo "  link a seat first: ./sc vm adopt --domain <domain> --ssh-user <user> · ./sc vm init … · ./sc remote add <name> …"
     return 0
   fi
+  if sc_darwin; then
+    echo "→ vm-broker: Mac-hosted VM management is provided by downstream integrations."
+    return 0
+  fi
   if sc_vm_broker_alive; then echo "→ vm-broker already serving $("$PY" "$S/vm.py" sock)"; return 0; fi
   sc_broker_preflight vm-broker "$VM_BROKER_PID" "$ENGINE/run/vm-broker.log" "$("$PY" "$S/vm.py" sock)" || return 1
   nohup "$PY" "$ENGINE/api/vm_broker.py" >"$ENGINE/run/vm-broker.log" 2>&1 &
@@ -742,6 +785,7 @@ sc_vm_broker_up() {
   echo "→ vm-broker up (pid $!) · socket $("$PY" "$S/vm.py" sock) · log $ENGINE/run/vm-broker.log"
 }
 sc_vm_broker_down() {
+  if sc_darwin; then return 0; fi
   if [ -f "$VM_BROKER_PID" ] && kill -0 "$(cat "$VM_BROKER_PID" 2>/dev/null)" 2>/dev/null; then
     kill "$(cat "$VM_BROKER_PID")" && echo "→ vm-broker stopped"
   elif sc_vm_broker_alive; then
@@ -755,6 +799,10 @@ sc_vm_broker_down() {
 # launch. enable-linger lets it run with no active session; Restart=on-failure
 # covers crashes. Idempotent — rewrites + re-enables.
 sc_vm_broker_install() {
+  if sc_darwin; then
+    echo "✗ vm-broker-install: Mac-hosted VM management requires a downstream integration" >&2
+    return 1
+  fi
   command -v systemctl >/dev/null 2>&1 || { echo "✗ vm-broker-install: systemd (systemctl) not found on this host" >&2; return 1; }
   unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   mkdir -p "$unit_dir"
@@ -784,6 +832,7 @@ UNIT
   echo "  status: systemctl --user status $VM_BROKER_UNIT   ·   logs: journalctl --user -u $VM_BROKER_UNIT"
 }
 sc_vm_broker_uninstall() {
+  if sc_darwin; then return 0; fi
   command -v systemctl >/dev/null 2>&1 || { echo "✗ vm-broker-uninstall: systemd not found" >&2; return 1; }
   systemctl --user disable --now "$VM_BROKER_UNIT" 2>/dev/null || true
   rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$VM_BROKER_UNIT"
@@ -815,6 +864,7 @@ sc_ts_broker_up() {
     echo "  link one first: ./sc ts init --ssh-user <user> --allowed-host <host>"
     return 0
   fi
+  if sc_darwin; then sc_launchd ts-broker up; return; fi
   if sc_ts_broker_alive; then echo "→ ts-broker already serving $("$PY" "$S/ts.py" sock)"; return 0; fi
   sc_broker_preflight ts-broker "$TS_BROKER_PID" "$ENGINE/run/ts-broker.log" "$("$PY" "$S/ts.py" sock)" || return 1
   nohup "$PY" "$ENGINE/api/ts_broker.py" >"$ENGINE/run/ts-broker.log" 2>&1 &
@@ -822,6 +872,7 @@ sc_ts_broker_up() {
   echo "→ ts-broker up (pid $!) · socket $("$PY" "$S/ts.py" sock) · log $ENGINE/run/ts-broker.log"
 }
 sc_ts_broker_down() {
+  if sc_darwin; then sc_launchd ts-broker down; return; fi
   if [ -f "$TS_BROKER_PID" ] && kill -0 "$(cat "$TS_BROKER_PID" 2>/dev/null)" 2>/dev/null; then
     kill "$(cat "$TS_BROKER_PID")" && echo "→ ts-broker stopped"
   elif sc_ts_broker_alive; then
@@ -832,6 +883,7 @@ sc_ts_broker_down() {
   rm -f "$TS_BROKER_PID"
 }
 sc_ts_broker_install() {
+  if sc_darwin; then sc_launchd ts-broker install; return; fi
   command -v systemctl >/dev/null 2>&1 || { echo "✗ ts-broker-install: systemd (systemctl) not found on this host" >&2; return 1; }
   unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   mkdir -p "$unit_dir"
@@ -858,6 +910,7 @@ UNIT
   echo "  status: systemctl --user status $TS_BROKER_UNIT   ·   logs: journalctl --user -u $TS_BROKER_UNIT"
 }
 sc_ts_broker_uninstall() {
+  if sc_darwin; then sc_launchd ts-broker uninstall; return; fi
   command -v systemctl >/dev/null 2>&1 || { echo "✗ ts-broker-uninstall: systemd not found" >&2; return 1; }
   systemctl --user disable --now "$TS_BROKER_UNIT" 2>/dev/null || true
   rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$TS_BROKER_UNIT"
@@ -888,6 +941,7 @@ sc_pm2_broker_up() {
   if ! "$PY" "$S/pm2.py" configured; then
     echo "→ pm2-broker: no process stack linked (instance.json has no \`pm2\` block) — nothing to serve"; return 0
   fi
+  if sc_darwin; then sc_launchd pm2-broker up; return; fi
   if sc_pm2_broker_alive; then echo "→ pm2-broker already serving $("$PY" "$S/pm2.py" sock)"; return 0; fi
   sc_broker_preflight pm2-broker "$PM2_BROKER_PID" "$ENGINE/run/pm2-broker.log" "$("$PY" "$S/pm2.py" sock)" || return 1
   nohup "$PY" "$ENGINE/api/pm2_broker.py" >"$ENGINE/run/pm2-broker.log" 2>&1 &
@@ -895,6 +949,7 @@ sc_pm2_broker_up() {
   echo "→ pm2-broker up (pid $!) · socket $("$PY" "$S/pm2.py" sock) · log $ENGINE/run/pm2-broker.log"
 }
 sc_pm2_broker_down() {
+  if sc_darwin; then sc_launchd pm2-broker down; return; fi
   if [ -f "$PM2_BROKER_PID" ] && kill -0 "$(cat "$PM2_BROKER_PID" 2>/dev/null)" 2>/dev/null; then
     kill "$(cat "$PM2_BROKER_PID")" && echo "→ pm2-broker stopped"
   elif sc_pm2_broker_alive; then
@@ -905,6 +960,7 @@ sc_pm2_broker_down() {
   rm -f "$PM2_BROKER_PID"
 }
 sc_pm2_broker_install() {
+  if sc_darwin; then sc_launchd pm2-broker install; return; fi
   command -v systemctl >/dev/null 2>&1 || { echo "✗ pm2-broker-install: systemd (systemctl) not found on this host" >&2; return 1; }
   unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   mkdir -p "$unit_dir"
@@ -931,6 +987,7 @@ UNIT
   echo "  status: systemctl --user status $PM2_BROKER_UNIT   ·   logs: journalctl --user -u $PM2_BROKER_UNIT"
 }
 sc_pm2_broker_uninstall() {
+  if sc_darwin; then sc_launchd pm2-broker uninstall; return; fi
   command -v systemctl >/dev/null 2>&1 || { echo "✗ pm2-broker-uninstall: systemd not found" >&2; return 1; }
   systemctl --user disable --now "$PM2_BROKER_UNIT" 2>/dev/null || true
   rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$PM2_BROKER_UNIT"
@@ -961,7 +1018,9 @@ sc_engine_ops_up() { sc_engine_ops up; }
 # Inside `./sc down` and `./sc restart` a failed stop is reported on stderr
 # and never fails the verb: those verbs' exit codes are what they were before
 # this service existed.
-sc_engine_ops_down() { sc_engine_ops down || true; }
+sc_engine_ops_down() {
+  if sc_darwin; then sc_engine_ops down; else sc_engine_ops down || true; fi
+}
 
 # ── db broker (HOST-side application database access) ──────────────────────
 # Credentials and the driver stay on the host. Clients use the shared socket;
@@ -978,6 +1037,11 @@ sc_db_broker_alive() {
 sc_db_broker_up() {
   if ! "$PY" "$S/dbq.py" configured; then
     echo "→ db-broker: no live DB linked (instance.json has no \`db\` block) — nothing to serve"; return 0
+  fi
+  if sc_darwin; then
+    broker_python="$(sc_db_broker_python)" || return 1
+    sc_launchd db-broker up "$broker_python"
+    return
   fi
   if sc_db_broker_alive; then echo "→ db-broker already serving $("$PY" "$S/dbq.py" sock)"; return 0; fi
   if systemctl --user is-active --quiet "$DB_BROKER_UNIT" 2>/dev/null; then
@@ -1008,6 +1072,7 @@ sc_db_broker_up() {
   fi
 }
 sc_db_broker_down() {
+  if sc_darwin; then sc_launchd db-broker down; return; fi
   if systemctl --user is-active --quiet "$DB_BROKER_UNIT" 2>/dev/null; then
     systemctl --user stop "$DB_BROKER_UNIT"
     echo "→ db-broker stopped (systemd)"
@@ -1021,6 +1086,11 @@ sc_db_broker_down() {
   rm -f "$DB_BROKER_PID"
 }
 sc_db_broker_install() {
+  if sc_darwin; then
+    broker_python="$(sc_db_broker_python)" || return 1
+    sc_launchd db-broker install "$broker_python"
+    return
+  fi
   command -v systemctl >/dev/null 2>&1 || { echo "✗ db-broker-install: systemd (systemctl) not found on this host" >&2; return 1; }
   broker_python="$(sc_db_broker_python)" || return 1
   unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -1054,6 +1124,7 @@ UNIT
   echo "  status: systemctl --user status $DB_BROKER_UNIT   ·   logs: journalctl --user -u $DB_BROKER_UNIT"
 }
 sc_db_broker_uninstall() {
+  if sc_darwin; then sc_launchd db-broker uninstall; return; fi
   command -v systemctl >/dev/null 2>&1 || { echo "✗ db-broker-uninstall: systemd not found" >&2; return 1; }
   systemctl --user disable --now "$DB_BROKER_UNIT" 2>/dev/null || true
   rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$DB_BROKER_UNIT"
@@ -1091,7 +1162,7 @@ sc_db_init() {
 # Creds are local-sandbox-only (sc/sc/sc) — never published to the host.
 sc_pg_configured() {
   test -f "$ENGINE/instance.json" || return 1
-  "$PY" -c "import json,sys; d=json.load(open('$ENGINE/instance.json')); sys.exit(0 if 'pg' in d else 1)" 2>/dev/null
+  "$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if "pg" in d else 1)' "$ENGINE/instance.json" 2>/dev/null
 }
 sc_pg_alive() {
   docker inspect --format '{{.State.Running}}' "$PGNAME" 2>/dev/null | grep -q true
@@ -1132,7 +1203,7 @@ sc_pg_down() {
 }
 sc_pg_init() {
   f="$ENGINE/instance.json"
-  if [ -f "$f" ] && "$PY" -c "import json,sys; d=json.load(open('$f')); sys.exit(0 if 'pg' in d else 1)" 2>/dev/null; then
+  if sc_pg_configured; then
     echo "→ pg: already configured in $f"; return 0
   else
     "$PY" "$S/instance_state.py" config-set "$f" pg '{}' || return 1
@@ -1149,6 +1220,14 @@ sc_pg_init() {
 # daemon that applies to this fork (skips the rest with a reason); linger is
 # enabled by the installs, so units start at boot with no login.
 sc_persist() {
+  if sc_darwin; then
+    sc_launchd review preflight || return 1
+    if sc_ts_broker_configured; then sc_ts_broker_install || return 1; fi
+    if sc_pm2_broker_configured; then sc_pm2_broker_install || return 1; fi
+    if sc_db_broker_configured; then sc_db_broker_install || return 1; fi
+    echo "→ persist: configured non-VM brokers start at macOS GUI login"
+    return
+  fi
   command -v systemctl >/dev/null 2>&1 || {
     echo "✗ persist: systemd (systemctl) not found — broker units cannot be installed" >&2; return 1; }
   if "$PY" "$S/vm.py" configured;  then sc_vm_broker_install;  else echo "→ persist: no VM linked — vm-broker skipped"; fi
@@ -1219,6 +1298,14 @@ sc_restart_broker() {
   unit="$7"
   if ! "$configured"; then
     echo "  $label: skipped (unconfigured)"
+    return 0
+  fi
+  if sc_darwin; then
+    case "$label" in
+      vm-broker) echo "  $label: skipped (downstream Mac integration)"; return 0 ;;
+      db-broker) "$up" || SC_RESTART_FAILED=1 ;;
+      *) sc_launchd "$label" restart || SC_RESTART_FAILED=1 ;;
+    esac
     return 0
   fi
   supervisor="pidfile"
@@ -1388,7 +1475,8 @@ case "$cmd" in
                 fi
                 sc_refuse_linked eject "$LIVE_ROOT/.gitignore + $LIVE_ROOT/.sc-state"
                 exec "$PY" "$S/eject.py" "$@" ;;
-  alias)        exec "$PY" "$S/shell_alias.py" "$@" ;;
+  alias)        if sc_darwin; then sc_python_probe; fi
+                exec "$PY" "$S/shell_alias.py" "$@" ;;
   # make-cleanup edits the main checkout's Makefile and deletes its
   # .super-coder/aliases.mk: live-install wiring a worktree does not own.
   make-cleanup) sc_help_form "$@" || sc_refuse_linked make-cleanup "$ROOT/Makefile"
@@ -1451,7 +1539,7 @@ case "$cmd" in
   # ── persist (HOST-side): reboot-proof all applicable daemons via systemd ──
   persist)           if sc_help_form "$@"; then
                        echo "usage: ./sc persist"
-                       echo "  Install and start systemd user units for every configured host broker."
+                       echo "  Install and start configured host brokers (systemd on Linux; non-VM LaunchAgents on macOS)."
                        exit 0
                      fi
                      if [ $# -ne 0 ]; then
@@ -1663,6 +1751,9 @@ case "$cmd" in
       esac
       shift
     done
+    if sc_darwin; then
+      if sc_host_runtime; then sc_launchd review preflight || exit 1; else dcheck; fi
+    fi
     sc_harness_cleanup
     # Land the engine pin on the fork's default branch (decision #459): warns,
     # never blocks. Host restart re-enters here through `"$0" launch`.
@@ -1902,11 +1993,11 @@ case "$cmd" in
                 if sc_host_runtime; then
                   down_rc=0
                   sc_host_server_down || down_rc=1
-                  sc_vm_broker_down
-                  sc_ts_broker_down
-                  sc_pm2_broker_down
-                  sc_db_broker_down
-                  sc_engine_ops_down
+                  sc_vm_broker_down || down_rc=1
+                  sc_ts_broker_down || down_rc=1
+                  sc_pm2_broker_down || down_rc=1
+                  sc_db_broker_down || down_rc=1
+                  sc_engine_ops_down || down_rc=1
                   if sc_pg_configured; then sc_pg_down || down_rc=1; fi
                   exit "$down_rc"
                 fi
@@ -2057,9 +2148,9 @@ case "$cmd" in
       cat <<'EOF'
 Subfloor — forkable shell substrate for one repository
 
-  subfloor <verb> [args] is ./sc <verb> [args] from the enclosing checkout — a bash + fish
-  function ./sc install writes and every ./sc update refreshes (./sc alias re-installs it).
-  Host support: Linux-only — Arch Linux (including CachyOS) and Ubuntu LTS.
+  subfloor <verb> [args] is ./sc <verb> [args] from the enclosing checkout.
+  Install and update set up the function for bash, fish, and macOS zsh.
+  Host support: Arch Linux (including CachyOS), Ubuntu LTS, and macOS.
 
   Everyday
     subfloor enter [shortname]   boot a shell session — the picker, or one shell directly
@@ -2092,7 +2183,7 @@ EOF
     cat <<'EOF'
 Subfloor — forkable shell substrate — full command reference (./sc help for the short chart)
 
-  Host support: Linux-only — Arch Linux (including CachyOS) and Ubuntu LTS.
+  Host support: Arch Linux (including CachyOS), Ubuntu LTS, and macOS.
   subfloor <verb> [args] is ./sc <verb> [args] from the enclosing checkout.
 
   ./sc install             first-launch bootstrap for a fork (requirements, harness, first shell)
@@ -2196,7 +2287,7 @@ Subfloor — forkable shell substrate — full command reference (./sc help for 
   container only sees this repo + your harness creds):
   ./sc manager install     enable the optional per-user GUI; ./sc manager --help lists manager commands
   ./sc runtime [mode]      show or select the lifecycle runtime: sandbox (docker, the default) · host
-                             (review server as a transient systemd user service + shells booted on this host;
+                             (review server supervised by systemd on Linux or launchd on macOS;
                              no docker anywhere). launch/enter/down/restart/logs/build/update-harnesses/
                              doctor/update follow the selection; ./sc install --runtime host sets it at install
   ./sc sandbox-memory [SIZE|default]
@@ -2332,8 +2423,8 @@ Subfloor — forkable shell substrate — full command reference (./sc help for 
                              says so when no tailnet is linked
   ./sc ts-broker-down      stop the backgrounded broker
   ./sc ts-broker-sock      print the broker's socket path
-  ./sc ts-broker-install   supervise via a systemd --user unit (survives logout/reboot)
-  ./sc ts-broker-uninstall remove the systemd unit
+  ./sc ts-broker-install   persist via systemd on Linux or a LaunchAgent at macOS GUI login
+  ./sc ts-broker-uninstall remove this checkout's service definition
 
   pm2 broker (run on the HOST — lets a sandboxed shell observe + manage the
   host's pm2-supervised app stack: status, health, logs, restart — fail-closed
@@ -2343,8 +2434,8 @@ Subfloor — forkable shell substrate — full command reference (./sc help for 
   ./sc pm2-broker-up       start it in the background (nohup + pidfile); self-skips if unlinked/already up
   ./sc pm2-broker-down     stop the backgrounded broker
   ./sc pm2-broker-sock     print the broker's socket path
-  ./sc pm2-broker-install  supervise via a systemd --user unit (survives logout/reboot)
-  ./sc pm2-broker-uninstall remove the systemd unit
+  ./sc pm2-broker-install  persist via systemd on Linux or a LaunchAgent at macOS GUI login
+  ./sc pm2-broker-uninstall remove this checkout's service definition
 
   engine-ops service (run on the HOST — runs update, restart, and
   update-harnesses for the review GUI's engine controls, under both runtimes.
@@ -2386,8 +2477,8 @@ Subfloor — forkable shell substrate — full command reference (./sc help for 
   ./sc db-broker-up        start it in the background (nohup + pidfile); self-skips if unlinked/already up
   ./sc db-broker-down      stop the backgrounded broker
   ./sc db-broker-sock      print the broker's socket path
-  ./sc db-broker-install   supervise via a systemd --user unit (survives logout/reboot)
-  ./sc db-broker-uninstall remove the systemd unit
+  ./sc db-broker-install   persist via systemd on Linux or a LaunchAgent at macOS GUI login
+  ./sc db-broker-uninstall remove this checkout's service definition
 
   Persist (HOST-side — reboot-proof the fork in one verb; #359): installs the
   systemd --user unit for every daemon that applies here (vm/ts/pm2/db brokers

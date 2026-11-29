@@ -517,7 +517,7 @@ class FreshForkInstallTest(unittest.TestCase):
             "malformed": ("Linux", 'ID="ubuntu\nVERSION_ID=26.04\n', True),
             "unknown-linux": ("Linux", "ID=notarch\nID_LIKE=notarch\n", True),
             "missing-os-release": ("Linux", None, True),
-            "darwin": ("Darwin", "ID=macos\n", False),
+            "darwin": ("Darwin", "ID=macos\n", True),
             "windows": ("MINGW64_NT", "ID=windows\n", False),
         }
         for name, (kernel, contents, accepted) in fixtures.items():
@@ -589,7 +589,7 @@ class FreshForkInstallTest(unittest.TestCase):
             result = self.run_direct_host(
                 repo,
                 home,
-                "Darwin",
+                "FreeBSD",
                 release,
                 {
                     "SC_PLATFORM_UNAME": "Linux",
@@ -598,7 +598,7 @@ class FreshForkInstallTest(unittest.TestCase):
             )
 
             self.assertEqual(result.returncode, 1)
-            self.assertIn("detected kernel: Darwin", result.stderr)
+            self.assertIn("detected kernel: FreeBSD", result.stderr)
             self.assert_direct_refusal_is_pristine(
                 repo, home, before_repo, before_home
             )

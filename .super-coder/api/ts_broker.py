@@ -37,13 +37,16 @@ from __future__ import annotations
 
 import json
 import os
-import socketserver
 import sys
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from broker_socket import UnixHTTPServer, serve  # noqa: E402
 import ts  # noqa: E402  (config + checks + loop verbs + socket path)
+
+
+__all__ = ["UnixHTTPServer", "Handler", "main"]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -142,40 +145,12 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"ok": False, "error": "no such route"})
 
 
-class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    """HTTP over a unix socket. Clears a stale socket from a crashed prior run
-    (else bind fails EADDRINUSE) and locks the socket to the owner (0600)."""
-    daemon_threads = True
-
-    def server_bind(self) -> None:
-        try:
-            os.unlink(self.server_address)
-        except FileNotFoundError:
-            pass
-        super().server_bind()
-        os.chmod(self.server_address, 0o600)
-
-
 def main(argv: list[str]) -> int:
     if os.environ.get("SC_SANDBOX"):
         sys.exit("ts-broker must run on the HOST (the tailnet node + tailscale "
                  "CLI live there), not inside the sandbox. Run `./sc ts-broker` "
                  "on the host.")
-    sock = ts.SOCKET
-    sock.parent.mkdir(parents=True, exist_ok=True)
-    srv = UnixHTTPServer(str(sock), Handler)
-    sys.stderr.write(f"[ts-broker] listening on {sock}\n")
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        srv.server_close()
-        try:
-            os.unlink(sock)
-        except OSError:
-            pass
-    return 0
+    return serve(ts.SOCKET, Handler, "ts-broker")
 
 
 if __name__ == "__main__":

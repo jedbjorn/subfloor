@@ -58,6 +58,7 @@ INSTALLER_OWN_FLAGS = frozenset((
     "--ensure-harness",
     "--update-harnesses",
     "--check-docker",
+    "--check-install-runtime",
     "--harness-epoch",
     "--roll-harness-epoch",
 ))
@@ -125,7 +126,7 @@ def split_runtime_flag(argv: list[str]) -> tuple[str | None, list[str]]:
 def print_help() -> None:
     print("""Usage: ./sc install [options]
 
-Install subfloor into a fresh Linux repository and seed its starting team.
+Install subfloor into a fresh Linux or macOS repository and seed its starting team.
 
 Options:
   -h, --help                  show this help and exit without changing state
@@ -133,7 +134,7 @@ Options:
   --skip-harness-install      detect harnesses without installing them
   --manager                   enable the optional per-user Subfloor Manager after install
   --runtime MODE              lifecycle runtime: sandbox (default — docker container)
-                              or host (systemd-user-supervised process, no docker);
+                              or host (per-user native service, no docker);
                               recorded in instance.json, later: ./sc runtime <mode>
   --username NAME             active operator username (required without a TTY)
   --name NAME                 override the primary shell display name
@@ -148,12 +149,12 @@ Options:
 def require_supported_host() -> None:
     """Refuse unsupported hosts before installer imports or repository writes."""
     kernel = platform.system()
-    if kernel == "Linux":
+    if kernel in ("Linux", "Darwin"):
         return
     raise SystemExit(
         "✗ subfloor refused: unsupported host.\n"
         f"  detected kernel: {kernel or 'unknown'}\n"
-        "  subfloor runs on Linux.\n"
+        "  subfloor runs on Linux and macOS.\n"
         "  Create a Linux VM, keep the checkout on the guest filesystem, "
         "then run ./sc install inside the guest.\n"
         "  The rejected command was not run and no native compatibility path exists."
@@ -556,7 +557,18 @@ def report_docker() -> dict:
     st = docker_status()
     user = os.environ.get("USER", "$USER")
     state = st["state"]
-    if state == "rootless":
+    if platform.system() == "Darwin":
+        if state == "absent":
+            print("  docker    ✗ Mac Docker CLI unavailable. Install and start Docker Desktop or a local provider.")
+        elif state == "no-daemon":
+            print("  docker    ✗ Mac Docker daemon unavailable. Start your local provider and check docker info.")
+            if st.get("detail"):
+                print(f"            ({st['detail']})")
+        else:
+            print("  docker    ✓ selected context answers docker info")
+        if state in ("absent", "no-daemon"):
+            print("            For native use: ./sc install --runtime host")
+    elif state == "rootless":
         print("  docker    ✓ rootless — the default, nothing to set up. The sandbox runs")
         print("            the container as root, which under rootless maps to YOU, so repo")
         print("            writes come out yours (no phantom-uid problem). Only wart: claude")
@@ -582,10 +594,25 @@ def report_docker() -> dict:
 
 def report_host_runtime_selected() -> None:
     """Print the runtime block for a host-runtime install (docker unused)."""
+    if platform.system() == "Darwin":
+        print("  runtime   ✓ host — launchd supervises services in this user's macOS login session")
+        return
     print("  runtime   ✓ host — the review server runs under the systemd user manager")
     print("            (transient systemd user service + pidfile) and shells boot directly")
     print("            on this host with the harness's normal permission prompts.")
     print("            docker is not probed, built, or started. Switch: ./sc runtime sandbox")
+
+
+def check_darwin_runtime(selected_runtime: str) -> None:
+    if selected_runtime == RUNTIME_HOST:
+        import launchd_services
+
+        try:
+            launchd_services.require_login()
+        except (launchd_services.ServiceError, OSError, subprocess.SubprocessError) as exc:
+            sys.exit(f"install: {exc}")
+    elif report_docker()["state"] in ("absent", "no-daemon"):
+        sys.exit("install: selected macOS sandbox runtime requires a reachable Docker daemon")
 
 
 # ── Harness login preflight ──────────────────────────────────────────────────
@@ -995,6 +1022,14 @@ def main(argv: list[str]) -> int:
     report_host_runtime(report=any(flag in argv for flag in (
         "--update-harnesses", "--ensure-harness", "--check-docker"
     )))
+    selected_runtime = requested_runtime or RUNTIME_SANDBOX
+    darwin = platform.system() == "Darwin"
+    if darwin and "--manager" in argv:
+        sys.exit("install: the optional systemd-managed Subfloor Manager is unavailable on macOS")
+    if "--check-install-runtime" in argv:
+        if darwin:
+            check_darwin_runtime(selected_runtime)
+        return 0
 
     # Standalone: refresh every harness through its managed distribution.
     if "--update-harnesses" in argv:
@@ -1020,11 +1055,16 @@ def main(argv: list[str]) -> int:
     if "--check-docker" in argv:
         if _host_runtime_selected():
             step("Runtime (host)")
+            if darwin:
+                check_darwin_runtime(RUNTIME_HOST)
             report_host_runtime_selected()
             step("Harness login (host creds — the host IS the runtime)")
         else:
             step("Sandbox runtime (docker)")
-            report_docker()
+            if darwin:
+                check_darwin_runtime(RUNTIME_SANDBOX)
+            else:
+                report_docker()
             step("Harness login (host creds the sandbox mounts in)")
         report_logins()
         return 0
@@ -1052,6 +1092,8 @@ def main(argv: list[str]) -> int:
     except GitignoreError as exc:
         sys.exit(f"install: {exc}")
     pinned, source = install_provenance()
+    if darwin:
+        check_darwin_runtime(selected_runtime)
 
     # Bind this installation before creating any database, snapshot, map, or
     # other per-instance artifact. Retries and --force validate and retain the
@@ -1072,10 +1114,9 @@ def main(argv: list[str]) -> int:
     # Docker is the default run path (the sandbox); guide if it's missing or
     # under-configured. Never fatal — `./sc serve`+`boot` run without it. A
     # host-runtime install never needs docker, so it is not even probed.
-    selected_runtime = requested_runtime or RUNTIME_SANDBOX
     if selected_runtime == RUNTIME_HOST:
         report_host_runtime_selected()
-    else:
+    elif not darwin:
         report_docker()
 
     # 3. Ensure harness CLIs --------------------------------------------------

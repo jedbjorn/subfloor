@@ -40,10 +40,11 @@ class Result:
 @contextmanager
 def _parent(path: Path):
     """Open every ancestor without following symlinks, including config roots."""
-    fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
+    directory = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY
+    fd = os.open("/", directory)
     try:
         for part in path.parent.parts[1:]:
-            child = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            child = os.open(part, directory | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
         readable = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)

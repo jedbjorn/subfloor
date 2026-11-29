@@ -133,6 +133,11 @@ sc_bootstrap_engine() {
     [ -r "$sc_boot_candidate/.super-coder/scripts/install.py" ] &&
     [ -r "$sc_boot_candidate/.super-coder/schema.sql" ] ||
     sc_bootstrap_refuse "the staged engine is incomplete"
+  if [ "$(command -p uname -s)" = Darwin ]; then
+    PYTHONDONTWRITEBYTECODE=1 SC_CALLER_ROOT="$sc_boot_candidate" sh "$sc_boot_candidate/.super-coder/scripts/dispatch.sh" \
+      "$@" --check-install-runtime ||
+      sc_bootstrap_refuse "the selected macOS runtime did not pass preflight"
+  fi
   [ ! -e "$CALLER_ROOT/.super-coder" ] && [ ! -L "$CALLER_ROOT/.super-coder" ] ||
     sc_bootstrap_refuse "a partial engine target appeared during staging"
   mv "$sc_boot_candidate/.super-coder" "$CALLER_ROOT/.super-coder" ||
@@ -146,7 +151,7 @@ sc_bootstrap_engine() {
 if [ ! -f "$DISPATCH" ] && [ ! -e "$LIVE_ROOT/.super-coder" ] &&
    [ "$sc_boot_linked" -eq 0 ] && [ -z "${SC_DISPATCH:-}" ] &&
    [ "${1:-}" = install ]; then
-  sc_bootstrap_engine
+  sc_bootstrap_engine "$@"
 fi
 if [ ! -f "$DISPATCH" ]; then
   {

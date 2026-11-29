@@ -228,9 +228,9 @@ class DispatcherRuntimeProbeTest(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 (self.root / ".super-coder/scripts/install-ran").unlink()
 
-    def test_global_help_states_linux_only_support_on_every_host(self) -> None:
-        hosts = {"supported": "Linux", "unsupported": "Darwin"}
-        support_line = "Host support: Linux-only — Arch Linux (including CachyOS) and Ubuntu LTS."
+    def test_global_help_states_supported_hosts_on_every_host(self) -> None:
+        hosts = {"linux": "Linux", "macos": "Darwin", "unsupported": "FreeBSD"}
+        support_line = "Host support: Arch Linux (including CachyOS), Ubuntu LTS, and macOS."
         for name, kernel in hosts.items():
             self.configure_host(kernel)
             for command in ((), ("help",), ("-h",), ("--help",)):
@@ -241,27 +241,20 @@ class DispatcherRuntimeProbeTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn(support_line, result.stdout)
 
-    def test_native_mac_success_surfaces_are_absent(self) -> None:
-        installer = (ENGINE / "scripts" / "install.py").read_text()
-        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text()
-        public_docs = [
-            (ROOT / "README.md").read_text(),
-            (ROOT / "docs" / "README.md").read_text(),
-            (ROOT / "docs" / "quick-start.md").read_text(),
-        ]
+    def test_darwin_dispatch_prefers_usable_versioned_python_without_an_override(self) -> None:
+        self.configure_host("Darwin")
+        self.versioned_python("python3.14", (3, 14, 8))
+        apple_python = self.versioned_python("python3", (3, 9, 6))
+        env = {"PATH": f"{self.root}:{os.environ['PATH']}"}
+        discovered = self.invoke(
+            sys.executable, "install", extra_env=env, clear_env=("SC_PYTHON",)
+        )
+        self.assertEqual(discovered.returncode, 0, discovered.stderr)
+        self.assertTrue((self.root / ".super-coder/scripts/install-ran").exists())
 
-        for retired in ("brew", "colima", "Docker Desktop"):
-            with self.subTest(retired=retired):
-                self.assertNotIn(retired.lower(), self.dispatch_source.lower())
-                self.assertNotIn(retired.lower(), installer.lower())
-                self.assertNotIn(retired.lower(), workflow.lower())
-                for document in public_docs:
-                    self.assertNotIn(retired.lower(), document.lower())
-        self.assertNotIn("macos-latest", workflow)
-        self.assertIn("create a linux vm", public_docs[0].lower())
-        self.assertIn("guest-owned storage", public_docs[1])
-        self.assertIn("subfloor launch", public_docs[2])
-        self.assertIn("subfloor enter", public_docs[2])
+        explicit = self.invoke(str(apple_python), "install", extra_env=env)
+        self.assertEqual(explicit.returncode, 1)
+        self.assertIn("reports 3.9.6", explicit.stderr)
 
     def test_installer_banner_uses_the_subfloor_command(self) -> None:
         installer = (ENGINE / "scripts" / "install.py").read_text()
@@ -283,22 +276,6 @@ class DispatcherRuntimeProbeTest(unittest.TestCase):
         self.assertFalse((ENGINE / "aliases.mk").exists())
         self.assertFalse((ENGINE.parent / "Makefile").exists())
 
-    def test_active_engine_surfaces_do_not_claim_native_mac_support(self) -> None:
-        surfaces = [
-            ENGINE / "scripts" / "install.py",
-            ENGINE / "scripts" / "run.py",
-            ENGINE / "docs" / "harness-freshness.md",
-            ENGINE / "adapters" / "kimi" / "README.md",
-            ENGINE / "Dockerfile",
-        ]
-        forbidden = ("darwin", "macos", "homebrew", "brew", "colima", "docker desktop")
-
-        for path in surfaces:
-            body = path.read_text().lower()
-            for term in forbidden:
-                with self.subTest(path=path, term=term):
-                    self.assertNotIn(term, body)
-
     def test_unsupported_kernel_refuses_before_python_or_target(self) -> None:
         python = self.sentinel_python()
         git = self.root / "git"
@@ -316,7 +293,7 @@ class DispatcherRuntimeProbeTest(unittest.TestCase):
             "exit 99\n"
         )
         docker.chmod(docker.stat().st_mode | stat.S_IXUSR)
-        self.configure_host("Darwin")
+        self.configure_host("FreeBSD")
         before = self.snapshot_tree(self.root)
         sentinels = {
             "PATH": f"{self.root}:{os.environ['PATH']}",
@@ -325,8 +302,8 @@ class DispatcherRuntimeProbeTest(unittest.TestCase):
         second = self.invoke(str(python), "install", extra_env=sentinels)
         expected = (
             "✗ subfloor refused: unsupported host.\n"
-            "  detected kernel: Darwin\n"
-            "  subfloor runs on Linux.\n"
+            "  detected kernel: FreeBSD\n"
+            "  subfloor runs on Linux and macOS.\n"
             "  Create a Linux VM, keep the checkout on the guest filesystem, then run ./sc install inside the guest.\n"
             "  The rejected command was not run and no native compatibility path exists.\n"
         )
@@ -341,7 +318,7 @@ class DispatcherRuntimeProbeTest(unittest.TestCase):
 
     def test_help_stays_readable_but_doctor_and_subfloor_delegate_to_the_gate(self) -> None:
         python = self.sentinel_python()
-        self.configure_host("Darwin")
+        self.configure_host("FreeBSD")
         for command in ((), ("help",), ("-h",), ("--help",)):
             with self.subTest(command=command or ("bare",)):
                 help_result = self.invoke(
@@ -367,7 +344,7 @@ class DispatcherRuntimeProbeTest(unittest.TestCase):
         launcher.write_text("#!/bin/sh\nexec sh .super-coder/scripts/dispatch.sh \"$@\"\n")
         launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR)
         (self.root / ".sc-state").mkdir(exist_ok=True)
-        self.configure_host("Darwin")
+        self.configure_host("FreeBSD")
         function = subprocess.run(
             [sys.executable, str(ENGINE / "scripts" / "shell_alias.py"), "--print", "bash"],
             text=True,
@@ -391,7 +368,7 @@ class DispatcherRuntimeProbeTest(unittest.TestCase):
 
     def test_platform_environment_cannot_override_test_host(self) -> None:
         python = self.sentinel_python()
-        self.configure_host("Darwin")
+        self.configure_host("FreeBSD")
 
         completed = self.invoke(
             str(python),
@@ -403,7 +380,7 @@ class DispatcherRuntimeProbeTest(unittest.TestCase):
         )
 
         self.assertEqual(completed.returncode, 1)
-        self.assertIn("detected kernel: Darwin", completed.stderr)
+        self.assertIn("detected kernel: FreeBSD", completed.stderr)
         self.assertFalse((self.root / "python-ran").exists())
         self.assertFalse((self.root / ".super-coder/scripts/install-ran").exists())
 
