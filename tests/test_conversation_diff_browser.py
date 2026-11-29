@@ -574,6 +574,12 @@ export { mode };"""
         path = parsed.path
         if path == "/api/health":
             return fulfill(route, {"repo": "subfloor"})
+        if path == "/api/runs":
+            return fulfill(route, {"runs": [], "total": 0})
+        if path == "/api/runs/prs":
+            return fulfill(route, {"prs": [], "total": 0})
+        if path == "/api/runs/processes":
+            return fulfill(route, {"processes": []})
         if path == "/api/shells":
             return fulfill(
                 route,
@@ -592,6 +598,10 @@ export { mode };"""
             return fulfill(
                 route,
                 {
+                    "harness_status": {"codex": {
+                        "installed": True, "enabled": True, "healthy": True,
+                        "surfaces": {"browser": True},
+                    }},
                     "flavors": {
                         "dev": [
                             {
@@ -810,6 +820,30 @@ export { mode };"""
         )
         composer.fill("unsent draft survives mode changes")
         transcript = page.locator(".chat-transcript")
+        for width in (1100, 640, 390):
+            page.set_viewport_size({"width": width, "height": 900})
+            for selector in (".chat-shell-shortname", ".chat-configure", ".chat-history-head .act",
+                             ".chat-history-started", ".chat-history-model", ".chat-history-star",
+                             ".chat-history-item .chat-state", ".chat-composer-input", ".chat-stop"):
+                assert page.locator(selector).first.is_visible(), (width, selector)
+            assert page.locator(".chat-shell-name").first.is_hidden()
+            assert page.locator(".chat-history-name").first.is_hidden()
+            assert transcript.bounding_box()["width"] >= width * .65
+            assert page.locator(".chat-pane").evaluate("n => n.scrollWidth <= n.clientWidth")
+            assert transcript.evaluate("n => n.scrollWidth <= n.clientWidth")
+            assert composer.input_value() == "unsent draft survives mode changes"
+
+        page.set_viewport_size({"width": 640, "height": 900})
+        page.screenshot(path=tmp_path / "chat-640.png")
+        toggle = page.locator(".chat-rail-toggle")
+        toggle.click()
+        assert page.locator(".chat-pr-panel summary").is_visible()
+        assert page.locator(".chat-shell-name").first.is_visible()
+        toggle.press("Escape")
+        assert page.locator(".chat-pr-panel").is_hidden()
+        page.set_viewport_size({"width": 1440, "height": 960})
+        assert toggle.is_hidden()
+        assert page.locator(".chat-history-name").first.is_visible()
         page.wait_for_timeout(100)
         transcript.evaluate(
             "node => { node.scrollTop = 160; node.dispatchEvent(new Event('scroll')); }"
