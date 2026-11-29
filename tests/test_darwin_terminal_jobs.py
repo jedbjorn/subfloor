@@ -26,6 +26,8 @@ import shell_liveness
 def test_darwin_worktree_holder_survives_exec_and_releases_only_confirmed_process(tmp_path):
     worktree = tmp_path / ".sc-worktrees" / "dev1"
     worktree.mkdir(parents=True)
+    launcher = worktree / "claude"
+    launcher.symlink_to("/bin/sleep")
     script = """
 import fcntl, os, signal, sys, termios
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
@@ -34,11 +36,12 @@ fcntl.ioctl(terminal, termios.TIOCSCTTY)
 os.set_inheritable(terminal, True)
 print("ready", flush=True)
 sys.stdin.readline()
-os.execv("/bin/sleep", ["sleep", "30"])
+os.execv(sys.argv[2], ["claude", "30"])
 """
     master, slave = pty.openpty()
     child = subprocess.Popen(
-        [sys.executable, "-c", script, os.ttyname(slave)], cwd=worktree, start_new_session=True,
+        [sys.executable, "-c", script, os.ttyname(slave), str(launcher)],
+        cwd=worktree, start_new_session=True,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     )
     os.close(slave)
@@ -67,7 +70,7 @@ os.execv("/bin/sleep", ["sleep", "30"])
         with (
             patch.object(shell_liveness, "REPO_ROOT", tmp_path),
             patch.object(shell_liveness, "DB_PATH", tmp_path / "unused.db"),
-            patch.object(shell_liveness, "harness_binaries", return_value={"sleep"}),
+            patch.object(shell_liveness, "harness_binaries", return_value={"claude"}),
         ):
             first = shell_liveness.compute()
             holders = shell_liveness.cli_holders("dev1", first)

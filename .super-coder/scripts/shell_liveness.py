@@ -521,7 +521,7 @@ def claim_live(claim: dict) -> bool:
     return _start_ticks(pid) == ticks
 
 
-def _harness_processes(bins: set[str]) -> list[tuple[int, str, int | None]]:
+def _harness_processes(bins: set[str], root: Path) -> list[tuple[int, str, int | None]]:
     if process_identity.DARWIN:
         processes = []
         for pid in process_identity.pids():
@@ -529,8 +529,21 @@ def _harness_processes(bins: set[str]) -> list[tuple[int, str, int | None]]:
                 process = process_identity.read(pid)
             except OSError:
                 continue
-            if process.comm[:15] in bins and not process.zombie:
-                processes.append((pid, process.comm, process.start_ticks))
+            if process.zombie:
+                continue
+            comm = process.comm
+            if comm[:15] not in bins:
+                # Darwin reports the resolved basename as comm. A launch
+                # through ~/.local/bin/claude can therefore look like 2.1.332.
+                # Ask for the launch path only for processes in this checkout.
+                try:
+                    if not Path(_cwd(pid)).resolve().is_relative_to(root):
+                        continue
+                    comm = process_identity.darwin_launch_name(pid)
+                except OSError:
+                    continue
+            if comm[:15] in bins:
+                processes.append((pid, comm, process.start_ticks))
         return processes
     processes = []
     for entry in PROC.iterdir():
@@ -561,7 +574,7 @@ def compute() -> dict:
     browser = _browser_processes()
 
     # First pass: every harness process and its raw pid/comm (cwd resolved next).
-    raw = _harness_processes(bins)
+    raw = _harness_processes(bins, root)
     self_pid = _self_harness_pid({pid for pid, _, _ in raw})
 
     processes: list[dict] = []

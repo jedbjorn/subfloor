@@ -146,7 +146,7 @@ def cwd(pid: int) -> str:
     return os.fsdecode(path)
 
 
-def _darwin_arguments(pid: int) -> tuple[list[bytes], list[bytes]]:
+def _darwin_procargs(pid: int) -> bytes:
     # KERN_PROCARGS2 returns argc, executable path/padding, argv, then env.
     mib = (c.c_int * 3)(*_KERN_PROCARGS2, pid)
     query = _libsystem().sysctl
@@ -159,18 +159,26 @@ def _darwin_arguments(pid: int) -> tuple[list[bytes], list[bytes]]:
     raw = buffer.raw[:size.value]
     if len(raw) < 4:
         raise OSError(errno.EIO, "process arguments unavailable")
+    return raw
+
+
+def darwin_launch_name(pid: int) -> str:
+    """Name used to invoke the executable, including a versioned binary's symlink."""
+    raw = _darwin_procargs(pid)
+    launch_path = raw[4:].split(b"\0", 1)[0]
+    return os.fsdecode(os.path.basename(launch_path))
+
+
+def environ_has(pid: int, marker: bytes) -> bool:
+    if not DARWIN:
+        return marker in (PROC / str(pid) / "environ").read_bytes().split(b"\0")
+    raw = _darwin_procargs(pid)
     argc = struct.unpack_from("=i", raw)[0]
     _, _, args_and_env = raw[4:].partition(b"\0")
     parts = args_and_env.lstrip(b"\0").split(b"\0")
     if not 0 < argc < len(parts):
         raise OSError(errno.EIO, "invalid process argument data")
-    return parts[:argc], parts[argc:]
-
-
-def environ_has(pid: int, marker: bytes) -> bool:
-    if DARWIN:
-        return marker in _darwin_arguments(pid)[1]
-    return marker in (PROC / str(pid) / "environ").read_bytes().split(b"\0")
+    return marker in parts[argc:]
 
 
 def boot_id() -> str:
