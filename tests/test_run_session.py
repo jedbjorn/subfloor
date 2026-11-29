@@ -1098,8 +1098,14 @@ class RecordLaunchTest(unittest.TestCase):
         # cannot pass by splitting naively.
         rest = ["0"] * 30
         rest[19] = "5150"                      # field 22 — starttime
-        self.stat = self.root / "stat"
-        self.stat.write_text("42 (co dex (x)) " + " ".join(rest) + "\n")
+        self.proc = self.root / "proc"
+        pid = str(os.getpid())
+        process = self.proc / pid
+        process.mkdir(parents=True)
+        (process / "stat").write_text(f"{pid} (co dex (x)) " + " ".join(rest) + "\n")
+        fake_proc = mock.patch.multiple(run.process_identity, PROC=self.proc, DARWIN=False)
+        fake_proc.start()
+        self.addCleanup(fake_proc.stop)
 
     def _rows(self, sql: str = "SELECT shell_id, pid, start_ticks, worktree, "
                                 "harness FROM shell_launch_records"):
@@ -1113,8 +1119,7 @@ class RecordLaunchTest(unittest.TestCase):
         # record_launch owns the connection it opens, so every call gets a fresh one.
         with mock.patch.object(
                 run, "open_db",
-                side_effect=lambda: sqlite3.connect(self.db)), \
-                mock.patch.object(run, "PROC_SELF_STAT", self.stat):
+                side_effect=lambda: sqlite3.connect(self.db)):
             run.record_launch(1, self.worktree, "codex", headless=headless)
         return self._rows()
 
@@ -1147,8 +1152,7 @@ class RecordLaunchTest(unittest.TestCase):
         con.close()
         with mock.patch.object(
                 run, "open_db",
-                side_effect=lambda: sqlite3.connect(self.db)), \
-                mock.patch.object(run, "PROC_SELF_STAT", self.stat):
+                side_effect=lambda: sqlite3.connect(self.db)):
             run.record_launch(1, self.worktree, "codex", headless=True)
 
     def test_unreadable_start_ticks_makes_no_claim(self):
@@ -1156,7 +1160,7 @@ class RecordLaunchTest(unittest.TestCase):
         with mock.patch.object(
                 run, "open_db",
                 side_effect=lambda: sqlite3.connect(self.db)), \
-                mock.patch.object(run, "PROC_SELF_STAT", missing):
+                mock.patch.object(run.process_identity, "PROC", missing):
             run.record_launch(1, self.worktree, "codex", headless=True)
         self.assertEqual([], self._rows())
 

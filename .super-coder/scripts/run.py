@@ -83,8 +83,6 @@ import model_catalog  # noqa: E402  — HARNESS_PROVIDER: one source for harness
 import route_transport  # noqa: E402  — binding-to-harness transport projection
 
 ADAPTERS = ENGINE / "adapters"
-PROC_SELF_STAT = Path("/proc/self/stat")   # H-25: our own start ticks, pre-exec
-
 DEFAULT_HEADLESS_PROMPT = "Check your inbox and act on your unread messages."
 NATIVE_TERMINAL_HARNESSES = {"claude", "codex"}
 SESSION_OPEN_RETRY_DELAYS_S = (0.1, 0.3)
@@ -2406,21 +2404,15 @@ def main() -> None:
     try:
         adapter = load_adapter(harness)
         require_harness_surface(adapter, "one_shot" if headless else "terminal")
+        if not os.environ.get("RENDER_ONLY"):
+            binary = str((adapter.get("launch") or [harness])[0])
+            notice = harness_cli.native_login_notice(harness, binary)
+            if notice:
+                print(f"→ {notice}", file=sys.stderr)
     except ValueError as exc:
         con.close()
         prefix = "sc run" if headless else "session launch"
         sys.exit(f"{prefix}: {exc}")
-    if (process_identity.DARWIN and not os.environ.get("SC_SANDBOX")
-            and not os.environ.get("RENDER_ONLY") and harness in NATIVE_TERMINAL_HARNESSES):
-        command = str((adapter.get("launch") or [harness])[0])
-        executable = harness_cli.command(command)
-        if executable is None:
-            con.close()
-            sys.exit(f"session launch: '{command}' unavailable; run ./sc ensure-harness")
-        if harness_cli.login_status(harness, executable) is False:
-            login = "codex login" if harness == "codex" else "claude auth login"
-            print(f"→ {harness} reports signed out in this account session. Run `{login}`.",
-                  file=sys.stderr)
     if host_admin:
         try:
             require_host_harness(adapter, harness)
@@ -2811,33 +2803,6 @@ def main() -> None:
     os.execvpe(command[0], command, env)
 
 
-def _self_start_ticks() -> "int | None":
-    """This process's start time — /proc/<pid>/stat field 22.
-
-    The discriminator that makes a recorded pid safe to trust later: a pid on
-    its own is a reusable integer, so a record naming a dead worker would
-    resurrect as a false "working" the moment the kernel handed that number to
-    something unrelated. execvpe does not reset the value — it belongs to the
-    PROCESS, not to the program image — so reading it here, before the exec,
-    describes the harness that is about to replace us.
-
-    comm (field 2) may contain spaces and parens, so the split starts after the
-    final ')': rest[0] is state (field 3), rest[19] is starttime (field 22) —
-    the same indexing shell_liveness._stat_fields already uses.
-    """
-    if process_identity.DARWIN:
-        return process_identity.start_ticks(os.getpid())
-    try:
-        data = (PROC_SELF_STAT).read_text()
-    except OSError:
-        return None
-    rest = data[data.rfind(")") + 2:].split()
-    try:
-        return int(rest[19])
-    except (IndexError, ValueError):
-        return None
-
-
 def record_launch(shell_id: int, work_dir: Path, harness: "str | None",
                   *, headless: bool) -> None:
     """Record the harness pid this launch is about to become (spec #76 H-25).
@@ -2868,9 +2833,10 @@ def record_launch(shell_id: int, work_dir: Path, harness: "str | None",
     """
     if not headless:
         return
-    ticks = _self_start_ticks()
+    # The process keeps its start identity across the exec into the harness.
+    ticks = process_identity.start_ticks(os.getpid())
     if ticks is None:
-        return                       # non-Linux / unreadable — no claim to make
+        return                       # no verifiable process identity to claim
     try:
         con = open_db()
     except SystemExit:

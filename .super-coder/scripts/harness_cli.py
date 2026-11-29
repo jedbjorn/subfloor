@@ -56,3 +56,17 @@ def login_status(name: str, executable: str) -> bool | None:
     if result.returncode == 1 and any(line.strip().lower() == "not logged in" for line in lines):
         return False
     return None
+
+
+def native_login_notice(name: str, binary: str) -> str | None:
+    """Diagnose sign-in from the same native account session as the launcher."""
+    if (sys.platform != "darwin" or os.environ.get("SC_SANDBOX")
+            or name not in _NATIVE_AUTH_COMMANDS):
+        return None
+    executable = command(binary)
+    if executable is None:
+        raise ValueError(f"'{binary}' unavailable; run ./sc ensure-harness")
+    if login_status(name, executable) is False:
+        login = "codex login" if name == "codex" else "claude auth login"
+        return f"{name} reports signed out in this account session. Run `{login}`."
+    return None
