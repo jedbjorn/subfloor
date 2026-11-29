@@ -5447,14 +5447,16 @@ function chatPaintStar(button, starred) {
 
 function chatPaintHistoryItem(item, conversation) {
   item.conversation = conversation;
-  item.context.textContent =
-    `${chatStartedLabel(conversation)} | ${chatModelLabel(conversation)}`;
+  item.started.textContent = chatStartedLabel(conversation);
+  item.model.textContent = chatModelLabel(conversation);
   item.name.textContent = chatConversationName(conversation);
+  item.open.title = [item.name.textContent, item.started.textContent, item.model.textContent].join(" | ");
   const next = chatStatePill(conversation.state || "idle", conversation.process);
   if (item.state.className !== next.className) {
     item.state.replaceWith(next);
     item.state = next;
   }
+  item.open.setAttribute("aria-label", `${item.open.title} | ${item.state.textContent}`);
   chatPaintStar(item.star, Boolean(conversation.starred));
 }
 
@@ -8522,6 +8524,27 @@ async function renderInterface(root) {
   const layout = el("div", { className: "chat-layout" });
   const rail = el("aside", { className: "chat-rail" });
   rail.append(el("div", { className: "chat-rail-title" }, "Shells"));
+  const railToggle = el("button", {
+    className: "chat-rail-toggle", type: "button", textContent: "Shells",
+  });
+  const setRailExpanded = (expanded) => {
+    rail.classList.toggle("expanded", expanded);
+    railToggle.setAttribute("aria-expanded", String(expanded));
+    railToggle.title = expanded ? "Collapse shell details" : "Expand shell details";
+    railToggle.setAttribute("aria-label", railToggle.title);
+  };
+  setRailExpanded(false);
+  railToggle.onclick = () => setRailExpanded(!rail.classList.contains("expanded"));
+  rail.onfocusout = (event) => {
+    if (event.relatedTarget && !rail.contains(event.relatedTarget)) setRailExpanded(false);
+  };
+  rail.onkeydown = (event) => {
+    if (event.key === "Escape" && rail.classList.contains("expanded")) {
+      setRailExpanded(false);
+      railToggle.focus();
+    }
+  };
+  rail.append(railToggle);
   const orderedFlavors = [
     ...CHAT_FLAVOR_ORDER.filter(
       (flavor) => shells.some((item) => item.flavor === flavor)),
@@ -8556,6 +8579,7 @@ async function renderInterface(root) {
       className: "chat-shell"
         + (item.shell_id === shell.shell_id ? " selected" : ""),
       type: "button",
+      title: item.display_name,
     }, identity);
     chatPaintShellState(button, openByShell.get(item.shell_id));
     shellItems.set(item.shell_id, button);
@@ -8791,13 +8815,16 @@ async function renderInterface(root) {
       type: "button",
     });
     const context = el("span", { className: "chat-history-context" });
+    const started = el("span", { className: "chat-history-started" });
+    const model = el("span", { className: "chat-history-model" });
+    context.append(started, el("span", { className: "chat-context-separator" }, "|"), model);
     const name = el("span", { className: "chat-history-name" });
     const state = chatStatePill(conversation.state, conversation.process);
     const star = el("button", {
       className: "chat-history-star",
       type: "button",
     });
-    const item = { card, open, context, name, state, star, conversation };
+    const item = { card, open, started, model, name, state, star, conversation };
     open.append(context, name, state);
     card.append(open, star);
     chatPaintHistoryItem(item, conversation);

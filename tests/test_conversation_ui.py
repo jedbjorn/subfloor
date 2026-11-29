@@ -2619,8 +2619,6 @@ def test_layout_retains_shell_rail_chat_history_and_bubble_transcript():
     ):
         assert selector in STYLE
     assert "grid-template-columns: 280px 270px minmax(0, 1fr)" in STYLE
-    assert "grid-template-columns: 210px 210px minmax(0, 1fr)" in STYLE
-    assert "grid-template-columns: 101px minmax(0, 1fr)" in STYLE
     bubble = STYLE[STYLE.index(".chat-bubble {"):
                    STYLE.index(".chat-bubble.chat-activity")]
     assert "max-width: min(840px, 85%)" in bubble

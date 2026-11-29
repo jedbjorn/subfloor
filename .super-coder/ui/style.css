@@ -351,6 +351,7 @@ body.interface-view main {
   letter-spacing: .14em; padding: .35rem .55rem;
 }
 .chat-rail-title { color: var(--ink); font-size: .74rem; margin-bottom: .45rem; }
+.chat-rail-toggle { display: none; }
 .chat-shell-divider {
   height: 1px; margin: .65rem .55rem; background: var(--line-soft);
 }
@@ -365,13 +366,13 @@ body.interface-view main {
   position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto;
   gap: .25rem; margin-bottom: .18rem;
 }
-.chat-shell-row.has-mail .chat-shell { padding-right: 2.2rem; }
-.chat-shell-row.has-wake .chat-shell { padding-right: 2.2rem; }
-.chat-shell-row.has-mail.has-wake .chat-shell { padding-right: 3.85rem; }
-.chat-shell-row.has-assignment .chat-shell { padding-right: 4.35rem; }
-.chat-shell-row.has-mail.has-assignment .chat-shell { padding-right: 6rem; }
-.chat-shell-row.has-wake.has-assignment .chat-shell { padding-right: 6rem; }
-.chat-shell-row.has-mail.has-wake.has-assignment .chat-shell { padding-right: 7.65rem; }
+:where(.chat-shell-row.has-mail) .chat-shell { padding-right: 2.2rem; }
+:where(.chat-shell-row.has-wake) .chat-shell { padding-right: 2.2rem; }
+:where(.chat-shell-row.has-mail.has-wake) .chat-shell { padding-right: 3.85rem; }
+:where(.chat-shell-row.has-assignment) .chat-shell { padding-right: 4.35rem; }
+:where(.chat-shell-row.has-mail.has-assignment) .chat-shell { padding-right: 6rem; }
+:where(.chat-shell-row.has-wake.has-assignment) .chat-shell { padding-right: 6rem; }
+:where(.chat-shell-row.has-mail.has-wake.has-assignment) .chat-shell { padding-right: 7.65rem; }
 .chat-shell-identity {
   min-width: 0; width: 100%; display: flex; align-items: center; gap: .35rem;
 }
@@ -1073,22 +1074,59 @@ body.interface-view main {
 .review-commit-main strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .review-commit-main span { color: var(--dim); font-size: .68rem; }
 
-@media (max-width: 900px) {
-  .chat-layout { grid-template-columns: 210px 210px minmax(0, 1fr); }
-  body.chat-diff-view .chat-layout {
-    grid-template-columns: 210px minmax(0, 1fr);
+@media (max-width: 1200px) {
+  .chat-layout {
+    --shell-rail-width: 4.25rem;
+    grid-template-columns: var(--shell-rail-width) clamp(9.5rem, 15vw, 11rem) minmax(0, 1fr);
   }
-  body.chat-diff-view .chat-history { display: none; }
-  .chat-actions {
-    grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-start;
+  .chat-rail { padding: .65rem .25rem; }
+  .chat-rail-title { display: none; }
+  .chat-rail-toggle {
+    display: block; margin: 0 auto .45rem; padding: .35rem .15rem; color: var(--ink);
+    font: inherit; font-size: .74rem; background: transparent; border: 0; cursor: pointer;
   }
+  .chat-rail-toggle::after { content: " ›"; color: var(--accent); }
+  .chat-rail.expanded {
+    position: relative; z-index: 2; width: min(280px, 80vw); padding-inline: .6rem;
+    box-shadow: var(--menu-shadow);
+  }
+  .chat-rail.expanded .chat-rail-toggle::after { content: " ‹"; }
+  .chat-rail:not(.expanded) .chat-shell { padding-inline: .25rem; }
+  .chat-rail:not(.expanded) .chat-shell-identity { justify-content: center; }
+  .chat-rail:not(.expanded) .chat-shell-shortname { max-width: 100%; }
+  .chat-rail:not(.expanded) :is(.chat-shell-identity-separator, .chat-shell-shortname ~ .chat-shell-name,
+    .chat-shell-status, .chat-pr-panel, .runs-drawer, .process-tile) { display: none; }
+
+  .chat-history-head { padding: .45rem; gap: .25rem; }
+  .chat-history-head b { display: none; }
+  .chat-history-list { padding: .25rem; }
+  .chat-history-open { padding: .4rem .25rem; gap: .15rem .25rem; align-items: center; }
+  .chat-history-context { display: contents; }
+  .chat-history-context .chat-context-separator, .chat-history-name { display: none; }
+  .chat-history-started { grid-column: 1 / -1; padding-right: 1.4rem; }
+  .chat-history-started, .chat-history-model {
+    font-size: .68rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .chat-history-star { top: .25rem; right: .2rem; }
+  .chat-history-open .chat-state { font-size: .58rem; padding-inline: .25rem; }
+
   .chat-pane-head {
-    grid-template-columns: minmax(0, 1fr) auto; align-items: start;
+    grid-template-columns: minmax(0, 1fr) auto; gap: .35rem .7rem;
   }
   .chat-pane-head > .chat-mode-switch {
-    position: static; grid-column: 1 / -1; grid-row: 2;
-    justify-self: center; transform: none;
+    position: static; grid-column: 2; grid-row: 1; transform: none;
   }
+  .chat-actions { flex-wrap: wrap; grid-column: 1 / -1; }
+  .chat-transcript, .chat-composer { padding-inline: .75rem; }
+  .chat-reasoning-disclosure { min-width: 0; }
+  .chat-compose-actions, .chat-compose-left { flex-wrap: wrap; }
+  .chat-pane { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 900px) {
+  body.chat-diff-view .chat-layout {
+    grid-template-columns: var(--shell-rail-width) minmax(0, 1fr);
+  }
+  body.chat-diff-view .chat-history { display: none; }
   .review-summary, .review-workspace-shell .review-summary {
     grid-template-columns: minmax(0, 1fr); align-items: stretch;
   }
@@ -1110,27 +1148,23 @@ body.interface-view main {
   .review-patch-pane { grid-column: 1; grid-row: 3; min-height: 420px; }
 }
 @media (max-width: 680px) {
-  .chat-layout { grid-template-columns: 101px minmax(0, 1fr); }
-  .chat-history { display: none; }
-  .chat-shell { justify-content: center; }
-  .chat-shell-row.has-mail .chat-shell,
-  .chat-shell-row.has-wake .chat-shell,
-  .chat-shell-row.has-assignment .chat-shell,
-  .chat-shell-row.has-mail.has-assignment .chat-shell,
-  .chat-shell-row.has-wake.has-assignment .chat-shell,
-  .chat-shell-row.has-mail.has-wake.has-assignment .chat-shell {
-    padding-right: .55rem;
-  }
-  .chat-shell-status {
-    grid-column: 1; grid-row: 2; justify-self: center; margin-right: 0;
-  }
-  .chat-shell .chat-state { display: none; }
-  .chat-pane-head { grid-template-columns: minmax(0, 1fr) auto; }
-  .chat-actions { grid-column: 1 / -1; justify-content: flex-start; }
+  .chat-bubble { max-width: 96%; overflow-wrap: anywhere; }
   .review-scope-switch { margin-inline: .6rem; }
   .review-scope-switch button { flex: 1; padding-inline: .55rem; }
   .review-filters { grid-template-columns: minmax(0, 1fr); }
   .review-filters .review-status-filter { width: 100%; }
+}
+@media (max-width: 540px) {
+  body:not(.chat-diff-view) .chat-layout {
+    grid-template-columns: var(--shell-rail-width) minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .chat-rail { grid-row: 1 / -1; }
+  .chat-history { flex-direction: row; border-bottom: 1px solid var(--line); }
+  .chat-history-head { flex-direction: column; align-items: start; border-bottom: 0; }
+  .chat-history-list { display: flex; align-items: center; overflow: auto; }
+  .chat-history-item { flex: 0 0 9.5rem; }
+  .chat-history-more { flex: none; }
 }
 
 /* ── Tight card rhythm (Skill Assignments / Roadmap / Docs / Flags) ─────────
