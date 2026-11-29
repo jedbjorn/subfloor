@@ -165,8 +165,13 @@ class Job:
             raise ServiceError(f"cannot inspect {self.target}: {result.stderr.strip()}")
         found = re.search(r"^\s*path = (.+)$", result.stdout, re.MULTILINE)
         path = Path(found[1]) if found else None
-        if path not in (self.transient, self.persistent) or self.definition(path) is None:
+        if path is None or path not in (self.transient, self.persistent):
             raise ServiceError(f"launchd label {self.target} is already occupied by another job")
+        if self.definition(path) is None:
+            raise ServiceError(
+                f"launchd job {self.target} is still loaded with a missing definition at {path}. "
+                "Restore the original plist, or verify and unload the job in launchd, then retry."
+            )
         pid = re.search(r"^\s*pid = (\d+)$", result.stdout, re.MULTILINE)
         return path, int(pid[1]) if pid else None
 
@@ -308,8 +313,6 @@ class Job:
         with self.locked():
             transient = self.definition(self.transient)
             persistent = self.definition(self.persistent)
-            if transient is None and persistent is None:
-                return False
             loaded = self.loaded()
             if preserve_persistent and persistent and loaded and loaded[0] == self.persistent:
                 return False

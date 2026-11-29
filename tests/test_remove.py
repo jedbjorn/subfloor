@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / ".super-coder" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import install
+import launchd_services as launchd
 import make_cleanup
 import remove as remove_mod
 
@@ -389,6 +390,31 @@ class TargetValidationTest(unittest.TestCase):
 
 
 class RuntimeQuiescenceTest(unittest.TestCase):
+    def test_loaded_broker_with_missing_plist_blocks_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw).resolve()
+            down = subprocess.CompletedProcess(["sc", "down"], 0, "", "")
+            with (
+                mock.patch.object(remove_mod.sys, "platform", "darwin"),
+                mock.patch.object(remove_mod, "stop_running_jobs"),
+                mock.patch.object(remove_mod, "_run", return_value=down),
+                mock.patch.object(remove_mod.shutil, "which", return_value=None),
+                mock.patch.object(launchd, "ROOT", repo),
+                mock.patch.object(launchd, "ENGINE", repo / ".super-coder"),
+                mock.patch.object(launchd, "persistent_path", lambda kind: repo / f"{kind}.plist"),
+            ):
+                broker = launchd.Job("ts-broker")
+                loaded = subprocess.CompletedProcess(
+                    [], 0, f"\tpath = {broker.persistent}\n\tpid = 999\n", ""
+                )
+                with (
+                    mock.patch.object(launchd, "command", return_value=loaded) as launchctl,
+                    self.assertRaisesRegex(remove_mod.RemoveError, "Restore the original plist"),
+                ):
+                    remove_mod.quiesce_runtime(repo)
+
+                launchctl.assert_called_once_with(launchd.LAUNCHCTL, "print", broker.target)
+
     def test_quiescence_stops_only_owned_repo_runtime(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
