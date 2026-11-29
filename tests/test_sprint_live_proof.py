@@ -2511,6 +2511,91 @@ class SprintLiveProof(unittest.TestCase):
         self.assertEqual(2, packet["planned_vs_actual"]["total"])
         self.assertEqual(2, packet["pr_outcomes"]["total"])
 
+    def information_lane(self) -> tuple[int, int, sprint_domain.SprintLifecycleStore]:
+        sprint_id, _, units = self.prepare(((1, 2, ()),))
+        lifecycle = sprint_domain.SprintLifecycleStore(
+            self.con, probe_harness=lambda _harness: None
+        )
+        lifecycle.arm(sprint_id, 3, conformance_reviewer_shell_id=2)
+        messages = sprint_message_delivery.SprintMessageStore(self.con)
+        for wake in self.con.execute(
+            "SELECT wake_id FROM sprint_wake_outbox WHERE sprint_id=? ORDER BY wake_id",
+            (sprint_id,),
+        ).fetchall():
+            self.deliver_terminal_turn(wake["wake_id"])
+        for shell_id in (3, 1):
+            for message in messages.inbox(sprint_id, shell_id):
+                messages.mark_read(message["message_id"], shell_id)
+        return sprint_id, units[0], lifecycle
+
+    def continue_wake(self, wake_id: int, broker: BrokerStore) -> int:
+        self.deliver_terminal_turn(wake_id)
+        run_ref = self.con.execute(
+            "SELECT native_run_ref FROM sprint_wake_attempts WHERE wake_id=?",
+            (wake_id,),
+        ).fetchone()[0]
+        run_id = broker.open_continuation(
+            int(run_ref.removeprefix("conversation-run:")), "live-proof"
+        )
+        assert run_id is not None
+        return run_id
+
+    def test_information_pickup_waits_for_running_broker_continuation(self) -> None:
+        sprint_id, unit_id, lifecycle = self.information_lane()
+        messages = sprint_message_delivery.SprintMessageStore(self.con)
+        broker = BrokerStore(self.db_path)
+
+        def relay(key: str) -> sprint_message_delivery.ParticipantRelayReceipt:
+            return messages.relay(
+                sprint_id, from_shell_id=3, to_shortname="DEV1", intent="information",
+                work_unit_id=unit_id, idempotency_key=key, body=key,
+            )
+
+        first = relay("earlier note")
+        self.deliver_terminal_turn(first.wake_id)
+        second = relay("continuing turn")
+        run_id = self.continue_wake(second.wake_id, broker)
+
+        # The earlier wake and the continuation's own wake are both unread.
+        replacements = lifecycle.reconcile_unread_pickup(sprint_id)
+        state = self.con.execute(
+            "SELECT lifecycle FROM sprints WHERE sprint_id=?", (sprint_id,)
+        ).fetchone()[0]
+        self.assertEqual(("armed", ()), (state, replacements))
+        during_run = relay("note during acceptance")
+        self.deliver_browser_turns()
+        self.assertIsNone(broker.claim_next("live-proof"))
+        for receipt in (first, second):
+            messages.mark_read(receipt.message_id, 1)
+        self.assertTrue(broker.finish_run(run_id, "succeeded", event_type="run.completed"))
+        next_run = broker.claim_next("live-proof")
+        assert next_run is not None
+        self.assertEqual(during_run.conversation_id, next_run.conversation_id)
+        self.assertIn("note during acceptance", next_run.body)
+        messages.mark_read(during_run.message_id, 1)
+        self.assertEqual((), lifecycle.reconcile_unread_pickup(sprint_id))
+        self.assertEqual(0, self.con.execute(
+            "SELECT COUNT(*) FROM sprint_events WHERE sprint_id=? "
+            "AND event_type IN ('wake.requeued','wake.pickup_exhausted','lifecycle.paused')",
+            (sprint_id,),
+        ).fetchone()[0])
+
+    def test_cancelled_continuation_recovers_unread_relay_once(self) -> None:
+        sprint_id, unit_id, lifecycle = self.information_lane()
+        relay = sprint_message_delivery.SprintMessageStore(self.con).relay(
+            sprint_id, from_shell_id=3, to_shortname="DEV1", intent="information",
+            work_unit_id=unit_id, idempotency_key="interrupted-note", body="Check the VM",
+        )
+        broker = BrokerStore(self.db_path)
+        run_id = self.continue_wake(relay.wake_id, broker)
+        self.assertTrue(broker.request_interrupt(run_id))
+        self.assertEqual((), lifecycle.reconcile_unread_pickup(sprint_id))
+        self.assertTrue(broker.finish_run(run_id, "cancelled", event_type="run.interrupted"))
+        replacements = lifecycle.reconcile_unread_pickup(sprint_id)
+        self.assertEqual(1, len(replacements))
+        self.assertNotEqual(relay.wake_id, replacements[0])
+        self.assertEqual((), lifecycle.reconcile_unread_pickup(sprint_id))
+
     def test_conversation_and_watcher_writes_share_wal_without_lock_loss(self) -> None:
         sprint_id, _document_id, units = self.prepare(((1, 2, ()),))
         sprint_domain.SprintLifecycleStore(

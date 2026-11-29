@@ -1294,6 +1294,7 @@ class SprintLifecycleStore:
             reconciliation = self._reconcile_unread_wakes_in_transaction(
                 sprint_id,
                 trigger="resume",
+                resuming=True,
             )
             requeued = tuple(
                 sorted(set(reset_wake_ids) | set(reconciliation.wake_ids))
@@ -2184,6 +2185,7 @@ class SprintLifecycleStore:
         sprint_id: int,
         *,
         trigger: str,
+        resuming: bool = False,
     ) -> _WakeReconcileResult:
         if not self.con.in_transaction:
             raise RuntimeError("wake reconciliation requires an active transaction")
@@ -2235,10 +2237,10 @@ class SprintLifecycleStore:
                 and turn["run_state"] == "succeeded"
             ):
                 continue
-            # The delivered turn is still queued or actively running: the
-            # receiver has not had its chance to read yet.  Requeuing now
-            # duplicates the wake into the same chat under a fresh key.
-            if turn["turn_live"]:
+            # A queued or running turn still has a chance to read. On resume,
+            # an outstanding interrupt from pause lets recovery queue a relay
+            # behind the stopping run. The assignment replay guard still applies.
+            if turn["turn_live"] and not (resuming and turn["interrupt_requested"]):
                 continue
             shell_busy = (
                 turn["run_state"] == "failed"
@@ -2503,24 +2505,20 @@ class SprintLifecycleStore:
                         new_wake_id,
                     ),
                 )
+            # A delivered wake can also carry an already accepted assignment.
+            # Only the unread messages belong to the replacement turn.
             recovered_message_ids = [
-                int(message["message_id"])
+                int(message[0])
                 for message in self.con.execute(
-                    "SELECT message_id FROM sprint_wake_messages "
-                    "WHERE sprint_id=? AND wake_id=? ORDER BY message_id",
+                    "UPDATE wake_message SET delivered_at=NULL WHERE read_at IS NULL "
+                    "AND message_id IN (SELECT message_id FROM sprint_wake_messages "
+                    "WHERE sprint_id=? AND wake_id=?) RETURNING message_id",
                     (sprint_id, old_wake_id),
                 )
             ]
-            self.con.execute(
-                "UPDATE wake_message SET delivered_at=NULL WHERE message_id IN ("
-                "SELECT message_id FROM sprint_wake_messages "
-                "WHERE sprint_id=? AND wake_id=?)",
-                (sprint_id, old_wake_id),
-            )
-            self.con.execute(
-                "UPDATE sprint_wake_messages SET wake_id=? "
-                "WHERE sprint_id=? AND wake_id=?",
-                (new_wake_id, sprint_id, old_wake_id),
+            self.con.executemany(
+                "UPDATE sprint_wake_messages SET wake_id=? WHERE message_id=?",
+                [(new_wake_id, message_id) for message_id in recovered_message_ids],
             )
             recovery_event_id = self._event(
                 sprint_id,
@@ -2675,8 +2673,6 @@ class SprintLifecycleStore:
         wake: sqlite3.Row,
         turn: dict[str, str | int | bool | None],
     ) -> bool:
-        if turn["turn_live"]:
-            return True
         if (
             turn["attempt_number"] is None
             or turn["target_conversation_id"] is None
@@ -2687,16 +2683,27 @@ class SprintLifecycleStore:
         run_state = turn["run_state"]
         message_state = turn["message_state"]
         error_code = turn["error_code"]
+        # A continuation shares the trigger its predecessor already closed.
+        continued = (
+            turn["continuation"] is True
+            and message_state in conversation_broker.TERMINAL_MESSAGE_STATES
+        )
+        if run_state in conversation_broker.LIVE_RUN_STATES:
+            return (
+                turn["turn_live"] is True
+                and turn["interrupt_requested"] is True
+                and (message_state == "running" or continued)
+            )
         if run_state == "succeeded":
-            return message_state == "completed" and error_code is None
+            return (message_state == "completed" or continued) and error_code is None
         if run_state == "cancelled":
             return (
-                message_state == "cancelled"
+                (message_state == "cancelled" or continued)
                 and turn["interrupt_requested"] is True
             )
         if run_state in {"failed", "unknown"}:
             return (
-                message_state == "failed"
+                (message_state == "failed" or continued)
                 and isinstance(error_code, str)
                 and bool(error_code.strip())
             )
@@ -2877,11 +2884,11 @@ class SprintLifecycleStore:
             "JOIN conversations c ON c.conversation_id=m.conversation_id "
             "WHERE pc.sprint_participant_id=? "
             "AND c.state IN ('idle','queued','running','waiting') "
-            "AND (m.state='queued' OR (m.state='running' AND EXISTS ("
+            "AND (m.state='queued' OR EXISTS ("
             "SELECT 1 FROM conversation_runs r WHERE r.trigger_message_id=m.message_id "
             "AND r.state IN ('leased','starting','running') AND NOT EXISTS ("
             "SELECT 1 FROM conversation_events e WHERE e.run_id=r.run_id "
-            "AND e.event_type='run.interrupt.requested')))) LIMIT 1",
+            "AND e.event_type='run.interrupt.requested'))) LIMIT 1",
             (participant_id,),
         ).fetchone() is not None
 
@@ -2908,6 +2915,7 @@ class SprintLifecycleStore:
                 "run_state": None,
                 "error_code": None,
                 "error_detail": None,
+                "continuation": False,
                 "interrupt_requested": False,
                 "turn_live": False,
             }
@@ -2921,46 +2929,31 @@ class SprintLifecycleStore:
         run_state = None
         error_code = None
         error_detail = None
+        continuation = False
         interrupt_requested = False
         turn_live = False
         if message is not None:
             run = self.con.execute(
-                "SELECT run_id,state,error_code,error_detail FROM conversation_runs "
-                "WHERE trigger_message_id=? "
-                "ORDER BY attempt DESC LIMIT 1",
+                "SELECT r.state,r.error_code,r.error_detail,"
+                "EXISTS(SELECT 1 FROM conversation_events e WHERE e.run_id=r.run_id "
+                "AND e.event_type='run.resumed') AS continuation,"
+                "EXISTS(SELECT 1 FROM conversation_events e WHERE e.run_id=r.run_id "
+                "AND e.event_type='run.interrupt.requested') AS interrupt_requested "
+                "FROM conversation_runs r WHERE r.trigger_message_id=? "
+                "ORDER BY r.attempt DESC LIMIT 1",
                 (message["message_id"],),
             ).fetchone()
             if run is not None:
                 run_state = str(run["state"])
                 error_code = run["error_code"]
                 error_detail = run["error_detail"]
-                interrupt_requested = self.con.execute(
-                    "SELECT 1 FROM conversation_events WHERE run_id=? "
-                    "AND event_type='run.interrupt.requested' LIMIT 1",
-                    (run["run_id"],),
-                ).fetchone() is not None
-            if str(message["conversation_state"]) in {
-                "idle",
-                "queued",
-                "running",
-                "waiting",
-            }:
-                if str(message["state"]) == "queued":
-                    turn_live = True
-                elif (
-                    str(message["state"]) == "running"
-                    and run is not None
-                    and run_state in {"leased", "starting", "running"}
-                ):
-                    turn_live = (
-                        self.con.execute(
-                            "SELECT 1 FROM conversation_events "
-                            "WHERE run_id=? "
-                            "AND event_type='run.interrupt.requested' LIMIT 1",
-                            (run["run_id"],),
-                        ).fetchone()
-                        is None
-                    )
+                continuation = bool(run["continuation"])
+                interrupt_requested = bool(run["interrupt_requested"])
+            if message["conversation_state"] in {"idle", "queued", "running", "waiting"}:
+                turn_live = (
+                    message["state"] == "queued"
+                    or run_state in conversation_broker.LIVE_RUN_STATES
+                )
         return {
             "attempt_number": int(attempt["attempt_number"]),
             "target_conversation_id": attempt["target_conversation_id"],
@@ -2970,6 +2963,7 @@ class SprintLifecycleStore:
             "run_state": run_state,
             "error_code": error_code,
             "error_detail": error_detail,
+            "continuation": continuation,
             "interrupt_requested": interrupt_requested,
             "turn_live": turn_live,
         }

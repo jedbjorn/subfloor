@@ -1452,6 +1452,12 @@ class SprintRecoveryCase(SprintPRWatcherCase):
         )
 
     def test_resume_requeues_linked_reply_interrupted_by_required_pause(self):
+        self._check_interrupted_reply_resume(interrupt_finished=True)
+
+    def test_resume_requeues_linked_reply_while_interrupt_is_pending(self):
+        self._check_interrupted_reply_resume(interrupt_finished=False)
+
+    def _check_interrupted_reply_resume(self, *, interrupt_finished: bool):
         blocker = self.messages.relay(
             self.sprint_id,
             from_shell_id=1,
@@ -1510,21 +1516,22 @@ class SprintRecoveryCase(SprintPRWatcherCase):
             reason="required restructuring pause",
         )
         self.assertEqual((run_id,), pause.interrupt_run_ids)
-        self.con.execute(
-            "UPDATE conversation_runs SET state='cancelled',ended_at=datetime('now') "
-            "WHERE run_id=?",
-            (run_id,),
-        )
-        self.con.execute(
-            "UPDATE conversation_messages SET state='cancelled',"
-            "completed_at=datetime('now') WHERE message_id=?",
-            (trigger_message_id,),
-        )
-        self.con.execute(
-            "UPDATE conversations SET state='idle' WHERE conversation_id=?",
-            (self.developer_conversation_id,),
-        )
-        self.con.commit()
+        if interrupt_finished:
+            self.con.execute(
+                "UPDATE conversation_runs SET state='cancelled',ended_at=datetime('now') "
+                "WHERE run_id=?",
+                (run_id,),
+            )
+            self.con.execute(
+                "UPDATE conversation_messages SET state='cancelled',"
+                "completed_at=datetime('now') WHERE message_id=?",
+                (trigger_message_id,),
+            )
+            self.con.execute(
+                "UPDATE conversations SET state='idle' WHERE conversation_id=?",
+                (self.developer_conversation_id,),
+            )
+            self.con.commit()
 
         resumed = self.coordinator().resume(
             self.sprint_id,
@@ -1533,6 +1540,7 @@ class SprintRecoveryCase(SprintPRWatcherCase):
         )
 
         self.assertTrue(resumed.changed)
+        self.assertEqual((), resumed.reentered_wake_ids)
         self.assertEqual(1, len(resumed.requeued_wake_ids))
         replacement_wake_id = resumed.requeued_wake_ids[0]
         self.assertEqual(
@@ -2100,6 +2108,9 @@ class SprintRecoveryCase(SprintPRWatcherCase):
         )
 
     def test_resume_repairs_delivered_unread_participant_relay(self):
+        assignment = self.send(
+            "shared-assignment", kind="work_assignment", actionable=True,
+        )
         relay = self.messages.relay(
             self.sprint_id,
             from_shell_id=3,
@@ -2109,6 +2120,8 @@ class SprintRecoveryCase(SprintPRWatcherCase):
         )
         old_wake = relay.wake_id
         self.deliver_wake_with_turn(old_wake, terminal=True)
+        self.assertEqual(assignment.wake_id, old_wake)
+        self.assertEqual("accepted", self.messages.mark_read(assignment.message_id, 1))
         before = self.con.execute(
             "SELECT disposition FROM sprint_work_units WHERE work_unit_id=?",
             (self.unit_id,),
@@ -2126,6 +2139,14 @@ class SprintRecoveryCase(SprintPRWatcherCase):
         )
 
         replacement = receipt.requeued_wake_ids[0]
+        self.assertEqual(
+            (old_wake, True),
+            tuple(self.con.execute(
+                "SELECT wm.wake_id,m.delivered_at IS NOT NULL "
+                "FROM sprint_wake_messages wm JOIN wake_message m USING (message_id) "
+                "WHERE wm.message_id=?", (assignment.message_id,),
+            ).fetchone()),
+        )
         captured: list[tuple[int, str]] = []
         delivery = sprint_message_delivery.SprintWakeDeliveryService(self.con)
         outcome = None
