@@ -29,7 +29,14 @@ from contextvars import ContextVar
 import harness_cli
 
 # Probe order = the order the harness picker lists them.
-HARNESSES = ("claude", "codex", "opencode", "vibe", "kimi")
+_PROBE_COMMANDS = {
+    "claude": "claude",
+    "codex": "codex",
+    "opencode": "opencode",
+    "vibe": "vibe",
+    "kimi": "kimi",
+}
+HARNESSES = tuple(_PROBE_COMMANDS)
 TIMEOUT = 8
 SEMVER_TOKEN = re.compile(
     r"(?:^|(?<=\s))v?((\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]+)?"
@@ -45,7 +52,6 @@ MAINTAINED_OBSERVED_VERSIONS = {
     "vibe": "vibe 2.22.0",
     "kimi": "0.33.0",
 }
-PROBE_COMMANDS = {}
 _PROBE_OBSERVATION: ContextVar[dict | None] = ContextVar(
     "harness_probe_observation", default=None
 )
@@ -98,7 +104,9 @@ def probe(name: str) -> str | None:
 
 
 def _probe(name: str) -> str | None:
-    command = PROBE_COMMANDS.get(name, name)
+    command = _PROBE_COMMANDS.get(name)
+    if command is None:
+        return None
     executable = harness_cli.command(command)
     if not executable:
         return None
