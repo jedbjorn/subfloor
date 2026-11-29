@@ -607,27 +607,22 @@ class OrphanStopTest(DelegationCase, unittest.TestCase):
         self.assertTrue(self.alive(inside.pid))
 
     def test_the_pid_guard_holds_when_every_other_check_would_pass(self):
-        # Pid 1 and the server are refused by pid, before /proc is read. Here
-        # /proc is made to say what a run's harness would say (leader of its
-        # own group, in the run's worktree), so only that guard can refuse.
+        # The process probe reports a group leader in the run's worktree.
+        # The PID guard must still refuse PID 1 and the server.
         row = job._api("POST", "/_sc/runs", {
             "registration_key": "guard", "kind": "agent", "argv": ["x"], "commit": self.base,
             "agent": {"harness": "codex", "requested_model": "m", "brief_bytes": 1}})
         worktree = Path(row["cwd"])
         worktree.mkdir(parents=True)
         home = os.path.realpath(worktree)
-        read_text = Path.read_text
-
-        def stat(path, *args, **kwargs):
-            parts = path.parts
-            if len(parts) == 4 and parts[1] == "proc" and parts[3] == "stat":
-                return f"{parts[2]} (harness) S 1 {parts[2]} {parts[2]} 0 -1"
-            return read_text(path, *args, **kwargs)
+        def read_process(pid):
+            return runs.process_identity.Process(
+                start_ticks=42, ppid=1, group=pid, zombie=False, comm="harness", tty=0,
+            )
 
         server_pid, server_group = os.getpid(), os.getpgrp()
-        with unittest.mock.patch.object(runs.Path, "read_text", stat), \
-                unittest.mock.patch.object(runs.os, "readlink", lambda path: home):
-            # The stand-in /proc is believed for an ordinary pid.
+        with unittest.mock.patch.object(runs.process_identity, "read", side_effect=read_process), \
+                unittest.mock.patch.object(runs.process_identity, "cwd", return_value=home):
             self.assertTrue(self.store._tied_to_run({"pid": 4242, "cwd": str(worktree)}))
             for pid in (1, 0, -1, server_pid, server_group):
                 with self.subTest(pid=pid):
