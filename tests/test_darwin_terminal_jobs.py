@@ -15,11 +15,41 @@ import pytest
 ENGINE = Path(__file__).resolve().parents[1] / ".super-coder"
 sys.path[:0] = [str(ENGINE / "scripts"), str(ENGINE / "api")]
 
+import engine_ops
 import harness_cli
 import process_identity
 import run
 import runs
 import shell_liveness
+
+
+def test_engine_ops_requires_the_process_identity_and_exact_script(tmp_path):
+    script_path = tmp_path / "engine ops fixture.py"
+    script_path.write_text("import time; time.sleep(30)\n")
+    with subprocess.Popen(
+        [sys.executable, script_path.name, "", "last"], cwd=tmp_path,
+        start_new_session=True, env={**os.environ, "SC_TEST_MARKER": "sample"},
+    ) as child:
+        try:
+            ticks = engine_ops.pid_start_ticks(child.pid)
+            assert ticks is not None
+            assert engine_ops.pid_alive(child.pid, ticks)
+            assert not engine_ops.pid_alive(child.pid, ticks + 1)
+            assert process_identity.cmdline(child.pid)[1:] == [script_path.name, "", "last"]
+            assert process_identity.environ_has(child.pid, b"SC_TEST_MARKER=sample")
+            assert not process_identity.environ_has(child.pid, b"last")
+            assert engine_ops.runs_script(child.pid, script_path)
+            assert not engine_ops.runs_script(child.pid, tmp_path / "elsewhere" / script_path.name)
+
+            record = {"pid": child.pid, "pid_start_ticks": ticks, "boot_id": engine_ops.boot_id()}
+            assert record["boot_id"]
+            assert engine_ops.operation_pids(record) == [child.pid]
+            assert engine_ops.operation_pids({**record, "pid_start_ticks": ticks - 1}) == []
+            assert engine_ops.operation_pids({**record, "boot_id": "previous-boot"}) == []
+        finally:
+            child.terminate()
+            child.wait(timeout=5)
+    assert not engine_ops.pid_alive(child.pid, ticks)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires Darwin libproc and audit-token signals")

@@ -169,16 +169,30 @@ def darwin_launch_name(pid: int) -> str:
     return os.fsdecode(os.path.basename(launch_path))
 
 
-def environ_has(pid: int, marker: bytes) -> bool:
-    if not DARWIN:
-        return marker in (PROC / str(pid) / "environ").read_bytes().split(b"\0")
+def _darwin_args_and_env(pid: int) -> tuple[list[bytes], list[bytes]]:
     raw = _darwin_procargs(pid)
     argc = struct.unpack_from("=i", raw)[0]
     _, _, args_and_env = raw[4:].partition(b"\0")
     parts = args_and_env.lstrip(b"\0").split(b"\0")
     if not 0 < argc < len(parts):
         raise OSError(errno.EIO, "invalid process argument data")
-    return marker in parts[argc:]
+    return parts[:argc], parts[argc:]
+
+
+def cmdline(pid: int) -> list[str]:
+    if DARWIN:
+        args, _ = _darwin_args_and_env(pid)
+    else:
+        raw = (PROC / str(pid) / "cmdline").read_bytes()
+        args = raw.removesuffix(b"\0").split(b"\0") if raw else []
+    return [os.fsdecode(arg) for arg in args]
+
+
+def environ_has(pid: int, marker: bytes) -> bool:
+    if not DARWIN:
+        return marker in (PROC / str(pid) / "environ").read_bytes().split(b"\0")
+    _, env = _darwin_args_and_env(pid)
+    return marker in env
 
 
 def boot_id() -> str:

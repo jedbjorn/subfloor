@@ -79,14 +79,13 @@ class ProbeTest(ApiFixture, unittest.TestCase):
         self.assertIn('waiting', attempts[-1]['excerpt'])
 
     def test_kill_during_attempt_and_between_attempts(self):
-        for command in ('echo running; sleep 60', 'echo retry; exit 2'):
+        for command in ('echo running > probe-started; sleep 60', 'echo retry; exit 2'):
             row = self.start_probe(command, '--timeout', '60')
             log = Path(row['evidence_path'])
             if 'retry' in command:
                 wait_for(log.read_text)
             else:
-                children = Path(f"/proc/{row['pid']}/task/{row['pid']}/children")
-                wait_for(lambda children=children: children.read_text().strip())
+                wait_for((self.root / 'probe-started').is_file)
             result = self.cli('kill', str(row['run_id']))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assert_outcome(row, 'killed')
