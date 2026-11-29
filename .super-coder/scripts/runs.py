@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import db_driver
+import process_identity
 
 TERMINAL = frozenset({"done", "failed", "timeout", "killed", "lost"})
 ENGINE = Path(__file__).resolve().parents[1]
@@ -121,8 +122,7 @@ def validate_probe_attempt(attempt: object) -> dict:
     return attempt
 
 
-def boot_id() -> str:
-    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+boot_id = process_identity.boot_id
 
 
 def process_alive(pid, ticks, boot) -> bool | None:
@@ -132,9 +132,9 @@ def process_alive(pid, ticks, boot) -> bool | None:
     try:
         if boot != boot_id():
             return False
-        fields = Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()
-        return int(fields[19]) == int(ticks) and fields[0] != "Z"
-    except FileNotFoundError:
+        process = process_identity.read(int(pid))
+        return process.start_ticks == int(ticks) and not process.zombie
+    except (FileNotFoundError, ProcessLookupError):
         return False
     except (OSError, ValueError, IndexError):
         return None
@@ -496,7 +496,7 @@ class RunStore:
         or when its reconciliation was blocked and its supervisor is not proven
         alive: such a row waits for operator recovery with no process.
 
-        Read before the write transaction, because it probes /proc. A run that
+        Read before the write transaction, because it probes the OS. A run that
         registers after this read is absent from the set and so still counts.
         """
         rows = self.con.execute(
@@ -1120,7 +1120,7 @@ class RunStore:
 
         The pid, start ticks and boot id of a run are written by its owner
         (the running route, `meta.json`), so they identify a process but do
-        not prove it belongs to the run. The proof is read from /proc: the
+        not prove it belongs to the run. The proof comes from the OS: the
         process leads its own process group, and its working directory is the
         worktree the engine assigned to this run, `.sc-worktrees/agent-<n>`,
         which no caller can set. Pid 1, this server and this server's process
@@ -1135,9 +1135,8 @@ class RunStore:
                 worktree.name
             ):
                 return False
-            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-            group = int(fields[2])
-            cwd = os.readlink(f"/proc/{pid}/cwd")
+            group = process_identity.read(pid).group
+            cwd = process_identity.cwd(pid)
         except (OSError, ValueError, IndexError, KeyError, TypeError):
             return False
         if group != pid or group == os.getpgrp():
@@ -1159,7 +1158,7 @@ class RunStore:
         when its group was signalled, `unverified` when it is running but
         could not be tied to this run (`_tied_to_run`), `denied` when the
         signal was not permitted, and `unknown` when the ledger's identity is
-        incomplete or /proc could not answer, so whether it runs is not known.
+        incomplete or the OS could not answer, so whether it runs is not known.
         Only `stopped` signals anything.
         """
         if not row.get("supervisor_pid"):
@@ -1172,11 +1171,19 @@ class RunStore:
         if not self._tied_to_run(row):
             return "unverified"
         try:
+            if process_identity.DARWIN:
+                pending = process_identity.terminate_darwin(
+                    [(row["pid"], row["start_ticks"])], term_grace=0, kill_grace=0.25)
+                return "denied" if pending else "stopped"
             os.killpg(int(row["pid"]), signal.SIGKILL)
         except ProcessLookupError:
             return "gone"
         except PermissionError:
             return "denied"
+        except OSError:
+            if process_identity.DARWIN:
+                return "unknown"
+            raise
         return "stopped"
 
     @staticmethod

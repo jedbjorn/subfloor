@@ -62,10 +62,12 @@ import execution_view  # noqa: E402  — which seats receive engine maintenance 
 import git_freshness  # noqa: E402
 import git_prune  # noqa: E402  — boot-time prune of provably-merged local branches
 import global_pointer  # noqa: E402
+import harness_cli  # noqa: E402
 import install  # noqa: E402  — reuse its canonical HARNESS_BIN (one source of truth)
 import instance_state  # noqa: E402
 import opencode_config  # noqa: E402  — one locked owner for opencode.json
 import ports as ports_mod  # noqa: E402  — derive the per-fork API base URL
+import process_identity  # noqa: E402
 import run_seat
 import sandbox_devkit  # noqa: E402  — readiness receipt identity contract
 import sc_wrapper  # noqa: E402  — verified host command wrapper
@@ -81,9 +83,8 @@ import model_catalog  # noqa: E402  — HARNESS_PROVIDER: one source for harness
 import route_transport  # noqa: E402  — binding-to-harness transport projection
 
 ADAPTERS = ENGINE / "adapters"
-PROC_SELF_STAT = Path("/proc/self/stat")   # H-25: our own start ticks, pre-exec
-
 DEFAULT_HEADLESS_PROMPT = "Check your inbox and act on your unread messages."
+NATIVE_TERMINAL_HARNESSES = {"claude", "codex"}
 SESSION_OPEN_RETRY_DELAYS_S = (0.1, 0.3)
 VENV_PROBE_TIMEOUT_S = 3
 VENV_PROBE_SCRIPT = (
@@ -435,7 +436,9 @@ def resolve_interactive_model(
     requested_model: "str | None",
     host_admin: bool,
 ) -> tuple["str | None", "ControlledOpenCodeRoute | None"]:
-    """Bind only an explicit host-Admin OpenCode request to its route guard."""
+    """Preserve exact Codex/Claude selectors and guarded Admin OpenCode routes."""
+    if harness in NATIVE_TERMINAL_HARNESSES:
+        return requested_model or flavor_model, None
     if not (host_admin and harness == "opencode" and requested_model):
         return flavor_model, None
     selector = CONTROLLED_OLLAMA_CLOUD_ROUTES.get(
@@ -2401,19 +2404,24 @@ def main() -> None:
     try:
         adapter = load_adapter(harness)
         require_harness_surface(adapter, "one_shot" if headless else "terminal")
+        if host_admin:
+            require_host_harness(adapter, harness)
+        if not os.environ.get("RENDER_ONLY"):
+            binary = str((adapter.get("launch") or [harness])[0])
+            notice = harness_cli.native_login_notice(harness, binary)
+            if notice:
+                print(f"→ {notice}", file=sys.stderr)
     except ValueError as exc:
         con.close()
         prefix = "sc run" if headless else "session launch"
         sys.exit(f"{prefix}: {exc}")
-    if host_admin:
-        try:
-            require_host_harness(adapter, harness)
-        except LaunchError as exc:
-            con.close()
-            sys.exit(f"sc admin: {exc}")
-        if not os.environ.get("RENDER_ONLY"):
-            global_pointer.reconcile()
+    except LaunchError as exc:
+        con.close()
+        sys.exit(f"sc admin: {exc}")
+    if host_admin and not os.environ.get("RENDER_ONLY"):
+        global_pointer.reconcile()
     controlled_opencode_route = None
+    terminal_effort_args: list[str] = []
     if headless:
         try:
             resolved_route = resolve_headless_route(
@@ -2441,6 +2449,11 @@ def main() -> None:
                 preflight_controlled_opencode_route(
                     adapter, controlled_opencode_route
                 )
+            if flag_effort and harness in NATIVE_TERMINAL_HARNESSES:
+                if not re.fullmatch(r"[a-z][a-z0-9_-]*", flag_effort):
+                    raise ValueError(f"invalid effort {flag_effort!r}")
+                terminal_effort_args = _headless_effort_args(
+                    adapter.get("headless") or {}, flag_effort, harness)
         except ValueError as exc:
             con.close()
             prefix = "sc admin" if host_admin else "session launch"
@@ -2474,9 +2487,8 @@ def main() -> None:
                 sweep_note = None
 
         spinner.label = "opening session"
-        # The model this launch will actually route (headless resolves via flags →
-        # flavor default; interactive routes the flavor default). None = the harness
-        # picks its own — recorded as NULL, honest about what we know at boot.
+        # Record the selected model. A missing selector leaves the harness
+        # in control and is recorded as NULL.
         try:
             session_id, archive_id = open_session(con, chosen["shell_id"], lifecycle={
                 "harness": harness,
@@ -2628,9 +2640,11 @@ def main() -> None:
             con.close()
             sys.exit(f"sc admin: {exc}")
         print(controlled_opencode_launch_notice(controlled_opencode_route))
-    elif flavor_model and mcfg.get("flag"):
-        model_args = [mcfg["flag"], flavor_model]
-        print(f"→ model: {flavor_model} (flavor default for {chosen['flavor']})")
+    elif session_model and mcfg.get("flag"):
+        model_args = [mcfg["flag"], session_model]
+        source = "explicit -m" if flag_model and harness in NATIVE_TERMINAL_HARNESSES else (
+            f"flavor default for {chosen['flavor']}")
+        print(f"→ model: {session_model} ({source})")
     elif flavor_model and mcfg.get("file"):
         mfile = work_dir / mcfg["file"]
         if mfile.exists():
@@ -2686,6 +2700,8 @@ def main() -> None:
             print(f"→ model: {hmodel} ({src})")
         print(f"→ effort: {session_effort}")
         print(f"→ headless prompt: {effective_prompt[:120]}")
+    elif terminal_effort_args:
+        print(f"→ requested effort: {flag_effort}")
 
     # Close the boot summary with the review GUI — the link lives in a different
     # place per fork, so every interactive boot restates it where it can't be
@@ -2713,7 +2729,7 @@ def main() -> None:
         else (
             (adapter.get("launch") or [harness])
             + list((managed or {}).get("launch_args") or [])
-            + name_args + model_args + mode_flags
+            + name_args + model_args + terminal_effort_args + mode_flags
         )
     )
     effort_env = headless_effort_env(adapter, session_effort) if headless else {}
@@ -2786,31 +2802,6 @@ def main() -> None:
     os.execvpe(command[0], command, env)
 
 
-def _self_start_ticks() -> "int | None":
-    """This process's start time — /proc/<pid>/stat field 22.
-
-    The discriminator that makes a recorded pid safe to trust later: a pid on
-    its own is a reusable integer, so a record naming a dead worker would
-    resurrect as a false "working" the moment the kernel handed that number to
-    something unrelated. execvpe does not reset the value — it belongs to the
-    PROCESS, not to the program image — so reading it here, before the exec,
-    describes the harness that is about to replace us.
-
-    comm (field 2) may contain spaces and parens, so the split starts after the
-    final ')': rest[0] is state (field 3), rest[19] is starttime (field 22) —
-    the same indexing shell_liveness._stat_fields already uses.
-    """
-    try:
-        data = (PROC_SELF_STAT).read_text()
-    except OSError:
-        return None
-    rest = data[data.rfind(")") + 2:].split()
-    try:
-        return int(rest[19])
-    except (IndexError, ValueError):
-        return None
-
-
 def record_launch(shell_id: int, work_dir: Path, harness: "str | None",
                   *, headless: bool) -> None:
     """Record the harness pid this launch is about to become (spec #76 H-25).
@@ -2841,9 +2832,10 @@ def record_launch(shell_id: int, work_dir: Path, harness: "str | None",
     """
     if not headless:
         return
-    ticks = _self_start_ticks()
+    # The process keeps its start identity across the exec into the harness.
+    ticks = process_identity.start_ticks(os.getpid())
     if ticks is None:
-        return                       # non-Linux / unreadable — no claim to make
+        return                       # no verifiable process identity to claim
     try:
         con = open_db()
     except SystemExit:

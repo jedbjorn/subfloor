@@ -204,7 +204,7 @@ def test_non_semver_runtime_still_requires_a_valid_adapter_contract() -> None:
 
 def test_failed_version_command_is_unavailable_not_non_semver_evidence() -> None:
     with (
-        mock.patch.object(harness_versions.shutil, "which", return_value="/bin/codex"),
+        mock.patch.object(harness_versions.harness_cli.shutil, "which", return_value="/bin/codex"),
         mock.patch.object(
             harness_versions.subprocess,
             "run",
@@ -212,6 +212,16 @@ def test_failed_version_command_is_unavailable_not_non_semver_evidence() -> None
         ),
     ):
         assert harness_versions.probe("codex") is None
+
+
+def test_unknown_harness_does_not_resolve_or_execute_a_command() -> None:
+    with (
+        mock.patch.object(harness_versions.harness_cli, "command") as resolve,
+        mock.patch.object(harness_versions.subprocess, "run") as execute,
+    ):
+        assert harness_versions.probe("unknown-harness") is None
+    resolve.assert_not_called()
+    execute.assert_not_called()
 
 
 def test_missing_non_conversation_harness_is_reported_unavailable() -> None:

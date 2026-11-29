@@ -74,6 +74,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ENGINE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ENGINE / "scripts"))
+import process_identity  # noqa: E402
+
 REPO_ROOT = ENGINE.parent
 BIND = "127.0.0.1"
 
@@ -545,26 +548,20 @@ def op_facts(op: str, runtime: str) -> dict:
 
 # ── process identity ─────────────────────────────────────────────────────────
 
-def _proc_stat(pid: int) -> list[str] | None:
-    """Fields of /proc/<pid>/stat after the command name, or None."""
+def _process(pid: int) -> process_identity.Process | None:
     try:
-        text = Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
+        return process_identity.read(pid)
+    except (OSError, IndexError, ValueError):
         return None
-    return text.rpartition(")")[2].split()
 
 
 def pid_start_ticks(pid: int) -> int | None:
-    fields = _proc_stat(pid)
-    try:
-        return int(fields[19]) if fields else None
-    except (IndexError, ValueError):
-        return None
+    return process_identity.start_ticks(pid)
 
 
 def boot_id() -> str | None:
     try:
-        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
+        return process_identity.boot_id() or None
     except OSError:
         return None
 
@@ -577,32 +574,17 @@ def pid_alive(pid, start_ticks=None) -> bool:
     """
     if type(pid) is not int or pid <= 0:
         return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+    if start_ticks is not None and type(start_ticks) is not int:
         return False
-    except OSError:
-        pass  # exists, owned by someone else — judged by /proc below
-    fields = _proc_stat(pid)
-    if fields is None:
-        # No /proc: the signal probe is all there is.
-        return not Path("/proc").is_dir()
-    if fields[0] == "Z":
-        return False
-    if type(start_ticks) is int:
-        try:
-            return int(fields[19]) == start_ticks
-        except (IndexError, ValueError):
-            return True
-    return True
+    actual_ticks = pid_start_ticks(pid)
+    return actual_ticks is not None and (start_ticks is None or actual_ticks == start_ticks)
 
 
 def _cmdline(pid: int) -> list[str]:
     try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        return process_identity.cmdline(pid)
     except OSError:
         return []
-    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
 
 
 def runs_script(pid: int, script: Path) -> bool:
@@ -613,15 +595,14 @@ def runs_script(pid: int, script: Path) -> bool:
     some later argument, or runs a same-named file elsewhere, is not it.
     """
     argv = _cmdline(pid)
-    if len(argv) < 2 or not Path(argv[0]).name.startswith("python"):
+    if len(argv) < 2 or not Path(argv[0]).name.lower().startswith("python"):
         return False
-    try:
-        cwd = os.readlink(f"/proc/{pid}/cwd")
-    except OSError:
-        cwd = "/"
     candidate = Path(argv[1])
     if not candidate.is_absolute():
-        candidate = Path(cwd) / candidate
+        try:
+            candidate = Path(process_identity.cwd(pid)) / candidate
+        except OSError:
+            return False
     return os.path.realpath(candidate) == os.path.realpath(script)
 
 
@@ -643,6 +624,34 @@ def _cgroup_of(pid: int) -> str | None:
     return None
 
 
+def _session_processes(session: int, ticks: int) -> dict[int, int | None]:
+    try:
+        leader = process_identity.read(session)
+    except (FileNotFoundError, ProcessLookupError):
+        pass  # The original leader can exit while its session still has members.
+    except (OSError, IndexError, ValueError):
+        return {}  # A live but unreadable leader cannot confirm ownership.
+    else:
+        if leader.start_ticks != ticks:
+            return {}
+
+    try:
+        entries = process_identity.pids()
+    except OSError:
+        return {}
+    candidates: dict[int, int | None] = {}
+    for pid in entries:
+        process = _process(pid)
+        if process is None or process.zombie or process.start_ticks < ticks:
+            continue
+        try:
+            if os.getsid(pid) == session:
+                candidates[pid] = process.start_ticks
+        except OSError:
+            continue
+    return candidates
+
+
 def operation_pids(record: dict | None) -> list[int]:
     """Live processes still doing a recorded operation's work.
 
@@ -660,37 +669,18 @@ def operation_pids(record: dict | None) -> list[int]:
         return []
     session = record.get("pid")
     ticks = record.get("pid_start_ticks")
-    if type(session) is not int or type(ticks) is not int:
+    if type(session) is not int or session <= 0 or type(ticks) is not int:
         return []
     recorded_boot = record.get("boot_id")
     if recorded_boot and recorded_boot != boot_id():
         return []
-    candidates: set[int] = set()
-    try:
-        entries = [int(name) for name in os.listdir("/proc") if name.isdigit()]
-    except OSError:
-        entries = []
-    # A live process holding the runner's pid with another start time means
-    # that pid, and so that session id, now belongs to something unrelated.
-    leader = _proc_stat(session)
-    try:
-        session_reused = bool(leader) and int(leader[19]) != ticks
-    except (IndexError, ValueError):
-        session_reused = False
-    for pid in ([] if session_reused else entries):
-        fields = _proc_stat(pid)
-        try:
-            # Same session as the runner, and not older than it (a session id
-            # is the runner's pid; an older process cannot belong to it).
-            if fields and int(fields[3]) == session and int(fields[19]) >= ticks:
-                candidates.add(pid)
-        except (IndexError, ValueError):
-            continue
+    candidates = _session_processes(session, ticks)
     scope = record.get("cgroup")
     if isinstance(scope, str) and scope.endswith(".scope") and "sc-engine-op-" in scope:
         try:
             text = Path("/sys/fs/cgroup" + scope, "cgroup.procs").read_text()
-            candidates.update(int(line) for line in text.split())
+            for line in text.split():
+                candidates.setdefault(int(line), None)
         except (OSError, ValueError):
             pass
     services = known_service_scripts()
@@ -708,23 +698,18 @@ def operation_pids(record: dict | None) -> list[int]:
             seen.add(pid)
             if service(pid):
                 return True
-            fields = _proc_stat(pid)
-            try:
-                pid = int(fields[1]) if fields else 0
-            except (IndexError, ValueError):
-                return False
+            process = _process(pid)
+            pid = process.ppid if process else 0
         return False
 
     live = []
-    for pid in sorted(candidates):
-        fields = _proc_stat(pid)
-        if not fields or fields[0] == "Z":
-            continue
+    for pid, start in sorted(candidates.items()):
         if pid == session and record.get("state") == "finished":
             continue
         if under_a_service(pid):
             continue
-        live.append(pid)
+        if pid_alive(pid, start):
+            live.append(pid)
     return live
 
 
@@ -1558,5 +1543,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.path.insert(0, str(ENGINE / "scripts"))
     raise SystemExit(main(sys.argv[1:]))

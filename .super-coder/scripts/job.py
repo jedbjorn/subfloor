@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NoReturn
 
+import process_identity
 import project_root
 from runs import (
     AGENT_DEFAULT_TIMEOUT,
@@ -32,6 +33,7 @@ from runs import (
     TERMINAL,
     WATCH_ARGV,
     boot_id,
+    process_alive,
     terminal_payload,
     watch_form,
 )
@@ -124,15 +126,7 @@ def next_job_id(label: str | None) -> str:
 
 
 def _start_ticks(pid: int) -> int | None:
-    """Field 22 of /proc/<pid>/stat — the process's start time in clock ticks
-    since boot. Together with the pid it names one process incarnation: a
-    recycled pid carries a different value. None when the pid is gone or the
-    host has no procfs."""
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-        return int(stat.rsplit(")", 1)[1].split()[19])
-    except (OSError, IndexError, ValueError):
-        return None
+    return process_identity.start_ticks(pid)
 
 
 def _has_procfs() -> bool:
@@ -150,6 +144,8 @@ def kill_refusal(meta: dict, pid: int) -> str | None:
     recorded = meta.get("start_ticks")
     live = _start_ticks(pid)
     if live is None:
+        if process_identity.DARWIN:
+            return f"pid {pid} is gone or its identity is unreadable; refusing to signal"
         if _has_procfs():
             return f"pid {pid} is gone — nothing to kill; the supervisor records the exit"
         return None   # no procfs: nothing to verify against; legacy behavior
@@ -175,6 +171,9 @@ def is_running(meta: dict) -> bool:
     spid = meta.get("supervisor_pid")
     if not spid:
         return False
+    ticks, boot = meta.get("supervisor_start_ticks"), meta.get("boot_id")
+    if process_identity.DARWIN or (ticks is not None and boot):
+        return process_alive(spid, ticks, boot) is True
     try:
         os.kill(int(spid), 0)
         return True
@@ -329,12 +328,12 @@ def supervise(jobdir: Path, notify=send_completion) -> int:
             break
         except subprocess.TimeoutExpired:
             if (jobdir / 'kill_requested').exists():
-                _kill_group(child.pid)
+                _kill_group(child.pid, child)
                 rc = child.wait()
                 break
             if deadline and time.monotonic() >= deadline:
                 timed_out = True
-                _kill_group(child.pid)
+                _kill_group(child.pid, child)
                 rc = child.wait()
                 break
 
@@ -359,8 +358,8 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
     supervisor, signals the harness's whole process group, then the
     processes it started outside that group (its descendants, and any
     process carrying this run's SC_JOB_AGENT_RUN left working in the run's
-    worktree), so no harness process outlives its run. Without /proc only
-    the group is signalled.
+    worktree), so no harness process outlives its run. Without native process
+    observations only the group is signalled.
     """
     import job_agent as agent
 
@@ -608,20 +607,25 @@ def _kill_group(pid: int, child: subprocess.Popen | None = None) -> None:
                 os.killpg(pid, 0)
             except ProcessLookupError:
                 return
+            except PermissionError:
+                # Darwin can report EPERM while the group's processes are
+                # exiting. Keep reaping and allow the escalation to run.
+                if not process_identity.DARWIN:
+                    raise
             time.sleep(0.2)
 
 
 def _processes() -> dict[int, tuple[int, int]]:
-    """Every visible process: pid -> (parent pid, start ticks), from /proc."""
+    """Every visible process: pid -> (parent pid, start ticks)."""
     table = {}
     try:
-        entries = [entry for entry in os.listdir('/proc') if entry.isdigit()]
+        pids = process_identity.pids()
     except OSError:
         return table
-    for entry in entries:
+    for pid in pids:
         try:
-            fields = Path(f'/proc/{entry}/stat').read_text().rsplit(')', 1)[1].split()
-            table[int(entry)] = (int(fields[1]), int(fields[19]))
+            process = process_identity.read(pid)
+            table[pid] = (process.ppid, process.start_ticks)
         except (OSError, IndexError, ValueError):
             continue
     return table
@@ -661,24 +665,19 @@ def _in_worktree(worktree: Path, marker: bytes) -> dict[int, int]:
     found = {}
     for pid, (_, ticks) in _processes().items():
         try:
-            cwd = os.readlink(f'/proc/{pid}/cwd')
+            cwd = process_identity.cwd(pid)
             if not (cwd == home or cwd.startswith(home + os.sep)):
                 continue
-            environ = Path(f'/proc/{pid}/environ').read_bytes()
+            if process_identity.environ_has(pid, marker) and _alive(pid, ticks):
+                found[pid] = ticks
         except OSError:
             continue
-        if marker in environ.split(b'\0'):
-            found[pid] = ticks
     return found
 
 
 def _alive(pid: int, ticks: int) -> bool:
     """Whether this incarnation of `pid` still runs (a zombie does not)."""
-    try:
-        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-        return fields[0] != 'Z' and int(fields[19]) == ticks
-    except (OSError, IndexError, ValueError):
-        return False
+    return _start_ticks(pid) == ticks
 
 
 def _stop_strays(strays: dict[int, int]) -> None:
@@ -702,7 +701,11 @@ def _stop_strays(strays: dict[int, int]) -> None:
                 targets.pop(pid)
                 continue
             try:
-                os.kill(pid, sig)
+                if process_identity.DARWIN:
+                    if not process_identity.signal_darwin(pid, ticks, sig):
+                        targets.pop(pid)
+                else:
+                    os.kill(pid, sig)
             except (ProcessLookupError, PermissionError):
                 targets.pop(pid)
         end = time.monotonic() + wait_s
@@ -1316,7 +1319,13 @@ def cmd_kill(args) -> int:
         die(f"job '{args.id}': {refusal}")
     meta["killed"] = True
     write_meta(jobdir, meta)
-    _kill_group(int(pid))
+    if process_identity.DARWIN:
+        pending = process_identity.terminate_darwin(
+            [(int(pid), int(meta["start_ticks"]))], term_grace=KILL_GRACE, kill_grace=1)
+        if pending:
+            die(f"job '{args.id}': cancellation unconfirmed; remaining PIDs {pending}")
+    else:
+        _kill_group(int(pid))
     print(f"job: {args.id} killed (SIGTERM→SIGKILL on the process group) — "
           f"the supervisor records the exit and sends the completion row")
     return 0

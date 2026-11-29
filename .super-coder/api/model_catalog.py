@@ -45,6 +45,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+import harness_cli
 import harness_versions
 import route_bindings
 import toml_compat
@@ -222,7 +223,7 @@ def _cli_version(binary: str, run) -> str | None:
     if observation is not None:
         return _observed_version(harness_runtime_status(binary))
     try:
-        r = run([binary, "--version"], capture_output=True, text=True,
+        r = run([harness_cli.command(binary) or binary, "--version"], capture_output=True, text=True,
                 timeout=5)
     except Exception:
         return None
@@ -238,7 +239,7 @@ def _from_claude_cli(run) -> list[dict]:
     installed CLI proves selector syntax while models.dev supplies concrete
     family members for advisory browsing.
     """
-    if not shutil.which("claude"):
+    if not harness_cli.command("claude"):
         return []
     version = _cli_version("claude", run)
     return [
@@ -258,7 +259,7 @@ def _from_codex_cache(env, run, *, snapshot=None) -> list[dict]:
     what this installed ChatGPT-backed CLI was actually offered, including its
     supported reasoning-effort levels.
     """
-    if not shutil.which("codex"):
+    if not harness_cli.command("codex"):
         return []
     if snapshot is None:
         root = Path(env.get("CODEX_HOME") or (Path.home() / ".codex"))
@@ -494,7 +495,7 @@ _LOCAL_MODEL_SOURCES = (
 
 
 def _local_model_source_snapshot(binary, home_var, default_home, filename, env):
-    if not shutil.which(binary):
+    if not harness_cli.command(binary):
         return None, None
     root = Path(env.get(home_var) or (Path.home() / default_home))
     path = root / filename
