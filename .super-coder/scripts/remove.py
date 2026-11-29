@@ -361,7 +361,7 @@ def quiesce_runtime(repo_root: Path) -> None:
         # configured a sidecar; all preceding host-broker shutdowns have still
         # completed.  Accept only that narrow case, then prove the engine API
         # listener is absent below.  A configured sidecar remains fail-closed.
-        if docker is None and not _pg_configured(repo_root):
+        if sys.platform != "darwin" and docker is None and not _pg_configured(repo_root):
             print(
                 "→ no Docker CLI and no configured PG sidecar; checking host listener"
             )
@@ -370,6 +370,14 @@ def quiesce_runtime(repo_root: Path) -> None:
                 "runtime shutdown failed: "
                 + ((result.stderr or result.stdout).strip() or str(result.returncode))
             )
+    if sys.platform == "darwin":
+        from launchd_services import BROKERS, Job, ServiceError
+
+        try:
+            for kind in BROKERS:
+                Job(kind).stop(uninstall=True)
+        except (OSError, ValueError, ServiceError, subprocess.SubprocessError) as exc:
+            raise RemoveError(f"launchd broker shutdown failed: {exc}") from exc
     if docker:
         names = _run(
             docker,

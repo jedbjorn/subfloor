@@ -266,7 +266,24 @@ def refresh_installed_brokers() -> tuple[str, ...]:
     already-present unit is refreshed, through the same public install command
     the operator originally used.
     """
-    if os.environ.get("SC_SANDBOX") or shutil.which("systemctl") is None:
+    if os.environ.get("SC_SANDBOX"):
+        return ()
+    if sys.platform == "darwin":
+        from launchd_services import BROKERS, persistent_path
+
+        refreshed = []
+        for broker in BROKERS:
+            if not os.path.lexists(persistent_path(broker)):
+                continue
+            result = subprocess.run(
+                [str(REPO_ROOT / "sc"), f"{broker}-install"], cwd=REPO_ROOT, check=False
+            )
+            if result.returncode:
+                print(f"  WARNING: could not refresh {broker}. Retry ./sc {broker}-install.")
+                continue
+            refreshed.append(broker.removesuffix("-broker"))
+        return tuple(refreshed)
+    if shutil.which("systemctl") is None:
         return ()
     config_home = Path(
         os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
@@ -1327,6 +1344,19 @@ def stop_host_review_server() -> tuple[str, str] | None:
     """
     if not _host_runtime_selected():
         return None
+    if sys.platform == "darwin":
+        from launchd_services import Job, ServiceError
+
+        try:
+            stopped = Job("review").stop()
+        except (OSError, ValueError, ServiceError, subprocess.SubprocessError) as exc:
+            sys.exit(f"update: could not stop the owned launchd review server: {exc}")
+        if _host_api_answers():
+            sys.exit(
+                "update: a review server outside this checkout's launchd job answers its port. "
+                "Stop the other listener before migrating the database."
+            )
+        return (str(REPO_ROOT / "sc"), "host") if stopped else None
     pid = _host_server_pid()
     if pid is None:
         if _host_api_answers():

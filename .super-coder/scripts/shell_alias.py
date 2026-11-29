@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""./sc alias — install the `subfloor` operator command for bash and fish.
+"""./sc alias — install the `subfloor` operator command for bash, fish and macOS zsh.
 
 The operator surface is `subfloor <verb> [args]`, which is exactly
 `./sc <verb> [args]` run from the enclosing checkout. It replaces the retired
@@ -8,6 +8,7 @@ no `make` on the host. The command is a shell function, written once per host
 user and shared by every Subfloor checkout that user owns:
 
     bash — a sentinel-delimited block appended to ~/.bashrc
+    zsh  — a managed block in ${ZDOTDIR:-$HOME}/.zshrc on macOS
     fish — an autoloaded function at ~/.config/fish/functions/subfloor.fish
            plus a completion file at ~/.config/fish/completions/subfloor.fish
 
@@ -20,19 +21,20 @@ and it picks the right install when one host user owns several.
 update_compat.py runs from the newly materialized engine, so an existing fork
 adopts the command on its first update to this floor). Re-run `./sc alias`
 after a shell-config reset; `./sc alias --remove` drops it; `--status` reports
-without writing; `--print bash|fish` emits the function for inspection.
+without writing; `--print bash|fish|zsh` emits the function for inspection.
 
 Usage:
     ./sc alias                 # install or refresh (bash + fish)
     ./sc alias --status        # report what is installed, exit 0 when current
     ./sc alias --remove        # remove the managed block and fish files
     ./sc alias --print bash    # print the bash function
-    ./sc alias --print fish    # print the fish function
+    ./sc alias --print zsh     # print the zsh function
 """
 from __future__ import annotations
 
 import argparse
 import os
+import platform
 import re
 import sys
 from collections.abc import Mapping
@@ -63,7 +65,7 @@ _RESOLVE_COMMENT = (
     "# .super-coder/) and run its ./sc — every argument forwarded verbatim."
 )
 
-BASH_FUNCTION = f"""{BASH_BEGIN}
+BASH_ZSH_FUNCTION = f"""{BASH_BEGIN}
 {_RESOLVE_COMMENT}
 {COMMAND}() {{
   local dir
@@ -80,9 +82,9 @@ BASH_FUNCTION = f"""{BASH_BEGIN}
   printf '%s\\n' "✗ {COMMAND}: no Subfloor checkout at or above $PWD (looked for ./sc next to .sc-state/)" >&2
   return 1
 }}
-complete -W "{COMPLETION_VERBS}" {COMMAND}
-{BASH_END}
 """
+BASH_FUNCTION = BASH_ZSH_FUNCTION + f'complete -W "{COMPLETION_VERBS}" {COMMAND}\n{BASH_END}\n'
+ZSH_FUNCTION = BASH_ZSH_FUNCTION + f"{BASH_END}\n"
 
 FISH_FUNCTION = f"""# {COMMAND} — managed by ./sc alias v{VERSION}; re-run ./sc alias to refresh, --remove to drop
 {_RESOLVE_COMMENT}
@@ -124,6 +126,11 @@ def _home(environ: Mapping[str, str]) -> Path:
 
 def bashrc_path(environ: Mapping[str, str] | None = None) -> Path:
     return _home(environ or os.environ) / ".bashrc"
+
+
+def zshrc_path(environ: Mapping[str, str] | None = None) -> Path:
+    env = environ or os.environ
+    return (Path(env["ZDOTDIR"]).expanduser() if env.get("ZDOTDIR") else _home(env)) / ".zshrc"
 
 
 def fish_config_dir(environ: Mapping[str, str] | None = None) -> Path:
@@ -173,23 +180,24 @@ def _write(path: Path, content: str) -> None:
 
 # ── bash ─────────────────────────────────────────────────────────────────────
 
-def bash_state(environ: Mapping[str, str] | None = None) -> str:
-    """'current' · 'stale' (an older managed block) · 'absent'."""
-    path = bashrc_path(environ)
-    _refuse_unsafe(path, "~/.bashrc")
+def rc_state(path: Path, function: str) -> str:
+    _refuse_unsafe(path, path.name)
     text = _read(path)
-    if BASH_FUNCTION in text:
+    if function in text:
         return "current"
     if _BASH_BLOCK_RE.search(text):
         return "stale"
     return "absent"
 
 
-def install_bash(environ: Mapping[str, str] | None = None) -> str:
-    path = bashrc_path(environ)
-    state = bash_state(environ)
+def bash_state(environ: Mapping[str, str] | None = None) -> str:
+    return rc_state(bashrc_path(environ), BASH_FUNCTION)
+
+
+def install_rc(shell: str, path: Path, function: str) -> str:
+    state = rc_state(path, function)
     if state == "current":
-        return f"bash: {path} already current — left as-is"
+        return f"{shell}: {path} already current — left as-is"
     text = _read(path)
     if state == "stale":
         text = _BASH_BLOCK_RE.sub("", text)
@@ -197,20 +205,27 @@ def install_bash(environ: Mapping[str, str] | None = None) -> str:
         text += "\n"
     if text and not text.endswith("\n\n"):
         text += "\n"
-    _write(path, text + BASH_FUNCTION)
+    _write(path, text + function)
     verb = "refreshed" if state == "stale" else "wrote"
-    return f"bash: {verb} the {COMMAND} function in {path}"
+    return f"{shell}: {verb} the {COMMAND} function in {path}"
 
 
-def remove_bash(environ: Mapping[str, str] | None = None) -> str:
-    path = bashrc_path(environ)
-    if bash_state(environ) == "absent":
-        return f"bash: no managed block in {path}"
+def remove_rc(shell: str, path: Path, function: str) -> str:
+    if rc_state(path, function) == "absent":
+        return f"{shell}: no managed block in {path}"
     text = _BASH_BLOCK_RE.sub("", _read(path))
     text = re.sub(r"\n{3,}", "\n\n", text)
     text = text.rstrip("\n") + "\n" if text.strip() else ""
     _write(path, text)
-    return f"bash: removed the {COMMAND} function from {path}"
+    return f"{shell}: removed the {COMMAND} function from {path}"
+
+
+def install_bash(environ: Mapping[str, str] | None = None) -> str:
+    return install_rc("bash", bashrc_path(environ), BASH_FUNCTION)
+
+
+def remove_bash(environ: Mapping[str, str] | None = None) -> str:
+    return remove_rc("bash", bashrc_path(environ), BASH_FUNCTION)
 
 
 # ── fish ─────────────────────────────────────────────────────────────────────
@@ -277,16 +292,24 @@ def remove_fish(environ: Mapping[str, str] | None = None) -> str:
 # ── whole-host operations ────────────────────────────────────────────────────
 
 def install(environ: Mapping[str, str] | None = None) -> list[str]:
-    """Install or refresh the command for bash and fish. Returns report lines."""
-    return [install_bash(environ), install_fish(environ)]
+    lines = [install_bash(environ), install_fish(environ)]
+    if platform.system() == "Darwin":
+        lines.append(install_rc("zsh", zshrc_path(environ), ZSH_FUNCTION))
+    return lines
 
 
 def remove(environ: Mapping[str, str] | None = None) -> list[str]:
-    return [remove_bash(environ), remove_fish(environ)]
+    lines = [remove_bash(environ), remove_fish(environ)]
+    if platform.system() == "Darwin":
+        lines.append(remove_rc("zsh", zshrc_path(environ), ZSH_FUNCTION))
+    return lines
 
 
 def status(environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    return {"bash": bash_state(environ), "fish": fish_state(environ)}
+    states = {"bash": bash_state(environ), "fish": fish_state(environ)}
+    if platform.system() == "Darwin":
+        states["zsh"] = rc_state(zshrc_path(environ), ZSH_FUNCTION)
+    return states
 
 
 def is_current(environ: Mapping[str, str] | None = None) -> bool:
@@ -295,6 +318,8 @@ def is_current(environ: Mapping[str, str] | None = None) -> bool:
 
 def activation_hint() -> str:
     """What the operator types so the just-written function is defined NOW."""
+    if platform.system() == "Darwin":
+        return 'open a new terminal, or source "${ZDOTDIR:-$HOME}/.zshrc", then `subfloor help`'
     return (
         f"open a new terminal, or `source ~/.bashrc` (fish picks it up "
         f"immediately), then `{COMMAND} help`"
@@ -306,19 +331,21 @@ def render(shell: str) -> str:
         return BASH_FUNCTION
     if shell == "fish":
         return FISH_FUNCTION
-    raise AliasError(f"unsupported shell {shell!r} — bash or fish")
+    if shell == "zsh":
+        return ZSH_FUNCTION
+    raise AliasError(f"unsupported shell {shell!r} — bash, fish or zsh")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sc alias",
-        description=f"install the `{COMMAND}` operator command for bash and fish",
+        description=f"install the `{COMMAND}` operator command for bash, fish and macOS zsh",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--status", action="store_true", help="report without writing")
     group.add_argument("--remove", action="store_true", help="remove the managed function")
-    group.add_argument("--print", dest="print_shell", choices=("bash", "fish"),
-                       metavar="bash|fish", help="print the function for one shell")
+    group.add_argument("--print", dest="print_shell", choices=("bash", "fish", "zsh"),
+                       metavar="bash|fish|zsh", help="print the function for one shell")
     args = parser.parse_args(argv)
     try:
         if args.print_shell:
@@ -328,7 +355,9 @@ def main(argv: list[str] | None = None) -> int:
             report = status()
             print(f"bash: {report['bash']}  ({bashrc_path()})")
             print(f"fish: {report['fish']}  ({fish_function_path()})")
-            return 0 if is_current() else 1
+            if "zsh" in report:
+                print(f"zsh: {report['zsh']}  ({zshrc_path()})")
+            return 0 if all(state == "current" for state in report.values()) else 1
         lines = remove() if args.remove else install()
         for line in lines:
             print(f"  {line}")

@@ -1264,6 +1264,14 @@ def service_up() -> tuple[int, str]:
     """Start the service in the background, once. Returns (exit code, message)."""
     if in_sandbox():
         return 0, "→ engine-ops: NOT started — it is a host process and this is the sandbox"
+    if sys.platform == "darwin":
+        from launchd_services import Job, ServiceError
+
+        try:
+            Job("engine-ops").start(sys.executable)
+        except (OSError, ValueError, ServiceError, subprocess.SubprocessError) as exc:
+            return 1, f"✗ engine-ops: {exc}"
+        return 0, pin_summary(pinned_gui_port()) + sign_in_summary()
     config = ensure_config()
     port = config["port"]
     url = f"http://{BIND}:{port}"
@@ -1390,6 +1398,14 @@ def pin_command(argv: list[str], prog: str = "auth origin") -> int:
 
 def service_down() -> tuple[int, str]:
     """Stop the service this install started, and only that process."""
+    if sys.platform == "darwin":
+        from launchd_services import Job, ServiceError
+
+        try:
+            stopped = Job("engine-ops").stop()
+        except (OSError, ValueError, ServiceError, subprocess.SubprocessError) as exc:
+            return 1, f"✗ engine-ops: {exc}"
+        return 0, "" if stopped else "→ engine-ops not running"
     record = service_record()
     if record is None:
         try:
@@ -1538,7 +1554,8 @@ def main(argv: list[str]) -> int:
     except StateError as exc:
         print(f"✗ engine-ops: {exc}", file=sys.stderr)
         return 1
-    print(message, file=sys.stderr if code else sys.stdout)
+    if message:
+        print(message, file=sys.stderr if code else sys.stdout)
     return code
 
 
