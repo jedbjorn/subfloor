@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -392,6 +393,29 @@ def test_retry_after_interrupted_bootstrap_commit(operations, installer, monkeyp
         assert git(repo, "rev-parse", "HEAD") == head
         assert git(repo, "ls-files", "--stage") == index
         assert ignore.read_bytes() == worktree
+
+
+def test_final_status_is_published_after_the_repository_is_released(operations, monkeypatch):
+    repo = operations.root / "project"
+    repo.mkdir()
+    lock = operations.lock(repo)
+    lock.acquire()
+    leases = ExitStack()
+    leases.callback(lock.release)
+    held = []
+    finish = operations.finish
+
+    def observe(record):
+        held.append(lock.locked())
+        finish(record)
+
+    monkeypatch.setattr(operations, "finish", observe)
+    record = {"id": "0" * 32, "action": "start", "path": str(repo), "status": "running",
+              "stage": "Confirmed", "created": time.time(), "detail": ""}
+    operations.execute(repo, {}, record, leases)
+
+    assert record["status"] == "failed"
+    assert held == [False]
 
 
 def test_retry_after_lost_install_checkpoint_preserves_unstaged_work(operations, installer, monkeypatch):
