@@ -66,6 +66,12 @@ jobs:
         run: |
           python3 tests/test_skills_freshness.py
           ./sc render-check
+      # `./sc verify` builds its DB inside a disposable copy, and `./sc launch`
+      # never migrates: the server refuses an unmigrated DB by design. Build
+      # this checkout's engine DB the way install does (schema + migrations +
+      # any instance snapshot). `actions/checkout` cleans it away next run.
+      - name: Build the engine DB the sandbox serves
+        run: ./sc rebuild --no-backup
       - name: Build and launch the default sandbox
         run: ./sc launch
       - name: Reach the sandbox health endpoint within 90 seconds
