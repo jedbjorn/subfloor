@@ -8,7 +8,7 @@ from "engine present" to "a team you can launch":
     1. Guard   — refuse to run in the Subfloor SOURCE repo, or on a fork that
                  is already installed (both would destroy content). --force skips.
     2. Require — python3 + sqlite3 (+ a heads-up if git/curl missing, and a
-                 docker preflight for the sandbox run path — advisory, not fatal).
+                 Docker preflight for the sandbox run path).
     3. Harness — ensure the managed harness CLIs are installed through their
                  official native installers. Pick the terminal launch default
                  → instance.json.
@@ -611,8 +611,19 @@ def check_darwin_runtime(selected_runtime: str) -> None:
             launchd_services.require_login()
         except (launchd_services.ServiceError, OSError, subprocess.SubprocessError) as exc:
             sys.exit(f"install: {exc}")
-    elif report_docker()["state"] in ("absent", "no-daemon"):
+        return
+    docker = report_docker()
+    if docker["state"] in ("absent", "no-daemon"):
         sys.exit("install: selected macOS sandbox runtime requires a reachable Docker daemon")
+    import darwin_sandbox_state
+
+    try:
+        darwin_sandbox_state.check_state_mount(
+            ports_mod.CONFIG, rootless=docker["state"] == "rootless",
+        )
+    except (darwin_sandbox_state.StateMountError, instance_state.InstanceStateError) as exc:
+        sys.exit(f"install: {exc}")
+    print("  docker    ✓ shared state locks and SQLite WAL")
 
 
 # ── Harness login preflight ──────────────────────────────────────────────────
