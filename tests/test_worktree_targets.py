@@ -644,6 +644,18 @@ class SeedSkillsRunsCallerSourceTest(WorktreeFixture):
         self.assertEqual(state_digest(self.main), live_before)
         self.assertFalse((self.wt / ".super-coder" / "shell_db.db").exists())
 
+    def test_help_reaches_the_script_and_writes_nothing(self):
+        seed_before = self.seed.read_bytes()
+        live_before = state_digest(self.main)
+
+        done = run_sc(self.wt, "seed-skills", "--help")
+
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("usage: sc seed-skills", done.stdout)
+        self.assertNotIn("seed_skills: wrote", done.stdout)
+        self.assertEqual(self.seed.read_bytes(), seed_before)
+        self.assertEqual(state_digest(self.main), live_before)
+
     def test_missing_caller_seed_script_fails_instead_of_falling_back(self):
         script = self.wt / ".super-coder" / "scripts" / "seed_skills.py"
         parked = script.with_suffix(".py.parked")
