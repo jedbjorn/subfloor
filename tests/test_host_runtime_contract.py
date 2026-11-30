@@ -51,6 +51,25 @@ class DispatcherRuntimeProbeTest(unittest.TestCase):
             )
         )
 
+    def test_sandbox_readiness_can_allow_slower_mac_startup(self):
+        helper = self.dispatch_source.split("sc_wait_until() {\n", 1)[1].split("\n}\n", 1)[0]
+        script = "sc_wait_until() {\n" + helper + "\n}\n" + """
+sleep() { :; }
+probe() {
+  probes=$((probes + 1))
+  [ "$probes" -ge 35 ]
+}
+probes=0
+sc_wait_until probe && exit 1
+[ "$probes" -eq 20 ] || exit 1
+probes=0
+sc_wait_until probe 120 || exit 1
+[ "$probes" -eq 35 ]
+"""
+        subprocess.run(["sh", "-c", script], check=True)
+        self.assertIn("if sc_darwin_sandbox; then sandbox_health_attempts=120; fi", self.dispatch_source)
+        self.assertIn('sc_wait_until sc_sandbox_alive "$sandbox_health_attempts"', self.dispatch_source)
+
     def tracked_launcher_fixture(self) -> tuple[Path, Path, Path]:
         source = self.root / "source"
         caller = self.root / "caller"

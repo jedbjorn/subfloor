@@ -1290,8 +1290,9 @@ sc_systemd_unit_loaded() {
 
 sc_wait_until() {
   check="$1"
+  max_attempts="${2:-20}"
   attempts=0
-  while [ "$attempts" -lt 20 ]; do
+  while [ "$attempts" -lt "$max_attempts" ]; do
     "$check" && return 0
     attempts=$((attempts + 1))
     sleep 0.25
@@ -1971,7 +1972,11 @@ case "$cmd" in
       echo "  repair: ./sc enter --devkit-repair" >&2
       exit "$provision_rc"
     fi
-    if ! sc_wait_until sc_sandbox_alive; then
+    sandbox_health_attempts=20
+    # A Mac provider may start Python and read the checkout across its VM
+    # file share. Allow that startup to finish before reporting failure.
+    if sc_darwin_sandbox; then sandbox_health_attempts=120; fi
+    if ! sc_wait_until sc_sandbox_alive "$sandbox_health_attempts"; then
       echo "✗ sandbox launch failed: review API did not become healthy; retained '$CNAME' for inspection." >&2
       echo "  inspect: ./sc logs" >&2
       echo "  retry:   ./sc launch --no-build" >&2
