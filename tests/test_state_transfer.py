@@ -1,0 +1,174 @@
+"""Closed owner transfers and the Mac's fail-stopped selector."""
+from __future__ import annotations
+
+import io
+import os
+import sqlite3
+import sys
+import tarfile
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[1] / ".super-coder" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import instance_state
+import state_relocation as relocation
+import state_switch
+import state_transfer
+
+
+class OwnerTransferTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.engine = self.root / "fork #1?" / ".super-coder"
+        self.engine.mkdir(parents=True)
+        self.config = self.engine / "instance.json"
+        self.native_home = self.root / "Mac # state?"
+        self.native = instance_state.resolve(
+            instance_config=self.config, state_home=self.native_home,
+        )
+        self.linux = instance_state.resolve(
+            instance_config=self.config, state_home=self.root / "linux",
+        )
+        self.control = state_switch.SwitchControl(self.native)
+        self.control.initialize()
+        self.binding = state_switch.DockerBinding(
+            context="desktop-linux", endpoint="unix:///fixture/docker.sock",
+            daemon="fixture-daemon", volume=f"subfloor-state-{self.native.instance_id}",
+            image="sha256:" + "1" * 64,
+        )
+        with closing(sqlite3.connect(self.native.database)) as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("CREATE TABLE fixture (id INTEGER PRIMARY KEY)")
+            connection.execute("INSERT INTO fixture VALUES (1)")
+            connection.commit()
+
+    def begin(self):
+        return self.control.begin("native", "docker", self.binding, previous=None)
+
+    def test_closed_transfer_excludes_host_artifacts_and_survives_partial_publication(self):
+        self.native.snapshot.write_text("snapshot at native owner")
+        (self.native.root / "web_search.json").write_text("fixture Tavily key")
+        (self.native.root / "browser").mkdir()
+        (self.native.root / "browser" / "extension-token.json").write_text("fixture browser token")
+        with self.control.fence(exclusive=True):
+            record = self.begin()
+            archive = self.control.archive(record)
+            with relocation.exclusive_maintenance(self.native, command="switch"):
+                manifest = state_transfer.capture(self.native, archive)
+            self.assertEqual(
+                {path.name for path in archive.iterdir()},
+                {"manifest.json", "shell_db.db", "database-generation", "content.sql"},
+            )
+            staged = self.linux.root / "staged"
+            state_transfer.stage(archive, staged, self.native.instance_id, expected=manifest)
+            record = self.control.advance(record, "staged", manifest=manifest)
+            record = self.control.advance(record, "publishing")
+            real_replace = os.replace
+
+            def fail_after_database(source, destination):
+                if destination == self.linux.database_generation:
+                    raise OSError("interrupted after publishing database")
+                return real_replace(source, destination)
+
+            with relocation.exclusive_maintenance(self.linux, command="switch"):
+                with (
+                    mock.patch.object(os, "replace", side_effect=fail_after_database),
+                    self.assertRaisesRegex(OSError, "interrupted"),
+                ):
+                    state_transfer.publish(self.linux, staged, expected=manifest)
+                self.assertTrue(self.linux.database.is_file())
+                self.assertFalse(self.linux.database_generation.exists())
+                with self.assertRaises(instance_state.MaintenanceCutoverRequired):
+                    _ = self.control.read().active
+                state_transfer.publish(self.linux, staged, expected=manifest)
+                state_transfer.verify_published(self.linux, expected=manifest)
+            record = self.control.advance(record, "published")
+            with self.assertRaises(instance_state.MaintenanceCutoverRequired):
+                _ = record.active
+            self.assertEqual(self.control.advance(record, "ready").active, "docker")
+        self.assertTrue((self.native.root / "web_search.json").is_file())
+        self.assertFalse((self.linux.root / "web_search.json").exists())
+        self.assertFalse((self.linux.root / "browser").exists())
+        with closing(sqlite3.connect(self.linux.database)) as connection:
+            self.assertEqual(connection.execute("SELECT id FROM fixture").fetchall(), [(1,)])
+        state_transfer.verify_archive(archive, self.native.instance_id, expected=manifest)
+
+    def test_no_snapshot_and_changed_archive_are_handled_explicitly(self):
+        with self.control.fence(exclusive=True):
+            archive = self.control.archive(self.begin())
+            with relocation.exclusive_maintenance(self.native, command="switch"):
+                manifest = state_transfer.capture(self.native, archive)
+            self.assertNotIn("content.sql", manifest["files"])
+            stage = self.linux.root / "staged"
+            state_transfer.stage(archive, stage, self.native.instance_id, expected=manifest)
+            self.linux.snapshot.write_text("old snapshot")
+            with relocation.exclusive_maintenance(self.linux, command="switch"):
+                state_transfer.publish(self.linux, stage, expected=manifest)
+            self.assertFalse(self.linux.snapshot.exists())
+            (archive / "web_search.json").touch()
+            with self.assertRaisesRegex(relocation.RelocationError, "unexpected files"):
+                state_transfer.verify_archive(archive, self.native.instance_id, expected=manifest)
+
+    def test_managed_mac_refuses_fallback_to_inactive_or_unknown_database(self):
+        instance_state.update_bound_instance_config(
+            self.config, {instance_state.DARWIN_OWNER_MANAGED: True},
+        )
+        with mock.patch.object(instance_state.sys, "platform", "darwin"), mock.patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(self.native_home)},
+        ):
+            with self.assertRaisesRegex(instance_state.InstanceStateError, "state switch receipt"):
+                instance_state.active_database_path(self.engine)
+            with self.control.fence(exclusive=True):
+                record = self.begin()
+                with self.assertRaisesRegex(instance_state.MaintenanceCutoverRequired, "preparing"):
+                    instance_state.maintenance_database_path(self.engine)
+                with relocation.exclusive_maintenance(self.native, command="switch"):
+                    manifest = state_transfer.capture(self.native, self.control.archive(record))
+                record = self.control.advance(record, "staged", manifest=manifest)
+                record = self.control.advance(record, "publishing")
+                record = self.control.advance(record, "published")
+                self.control.advance(record, "ready")
+            for resolver in (
+                instance_state.active_database_path, instance_state.maintenance_database_path,
+                instance_state.maintenance_state,
+            ):
+                with self.assertRaisesRegex(instance_state.MaintenanceCutoverRequired, "Docker owns"):
+                    resolver(self.engine)
+            self.assertEqual(instance_state.host_artifact_root(self.engine), self.native.root)
+            with (
+                mock.patch.dict(os.environ, {instance_state.DARWIN_VOLUME_STATE_ENV: "1"}),
+                self.assertRaisesRegex(instance_state.InstanceStateError, "Mac host"),
+            ):
+                instance_state.host_artifact_root(self.engine)
+
+    def test_stream_preserves_archive_and_refuses_non_state_entries(self):
+        with self.control.fence(exclusive=True):
+            archive = self.control.archive(self.begin())
+            with relocation.exclusive_maintenance(self.native, command="switch"):
+                manifest = state_transfer.capture(self.native, archive)
+            stream = io.BytesIO()
+            state_transfer.write_stream(archive, self.native.instance_id, stream)
+            stream.seek(0)
+            target = self.linux.root / "received"
+            self.assertEqual(state_transfer.read_stream(
+                stream, target, self.native.instance_id, expected=manifest,
+            ), manifest)
+            invalid = io.BytesIO()
+            with tarfile.open(fileobj=invalid, mode="w|") as archive_stream:
+                file = tarfile.TarInfo("web_search.json")
+                archive_stream.addfile(file, io.BytesIO())
+            invalid.seek(0)
+            rejected = self.linux.root / "rejected"
+            with self.assertRaisesRegex(relocation.RelocationError, "unrecognized entry"):
+                state_transfer.read_stream(invalid, rejected, self.native.instance_id)
+            self.assertFalse(rejected.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

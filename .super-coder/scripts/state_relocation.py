@@ -289,7 +289,7 @@ def refuse_live_database_owners(
 def database_fingerprint(path: Path) -> dict:
     if not path.is_file() or path.is_symlink():
         raise RelocationError(f"refusing missing, symlinked, or non-file DB: {path}")
-    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    connection = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)
     try:
         integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
         if integrity != "ok":
@@ -352,6 +352,11 @@ def _verified_backup(
     return destination
 
 
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 def _copy_file_verified(source: Path, destination: Path) -> None:
     if source.is_symlink() or not source.is_file():
         raise RelocationError(f"refusing unsafe legacy state file: {source}")
@@ -359,19 +364,17 @@ def _copy_file_verified(source: Path, destination: Path) -> None:
     if destination.exists():
         if destination.is_symlink() or not destination.is_file():
             raise RelocationError(f"refusing unsafe private state file: {destination}")
-        if hashlib.sha256(destination.read_bytes()).digest() != hashlib.sha256(
-            source.read_bytes()
-        ).digest():
+        if _file_sha256(destination) != _file_sha256(source):
             raise RelocationError(f"conflicting legacy and private state: {source.name}")
         return
     temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
     shutil.copy2(source, temporary)
     os.chmod(temporary, 0o600)
-    if hashlib.sha256(temporary.read_bytes()).digest() != hashlib.sha256(
-        source.read_bytes()
-    ).digest():
+    if _file_sha256(temporary) != _file_sha256(source):
         temporary.unlink(missing_ok=True)
         raise RelocationError(f"state copy verification failed: {source.name}")
+    with temporary.open("rb") as handle:
+        os.fsync(handle.fileno())
     os.replace(temporary, destination)
     _fsync_directory(destination.parent)
 

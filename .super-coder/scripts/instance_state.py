@@ -12,7 +12,7 @@ import os
 import secrets
 import stat
 import sys
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from fcntl import LOCK_EX, LOCK_UN, flock
@@ -25,6 +25,8 @@ PRIVATE_FILE_MODE = 0o600
 STATE_VENDOR = "subfloor"
 STATE_COLLECTION = "instances"
 OWNER_METADATA = "owner.json"
+DARWIN_VOLUME_STATE_ENV = "SC_DARWIN_VOLUME_STATE"
+DARWIN_OWNER_MANAGED = "darwin_owner_managed"
 
 
 class InstanceStateError(RuntimeError):
@@ -200,6 +202,7 @@ PRODUCTION_CONSUMERS = (
             ".super-coder/scripts/map_repo.py",
             ".super-coder/scripts/render_check.py",
             ".super-coder/scripts/state_relocation.py",
+            ".super-coder/scripts/state_transfer.py",
         ),
         "legacy fallback classification and candidate-only verification",
     ),
@@ -616,7 +619,7 @@ def active_database_path(
     """
     engine = Path(engine)
     legacy = legacy_database_path(engine)
-    state = private_state or _bound_private_state(engine)
+    state = _database_state(engine, private_state)
     if state is None:
         return legacy
     receipt = _relocation_receipt(state)
@@ -645,7 +648,7 @@ def maintenance_database_path(
     ``publishing`` receipt remains fail-stopped.
     """
     engine = Path(engine)
-    state = private_state or _bound_private_state(engine)
+    state = _database_state(engine, private_state)
     if state is None:
         return legacy_database_path(engine)
     receipt = _relocation_receipt(state)
@@ -661,7 +664,7 @@ def maintenance_snapshot_path(
 ) -> Path:
     """Return the snapshot paired with the recovery-only database selector."""
     root = Path(repo_root)
-    state = private_state or _bound_private_state(root / ".super-coder")
+    state = _database_state(root / ".super-coder", private_state)
     if state is not None and maintenance_database_path(
         root / ".super-coder", private_state=state
     ) == state.database:
@@ -686,8 +689,92 @@ def _bound_private_state(engine: Path) -> InstanceState | None:
         raise
 
 
+def darwin_owner_managed(engine: Path) -> bool:
+    if sys.platform != "darwin":
+        return False
+    config = Path(engine) / "instance.json"
+    value = _read_instance_config(config, os.geteuid()).get(DARWIN_OWNER_MANAGED, False)
+    if not isinstance(value, bool):
+        raise InstanceStateError("invalid Mac state ownership marker")
+    return value
+
+
+def _require_local_darwin_owner(engine: Path) -> None:
+    if not darwin_owner_managed(engine):
+        return
+    import state_relocation
+    import state_switch
+
+    try:
+        native = resolve(instance_config=engine / "instance.json", create=False)
+        active = state_switch.SwitchControl(native).read().active
+    except MaintenanceCutoverRequired:
+        raise
+    except (InstanceStateError, state_relocation.RelocationError, OSError) as exc:
+        raise MaintenanceCutoverRequired(
+            f"cannot verify the Mac state owner: {exc}; recover the switch on the Mac host"
+        ) from exc
+    if active != "native":
+        raise MaintenanceCutoverRequired(
+            "Docker owns this engine's state; use the selected owner's runtime "
+            "or an owner-local maintenance command"
+        )
+
+
+def _database_state(engine: Path, private_state: InstanceState | None) -> InstanceState | None:
+    _require_local_darwin_owner(engine)
+    return private_state or _bound_private_state(engine)
+
+
+@contextmanager
+def native_owner_fence(engine: Path) -> Iterator[InstanceState | None]:
+    """Retain the Mac switch fence whenever this instance has managed owners."""
+    if not darwin_owner_managed(engine):
+        yield None
+        return
+    import state_relocation
+    import state_switch
+
+    native = resolve(instance_config=Path(engine) / "instance.json", create=False)
+    try:
+        with state_switch.SwitchControl(native).fence(exclusive=False):
+            _require_local_darwin_owner(Path(engine))
+            yield native
+    except state_relocation.MaintenanceBusy as exc:
+        raise MaintenanceCutoverRequired(str(exc)) from exc
+
+
+@contextmanager
+def native_database_access(engine: Path, *, command: str) -> Iterator[None]:
+    """Retain both owner locks around a native Mac database read."""
+    import state_relocation
+
+    with native_owner_fence(engine) as native:
+        if native is None:
+            yield
+            return
+        with state_relocation.shared_runtime(native, command=command):
+            yield
+
+
 def maintenance_state(engine: Path) -> InstanceState:
     """Return the common lease namespace, including pre-instance legacy floors."""
+    _require_local_darwin_owner(Path(engine))
+    return _local_state_namespace(engine)
+
+
+def host_artifact_root(engine: Path) -> Path:
+    """Resolve operator-owned artifacts separately from database ownership.
+
+    A Mac keeps browser process state, browser tokens, and the Tavily key at
+    their existing host paths even when a local Linux volume owns its database.
+    """
+    if os.environ.get(DARWIN_VOLUME_STATE_ENV):
+        raise InstanceStateError("operator artifacts are only available on the Mac host")
+    return _local_state_namespace(engine).root
+
+
+def _local_state_namespace(engine: Path) -> InstanceState:
     engine = Path(engine)
     state = _bound_private_state(engine)
     if state is not None:
@@ -718,7 +805,7 @@ def active_snapshot_path(
 ) -> Path:
     """Return the snapshot paired with the authoritative database."""
     root = Path(repo_root)
-    state = private_state or _bound_private_state(root / ".super-coder")
+    state = _database_state(root / ".super-coder", private_state)
     if state is not None and active_database_path(
         root / ".super-coder", private_state=state
     ) == state.database:
@@ -733,7 +820,7 @@ def active_snapshot_lock_path(
 ) -> Path:
     """Return the lock paired with the effective snapshot path."""
     root = Path(repo_root)
-    state = private_state or _bound_private_state(root / ".super-coder")
+    state = _database_state(root / ".super-coder", private_state)
     if state is not None and active_database_path(
         root / ".super-coder", private_state=state
     ) == state.database:
@@ -759,7 +846,7 @@ def active_backup_paths(
         if not override.is_absolute():
             override = root / override
         override = override.resolve()
-    state = private_state or _bound_private_state(root / ".super-coder")
+    state = _database_state(root / ".super-coder", private_state)
     if state is not None and active_database_path(
         root / ".super-coder", private_state=state
     ) == state.database:
@@ -786,7 +873,7 @@ def removal_backup_root(
 ) -> Path:
     """Return a preserved backup root outside a private live-state deletion."""
     root = Path(repo_root)
-    state = private_state or _bound_private_state(root / ".super-coder")
+    state = _database_state(root / ".super-coder", private_state)
     if state is not None and active_database_path(
         root / ".super-coder", private_state=state
     ) == state.database:

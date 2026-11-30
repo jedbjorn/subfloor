@@ -873,11 +873,19 @@ def engine_users() -> list[dict]:
     """Active users of the engine, `[{user_id, username}]`, read from the
     engine DB on the host. Read-only: nothing is written to the DB, and the
     review API is not needed (it may be down, or in the sandbox)."""
-    path = ENGINE_DB
-    if path is None:
-        import instance_state  # noqa: PLC0415  (scripts/, on sys.path)
+    if ENGINE_DB is not None:
+        return _engine_users_at(ENGINE_DB)
+    import instance_state  # noqa: PLC0415  (scripts/, on sys.path)
 
-        path = instance_state.active_database_path(engine_ops.ENGINE)
+    try:
+        with instance_state.native_database_access(engine_ops.ENGINE, command="host-auth-users"):
+            path = instance_state.active_database_path(engine_ops.ENGINE)
+            return _engine_users_at(path)
+    except instance_state.InstanceStateError as exc:
+        raise engine_ops.StateError(str(exc)) from exc
+
+
+def _engine_users_at(path: Path) -> list[dict]:
     if not Path(path).is_file():
         raise engine_ops.StateError(
             f"the engine database {path} does not exist yet (./sc init creates "

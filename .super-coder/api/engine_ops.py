@@ -259,7 +259,11 @@ def sandbox_visible_roots() -> list[Path]:
     try:
         import instance_state  # noqa: PLC0415  (scripts/, on sys.path)
 
-        roots.append(Path(instance_state.active_database_path(ENGINE)).parent)
+        # A managed Mac sandbox mounts an owner-local Docker volume. The
+        # Mac's instance collection was excluded above as a precaution, but
+        # it is never a fallback DB to resolve here.
+        if not instance_state.darwin_owner_managed(ENGINE):
+            roots.append(Path(instance_state.active_database_path(ENGINE)).parent)
     except Exception:  # noqa: BLE001 — advisory: it can only add a root
         pass
     interpreter = _interpreter_mount()
