@@ -82,6 +82,51 @@ class InstanceStateResolverTests(unittest.TestCase):
         arguments.update(overrides)
         return instance_state.resolve(**arguments)
 
+    def _bound_with_owned_empty_namespace(self) -> Path:
+        """What a rootless sandbox sees for a bound install whose DB is still
+        legacy (flag #792): its instance ID, and an owned empty namespace (the
+        launcher's tmpfs overlays) without the instance directory."""
+        self.config.write_text(json.dumps({"instance_id": self.fixed_id}))
+        collection = self.state_home / "subfloor" / "instances"
+        collection.mkdir(parents=True, mode=0o700)
+        for directory in (self.state_home / "subfloor", collection):
+            directory.chmod(0o700)
+        return collection
+
+    def test_bound_id_with_an_owned_empty_namespace_falls_back_to_legacy(self):
+        self._bound_with_owned_empty_namespace()
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.state_home)}):
+            self.assertIsNone(instance_state._bound_private_state(self.engine))
+            self.assertEqual(instance_state.active_database_path(self.engine),
+                             self.engine / "shell_db.db")
+
+    def test_a_foreign_owned_namespace_is_refused_not_treated_as_legacy(self):
+        self._bound_with_owned_empty_namespace()
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.state_home)}), \
+             mock.patch.object(instance_state.os, "geteuid",
+                               return_value=os.geteuid() + 1), \
+             mock.patch.object(instance_state, "_lstat_owned_regular"):
+            with self.assertRaisesRegex(instance_state.InstanceStateError,
+                                        "foreign-owned private state namespace"):
+                instance_state._bound_private_state(self.engine)
+
+    def test_a_read_only_collection_refuses_to_create_instance_state(self):
+        # The launcher mounts the collection read-only when no instance is
+        # bound, so a create inside the sandbox fails instead of using RAM.
+        collection = self._bound_with_owned_empty_namespace()
+        real_mkdir = Path.mkdir
+
+        def read_only(path, *args, **kwargs):
+            if path.parent == collection:
+                raise OSError(30, "Read-only file system")
+            return real_mkdir(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "mkdir", read_only):
+            with self.assertRaisesRegex(instance_state.InstanceStateError,
+                                        "cannot create private instance-state"):
+                self.resolve()
+        self.assertEqual(list(collection.iterdir()), [])
+
     def test_creates_opaque_identity_and_private_canonical_paths(self):
         resolved = self.resolve()
 

@@ -1723,7 +1723,9 @@ class LauncherGrammarParityTest(unittest.TestCase):
             'py_mount="-v $pyver_dir:$pyver_dir:ro"',
             'state_namespace_mounts="--tmpfs $HOME/.local/state:uid=0,gid=0,mode=0700 '
             '--tmpfs $HOME/.local/state/subfloor:uid=0,gid=0,mode=0700 '
-            '--tmpfs $HOME/.local/state/subfloor/instances:uid=0,gid=0,mode=0700"',
+            '--tmpfs $HOME/.local/state/subfloor/instances:$instances_options"',
+            'instances_options="ro,uid=0,gid=0,mode=0700"',
+            '[ -n "$state_mount" ] && instances_options="uid=0,gid=0,mode=0700"',
             'mistral_env="-e MISTRAL_API_KEY=${MISTRAL_API_KEY}"',
             'disabled_harnesses_env="-e SC_DISABLED_HARNESSES"',
             *(
@@ -1754,6 +1756,7 @@ class LauncherGrammarParityTest(unittest.TestCase):
             ("", f"{engine}/shell_db.db"): (False, False),
             ("", "/state/subfloor/instances/abc/shell_db.db"): (False, True),
         }
+        collection = "/home/op/.local/state/subfloor/instances:"
         for (rootless, database), (overlay, bind) in cases.items():
             with self.subTest(rootless=rootless, database=database):
                 script = (
@@ -1769,6 +1772,10 @@ class LauncherGrammarParityTest(unittest.TestCase):
                 self.assertEqual(bool(out[1]), bind, out)
                 if overlay:
                     self.assertIn("/home/op/.local/state/subfloor:uid=0,gid=0,mode=0700", out[0])
+                    # Unbound: nothing may create private state in RAM.
+                    expected = ("uid=0,gid=0,mode=0700" if bind
+                                else "ro,uid=0,gid=0,mode=0700")
+                    self.assertIn(f"{collection}{expected}", out[0].split())
 
     def test_real_launch_arguments_pass_the_guard_and_reach_docker_unchanged(self):
         cases = {
