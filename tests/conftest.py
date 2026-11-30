@@ -28,6 +28,13 @@ def pytest_configure(config: pytest.Config) -> None:
         _shard(config.getoption("--shard"))
 
 
+# Mixed into the path hash so the eight CI shards carry near-equal measured
+# time. Any value is correct: it only moves files between shards. To retune,
+# sum per-file durations from a CI run with `--durations=0 --durations-min=0`
+# and pick the value with the smallest slowest shard.
+SHARD_SALT = "7458"
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Keep the test files this shard owns.
 
@@ -42,7 +49,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
     def owned(item: pytest.Item) -> bool:
         path = item.nodeid.partition("::")[0]
-        return zlib.crc32(path.encode()) % count == index - 1
+        return zlib.crc32((SHARD_SALT + path).encode()) % count == index - 1
 
     dropped = [item for item in items if not owned(item)]
     if dropped:
