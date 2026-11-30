@@ -19,11 +19,17 @@ absent key means `sandbox`, so every existing install keeps its behavior.
 Usage:
     ./sc runtime                 # print the selected runtime
     ./sc runtime host|sandbox    # select one (takes effect on the next launch)
+
+On macOS, stop the installation with ./sc down before switching. The switch
+copies the engine state between the Mac and its bound Linux Docker volume.
+    ./sc runtime backup              # save a stopped owner's state on the Mac
+    ./sc runtime restore ARCHIVE_ID  # restore a missing bound Docker volume
 """
 from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -92,6 +98,27 @@ def write_mode(mode: str, config_path: Path = INSTANCE) -> str:
     return value
 
 
+def _mac_command(command: str, args: list[str]) -> int:
+    import darwin_state_control
+
+    try:
+        if command == "backup" and not args:
+            archive = darwin_state_control.backup_owner(INSTANCE.parent)
+            print(f"Verified Mac archive {archive.name.removeprefix('archive-')} at {archive}")
+        elif command == "restore" and len(args) == 1:
+            darwin_state_control.restore_missing_volume(INSTANCE.parent, args[0])
+            print(f"Restored Docker state from Mac archive {args[0]}")
+        elif args or command in ("backup", "restore"):
+            sys.exit("usage: ./sc runtime host|sandbox|backup|restore ARCHIVE_ID")
+        else:
+            mode = validate(command)
+            darwin_state_control.select_runtime(INSTANCE.parent, mode)
+            print(f"runtime: {mode} is ready for ./sc launch")
+    except (RuntimeError, RuntimeError_, OSError, subprocess.SubprocessError) as exc:
+        sys.exit(f"runtime: {exc}")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     cmd = argv[0] if argv else "show"
     if cmd in ("-h", "--help"):
@@ -108,12 +135,24 @@ def main(argv: list[str]) -> int:
             print("  review server runs as a supervised host process; shells boot on the host")
         else:
             print("  review server runs in the docker sandbox; shells enter the container")
-        print("  switch: ./sc runtime host | ./sc runtime sandbox   (then ./sc launch)")
+        if sys.platform == "darwin":
+            print("  switch: ./sc down, then ./sc runtime host | ./sc runtime sandbox")
+        else:
+            print("  switch: ./sc runtime host | ./sc runtime sandbox   (then ./sc launch)")
         return 0
+    args = argv[1:]
     if cmd == "set":
-        if len(argv) < 2:
+        if not args:
             sys.exit("runtime: set needs a mode (host · sandbox)")
-        cmd = argv[1]
+        cmd, *args = args
+    if os.environ.get("SC_SANDBOX") and os.environ.get("SC_DARWIN_VOLUME_STATE"):
+        sys.exit("runtime: manage the state owner from the Mac host's main checkout")
+    if sys.platform == "darwin":
+        if not INSTANCE.exists():
+            sys.exit("runtime: run ./sc install before managing the Mac state owner")
+        return _mac_command(cmd, args)
+    if cmd in ("backup", "restore"):
+        sys.exit(f"runtime: {cmd} is available on macOS")
     try:
         value = validate(cmd)
     except RuntimeError_ as exc:

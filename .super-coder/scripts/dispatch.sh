@@ -1492,7 +1492,13 @@ case "$cmd" in
                 fi
                 exec "$PY" "$S/rollback.py" "$@" ;;
   feature)      exec "$PY" "$S/feature.py" "$@" ;;
-  runtime)      exec "$PY" "$S/runtime.py" "$@" ;;
+  runtime)      if sc_darwin; then
+                  case "${1:-show}" in
+                    show|get|-h|--help) ;;
+                    *) sc_refuse_linked runtime "the engine state owner of $LIVE_ROOT" ;;
+                  esac
+                fi
+                exec "$PY" "$S/runtime.py" "$@" ;;
   artifact-mode) exec "$PY" "$S/artifact_policy.py" "$@" ;;
   # eject rewrites the live root's .gitignore and .sc-state; init seeds the
   # live DB. Neither has anything of its own to act on in a worktree.

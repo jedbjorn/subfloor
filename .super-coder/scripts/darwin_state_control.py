@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
+import pwd
 import secrets
+import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator
@@ -13,7 +16,7 @@ import instance_state
 import launchd_services
 import state_relocation as relocation
 import state_transfer
-from darwin_docker_state import DockerOwner
+from darwin_docker_state import DockerOwner, check_checkout, selected_context
 from state_switch import OWNERS, SwitchControl, SwitchReceipt
 
 
@@ -99,6 +102,42 @@ def _resume(
     return _advance(native, docker, control, record)
 
 
+def _sandbox_image(engine: Path, context: str) -> str:
+    import install
+    import sandbox_devkit
+
+    def docker_runner(command, **kwargs):
+        env = os.environ.copy()
+        env.pop("DOCKER_HOST", None)
+        env.pop("DOCKER_CONTEXT", None)
+        return subprocess.run(["docker", "--context", context, *command[1:]], env=env, timeout=600, **kwargs)
+
+    plan = sandbox_devkit.image_plan(
+        engine.parent, engine, install.harness_epoch(), user=pwd.getpwuid(os.getuid()).pw_name,
+        uid=str(os.getuid()), gid=str(os.getgid()),
+    )
+    try:
+        return sandbox_devkit.preflight_image(plan, runner=docker_runner)
+    except sandbox_devkit.SandboxImageError:
+        return sandbox_devkit.build_images(plan, runner=docker_runner)
+
+
+def select_runtime(engine: Path, mode: str) -> None:
+    """Apply the operator selection to the DB owner before the next launch."""
+    from runtime import HOST, KEY, validate
+
+    if validate(mode) == HOST:
+        # A native-only install still has the same switch fence as the first
+        # sandbox selection. Recheck under the fence before changing config.
+        with _stopped_installation(engine, command="runtime-select") as (engine_root, _, _):
+            if not instance_state.darwin_owner_managed(engine_root):
+                instance_state.update_bound_instance_config(engine_root / "instance.json", {KEY: HOST})
+                return
+        switch_owner(engine, "native")
+    else:
+        switch_owner(engine, "docker")
+
+
 def switch_owner(engine: Path, destination: str, *, image: str | None = None) -> SwitchReceipt:
     """Switch the DB owner or resume the same recorded publication after a failure."""
     if destination not in OWNERS:
@@ -118,11 +157,18 @@ def switch_owner(engine: Path, destination: str, *, image: str | None = None) ->
                     return record
                 record = control.begin(record.active, destination, record.binding, previous=record)
         else:
-            if destination != "docker" or image is None:
-                raise relocation.RelocationError("the first switch needs the existing Docker engine image")
+            if destination != "docker":
+                raise relocation.RelocationError("the initial state owner is native")
             if instance_state.active_database_path(engine_root) != native.database or not native.database.is_file():
                 raise relocation.RelocationError("finish native private-state setup before switching owners")
-            docker = DockerOwner.discover(engine_root, native.instance_id, image)
+            context = selected_context()
+            if image is None:
+                from sandbox_devkit import DEFAULT_PARENT_IMAGE
+
+                check_checkout(engine_root.parent, context=context, image=DEFAULT_PARENT_IMAGE, pull="missing")
+                image = _sandbox_image(engine_root, context)
+            docker = DockerOwner.discover(engine_root, native.instance_id, image, context=context)
+            docker.refuse_legacy_container(engine_root.parent)
             if docker.volume_exists():
                 raise relocation.RelocationError("cannot prove ownership of an existing Docker state volume")
             record = control.begin("native", destination, docker.binding, previous=None)
@@ -135,11 +181,14 @@ def switch_owner(engine: Path, destination: str, *, image: str | None = None) ->
 def backup_owner(engine: Path) -> Path:
     """Return a new verified Mac archive of the selected, stopped database."""
     with _stopped_installation(engine, command="state-backup") as (engine_root, native, control):
+        archive = control.archive_path(secrets.token_hex(16))
+        if not instance_state.darwin_owner_managed(engine_root):
+            state_transfer.capture(native, archive)
+            return archive
         record = control.read()
         source = record.active
         docker = DockerOwner(engine_root, native.instance_id, record.binding)
         docker.run("check")
-        archive = control.archive_path(secrets.token_hex(16))
         _capture_archive(native, docker, source, archive)
         return archive
 

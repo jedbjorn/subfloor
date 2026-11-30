@@ -457,15 +457,6 @@ def _state_home(environ: Mapping[str, str]) -> Path:
     return home
 
 
-def prospective_state_mount(instance_config: Path) -> Path:
-    """Locate the private bind source without binding a fresh installation."""
-    collection = _state_home(os.environ) / STATE_VENDOR / STATE_COLLECTION
-    instance_id = _persisted_instance_id(
-        _read_instance_config(instance_config, os.geteuid())
-    )
-    return collection / instance_id if instance_id else collection
-
-
 def _ensure_owned_directory(
     path: Path,
     label: str,

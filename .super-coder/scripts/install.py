@@ -612,18 +612,28 @@ def check_darwin_runtime(selected_runtime: str) -> None:
         except (launchd_services.ServiceError, OSError, subprocess.SubprocessError) as exc:
             sys.exit(f"install: {exc}")
         return
-    docker = report_docker()
-    if docker["state"] in ("absent", "no-daemon"):
-        sys.exit("install: selected macOS sandbox runtime requires a reachable Docker daemon")
-    import darwin_sandbox_state
+    from darwin_docker_state import DockerOwner, check_checkout, selected_context
+    from sandbox_devkit import DEFAULT_PARENT_IMAGE
+    from state_switch import SwitchControl
 
     try:
-        darwin_sandbox_state.check_state_mount(
-            ports_mod.CONFIG, rootless=docker["state"] == "rootless",
-        )
-    except (darwin_sandbox_state.StateMountError, instance_state.InstanceStateError) as exc:
-        sys.exit(f"install: {exc}")
-    print("  docker    ✓ shared state locks and SQLite WAL")
+        if ports_mod.CONFIG.exists() and instance_state.darwin_owner_managed(ENGINE):
+            native = instance_state.resolve(instance_config=ports_mod.CONFIG, create=False)
+            control = SwitchControl(native)
+            with control.fence(exclusive=False):
+                record = control.read()
+                _ = record.active
+                docker = DockerOwner(ENGINE, native.instance_id, record.binding)
+                docker.validate_backend()
+                docker.verify_volume()
+                check_checkout(REPO_ROOT, context=docker.binding.context, image=docker.binding.image)
+        else:
+            check_checkout(REPO_ROOT, context=selected_context(), image=DEFAULT_PARENT_IMAGE, pull="missing")
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        sys.exit(f"install: Mac Docker checkout check failed: {exc}. "
+                 "Choose a reachable local Docker context with write access to the checkout, "
+                 "or use ./sc install --runtime host.")
+    print("  docker    ✓ Linux checkout access and file ownership")
 
 
 # ── Harness login preflight ──────────────────────────────────────────────────
@@ -1090,10 +1100,19 @@ def main(argv: list[str]) -> int:
         sys.exit("install: this is the Subfloor SOURCE repo — the installer is "
                  "for forks. (Run it in a host repo that pulled the engine.) "
                  "Use --force only if you really mean to re-init the source.")
-    if already_installed() and not force:
+    installed = already_installed()
+    if installed and not force:
         sys.exit("install: this fork is already installed (.super-coder/instance.json "
                  "has installed_at). Re-installing destroys content — pass --force "
                  "to override, or just `./sc launch`.")
+    if darwin and ports_mod.CONFIG.exists() and instance_state.darwin_owner_managed(ENGINE):
+        try:
+            if instance_state.darwin_active_owner(ENGINE) != "native":
+                sys.exit("install: switch to the Mac state owner with ./sc runtime host before reinstalling")
+        except instance_state.MaintenanceCutoverRequired as exc:
+            sys.exit(f"install: {exc}")
+    if darwin and installed and requested_runtime is None:
+        selected_runtime = _runtime_module().read_mode(ports_mod.CONFIG)
     try:
         sc_wrapper.check_install()
     except sc_wrapper.WrapperError as exc:
@@ -1284,7 +1303,9 @@ def main(argv: list[str]) -> int:
     # The runtime key is written only when the operator chose one: an absent
     # key reads as sandbox everywhere, and a --force re-install without the
     # flag keeps whatever runtime the install already selected.
-    if requested_runtime is not None:
+    if darwin:
+        cfg[RUNTIME_KEY] = selected_runtime
+    elif requested_runtime is not None:
         cfg[RUNTIME_KEY] = requested_runtime
     installer_changes = {
         key: cfg[key]
@@ -1299,6 +1320,16 @@ def main(argv: list[str]) -> int:
         raise instance_state.InstanceStateError(
             "installer configuration update changed the installation identity"
         )
+
+    if darwin and selected_runtime == RUNTIME_SANDBOX:
+        from darwin_state_control import select_runtime
+
+        step("Preparing the Linux-local Docker state owner")
+        try:
+            select_runtime(ENGINE, selected_runtime)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            sys.exit(f"install: Docker state setup failed: {exc}. "
+                     "After resolving it, run ./sc runtime sandbox to finish setup.")
 
     # 9. Done -----------------------------------------------------------------
     step("Installed ✓")

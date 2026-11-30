@@ -65,6 +65,41 @@ class OwnerTransferTests(unittest.TestCase):
             record = self.control.advance(record, "published")
             return self.control.advance(record, "ready")
 
+    def test_runtime_command_resumes_a_pending_switch_without_reading_the_active_owner(self):
+        with (
+            mock.patch.object(runtime, "INSTANCE", self.config),
+            mock.patch.object(runtime.sys, "platform", "darwin"),
+            mock.patch.object(runtime, "read_mode", side_effect=AssertionError("pending selector")),
+            mock.patch.object(darwin_state_control, "select_runtime") as select,
+        ):
+            self.assertEqual(runtime.main(["set", "sandbox"]), 0)
+        select.assert_called_once_with(self.engine, "sandbox")
+
+    def test_mac_sandbox_cannot_edit_the_runtime_selector(self):
+        with (
+            mock.patch.dict(os.environ, {"SC_SANDBOX": "1", "SC_DARWIN_VOLUME_STATE": "1"}),
+            mock.patch.object(runtime, "write_mode") as write,
+            self.assertRaisesRegex(SystemExit, "Mac host's main checkout"),
+        ):
+            runtime.main(["host"])
+        write.assert_not_called()
+
+    def test_runtime_backup_reports_a_valid_restore_identifier(self):
+        archive_id = "a" * 32
+        archive = self.control.archive_path(archive_id)
+        with (
+            mock.patch.object(runtime, "INSTANCE", self.config),
+            mock.patch.object(runtime.sys, "platform", "darwin"),
+            mock.patch.object(darwin_state_control, "backup_owner", return_value=archive),
+            mock.patch.object(darwin_state_control, "restore_missing_volume") as restore,
+            mock.patch("sys.stdout", new_callable=io.StringIO) as output,
+        ):
+            self.assertEqual(runtime.main(["backup"]), 0)
+            reported_id = output.getvalue().split()[3]
+            self.assertEqual(reported_id, archive_id)
+            self.assertEqual(runtime.main(["restore", reported_id]), 0)
+        restore.assert_called_once_with(self.engine, archive_id)
+
     def test_closed_transfer_excludes_host_artifacts_and_survives_partial_publication(self):
         self.native.snapshot.write_text("snapshot at native owner")
         (self.native.root / "web_search.json").write_text("fixture Tavily key")

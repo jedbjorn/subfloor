@@ -26,6 +26,18 @@ TRANSFER_TIMEOUT = 180
 MACHINE_ARCH = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "amd64", "amd64": "amd64"}
 OPERATIONS = frozenset({"initialize", "check", "export", "stage", "publish", "verify"})
 
+CHECKOUT_PROBE = """
+import os
+from pathlib import Path
+from sys import argv
+
+source = Path('/probe/from-mac')
+uid, gid = int(argv[1]), int(argv[2])
+if (source.stat().st_uid, source.stat().st_gid) != (uid, gid):
+    raise SystemExit('Docker does not see the Mac file owner and group')
+Path('/probe/from-linux').write_bytes(source.read_bytes())
+"""
+
 
 def _mount(kind: str, source: str | Path, target: Path, *flags: str) -> str:
     encoded = io.StringIO()
@@ -88,6 +100,45 @@ def _image(context: str, image: str, architecture: str) -> str:
     return inspected["Id"]
 
 
+def selected_context() -> str:
+    if os.environ.get("DOCKER_HOST") and not os.environ.get("DOCKER_CONTEXT"):
+        raise relocation.RelocationError("select a named local Docker context instead of DOCKER_HOST")
+    context = _docker(["context", "show"]).decode().strip()
+    if not context or any(char.isspace() for char in context):
+        raise relocation.RelocationError("cannot identify the selected Docker context")
+    return context
+
+
+def check_checkout(checkout: Path, *, context: str, image: str, pull: str = "never") -> None:
+    """Prove an ordinary checkout bind using only disposable files."""
+    _, _, architecture = _daemon(context)
+    uid, gid = os.getuid(), os.getgid()
+    with TemporaryDirectory(prefix=".sc-checkout-probe-", dir=checkout) as temporary:
+        scratch = Path(temporary)
+        name = scratch.name.lstrip(".")
+        content = secrets.token_bytes(32)
+        (scratch / "from-mac").write_bytes(content)
+        try:
+            _docker(
+                ["run", "--rm", "--name", name, "--pull", pull, "--platform", f"linux/{architecture}",
+                 "--network", "none", "--read-only",
+                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", f"{uid}:{gid}",
+                 "--mount", _mount("bind", scratch, Path("/probe")), "--entrypoint", "python3",
+                 image, "-c", CHECKOUT_PROBE, str(uid), str(gid)],
+                context=context, timeout=120,
+            )
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            try:
+                _docker(["rm", "-f", name], context=context)
+            except (relocation.RelocationError, OSError, subprocess.SubprocessError):
+                pass
+            raise
+        result = scratch / "from-linux"
+        ownership = result.stat()
+        if (ownership.st_uid, ownership.st_gid) != (uid, gid) or result.read_bytes() != content:
+            raise relocation.RelocationError("the Mac checkout did not retain Linux writes and ownership")
+
+
 class DockerOwner:
     """An exact context and volume, with no host DB or operator-artifact mount."""
 
@@ -98,10 +149,10 @@ class DockerOwner:
         binding.validate(instance_id)
 
     @classmethod
-    def discover(cls, engine: Path, instance_id: str, image: str) -> DockerOwner:
-        if os.environ.get("DOCKER_HOST") and not os.environ.get("DOCKER_CONTEXT"):
-            raise relocation.RelocationError("select a named Docker context instead of DOCKER_HOST")
-        context = _docker(["context", "show"]).decode().strip()
+    def discover(
+        cls, engine: Path, instance_id: str, image: str, *, context: str | None = None,
+    ) -> DockerOwner:
+        context = context if context is not None else selected_context()
         endpoint, daemon, architecture = _daemon(context)
         binding = DockerBinding(
             context=context, endpoint=endpoint, daemon=daemon,
@@ -142,6 +193,14 @@ class DockerOwner:
         if attached.strip():
             raise relocation.MaintenanceBusy(
                 "a container still owns the engine volume; run ./sc down on the bound context"
+            )
+
+    def refuse_legacy_container(self, checkout: Path) -> None:
+        names = self._invoke("ps", "-a", "--format", "{{.Names}}").decode().splitlines()
+        if f"sc-{checkout.name}" in names:
+            raise relocation.MaintenanceBusy(
+                "a legacy sandbox name is still in use on the selected context; "
+                "identify and remove the old container before switching owners"
             )
 
     @property
