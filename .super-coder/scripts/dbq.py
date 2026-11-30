@@ -17,8 +17,8 @@ import argparse
 import json
 import os
 import re
-import socket
 import shlex
+import socket
 import sys
 from pathlib import Path
 

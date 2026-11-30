@@ -6,6 +6,7 @@ import os
 import secrets
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,14 @@ if __name__ == "__main__":
 import instance_state
 import process_identity
 from broker_client_socket import DARWIN_ENDPOINTS, DARWIN_MARKER
-from darwin_broker_endpoint import BROKERS, LEASE_ID, VM_NAME, VM_ROOT, endpoint, ssh_arguments
+from darwin_broker_endpoint import (
+    BROKERS,
+    LEASE_ID,
+    VM_NAME,
+    VM_ROOT,
+    endpoint,
+    ssh_arguments,
+)
 from darwin_lima import ENROLL, Lima, _private_dir
 from state_relocation import RelocationError, _atomic_write_json
 
@@ -97,12 +105,17 @@ def _stop_recorded(process: dict) -> None:
 def recover(root: Path, binding: dict, instance_id: str, container: str) -> None:
     """Revoke a disconnected lease before reusing or removing the instance."""
     path = root / RECORD
-    if not path.exists() and not path.is_symlink():
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
         return
-    instance_state._lstat_owned_regular(path, "Darwin broker lease", os.geteuid())
-    record = instance_state._load_json_object(path, "Darwin broker lease")
+    with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise RelocationError("the Darwin broker recovery record must be an owner-only file")
+        record = json.load(stream)
     if (
-        record.get("binding") != binding or record.get("instance_id") != instance_id
+        not isinstance(record, dict) or record.get("binding") != binding or record.get("instance_id") != instance_id
         or record.get("container") != container or not LEASE_ID.fullmatch(record.get("token", ""))
     ):
         raise RelocationError("the Darwin broker recovery record does not match this installation")
@@ -126,7 +139,7 @@ def recover(root: Path, binding: dict, instance_id: str, container: str) -> None
     if "vm" in record:
         provider = _bound_provider(binding)
         endpoint(provider, "release", record["token"], record["vm"], record["services"])
-    path.unlink()
+    path.unlink(missing_ok=True)
 
 
 def _remove_host_sockets(record: dict, uid: int) -> None:
@@ -156,6 +169,14 @@ def _stop_child(child: subprocess.Popen) -> None:
         except subprocess.TimeoutExpired:
             child.kill()
             child.wait(timeout=3)
+
+
+def _unavailable(services, detail: str) -> RelocationError:
+    return RelocationError("\n".join(
+        f"{service}-broker: Mac sandbox forwarding unavailable: {detail}. Use {ENROLL} "
+        f"or run ./sc {service}-broker-up and the broker client in a Mac host terminal."
+        for service in services
+    ))
 
 
 def _run_worker(configuration: dict) -> None:
@@ -274,18 +295,16 @@ def lease(control, docker, arguments, *, user: str, uid: int):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=script.parent,
         )
     except ERRORS as exc:
-        names = ", ".join(f"{service}-broker" for service in services)
-        raise RelocationError(f"{names}: Mac sandbox forwarding unavailable: {exc}. Use {ENROLL}.") from exc
+        raise _unavailable(services, str(exc)) from exc
     try:
         assert child.stdin is not None and child.stdout is not None
         child.stdin.write(json.dumps(configuration).encode() + b"\n")
         child.stdin.flush()
         if not select.select([child.stdout], [], [], START_TIMEOUT)[0]:
-            raise RelocationError("Mac sandbox broker forwarding did not start before the deadline")
+            raise _unavailable(services, "startup timed out")
         line = child.stdout.readline()
         if not line:
-            names = ", ".join(f"{service}-broker" for service in services)
-            raise RelocationError(f"{names}: Mac sandbox forwarding failed; see the Mac sandbox runtime log")
+            raise _unavailable(services, "the worker exited; see the Mac sandbox runtime log")
         yield json.loads(line)["source"]
     finally:
         try:

@@ -2,7 +2,6 @@
 import os
 from pathlib import Path
 
-
 DARWIN_ENDPOINTS = Path("/run/subfloor/brokers")
 DARWIN_MARKER = "SC_DARWIN_BROKER_ENDPOINTS"
 
