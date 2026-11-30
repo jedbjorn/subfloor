@@ -103,8 +103,9 @@ jobs:
       - name: Install and exercise the current browser MCP
         run: npm install --prefix .super-coder/browser --ignore-scripts --no-audit --no-fund --package-lock=false
       - name: Run the suite
-        run: ./sc test tests/ -q --durations=25 --shard ${{ matrix.shard }}/6
+        run: ./sc test tests/ -q --durations=0 --durations-min=0 --shard ${{ matrix.shard }}/6
         env:
+          SC_DEVKIT_OUTPUT: full
           SC_REQUIRE_OPENCODE_CANARY: '1'
           SC_REQUIRE_BROWSER_PACKAGE_CANARY: '1'
 
