@@ -19,6 +19,10 @@ RECEIPT = "switch.json"
 VERSION = 1
 
 
+def receipt_path(instance_id: str, instance_root: Path) -> Path:
+    return instance_root.parent / f"{instance_id}.state-switch" / RECEIPT
+
+
 @dataclass(frozen=True)
 class DockerBinding:
     context: str
@@ -47,6 +51,7 @@ class SwitchReceipt:
     phase: str
     binding: DockerBinding
     manifest: dict | None
+    provision: bool = False
 
     @property
     def active(self) -> str:
@@ -61,6 +66,8 @@ class SwitchReceipt:
             raise relocation.RelocationError("switch receipt belongs to a different installation or transfer")
         if {self.source, self.destination} != OWNERS:
             raise relocation.RelocationError("unknown or ambiguous switch owners")
+        if not isinstance(self.provision, bool) or (self.provision and self.source != "native"):
+            raise relocation.RelocationError("invalid Docker volume provisioning state")
         if self.phase == "preparing":
             if self.manifest is not None:
                 raise relocation.RelocationError("unexpected manifest for a switch in preparation")
@@ -76,8 +83,8 @@ class SwitchControl:
 
     def __init__(self, native: instance_state.InstanceState):
         self.instance_id = native.instance_id
-        self.root = native.root.parent / f"{self.instance_id}.state-switch"
-        self.receipt = self.root / RECEIPT
+        self.receipt = receipt_path(self.instance_id, native.root)
+        self.root = self.receipt.parent
 
     def initialize(self) -> None:
         relocation._ensure_private_directory(self.root)
@@ -132,7 +139,7 @@ class SwitchControl:
             raise relocation.RelocationError("state owner or Docker binding changed before the switch")
         return self._write(SwitchReceipt(
             self.instance_id, secrets.token_hex(16), source, destination,
-            "preparing", binding, None,
+            "preparing", binding, None, provision=previous is None,
         ))
 
     def advance(

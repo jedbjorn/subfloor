@@ -14,6 +14,7 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / ".super-coder" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import darwin_state_control
 import instance_state
 import state_relocation as relocation
 import state_switch
@@ -146,6 +147,28 @@ class OwnerTransferTests(unittest.TestCase):
                 self.assertRaisesRegex(instance_state.InstanceStateError, "Mac host"),
             ):
                 instance_state.host_artifact_root(self.engine)
+
+    def test_first_switch_receipt_fences_native_before_config_write(self):
+        with (
+            mock.patch.object(instance_state.sys, "platform", "darwin"),
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.native_home)}),
+            mock.patch.object(darwin_state_control, "_refuse_loaded_review"),
+            mock.patch.object(relocation, "refuse_live_database_owners"),
+            mock.patch.object(darwin_state_control.DockerOwner, "discover") as discover,
+            mock.patch.object(instance_state, "update_bound_instance_config", side_effect=OSError("write failed")),
+        ):
+            discover.return_value.binding = self.binding
+            discover.return_value.volume_exists.return_value = False
+            with self.assertRaisesRegex(OSError, "write failed"):
+                darwin_state_control.switch_owner(self.engine, "docker", image=self.binding.image)
+            record = self.control.read()
+            self.assertEqual(record.phase, "preparing")
+            self.assertTrue(record.provision)
+            discover.return_value.initialize_volume.assert_not_called()
+            with self.assertRaisesRegex(instance_state.MaintenanceCutoverRequired, "preparing"):
+                instance_state.active_database_path(self.engine)
+            with self.assertRaisesRegex(relocation.RelocationError, "pending switch to docker"):
+                darwin_state_control.switch_owner(self.engine, "native")
 
     def test_stream_preserves_archive_and_refuses_non_state_entries(self):
         with self.control.fence(exclusive=True):

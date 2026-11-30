@@ -1,0 +1,271 @@
+"""Bounded access to one Mac installation's Linux-local engine state."""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import os
+import platform
+import secrets
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import BinaryIO
+
+import instance_state
+import state_relocation as relocation
+import state_transfer
+from state_switch import DockerBinding
+
+VOLUME_ROOT = Path("/var/lib/subfloor-state")
+SCRIPTS_ROOT = Path("/opt/subfloor-state/scripts")
+LABEL = "io.subfloor.instance-state"
+DOCKER_TIMEOUT = 20
+TRANSFER_TIMEOUT = 180
+MACHINE_ARCH = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "amd64", "amd64": "amd64"}
+OPERATIONS = frozenset({"initialize", "check", "export", "stage", "publish", "verify"})
+
+
+def _mount(kind: str, source: str | Path, target: Path, *flags: str) -> str:
+    encoded = io.StringIO()
+    csv.writer(encoded, lineterminator="\n").writerow(
+        (f"type={kind}", f"source={source}", f"target={target}", *flags)
+    )
+    return encoded.getvalue().removesuffix("\n")
+
+
+def _docker(
+    args: list[str], *, context: str | None = None, timeout: int = DOCKER_TIMEOUT,
+    source: BinaryIO | None = None, destination: BinaryIO | None = None,
+) -> bytes:
+    prefix = ["docker"]
+    env = os.environ.copy()
+    if context is not None:
+        prefix.extend(("--context", context))
+        env.pop("DOCKER_HOST", None)
+        env.pop("DOCKER_CONTEXT", None)
+    result = subprocess.run(
+        [*prefix, *args], env=env, stdin=source or subprocess.DEVNULL,
+        stdout=destination or subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=timeout, check=False,
+    )
+    if result.returncode:
+        detail = result.stderr.decode(errors="replace").strip()
+        raise relocation.RelocationError(
+            f"Docker {args[0]} failed: {detail or result.returncode}"
+        )
+    return result.stdout or b""
+
+
+def _daemon(context: str) -> tuple[str, str, str]:
+    endpoint = _docker(
+        ["context", "inspect", context, "--format", "{{.Endpoints.docker.Host}}"],
+        context=context,
+    ).decode().strip()
+    if not endpoint.startswith("unix:///"):
+        raise relocation.RelocationError("select a local Docker context with a Unix endpoint")
+    daemon = json.loads(_docker(["info", "--format", "{{json .}}"], context=context))
+    architecture = MACHINE_ARCH.get(daemon.get("Architecture", ""))
+    if (
+        daemon.get("OSType") != "linux"
+        or architecture is None
+        or architecture != MACHINE_ARCH.get(platform.machine())
+    ):
+        raise relocation.RelocationError("the selected daemon must run Linux on the Mac's architecture")
+    if not isinstance(daemon.get("ID"), str) or not daemon["ID"]:
+        raise relocation.RelocationError("cannot identify the Docker daemon")
+    return endpoint, daemon["ID"], architecture
+
+
+def _image(context: str, image: str, architecture: str) -> str:
+    inspected, = json.loads(_docker(["image", "inspect", image], context=context))
+    if (
+        (inspected.get("Os"), inspected.get("Architecture")) != ("linux", architecture)
+        or not isinstance(inspected.get("Id"), str)
+    ):
+        raise relocation.RelocationError("build a compatible Subfloor sandbox image for this context")
+    return inspected["Id"]
+
+
+class DockerOwner:
+    """An exact context and volume, with no host DB or operator-artifact mount."""
+
+    def __init__(self, engine: Path, instance_id: str, binding: DockerBinding):
+        self.scripts = (engine / "scripts").resolve(strict=True)
+        self.instance_id = instance_id
+        self.binding = binding
+        binding.validate(instance_id)
+
+    @classmethod
+    def discover(cls, engine: Path, instance_id: str, image: str) -> DockerOwner:
+        if os.environ.get("DOCKER_HOST") and not os.environ.get("DOCKER_CONTEXT"):
+            raise relocation.RelocationError("select a named Docker context instead of DOCKER_HOST")
+        context = _docker(["context", "show"]).decode().strip()
+        endpoint, daemon, architecture = _daemon(context)
+        binding = DockerBinding(
+            context=context, endpoint=endpoint, daemon=daemon,
+            volume=f"subfloor-state-{instance_id}", image=_image(context, image, architecture),
+        )
+        return cls(engine, instance_id, binding)
+
+    def validate_backend(self, *, require_image: bool = True) -> None:
+        binding = self.binding
+        endpoint, daemon, arch = _daemon(binding.context)
+        if (endpoint, daemon) != (binding.endpoint, binding.daemon):
+            raise relocation.RelocationError("the bound Docker context or daemon changed")
+        if require_image and _image(binding.context, binding.image, arch) != binding.image:
+            raise relocation.RelocationError("the bound Subfloor engine image is unavailable")
+
+    def _invoke(self, *args: str, **kwargs) -> bytes:
+        return _docker(list(args), context=self.binding.context, **kwargs)
+
+    def volume_exists(self) -> bool:
+        names = self._invoke("volume", "ls", "--format", "{{.Name}}").decode().splitlines()
+        return self.binding.volume in names
+
+    def verify_volume(self) -> None:
+        volume, = json.loads(self._invoke("volume", "inspect", self.binding.volume))
+        if (
+            volume.get("Name") != self.binding.volume
+            or volume.get("Driver") != "local"
+            or volume.get("Scope") != "local"
+            or volume.get("Options")
+            or (volume.get("Labels") or {}).get(LABEL) != self.instance_id
+        ):
+            raise relocation.RelocationError("refusing a foreign or non-local engine state volume")
+
+    def refuse_attached_containers(self) -> None:
+        attached = self._invoke(
+            "ps", "-a", "--filter", f"volume={self.binding.volume}", "--format", "{{.Names}}",
+        )
+        if attached.strip():
+            raise relocation.MaintenanceBusy(
+                "a container still owns the engine volume; run ./sc down on the bound context"
+            )
+
+    @property
+    def volume_mount(self) -> str:
+        return _mount("volume", self.binding.volume, VOLUME_ROOT, "volume-nocopy")
+
+    def initialize_volume(self) -> None:
+        """Create only the exact local volume during recorded first setup."""
+        self.validate_backend()
+        if not self.volume_exists():
+            created = self._invoke(
+                "volume", "create", "--driver", "local",
+                "--label", f"{LABEL}={self.instance_id}", self.binding.volume,
+            )
+            if created.decode().strip() != self.binding.volume:
+                raise relocation.RelocationError("Docker returned an unexpected state volume")
+        self.verify_volume()
+        self.refuse_attached_containers()
+        self._run_worker(
+            "prepare-mount", [str(os.getuid()), str(os.getgid())], uid_gid="0:0",
+        )
+        self.run("initialize")
+
+    def _run_worker(
+        self, operation: str, arguments: list[str], *, uid_gid: str,
+        source: BinaryIO | None = None, destination: BinaryIO | None = None,
+    ) -> bytes:
+        name = f"{self.binding.volume}-maint-{secrets.token_hex(8)}"
+        capabilities = ["--cap-drop", "ALL"]
+        if operation == "prepare-mount":
+            capabilities.extend(("--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE"))
+        command = [
+            "run", "--rm", "--interactive", "--name", name, "--label", f"{LABEL}={self.instance_id}",
+            "--pull", "never", "--network", "none", "--read-only",
+            "--security-opt", "no-new-privileges", *capabilities, "--tmpfs", "/tmp:mode=1777",
+            "--mount", self.volume_mount, "--mount", _mount("bind", self.scripts, SCRIPTS_ROOT, "readonly"),
+            "--user", uid_gid, "--entrypoint", "python3", self.binding.image,
+            "-B", str(SCRIPTS_ROOT / Path(__file__).name), self.instance_id, operation, *arguments,
+        ]
+        try:
+            return self._invoke(
+                *command, timeout=TRANSFER_TIMEOUT, source=source, destination=destination,
+            )
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            self._remove_interrupted_worker(name)
+            raise
+
+    def _remove_interrupted_worker(self, name: str) -> None:
+        try:
+            self.validate_backend(require_image=False)
+            owned = self._invoke(
+                "ps", "-a", "--filter", f"name=^/{name}$", "--filter",
+                f"label={LABEL}={self.instance_id}", "--format", "{{.Names}}",
+            )
+            if owned.decode().strip() == name:
+                self._invoke("rm", "-f", name)
+        except (OSError, subprocess.SubprocessError, relocation.RelocationError):
+            # The next switch still demands proof that no container is attached.
+            pass
+
+    def run(
+        self, operation: str, *arguments: str,
+        source: BinaryIO | None = None, destination: BinaryIO | None = None,
+    ) -> bytes:
+        if operation not in OPERATIONS:
+            raise relocation.RelocationError("unsupported state owner operation")
+        self.validate_backend()
+        self.verify_volume()
+        self.refuse_attached_containers()
+        return self._run_worker(
+            operation, list(arguments), uid_gid=f"{os.getuid()}:{os.getgid()}",
+            source=source, destination=destination,
+        )
+
+
+def _prepare_mount(uid: int, gid: int) -> None:
+    if not any(VOLUME_ROOT.iterdir()):
+        os.chown(VOLUME_ROOT, uid, gid)
+        VOLUME_ROOT.chmod(0o700)
+    info = VOLUME_ROOT.stat()
+    if (info.st_uid, info.st_gid, info.st_mode & 0o777) != (uid, gid, 0o700):
+        raise relocation.RelocationError("state volume has unexpected ownership or permissions")
+
+
+def _worker(instance_id: str, operation: str, arguments: list[str]) -> None:
+    if not instance_state._valid_instance_id(instance_id):
+        raise relocation.RelocationError("invalid state owner identity")
+    if operation == "prepare-mount":
+        _prepare_mount(*(int(part) for part in arguments))
+        return
+    if operation not in OPERATIONS:
+        raise relocation.RelocationError("unsupported state owner operation")
+    with TemporaryDirectory() as temporary:
+        scratch = Path(temporary)
+        instance_config = scratch / "instance.json"
+        relocation._atomic_write_json(instance_config, {"instance_id": instance_id})
+        state = instance_state.resolve(
+            instance_config=instance_config, state_home=VOLUME_ROOT, create=operation == "initialize",
+        )
+        with relocation.exclusive_maintenance(state, command=f"owner-{operation}"):
+            relocation.refuse_live_database_owners(state.database)
+            if operation == "export":
+                archive = scratch / "archive"
+                state_transfer.capture(state, archive)
+                state_transfer.write_stream(archive, instance_id, sys.stdout.buffer)
+            elif operation in {"stage", "publish", "verify"}:
+                transfer_id, raw_manifest = arguments
+                if not instance_state._valid_instance_id(transfer_id):
+                    raise relocation.RelocationError("invalid state transfer identifier")
+                expected = json.loads(raw_manifest)
+                state_transfer.validate_manifest(expected, instance_id)
+                stage = state.root / f"switch-stage-{transfer_id}"
+                if operation == "stage":
+                    received = scratch / "received"
+                    state_transfer.read_stream(sys.stdin.buffer, received, instance_id, expected=expected)
+                    state_transfer.stage(received, stage, instance_id, expected=expected)
+                elif operation == "publish":
+                    state_transfer.publish(state, stage, expected=expected)
+                else:
+                    state_transfer.verify_published(state, expected=expected)
+
+
+if __name__ == "__main__":
+    try:
+        _worker(sys.argv[1], sys.argv[2], sys.argv[3:])
+    except (instance_state.InstanceStateError, relocation.RelocationError, OSError, ValueError) as exc:
+        sys.exit(f"state owner: {exc}")

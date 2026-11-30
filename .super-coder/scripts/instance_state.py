@@ -203,6 +203,8 @@ PRODUCTION_CONSUMERS = (
             ".super-coder/scripts/render_check.py",
             ".super-coder/scripts/state_relocation.py",
             ".super-coder/scripts/state_transfer.py",
+            ".super-coder/scripts/darwin_docker_state.py",
+            ".super-coder/scripts/darwin_state_control.py",
         ),
         "legacy fallback classification and candidate-only verification",
     ),
@@ -693,10 +695,20 @@ def darwin_owner_managed(engine: Path) -> bool:
     if sys.platform != "darwin":
         return False
     config = Path(engine) / "instance.json"
-    value = _read_instance_config(config, os.geteuid()).get(DARWIN_OWNER_MANAGED, False)
+    payload = _read_instance_config(config, os.geteuid())
+    value = payload.get(DARWIN_OWNER_MANAGED, False)
     if not isinstance(value, bool):
         raise InstanceStateError("invalid Mac state ownership marker")
-    return value
+    instance_id = _persisted_instance_id(payload)
+    if value or instance_id is None:
+        return value
+    # The first switch publishes its receipt before updating instance.json.
+    # Admit no legacy readers if the controller was interrupted between them.
+    from state_switch import receipt_path
+
+    root = _state_home(os.environ) / STATE_VENDOR / STATE_COLLECTION / instance_id
+    receipt = receipt_path(instance_id, root)
+    return receipt.exists() or receipt.is_symlink()
 
 
 def _require_local_darwin_owner(engine: Path) -> None:
