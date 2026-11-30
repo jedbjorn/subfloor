@@ -348,6 +348,11 @@ def main(argv: list[str] | None = None) -> int:
         _require_launch_seat(
             command, as_json=command == "resolve" and "--json" in args
         )
+    with instance_state.native_database_access(ENGINE, command="models"):
+        return _local_command(args)
+
+
+def _local_command(args: list[str]) -> int:
     con = _open_db()
     try:
         if args[0] == "refresh":

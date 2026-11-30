@@ -14,6 +14,7 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / ".super-coder" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import cli_entry
 import darwin_docker_runtime
 import darwin_docker_state
 import darwin_state_control
@@ -74,6 +75,27 @@ class OwnerTransferTests(unittest.TestCase):
         ):
             self.assertEqual(runtime.main(["set", "sandbox"]), 0)
         select.assert_called_once_with(self.engine, "sandbox")
+
+    def test_native_cli_keeps_both_leases_until_the_database_is_closed(self):
+        def run():
+            with self.assertRaises(relocation.MaintenanceBusy), self.control.fence(exclusive=True):
+                self.fail("the switch acquired an exclusive fence during a native DB command")
+            with self.assertRaises(relocation.MaintenanceBusy), relocation.exclusive_maintenance(
+                self.native, command="fixture-competing-owner"
+            ):
+                self.fail("maintenance acquired a lease during a native DB command")
+            with closing(sqlite3.connect(self.native.database)) as con:
+                self.assertEqual(con.execute("SELECT id FROM fixture").fetchall(), [(1,)])
+            return 0
+
+        with (
+            mock.patch.object(instance_state.sys, "platform", "darwin"),
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.native_home)}),
+        ):
+            self.assertEqual(cli_entry.run_cli(run, native_database=self.engine), 0)
+            self.ready_docker_receipt()
+            with self.assertRaisesRegex(SystemExit, "Docker owns this engine's state"):
+                cli_entry.run_cli(run, native_database=self.engine)
 
     def test_release_and_rollback_fence_activation_until_the_receipt_is_finished(self):
         owner = self.ready_docker_receipt()

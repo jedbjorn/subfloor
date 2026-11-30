@@ -134,8 +134,15 @@ def resolve(
     flavor = api_flavor(token, base)
     if flavor is not None:
         return Caller(token=token, flavor=flavor)
-    path = (db_path or (lambda: _active_db(ENGINE)))()
-    return Caller(token=token, flavor=None if path is None else local_flavor(token, path))
+    if db_path is not None:
+        path = db_path()
+        return Caller(token=token, flavor=None if path is None else local_flavor(token, path))
+    try:
+        with instance_state.native_database_access(ENGINE, command="engine-identity"):
+            path = _active_db(ENGINE)
+            return Caller(token=token, flavor=None if path is None else local_flavor(token, path))
+    except instance_state.InstanceStateError:
+        return Caller(token=token, flavor=None)
 
 
 def refusal(op: str, confusion: str) -> str:

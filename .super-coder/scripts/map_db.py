@@ -67,31 +67,35 @@ def seed_authored(con: sqlite3.Connection) -> None:
     # downstream sandboxes the owner-private engine namespace is intentionally
     # unreadable; that boundary must not block an independent derived-map refresh.
     try:
-        engine_db = instance_state.active_database_path(ENGINE)
+        with instance_state.native_database_access(ENGINE, command="map-legacy-sections"):
+            rows = _legacy_sections(instance_state.active_database_path(ENGINE))
     except instance_state.InstanceStateError as exc:
         print(f"map_db: legacy section import unavailable ({exc}) — continuing")
         return
-    if not engine_db.exists():
-        return
-    try:
-        eng = sqlite3.connect(f"file:{engine_db}?mode=ro", uri=True)
-    except sqlite3.OperationalError:
-        return
-    try:
-        has = eng.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dr_section'"
-        ).fetchone()
-        rows = eng.execute(
-            "SELECT name, path_prefix, description, sort_order FROM dr_section"
-        ).fetchall() if has else []
-    finally:
-        eng.close()
     for r in rows:
         con.execute(
             "INSERT OR IGNORE INTO dr_section (name, path_prefix, description, sort_order) "
             "VALUES (?, ?, ?, ?)", r)
     if rows:
         con.commit()
+
+
+def _legacy_sections(engine_db: Path) -> list:
+    if not engine_db.exists():
+        return []
+    try:
+        eng = sqlite3.connect(f"file:{engine_db}?mode=ro", uri=True)
+    except sqlite3.OperationalError:
+        return []
+    try:
+        has = eng.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dr_section'"
+        ).fetchone()
+        return eng.execute(
+            "SELECT name, path_prefix, description, sort_order FROM dr_section"
+        ).fetchall() if has else []
+    finally:
+        eng.close()
 
 
 def connect(*, seed: bool = True) -> sqlite3.Connection:

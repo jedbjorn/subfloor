@@ -132,11 +132,12 @@ def _route(local, remote):
                 sys.exit(f"{API_DOWN_CONFUSION}\n  {exc}\n"
                          "  Retry once the engine API is back (`sc health`).")
             raise
-    con = connect()
-    try:
-        return local(con)
-    finally:
-        con.close()
+    with instance_state.native_database_access(ENGINE, command="skill"):
+        con = connect()
+        try:
+            return local(con)
+        finally:
+            con.close()
 
 
 def require_planner(con) -> int:
