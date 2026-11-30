@@ -75,18 +75,18 @@ jobs:
           tests.test_worktree_sync
           tests.test_branch_guard
 
-  # The full engine suite, split across six runners by test file
+  # The full engine suite, split across eight runners by test file
   # (tests/conftest.py --shard). Each shard runs its files serially in a fixed
   # order: several test modules still lean on state an earlier module left
   # behind, so a scheduler that reorders files per run would make this gate
   # flaky. Every shard runs the same steps.
   suite:
-    name: suite (${{ matrix.shard }}/6)
+    name: suite (${{ matrix.shard }}/8)
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -103,7 +103,7 @@ jobs:
       - name: Install and exercise the current browser MCP
         run: npm install --prefix .super-coder/browser --ignore-scripts --no-audit --no-fund --package-lock=false
       - name: Run the suite
-        run: ./sc test tests/ -q --durations=25 --shard ${{ matrix.shard }}/6
+        run: ./sc test tests/ -q --durations=25 --shard ${{ matrix.shard }}/8
         env:
           SC_REQUIRE_OPENCODE_CANARY: '1'
           SC_REQUIRE_BROWSER_PACKAGE_CANARY: '1'
