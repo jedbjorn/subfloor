@@ -95,7 +95,8 @@ username. Commit the install before entering a shell worktree.
 
 Use Python 3.14.x with `sqlite3`, Git and curl on Arch Linux (including CachyOS),
 Ubuntu LTS or macOS. `SC_PYTHON` selects an absolute interpreter path. For Apple
-Silicon native CLI setup and tested combinations, see the [macOS quick start](macos-quick-start.md).
+Silicon, the native CLI runs without Docker. Sandbox installation requires an
+operator-configured local Lima Docker provider. [Mac runtime setup](macos-quick-start.md#choose-a-runtime).
 On Windows, use a Linux VM and prefer guest-owned storage.
 
 The default **sandbox** runtime requires a reachable Docker daemon.

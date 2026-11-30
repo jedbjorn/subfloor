@@ -59,7 +59,8 @@ ongoing work and durable records.
 The Linux steps below use Arch Linux (including CachyOS) or Ubuntu LTS, Git, curl,
 Python 3.14.x with `sqlite3`, and a reachable Docker daemon for the default sandbox.
 Select `./sc install --runtime host` for the systemd-supervised Linux host runtime.
-For an Apple Silicon Mac, see the [native macOS CLI quick start and tested combinations](docs/macos-quick-start.md).
+On Apple Silicon, native installation needs no Docker. The default sandbox requires
+a separately configured local Lima instance running Docker. [Mac runtime setup](docs/macos-quick-start.md#choose-a-runtime).
 On Windows, use a Linux VM and keep the checkout on guest storage.
 Set `SC_PYTHON` to an absolute interpreter path if needed.
 Claude Code 2.1.304 or later is the supported minimum; older versions are not
