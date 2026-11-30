@@ -422,6 +422,9 @@ class OwnerTransferTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.native_home)}),
             mock.patch.object(darwin_state_control, "_refuse_loaded_review"),
             mock.patch.object(relocation, "refuse_live_database_owners"),
+            # Never ask the host's Docker: a runner that exports DOCKER_HOST is
+            # refused before the switch under test begins.
+            mock.patch.object(darwin_state_control, "selected_context", return_value="default"),
             mock.patch.object(darwin_state_control.DockerOwner, "discover") as discover,
             mock.patch.object(instance_state, "update_bound_instance_config", side_effect=OSError("write failed")),
         ):
