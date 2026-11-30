@@ -426,6 +426,18 @@ class ClientTests(unittest.TestCase):
 
         return calls, mock.patch.object(ts, "validate", side_effect=fake)
 
+    def test_a_sandboxed_client_never_claims_a_tailnet_is_linked(self):
+        # The sandbox cannot read the host policy, so a dead socket is either
+        # case; the reply must not assert one.
+        ts.os.environ["SC_SANDBOX"] = "1"
+        with mock.patch.object(ts.broker_policy, "STORE", None), \
+             mock.patch.object(ts, "broker_call", side_effect=ConnectionError("down")):
+            code, result = self._run(["status"])
+        self.assertEqual(code, 1)
+        self.assertEqual(result["error"], "broker_unreachable")
+        self.assertIn("either no tailnet policy is set", result["message"])
+        self.assertNotIn("a tailnet is linked", result["message"])
+
     def test_status_calls_the_broker(self):
         response = {"ok": True, "backend": "Running", "self": {}, "peers": []}
         with mock.patch.object(ts, "broker_call", return_value=response) as call:

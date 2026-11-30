@@ -377,6 +377,14 @@ class SocketTransportTests(unittest.TestCase):
         self.assertTrue(r["ok"])
         self.assertEqual(r["database"], "db")
 
+    def test_health_with_an_unreadable_policy_store_is_a_json_503(self):
+        failure = dbq.broker_policy.PolicyUnavailable("cannot read broker-policy.json")
+        with mock.patch.object(dbq, "read", side_effect=failure):
+            r = dbq.broker_call("GET", "/health")
+        self.assertFalse(r["ok"])
+        self.assertIn("broker-policy.json", r["error"])
+        self.assertTrue(dbq.broker_call("GET", "/health") is not None)
+
     def test_unknown_route_is_404_shaped(self):
         r = dbq.broker_call("GET", "/nope")
         self.assertFalse(r["ok"])

@@ -9,8 +9,8 @@ drive that stack through the host's pm2.
 
 The config is the `pm2` entry of the host-private broker policy
 (scripts/broker_policy.py; decision #479): only the host operator sets it, with
-`./sc broker-policy set pm2 '<json>'`, and the sandbox can neither read nor
-change it. It holds no secret material; the block only configures *use*:
+`./sc broker-policy set pm2 '<json>'`, and the sandbox cannot change it (its
+broker serves it read-only on GET /pm2). It holds no secret material; the block only configures *use*:
 
     processes        the pm2 process names this fork may see + act on
                      (fail-closed scoping — empty/absent denies every verb)

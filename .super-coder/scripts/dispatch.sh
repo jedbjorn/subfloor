@@ -928,6 +928,7 @@ Description=super-coder ts-broker ($(basename "$here")) — host-side tailnet br
 After=network.target tailscaled.service
 
 [Service]
+${XDG_STATE_HOME:+Environment=XDG_STATE_HOME=$XDG_STATE_HOME}
 ExecStart=$PY $ENGINE/api/ts_broker.py
 Restart=on-failure
 RestartSec=2
@@ -1007,6 +1008,7 @@ Description=super-coder pm2-broker ($(basename "$here")) — host-side pm2 broke
 After=network.target
 
 [Service]
+${XDG_STATE_HOME:+Environment=XDG_STATE_HOME=$XDG_STATE_HOME}
 ExecStart=$PY $ENGINE/api/pm2_broker.py
 Restart=on-failure
 RestartSec=2
@@ -1142,6 +1144,7 @@ Description=super-coder db-broker ($(basename "$ROOT")) — host-side applicatio
 After=network.target
 
 [Service]
+${XDG_STATE_HOME:+Environment=XDG_STATE_HOME=$XDG_STATE_HOME}
 EnvironmentFile=-$envfile
 ExecStart="$broker_python" "$ENGINE/api/db_broker.py"
 Restart=on-failure
@@ -1173,7 +1176,7 @@ sc_db_init() {
     echo "→ db: host broker policy already set (./sc broker-policy show db)"
   elif "$PY" "$S/broker_policy.py" pending db; then
     echo "→ db: instance.json holds a \`db\` block the broker does not use until you confirm it:"
-    echo "    ./sc broker-policy adopt db    (review it, then add --yes)"
+    echo "    ./sc broker-policy adopt db    (review it, then confirm with --yes <digest>)"
     return 1
   else
     "$PY" "$S/broker_policy.py" set db '{"dsn_env":"SC_RO_DSN","allow_tables":["skill_runs","tool_call_attempts","models"],"row_cap":1000,"statement_timeout_ms":5000}' >/dev/null || return 1

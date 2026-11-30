@@ -15,19 +15,26 @@ from a file in the checkout; refused when it overlaps anything mounted into the
 sandbox; owner-only. One JSON object, one key per service.
 
 A `ts`, `pm2` or `db` block already in `instance.json` is never used by a
-broker. The operator reviews it and makes it the policy with
-`./sc broker-policy adopt <service> --yes`. It is left in place so an older
-engine still finds it after a rollback.
+broker. The operator reviews it with `./sc broker-policy adopt <service>`,
+which prints the block and its digest, and makes it the policy with
+`./sc broker-policy adopt <service> --yes <digest>`: only the exact block that
+was reviewed is saved, so the sandbox cannot swap it in between. It is left in
+place so an older engine still finds it after a rollback.
+
+Every write, whoever makes it, refuses an executable or file (`PATH_FIELDS`)
+whose real path lies where a sandbox of this install can reach: a binary the
+sandbox can replace would run as the operator.
 
     ./sc broker-policy show [SERVICE]
     ./sc broker-policy set SERVICE JSON
-    ./sc broker-policy adopt SERVICE [--yes]
+    ./sc broker-policy adopt SERVICE [--yes DIGEST]
     ./sc broker-policy clear SERVICE
 """
 from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import importlib
 import json
 import os
@@ -38,6 +45,9 @@ from pathlib import Path
 import ports
 
 SERVICES = ("ts", "pm2", "db")
+# Policy fields naming a file the host runs or reads. A bare command name
+# (no "/") is resolved by the broker's own PATH, which the sandbox does not set.
+PATH_FIELDS = ("tailscale_bin", "pm2_bin", "broker_python", "dsn_env_file")
 MODULES = {"ts": "ts", "pm2": "pm2", "db": "dbq"}
 FILE_NAME = "broker-policy.json"
 CONFIGURE = {
@@ -112,11 +122,35 @@ def read(service: str) -> dict | None:
     return block if isinstance(block, dict) else None
 
 
+def path_error(block: dict) -> str | None:
+    """Why a path field of `block` must not be saved, or None."""
+    named = {key: block[key] for key in PATH_FIELDS
+             if isinstance(block.get(key), str) and "/" in block[key]}
+    if not named:
+        return None
+    ops = _engine_ops()
+    try:
+        roots = ops.sandbox_visible_roots()
+    except ops.StateError as exc:
+        raise PolicyUnavailable(f"cannot check policy paths: {exc}") from exc
+    for key, value in named.items():
+        real = Path(os.path.realpath(Path(value).expanduser()))
+        for root in roots:
+            if real == root or root in real.parents:
+                return (f"{key} {value!r} resolves to {real}, inside {root}, "
+                        "which a sandbox of this install can write; name a "
+                        "file outside the checkout and the sandbox mounts")
+    return None
+
+
 def write(service: str, block: dict | None) -> dict | None:
     """Set (or, with a falsy block, clear) one service's policy. Callers
-    validate first; this only stores."""
+    validate their own fields first; this refuses sandbox-reachable paths
+    (ValueError) and stores."""
     if service not in SERVICES:
         raise ValueError(f"unknown broker service: {service!r}")
+    if block and (problem := path_error(block)):
+        raise ValueError(problem)
     path = store_path()
     with _locked(path):
         data = _load(path)
@@ -165,19 +199,34 @@ def _show(services: list[str]) -> dict:
     return {"ok": True, "store": str(store_path()), "services": out}
 
 
-def _adopt(service: str, confirmed: bool) -> dict:
+def digest(block: dict) -> str:
+    """A short digest of the block's canonical JSON: what `adopt --yes` names."""
+    canonical = json.dumps(block, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+
+def _adopt(service: str, confirmed: str | None) -> dict:
     block = checkout_block(service)
     if block is None:
         return {"ok": False, "error": "no_checkout_block",
                 "message": f"instance.json has no `{service}` block to adopt"}
     current = read(service)
-    if not confirmed:
+    reviewed = digest(block)
+    if confirmed is None:
         return {"ok": False, "error": "confirmation_required", "service": service,
-                "checkout_block": block, "replaces": current,
+                "checkout_block": block, "digest": reviewed, "replaces": current,
+                "refused": path_error(block),
                 "message": ("review the block above: it was read from "
                             "instance.json, which the sandbox can write. If it is "
                             "what you intend, run ./sc broker-policy adopt "
-                            f"{service} --yes")}
+                            f"{service} --yes {reviewed}")}
+    if confirmed != reviewed:
+        return {"ok": False, "error": "block_changed", "service": service,
+                "checkout_block": block, "digest": reviewed,
+                "message": ("nothing was saved: the instance.json block is not "
+                            f"the one reviewed as {confirmed} (it is now "
+                            f"{reviewed}). Review it again with ./sc "
+                            f"broker-policy adopt {service}")}
     saved = _module(service).write(block)
     return {"ok": True, "service": service, "policy": saved, "replaced": current}
 
@@ -194,7 +243,8 @@ def main(argv: list[str]) -> int:
     put.add_argument("block", help="the policy as one JSON object")
     adopt = commands.add_parser("adopt", help="make the instance.json block the policy, after review")
     adopt.add_argument("service", choices=SERVICES)
-    adopt.add_argument("--yes", action="store_true", help="confirm the reviewed block")
+    adopt.add_argument("--yes", metavar="DIGEST",
+                       help="confirm the reviewed block by the digest its review printed")
     clear = commands.add_parser("clear", help="remove one service's policy (its broker then refuses every verb)")
     clear.add_argument("service", choices=SERVICES)
     pending = commands.add_parser("pending", help="exit 0 when instance.json holds an unconfirmed block")
@@ -222,6 +272,9 @@ def main(argv: list[str]) -> int:
                       "policy": _module(args.service).write(block)}
     except PolicyUnavailable as exc:
         result = {"ok": False, "error": "policy_unavailable", "message": str(exc)}
+    except (OSError, RuntimeError) as exc:  # e.g. an unreadable instance.json
+        result = {"ok": False, "error": "policy_unavailable",
+                  "message": f"{type(exc).__name__}: {exc}"}
     except ValueError as exc:
         result = {"ok": False, "error": "policy_invalid",
                   "message": f"nothing was saved: {exc}"}

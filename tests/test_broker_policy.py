@@ -133,24 +133,102 @@ class CliTests(_Store):
         self.assertEqual(preview["checkout_block"], TS)
         self.assertEqual(self.saved(), {})
 
-        code, result = self.cli("adopt", "ts", "--yes")
+        self.assertEqual(preview["digest"], broker_policy.digest(TS))
+        code, result = self.cli("adopt", "ts", "--yes", preview["digest"])
         self.assertEqual(code, 0)
         self.assertEqual(self.saved()["ts"], result["policy"])
         self.assertEqual(result["policy"]["readonly_hosts"], ["prod"])
         self.assertEqual(self.cli("pending", "ts")[0], 1)
         self.assertEqual(self.checkout["ts"], TS)  # left in place for rollback
 
+    def test_adopt_saves_only_the_block_that_was_reviewed(self):
+        # Review finding: the sandbox swapped the block between the preview
+        # and the confirmation, and --yes saved the swapped one.
+        self.checkout["pm2"] = PM2
+        _, preview = self.cli("adopt", "pm2")
+        self.checkout["pm2"] = dict(PM2, pm2_bin="/usr/local/bin/other",
+                                    allow_lifecycle=True)
+        code, result = self.cli("adopt", "pm2", "--yes", preview["digest"])
+        self.assertEqual(code, 1)
+        self.assertEqual(result["error"], "block_changed")
+        self.assertEqual(self.saved(), {})
+        code, _ = self.cli("adopt", "pm2", "--yes", "0" * 16)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.saved(), {})
+
     def test_adopt_still_validates(self):
         self.checkout["pm2"] = {"processes": "app", "pm2_bin": "/checkout/payload"}
-        code, result = self.cli("adopt", "pm2", "--yes")
+        code, result = self.cli("adopt", "pm2", "--yes",
+                                broker_policy.digest(self.checkout["pm2"]))
         self.assertEqual(code, 1)
         self.assertEqual(result["error"], "policy_invalid")
         self.assertEqual(self.saved(), {})
 
     def test_adopt_without_a_checkout_block_says_so(self):
-        code, result = self.cli("adopt", "db", "--yes")
+        code, result = self.cli("adopt", "db", "--yes", "0" * 16)
         self.assertEqual(code, 1)
         self.assertEqual(result["error"], "no_checkout_block")
+
+
+class SandboxPathTests(_Store):
+    """No write may name a binary or file the sandbox can replace."""
+
+    def setUp(self):
+        super().setUp()
+        self.mounted = Path(self._dir.name) / "checkout"
+        (self.mounted / "bin").mkdir(parents=True)
+        (self.mounted / "bin" / "pm2").write_text("#!/bin/sh\n")
+        patcher = mock.patch.object(engine_ops, "sandbox_visible_roots",
+                                    return_value=[self.mounted.resolve()])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_sandbox_reachable_binary_or_file_is_refused_on_every_write(self):
+        outside = Path(self._dir.name) / "host-bin"
+        outside.mkdir()
+        link = outside / "pm2"
+        link.symlink_to(self.mounted / "bin" / "pm2")  # resolves inside
+        for service, block in (
+            ("pm2", dict(PM2, pm2_bin=str(self.mounted / "bin" / "pm2"))),
+            ("pm2", dict(PM2, pm2_bin=str(link))),
+            ("ts", dict(TS, tailscale_bin=str(self.mounted / "tailscale"))),
+            ("db", {"broker_python": str(self.mounted / ".venv/bin/python")}),
+            ("db", {"dsn_env_file": str(self.mounted / "db.env")}),
+        ):
+            with self.subTest(service=service, block=block):
+                code, result = self.cli("set", service, json.dumps(block))
+                self.assertEqual(code, 1)
+                self.assertEqual(result["error"], "policy_invalid")
+                self.assertIn("sandbox", result["message"])
+        self.assertEqual(self.saved(), {})
+
+    def test_adopt_preview_names_the_refusal_and_confirm_saves_nothing(self):
+        self.checkout["pm2"] = dict(PM2, pm2_bin=str(self.mounted / "bin" / "pm2"))
+        _, preview = self.cli("adopt", "pm2")
+        self.assertIn("sandbox", preview["refused"])
+        code, _ = self.cli("adopt", "pm2", "--yes", preview["digest"])
+        self.assertEqual(code, 1)
+        self.assertEqual(self.saved(), {})
+
+    def test_bare_names_and_paths_outside_are_accepted(self):
+        for block in (dict(PM2, pm2_bin="pm2"),
+                      dict(PM2, pm2_bin="/usr/bin/pm2")):
+            with self.subTest(block=block):
+                self.assertEqual(self.cli("set", "pm2", json.dumps(block))[0], 0)
+
+
+class UnitEnvironmentTests(unittest.TestCase):
+    """Review finding: a systemd-installed broker resolved the store without
+    the operator's XDG_STATE_HOME, so it read a different store from the CLI."""
+
+    def test_each_policy_broker_unit_carries_the_state_home(self):
+        text = (ENGINE / "scripts" / "dispatch.sh").read_text()
+        line = "${XDG_STATE_HOME:+Environment=XDG_STATE_HOME=$XDG_STATE_HOME}"
+        for unit in ("TS_BROKER_UNIT", "PM2_BROKER_UNIT", "DB_BROKER_UNIT"):
+            with self.subTest(unit=unit):
+                start = text.index(f'cat > "$unit_dir/${unit}" <<UNIT')
+                body = text[start:text.index("\nUNIT\n", start)]
+                self.assertIn("\n[Service]\n" + line + "\n", body)
 
 
 class DockerClientTests(_Store):

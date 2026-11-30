@@ -63,7 +63,7 @@ sandbox mount, owner-only. Only the host operator sets it, in a host terminal:
 `./sc broker-policy set db '<json>'` replaces it (`show` and `clear` too). The
 sandbox can neither read nor change it. A `db` block left in
 `.super-coder/instance.json` by an older engine is **not** used until the
-operator reviews it and runs `./sc broker-policy adopt db --yes` (it stays in
+operator reviews it and runs `./sc broker-policy adopt db` and then `./sc broker-policy adopt db --yes <digest>` with the digest the review printed (only that exact block is saved, so a block changed after the review is refused) (it stays in
 place so a rollback still finds it); until then every query is refused.
 `set` and `adopt` refuse a malformed block (`access_mode` other than
 `read_only`/`read_write`, non-list `allow_tables`, non-positive caps, non-string

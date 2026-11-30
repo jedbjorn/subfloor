@@ -120,7 +120,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   int(b.get("timeout", 120))))
             if self.path.startswith("/validate/"):
                 body = self._body()
-                if "ts" in body:
+                if not isinstance(body, dict) or "ts" in body:
                     return self._send(403, HOST_ONLY)
                 check = self.path.rsplit("/", 1)[1]
                 cfg = ts.read()

@@ -17,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from broker_socket import UnixHTTPServer, serve  # noqa: E402
+import broker_policy  # noqa: E402  (the host-private policy store)
 import dbq  # noqa: E402  (config + validation + the query verb + socket path)
 
 
@@ -49,7 +50,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/health":
-            result = dbq.health()
+            try:
+                result = dbq.health()
+            except broker_policy.PolicyUnavailable as exc:  # holds no secret
+                result = {"ok": False, "service": "db-broker", "error": str(exc)}
             return self._send(200 if result["ok"] else 503, result)
         return self._send(404, {"ok": False, "error": "no such route"})
 

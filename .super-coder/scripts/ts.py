@@ -10,7 +10,7 @@ verbs (status / exec) then drive the tailnet through that host node.
 The config is the `ts` entry of the host-private broker policy
 (scripts/broker_policy.py; decision #479): only the host operator sets it, with
 `./sc ts init` / `add-host` / `remove-host`, and the sandbox can neither read
-nor change it. It holds NO secret material: the host node's identity is the
+nor change it (its broker serves it read-only on GET /ts). It holds NO secret material: the host node's identity is the
 credential, and it stays on the host. The block only configures *use*:
 
     ssh_user       default remote user for `tailscale ssh` (user@host)
@@ -529,7 +529,14 @@ def _client_error(operation: str, message: str) -> dict:
     """
     try:
         linked = bool(read())
-    except Exception:  # an unreadable instance file is not "unlinked"
+    except broker_policy.PolicyUnavailable:
+        # The sandbox cannot see the host policy: either case is possible.
+        return {"ok": False, "error": "broker_unreachable", "operation": operation,
+                "message": ("the ts-broker is not answering: either no tailnet "
+                            "policy is set on the host (./sc ts init) or the "
+                            f"broker is down (./sc ts-broker-up) ({message})"),
+                "start_command": "./sc ts-broker-up"}
+    except Exception:  # an unreadable store is not "unlinked"
         linked = True
     if not linked:
         return {"ok": False, "error": "ts_not_linked", "operation": operation,

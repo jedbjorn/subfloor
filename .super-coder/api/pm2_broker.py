@@ -114,7 +114,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, pm2.do_lifecycle(self.path.lstrip("/"),
                                                         self._body().get("proc", "")))
             if self.path.startswith("/validate/"):
-                if "pm2" in self._body():
+                body = self._body()
+                if not isinstance(body, dict) or "pm2" in body:
                     return self._send(403, HOST_ONLY)
                 check = self.path.rsplit("/", 1)[1]
                 cfg = pm2.read()

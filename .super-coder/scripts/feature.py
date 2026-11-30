@@ -212,7 +212,10 @@ def cmd_disable(name: str) -> int:
         return 0
     if blk in broker_policy.SERVICES:
         if _linked(blk, cfg):
-            broker_policy.write(blk, None)
+            try:
+                broker_policy.write(blk, None)
+            except broker_policy.PolicyUnavailable as exc:
+                sys.exit(f"feature: {exc}")
             print(f"  host `{blk}` broker policy cleared; its broker now refuses every verb")
         else:
             print(f"  config `{blk}` was not linked")

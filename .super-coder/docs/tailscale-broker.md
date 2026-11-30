@@ -89,7 +89,7 @@ sandbox mount, owner-only. Only the host operator sets it, with the verbs below
 in a host terminal; the sandbox can neither read nor change it, and no broker
 or review-server route writes it. A `ts` block left in `.super-coder/instance.json`
 by an older engine is **not** used until the operator reviews it and runs
-`./sc broker-policy adopt ts --yes` (it stays in place so a rollback still finds
+`./sc broker-policy adopt ts` and then `./sc broker-policy adopt ts --yes <digest>` with the digest the review printed (only that exact block is saved, so a block changed after the review is refused) (it stays in place so a rollback still finds
 it). It holds **no secret material** — the host node's identity is the credential
 and it never leaves the host:
 
