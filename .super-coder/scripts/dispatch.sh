@@ -1709,7 +1709,7 @@ case "$cmd" in
                   echo "  fall back to the live instance at $LIVE_ROOT." >&2
                   exit 1
                 fi
-                exec "$PY" "$CALLER_ENGINE/scripts/seed_skills.py" ;;
+                exec "$PY" "$CALLER_ENGINE/scripts/seed_skills.py" "$@" ;;
   # Skill catalogue write surface — grants/retirement by name, loud on a miss
   # (the raw-SQL grant's silent no-op class). Snapshot is still the persist step.
   skill)        sc_project_env; exec "$PY" "$S/skill.py" "$@" ;;
