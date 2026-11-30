@@ -28,6 +28,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -619,7 +620,7 @@ def main(argv: list[str]) -> int:
     args = build_parser().parse_args(argv)
     manifest_path: Path | None = None
     data: dict | None = None
-    maintenance_lease = None
+    maintenance = ExitStack()
     try:
         repo_root = validate_target()
         engine = repo_root / ".super-coder"
@@ -644,15 +645,15 @@ def main(argv: list[str]) -> int:
         if not args.yes:
             confirm(repo_root)
 
+        maintenance.enter_context(instance_state.native_owner_fence(engine))
         ensure_backup_ignore(repo_root)
         destination = new_backup_dir(repo_root)
         print(f"→ backup destination ready: {destination}")
         quiesce_runtime(repo_root)
         lease_state = private_state or instance_state.maintenance_state(engine)
-        maintenance_lease = state_relocation.exclusive_maintenance(
-            lease_state, command="remove"
+        maintenance.enter_context(
+            state_relocation.exclusive_maintenance(lease_state, command="remove")
         )
-        maintenance_lease.__enter__()
         state_relocation.refuse_live_database_owners(database)
         remove_worktrees(repo_root, worktrees)
 
@@ -704,7 +705,10 @@ def main(argv: list[str]) -> int:
         print(f"  preserved backup: {destination}")
         print("  review and commit the teardown with: git status")
         return 0
-    except (RemoveError, OSError, sqlite3.Error) as exc:
+    except (
+        RemoveError, instance_state.InstanceStateError,
+        state_relocation.RelocationError, OSError, sqlite3.Error,
+    ) as exc:
         if manifest_path is not None and data is not None:
             data["status"] = "partial"
             data.setdefault("errors", []).append(str(exc))
@@ -716,8 +720,7 @@ def main(argv: list[str]) -> int:
         print(f"remove: {exc}", file=sys.stderr)
         return 1
     finally:
-        if maintenance_lease is not None:
-            maintenance_lease.__exit__(None, None, None)
+        maintenance.close()
 
 
 if __name__ == "__main__":

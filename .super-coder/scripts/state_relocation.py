@@ -121,8 +121,12 @@ def _ensure_private_directory(path: Path, *, create: bool = True) -> None:
     if not (path.exists() or path.is_symlink()):
         if not create:
             raise RelocationError(f"private directory is missing: {path.name}")
-        path.mkdir(parents=True, mode=0o700)
-        os.chmod(path, 0o700)
+        try:
+            path.mkdir(parents=True, mode=0o700)
+        except FileExistsError:
+            pass  # A concurrent owner may have created the same directory.
+        else:
+            os.chmod(path, 0o700)
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         raise RelocationError(f"refusing unsafe private directory: {path.name}")
@@ -166,6 +170,19 @@ def exclusive_maintenance(
             flock(descriptor, LOCK_UN)
         finally:
             os.close(descriptor)
+
+
+@contextmanager
+def native_maintenance(
+    engine: Path, *, command: str, state: instance_state.InstanceState | None = None,
+) -> Iterator[None]:
+    """Keep the installation's Mac fence and owner lease through maintenance."""
+    with instance_state.native_owner_fence(engine) as native:
+        lease_state = state or instance_state.maintenance_state(engine)
+        if native is not None and lease_state != native:
+            raise RelocationError("maintenance state does not match the fenced Mac owner")
+        with exclusive_maintenance(lease_state, command=command):
+            yield
 
 
 @contextmanager
@@ -503,7 +520,7 @@ def relocate_legacy_state(
     lease = (
         nullcontext()
         if lease_held
-        else exclusive_maintenance(resolved, command=command)
+        else native_maintenance(engine, state=resolved, command=command)
     )
     with lease:
         receipt = _read_receipt(resolved)
@@ -603,7 +620,7 @@ def restore_legacy_for_old_floor(
     lease = (
         nullcontext()
         if lease_held
-        else exclusive_maintenance(state, command="rollback-to-legacy")
+        else native_maintenance(engine, state=state, command="rollback-to-legacy")
     )
     with lease:
         refuse_live_database_owners(state.database, proc_root=proc_root)

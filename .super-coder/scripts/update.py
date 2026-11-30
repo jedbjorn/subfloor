@@ -1560,6 +1560,11 @@ def restart_review_servers(
 
 def migrate_with_service_cutover(*, backup: bool = True, reconcile=None) -> None:
     """Run all update reconciliation under one stopped-runtime lease."""
+    with instance_state.native_owner_fence(ENGINE):
+        _migrate_with_service_cutover(backup=backup, reconcile=reconcile)
+
+
+def _migrate_with_service_cutover(*, backup: bool, reconcile) -> None:
     state = instance_state.resolve(instance_config=ENGINE / "instance.json")
     try:
         runtime_intent = _load_runtime_intent(state)
@@ -1871,6 +1876,14 @@ def main(argv: list[str]) -> int:
     target.add_argument("--branch", default="main", help="upstream branch to track")
     target.add_argument("--ref", help="exact upstream tag or commit")
     args = parser.parse_args(argv)
+    try:
+        with instance_state.native_owner_fence(ENGINE):
+            return _main(args)
+    except instance_state.MaintenanceCutoverRequired as exc:
+        sys.exit(f"update: {exc}")
+
+
+def _main(args: argparse.Namespace) -> int:
     no_fetch, force, branch, ref = args.no_fetch, args.force, args.branch, args.ref
     reset_update_report()
     run_update_compat()

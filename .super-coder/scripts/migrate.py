@@ -218,9 +218,8 @@ def cli_main(argv: list[str]) -> int:
         raise SystemExit(
             f"migrate: refusing non-canonical target {target}; expected {active}"
         )
-    state = instance_state.maintenance_state(ENGINE)
     try:
-        with state_relocation.exclusive_maintenance(state, command="migrate"):
+        with state_relocation.native_maintenance(ENGINE, command="migrate"):
             state_relocation.refuse_live_database_owners(active)
             return migrate(str(active), backup=True)
     except state_relocation.MaintenanceBusy as exc:

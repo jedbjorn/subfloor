@@ -303,8 +303,7 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     # A durable publishing receipt has exactly one recovery verb: update.
     active = instance_state.active_database_path(ENGINE)
-    state = instance_state.maintenance_state(ENGINE)
-    with state_relocation.exclusive_maintenance(state, command="rollback"):
+    with state_relocation.native_maintenance(ENGINE, command="rollback"):
         state_relocation.refuse_live_database_owners(active)
         return _main_under_lease(argv)
 

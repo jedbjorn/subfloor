@@ -22,6 +22,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import instance_state
+import state_relocation
 
 KEEP_BACKUPS = 5
 
@@ -138,16 +139,21 @@ def main(argv: list[str]) -> int:
         if command == "backup" and len(argv) in {4, 5}:
             src = Path(argv[1])
             repo_root = Path(argv[2]).resolve()
-            destination = (
-                Path(argv[4]) if len(argv) == 5 else select_backup_dir(repo_root)
-            )
-            result = backup_database(src, destination, argv[3])
+            engine = repo_root / ".super-coder"
+            with instance_state.native_database_access(engine, command="db-backup"):
+                if sys.platform == "darwin" and src.resolve() != instance_state.active_database_path(engine).resolve():
+                    raise BackupDestinationError("backup source does not match this installation's active database")
+                destination = Path(argv[4]) if len(argv) == 5 else select_backup_dir(repo_root)
+                result = backup_database(src, destination, argv[3])
             if result is None:
                 print("→ no DB yet — nothing to back up")
             else:
                 print(f"→ DB backed up -> {result}")
             return 0
-    except (BackupDestinationError, OSError, sqlite3.Error) as exc:
+    except (
+        BackupDestinationError, instance_state.InstanceStateError,
+        state_relocation.MaintenanceBusy, OSError, sqlite3.Error,
+    ) as exc:
         print(f"backup: {exc}", file=sys.stderr)
         return 1
     print("db_backup.py: invalid arguments", file=sys.stderr)

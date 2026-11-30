@@ -13,7 +13,7 @@ import secrets
 import stat
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from fcntl import LOCK_EX, LOCK_UN, flock
 from pathlib import Path
@@ -708,7 +708,11 @@ def darwin_owner_managed(engine: Path) -> bool:
 
     root = _state_home(os.environ) / STATE_VENDOR / STATE_COLLECTION / instance_id
     receipt = receipt_path(instance_id, root)
-    return receipt.exists() or receipt.is_symlink()
+    try:
+        receipt.lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _require_local_darwin_owner(engine: Path) -> None:
@@ -740,20 +744,31 @@ def _database_state(engine: Path, private_state: InstanceState | None) -> Instan
 
 @contextmanager
 def native_owner_fence(engine: Path) -> Iterator[InstanceState | None]:
-    """Retain the Mac switch fence whenever this instance has managed owners."""
-    if not darwin_owner_managed(engine):
+    """Retain the Mac fence even before the first switch of a bound instance."""
+    if sys.platform != "darwin":
         yield None
         return
     import state_relocation
     import state_switch
 
-    native = resolve(instance_config=Path(engine) / "instance.json", create=False)
-    try:
-        with state_switch.SwitchControl(native).fence(exclusive=False):
-            _require_local_darwin_owner(Path(engine))
-            yield native
-    except state_relocation.MaintenanceBusy as exc:
-        raise MaintenanceCutoverRequired(str(exc)) from exc
+    engine = Path(engine)
+    native = _bound_private_state(engine)
+    if native is None:
+        _require_local_darwin_owner(engine)
+        yield None
+        return
+    control = state_switch.SwitchControl(native)
+    with ExitStack() as stack:
+        try:
+            if not darwin_owner_managed(engine):
+                control.initialize()
+            stack.enter_context(control.fence(exclusive=False))
+        except state_relocation.MaintenanceBusy as exc:
+            raise MaintenanceCutoverRequired(str(exc)) from exc
+        except (state_relocation.RelocationError, OSError) as exc:
+            raise MaintenanceCutoverRequired(f"cannot verify the Mac switch fence: {exc}") from exc
+        _require_local_darwin_owner(engine)
+        yield native
 
 
 @contextmanager

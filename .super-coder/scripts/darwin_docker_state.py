@@ -264,8 +264,17 @@ def _worker(instance_id: str, operation: str, arguments: list[str]) -> None:
                     state_transfer.verify_published(state, expected=expected)
 
 
-if __name__ == "__main__":
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        sys.exit("state owner: instance and operation required")
     try:
-        _worker(sys.argv[1], sys.argv[2], sys.argv[3:])
+        _worker(argv[0], argv[1], argv[2:])
     except (instance_state.InstanceStateError, relocation.RelocationError, OSError, ValueError) as exc:
         sys.exit(f"state owner: {exc}")
+    return 0
+
+
+if __name__ == "__main__":
+    from cli_entry import run_cli
+
+    sys.exit(run_cli(main, sys.argv[1:]))

@@ -170,6 +170,30 @@ class OwnerTransferTests(unittest.TestCase):
             with self.assertRaisesRegex(relocation.RelocationError, "pending switch to docker"):
                 darwin_state_control.switch_owner(self.engine, "native")
 
+    def test_native_maintenance_holds_both_locks_before_first_switch(self):
+        with (
+            mock.patch.object(instance_state.sys, "platform", "darwin"),
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.native_home)}),
+        ):
+            with relocation.native_maintenance(self.engine, command="fixture"):
+                with (
+                    self.assertRaisesRegex(relocation.MaintenanceBusy, "switch fence is busy"),
+                    self.control.fence(exclusive=True),
+                ):
+                    self.fail("concurrent switch acquired its fence during native maintenance")
+                with (
+                    self.assertRaisesRegex(relocation.MaintenanceBusy, "exclusive maintenance"),
+                    relocation.shared_runtime(self.native, command="fixture runtime"),
+                ):
+                    self.fail("runtime acquired the owner lease during native maintenance")
+            with self.control.fence(exclusive=True):
+                self.begin()
+            with (
+                self.assertRaisesRegex(instance_state.MaintenanceCutoverRequired, "preparing"),
+                relocation.native_maintenance(self.engine, command="fixture recovery"),
+            ):
+                self.fail("ordinary maintenance admitted while the switch was pending")
+
     def test_stream_preserves_archive_and_refuses_non_state_entries(self):
         with self.control.fence(exclusive=True):
             archive = self.control.archive(self.begin())
