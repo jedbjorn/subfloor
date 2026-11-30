@@ -1,11 +1,23 @@
 # Subfloor on macOS from the terminal
 
-Use the native `host` runtime from an Apple Silicon Mac for the workflow below.
+## Choose a runtime
+
+- **Native CLI.** Use `./sc install --runtime host` to run directly on Apple
+  Silicon. Docker is optional. The steps below cover this runtime.
+- **Docker sandbox (default).** Before running `./sc install`, install the
+  Docker CLI on the Mac and start a local Lima instance running Docker.
+  Configure the provider's firewall and DNS, select its named Docker context,
+  and enroll it from a checkout containing the engine with
+  `./sc darwin-provider enroll <LIMA_HOME> <instance>`. The operator supplies
+  this setup. The installer checks it before publishing the installation.
+  Docker Desktop alone does not satisfy the current provider requirements.
+  See the [Mac provider settings](../.super-coder/docs/engine-ops.md).
+
+## Install and launch
+
 Sign in to the Mac desktop as the account that will run Subfloor. Its launchd
 login session supervises the local services. Harnesses run with the launch
 account's access to the checkout and the rest of the Mac.
-
-## Install and launch
 
 Use Git, curl and Python 3.14 with SQLite. If you use Homebrew, you can select
 its Python explicitly from zsh.
@@ -122,7 +134,7 @@ The forks used local Git origins and existing harness installations.
 |---|---|---|
 | macOS host | Codex CLI 0.172.0, `gpt-6.2-sol`, medium | Returned `MAC_CODEX_177_OK`. The Codex banner reported `gpt-6.2-sol` and medium. Guest exit `0`. |
 | macOS host, signed-in desktop login domain | Claude Code 2.1.332, `claude-sonnet-5-5`, medium | Returned `MAC_CLAUDE_177_OK` through the installed CLI. The Claude transcript reported the exact model and `medium` for both effort fields. Guest exit `0`. |
-| macOS Docker sandbox | Codex and Claude | Pending. The guest lacks the Docker CLI. Install stopped with the Docker prerequisite diagnostic before publishing the engine or private instance state. |
+| macOS Docker sandbox | Codex and Claude | Installed CLI turns are pending. Subsequent tests on the same VM built the Linux ARM64 image and launched Subfloor with Lima and Docker. |
 
 The Claude turn ran in zsh under a temporary LaunchAgent in the signed-in
 user's GUI login domain. The same installed command from the brokered SSH

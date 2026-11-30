@@ -16,8 +16,8 @@ change. The [user guide](README.md) owns concepts and ongoing workflows;
 
 ## Install from your host terminal
 
-On macOS, follow the [native CLI quick start](macos-quick-start.md) for
-installation, terminal work and the tested combinations.
+On macOS, choose native CLI installation without Docker or prepare a local
+Lima Docker provider before installing the sandbox. [Mac runtime setup](macos-quick-start.md#choose-a-runtime).
 
 The steps below use Arch Linux (including CachyOS) or Ubuntu LTS with Git, curl,
 Python 3.14.x and its `sqlite3` module. The default sandbox needs a reachable
