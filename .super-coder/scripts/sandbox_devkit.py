@@ -373,7 +373,10 @@ def image_plan(
     )
 
 
-def _run(command: Sequence[str], *, runner: Runner, capture: bool = False) -> str:
+def _run(
+    command: Sequence[str], *, runner: Runner, capture: bool = False,
+    display_command: str | None = None,
+) -> str:
     try:
         done = runner(
             tuple(command),
@@ -387,7 +390,7 @@ def _run(command: Sequence[str], *, runner: Runner, capture: bool = False) -> st
         detail = ((done.stderr or "") if capture else "").strip()
         suffix = f": {detail}" if detail else ""
         raise SandboxImageError(
-            f"command failed ({done.returncode}): {' '.join(command)}{suffix}"
+            f"command failed ({done.returncode}): {display_command or ' '.join(command)}{suffix}"
         )
     return (done.stdout or "").strip() if capture else ""
 
@@ -2330,8 +2333,11 @@ def docker_run(
     # session-hash directory is reached only by the read-only mount above.
     guard_engine_ops_state(command, plan.engine.parent)
     # `docker run -d` prints only the container ID.  Suppress that transport
-    # detail here so callers can leave provisioning output visible.
-    _run(command, runner=runner, capture=True)
+    # detail here so callers can leave provisioning output visible. The Mac
+    # supervisor forwards a bounded receipt, so report daemon diagnostics
+    # without the long launch arguments, which may include credentials.
+    _run(command, runner=runner, capture=True,
+         display_command="docker run on the selected Mac context" if darwin else None)
     print(
         "sandbox resources: memory "
         f"{sandbox_resources.human_size(memory_policy.bytes)} hard limit; swap disabled"

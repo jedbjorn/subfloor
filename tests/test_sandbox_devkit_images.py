@@ -1036,6 +1036,29 @@ class SandboxImagePlanTest(unittest.TestCase):
             ]
         )
 
+    def test_mac_launch_reports_rejected_mount_without_exposing_arguments(self):
+        plan = ImageFixture(self.base, "fork", sandbox=False).plan()
+        docker = FakeDocker()
+        self._seed_runtime_image(plan, docker)
+        missing = "/Users/operator/fixture home/.codex"
+        fixture_key = "fixture-credential-" + "x" * 2100
+
+        def run(command, **kwargs):
+            if command[:2] == ("docker", "run") and "-d" in command:
+                return subprocess.CompletedProcess(
+                    command, 125, "", f"invalid mount config: bind source path does not exist: {missing}",
+                )
+            return docker(command, **kwargs)
+
+        with mock.patch.object(sandbox_devkit.sys, "platform", "darwin"):
+            with self.assertRaisesRegex(SandboxImageError, "selected Mac context") as error:
+                docker_run(
+                    plan, ("-d", "-e", f"MISTRAL_API_KEY={fixture_key}", MOUNT_MARKER,
+                           plan.runtime_tag, "serve"), runner=run,
+                )
+        self.assertIn(missing, str(error.exception)[:2048])
+        self.assertNotIn(fixture_key, str(error.exception))
+
     def test_preserved_container_receives_current_memory_policy(self):
         plan = ImageFixture(self.base, "fork").plan()
         docker = FakeDocker()
