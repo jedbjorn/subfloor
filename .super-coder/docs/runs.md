@@ -24,8 +24,8 @@ launching session's token. General shell tokens are never persisted in job
 metadata. Duplicate terminal submissions return the original receipt;
 conflicting outcomes are refused.
 
-Terminal state, compatibility result inbox row, and engine-wide re-enter wake
-intent commit atomically. The wake names the outcome and status/tail commands;
+Terminal state and the result inbox row commit atomically with any engine-wide
+re-enter wake intent. The wake names the outcome and status/tail commands;
 it conveys no review, merge or Sprint authority. Each run has its own message;
 transport may coalesce wakes. Status distinguishes `pending`, `enqueued`,
 `consumed` (the exact wake appears in the native transcript), and `blocked`.
@@ -40,9 +40,12 @@ A non-Sprint re-enter wake refused before dispatch with `SHELL_BUSY` retries
 at 15, 60, 180 and 300 seconds. It retains the failed conversation attempts and
 uses stable keys for subsequent attempts of the same completion intent.
 Exhaustion or an invalid/deleted owner is visibly blocked, without an automatic
-boot storm. Ordinary native failures are not replayed. TUI-origin jobs still
-write the result/wake; delivery waits out the CLI lock, and the inbox remains
-readable at the next boot. The engine never injects into the CLI session.
+boot storm. Ordinary native failures are not replayed. Commands and probes
+launched with `sc job start` in an interactive terminal record an inbox result
+with `wake_state=none`. The result is readable in the current terminal session
+or on re-entry. The launch-time delivery choice survives disconnect and
+recovery. A browser wake waits out the CLI lock. The engine never injects into
+the CLI session.
 
 `run/jobs/<legacy-id>/meta.json` and logs remain readable by the legacy status
 and tail commands. New job evidence lives in engine-allocated
@@ -61,7 +64,7 @@ submit execution outcomes. Cancellation verifies boot id, pid and start ticks.
 
 | Route | Contract |
 | --- | --- |
-| `POST /_sc/runs` | `{registration_key,kind,label,argv,cwd,commit,foreground?,timeout_seconds?}`; returns registered run with engine-allocated evidence path; retries require identical input. An `agent` run adds an `agent` object and omits `cwd` (see Subagent ledger) |
+| `POST /_sc/runs` | `{registration_key,kind,label,argv,cwd,commit,foreground?,timeout_seconds?,inbox_only?}`; returns registered run with engine-allocated evidence path; retries require identical input. Only jobs and probes accept `inbox_only: true`. An `agent` run adds an `agent` object and omits `cwd` (see Subagent ledger) |
 | `GET /_sc/runs` | Owner's runs, newest first, with `total`, `attention_count` and `limits` (see The Runs view) |
 | `GET /_sc/runs/<id>` | Owner's authoritative state and wake receipt |
 | `POST /_sc/runs/<id>/running` | Supervisor/child pid, start ticks, boot id, started timestamp. Refused (409) once the run has a terminal result; a supervisor that receives that launches nothing and submits nothing |

@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / '.super-coder'
 CURRENT_DOCS = [
     ROOT / 'README.md', ROOT / 'docs/quick-start.md', ROOT / 'docs/README.md',
+    ROOT / 'docs/macos-quick-start.md',
     ENGINE / 'README.md', *sorted((ENGINE / 'adapters').glob('*/README.md')),
     *sorted((ENGINE / 'docs').glob('*.md')),
 ]

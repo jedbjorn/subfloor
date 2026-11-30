@@ -16,10 +16,14 @@ change. The [user guide](README.md) owns concepts and ongoing workflows;
 
 ## Install from your host terminal
 
-Use Arch Linux (including CachyOS) or Ubuntu LTS with Git, curl, Python 3.14.x
-and its `sqlite3` module. The default sandbox needs a reachable Docker daemon.
+On macOS, follow the [native CLI quick start](macos-quick-start.md) for
+installation, terminal work and the tested combinations.
+
+The steps below use Arch Linux (including CachyOS) or Ubuntu LTS with Git, curl,
+Python 3.14.x and its `sqlite3` module. The default sandbox needs a reachable
+Docker daemon.
 For a systemd-user-supervised host process instead, replace `./sc install` below
-with `./sc install --runtime host`. On macOS or Windows, do this inside a Linux VM,
+with `./sc install --runtime host`. On Windows, do this inside a Linux VM,
 preferably on guest-owned storage. `SC_PYTHON` can select an absolute Python path.
 
 For a tagged version, follow the bootstrap command on its [release page](https://github.com/jedbjorn/subfloor/releases), then continue with the bootstrap commit below. To install from the development branch instead, use the full sequence.
