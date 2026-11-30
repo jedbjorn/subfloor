@@ -23,7 +23,10 @@ place so an older engine still finds it after a rollback.
 
 Every write, whoever makes it, refuses an executable or file (`PATH_FIELDS`)
 whose real path lies where a sandbox of this install can reach: a binary the
-sandbox can replace would run as the operator.
+sandbox can replace would run as the operator. A path must be absolute as
+written (a broker never expands `~` and may run from the checkout, so a `~`
+or relative path would name a different file at run time); an executable may
+instead be a bare command name, resolved on the broker's own PATH.
 
     ./sc broker-policy show [SERVICE]
     ./sc broker-policy set SERVICE JSON
@@ -45,9 +48,11 @@ from pathlib import Path
 import ports
 
 SERVICES = ("ts", "pm2", "db")
-# Policy fields naming a file the host runs or reads. A bare command name
-# (no "/") is resolved by the broker's own PATH, which the sandbox does not set.
-PATH_FIELDS = ("tailscale_bin", "pm2_bin", "broker_python", "dsn_env_file")
+# Policy fields naming a file the host runs or reads. An executable may be a
+# bare command name (no "/"), resolved by the broker's own PATH, which the
+# sandbox does not set; every other value must be an absolute path.
+EXECUTABLE_FIELDS = ("tailscale_bin", "pm2_bin")
+PATH_FIELDS = (*EXECUTABLE_FIELDS, "broker_python", "dsn_env_file")
 MODULES = {"ts": "ts", "pm2": "pm2", "db": "dbq"}
 FILE_NAME = "broker-policy.json"
 CONFIGURE = {
@@ -124,8 +129,18 @@ def read(service: str) -> dict | None:
 
 def path_error(block: dict) -> str | None:
     """Why a path field of `block` must not be saved, or None."""
-    named = {key: block[key] for key in PATH_FIELDS
-             if isinstance(block.get(key), str) and "/" in block[key]}
+    named = {}
+    for key in PATH_FIELDS:
+        value = block.get(key)
+        if not isinstance(value, str) or (key in EXECUTABLE_FIELDS and "/" not in value):
+            continue
+        if not os.path.isabs(value):
+            # Checked here against one directory, run elsewhere against
+            # another (a broker's cwd may be the checkout): refuse outright.
+            return (f"{key} {value!r} must be an absolute path"
+                    + (" or a bare command name" if key in EXECUTABLE_FIELDS else "")
+                    + "; a broker does not expand ~ or resolve it from here")
+        named[key] = value
     if not named:
         return None
     ops = _engine_ops()
@@ -134,12 +149,12 @@ def path_error(block: dict) -> str | None:
     except ops.StateError as exc:
         raise PolicyUnavailable(f"cannot check policy paths: {exc}") from exc
     for key, value in named.items():
-        real = Path(os.path.realpath(Path(value).expanduser()))
+        real = Path(os.path.realpath(value))
         for root in roots:
             if real == root or root in real.parents:
                 return (f"{key} {value!r} resolves to {real}, inside {root}, "
-                        "which a sandbox of this install can write; name a "
-                        "file outside the checkout and the sandbox mounts")
+                        "which is reachable from a sandbox of this install; "
+                        "name a file outside the checkout and the sandbox mounts")
     return None
 
 

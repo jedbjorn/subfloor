@@ -78,7 +78,7 @@ engine is **not** used until the operator reviews it and runs
 `./sc broker-policy adopt pm2` and then `./sc broker-policy adopt pm2 --yes <digest>` with the digest the review printed (only that exact block is saved, so a block changed after the review is refused) (it stays in place so a rollback still
 finds it). `set` and `adopt` refuse a malformed block: `processes` must be a
 list of names, `health_url` an `http(s)://` URL, `pm2_bin` a string,
-`allow_lifecycle` a boolean. Every write also refuses a `pm2_bin` (and in the other services `tailscale_bin`, `broker_python`, `dsn_env_file`) whose real path lies in the checkout or any other place a sandbox of this install can write; a bare command name resolves on the broker's own `PATH`. It holds **no secret material**:
+`allow_lifecycle` a boolean. Every write also refuses a `pm2_bin` (and in the other services `tailscale_bin`, `broker_python`, `dsn_env_file`) whose real path lies in the checkout or any other place a sandbox of this install can write; each must be an absolute path as written (a broker does not expand `~` and may run from the checkout), except that `pm2_bin`/`tailscale_bin` may be a bare command name, resolved on the broker's own `PATH`. It holds **no secret material**:
 
 ```json
 "pm2": {

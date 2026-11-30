@@ -887,6 +887,14 @@ sc_vm_broker_uninstall() {
 TS_BROKER_PID="$ENGINE/run/ts-broker.pid"
 TS_BROKER_UNIT="sc-ts-broker-$(basename "$here").service"
 
+# A broker installed as a systemd --user unit must find the same host-private
+# policy store as the CLI that wrote it (scripts/broker_policy.py), so a
+# non-default XDG_STATE_HOME is carried into the unit: quoted, with systemd's
+# % specifier escaped. Prints nothing for the default.
+sc_unit_state_home() {
+  [ -n "${XDG_STATE_HOME:-}" ] || return 0
+  printf 'Environment="XDG_STATE_HOME=%s"\n' "$(printf '%s' "$XDG_STATE_HOME" | sed 's/%/%%/g')"
+}
 sc_ts_broker_alive() {
   sock="$("$PY" "$S/ts.py" sock)"
   [ -S "$sock" ] || return 1
@@ -928,7 +936,7 @@ Description=super-coder ts-broker ($(basename "$here")) — host-side tailnet br
 After=network.target tailscaled.service
 
 [Service]
-${XDG_STATE_HOME:+Environment=XDG_STATE_HOME=$XDG_STATE_HOME}
+$(sc_unit_state_home)
 ExecStart=$PY $ENGINE/api/ts_broker.py
 Restart=on-failure
 RestartSec=2
@@ -1008,7 +1016,7 @@ Description=super-coder pm2-broker ($(basename "$here")) — host-side pm2 broke
 After=network.target
 
 [Service]
-${XDG_STATE_HOME:+Environment=XDG_STATE_HOME=$XDG_STATE_HOME}
+$(sc_unit_state_home)
 ExecStart=$PY $ENGINE/api/pm2_broker.py
 Restart=on-failure
 RestartSec=2
@@ -1144,7 +1152,7 @@ Description=super-coder db-broker ($(basename "$ROOT")) — host-side applicatio
 After=network.target
 
 [Service]
-${XDG_STATE_HOME:+Environment=XDG_STATE_HOME=$XDG_STATE_HOME}
+$(sc_unit_state_home)
 EnvironmentFile=-$envfile
 ExecStart="$broker_python" "$ENGINE/api/db_broker.py"
 Restart=on-failure

@@ -210,6 +210,25 @@ class SandboxPathTests(_Store):
         self.assertEqual(code, 1)
         self.assertEqual(self.saved(), {})
 
+    def test_home_relative_and_relative_paths_are_refused(self):
+        # Re-review finding: the check expanded "~" but the broker runs the
+        # literal string from its own cwd (the checkout for nohup/launchd), so
+        # "~/.npm-global/bin/pm2" named <checkout>/~/... at run time.
+        for service, block in (
+            ("pm2", dict(PM2, pm2_bin="~/.npm-global/bin/pm2")),
+            ("pm2", dict(PM2, pm2_bin="bin/pm2")),
+            ("ts", dict(TS, tailscale_bin="../tailscale")),
+            ("db", {"dsn_env_file": "~/.config/x/db.env"}),
+            ("db", {"dsn_env_file": "db.env"}),
+            ("db", {"broker_python": "python3"}),
+        ):
+            with self.subTest(service=service, block=block):
+                code, result = self.cli("set", service, json.dumps(block))
+                self.assertEqual(code, 1)
+                self.assertEqual(result["error"], "policy_invalid")
+                self.assertIn("absolute path", result["message"])
+        self.assertEqual(self.saved(), {})
+
     def test_bare_names_and_paths_outside_are_accepted(self):
         for block in (dict(PM2, pm2_bin="pm2"),
                       dict(PM2, pm2_bin="/usr/bin/pm2")):
@@ -223,12 +242,28 @@ class UnitEnvironmentTests(unittest.TestCase):
 
     def test_each_policy_broker_unit_carries_the_state_home(self):
         text = (ENGINE / "scripts" / "dispatch.sh").read_text()
-        line = "${XDG_STATE_HOME:+Environment=XDG_STATE_HOME=$XDG_STATE_HOME}"
+        line = "$(sc_unit_state_home)"
         for unit in ("TS_BROKER_UNIT", "PM2_BROKER_UNIT", "DB_BROKER_UNIT"):
             with self.subTest(unit=unit):
                 start = text.index(f'cat > "$unit_dir/${unit}" <<UNIT')
                 body = text[start:text.index("\nUNIT\n", start)]
                 self.assertIn("\n[Service]\n" + line + "\n", body)
+
+    def test_the_unit_line_is_quoted_and_escapes_specifiers(self):
+        import subprocess
+
+        text = (ENGINE / "scripts" / "dispatch.sh").read_text()
+        start = text.index("sc_unit_state_home() {")
+        helper = text[start:text.index("\n}\n", start) + 3]
+        for value, expected in (("", ""),
+                                ("/home/op/state", 'Environment="XDG_STATE_HOME=/home/op/state"'),
+                                ("/a b/%h", 'Environment="XDG_STATE_HOME=/a b/%%h"')):
+            with self.subTest(value=value):
+                out = subprocess.run(
+                    ["sh", "-c", helper + "sc_unit_state_home"],
+                    env={"PATH": os.environ["PATH"], "XDG_STATE_HOME": value},
+                    capture_output=True, text=True, check=True).stdout.strip()
+                self.assertEqual(out, expected)
 
 
 class DockerClientTests(_Store):
