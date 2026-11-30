@@ -47,6 +47,19 @@ def _mount(kind: str, source: str | Path, target: Path, *flags: str) -> str:
     return encoded.getvalue().removesuffix("\n")
 
 
+def bound_subprocess(context: str, *, timeout: int):
+    """Adapt the shared Docker tools to one context and bounded invocation."""
+    def run(command, **kwargs):
+        if command[0] != "docker":
+            raise relocation.RelocationError("the Docker context runner requires a Docker command")
+        env = os.environ.copy()
+        env.pop("DOCKER_HOST", None)
+        env.pop("DOCKER_CONTEXT", None)
+        return subprocess.run(["docker", "--context", context, *command[1:]], env=env, timeout=timeout, **kwargs)
+
+    return run
+
+
 def _docker(
     args: list[str], *, context: str | None = None, timeout: int | None = DOCKER_TIMEOUT,
     source: BinaryIO | None = None, destination: BinaryIO | None = None,

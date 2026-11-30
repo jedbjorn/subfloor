@@ -5,7 +5,7 @@ import json
 import os
 import pwd
 import secrets
-import subprocess
+import shutil
 import sys
 import tempfile
 from collections.abc import Iterator
@@ -16,7 +16,7 @@ import instance_state
 import launchd_services
 import state_relocation as relocation
 import state_transfer
-from darwin_docker_state import DockerOwner, check_checkout, selected_context
+from darwin_docker_state import DockerOwner, bound_subprocess, check_checkout, selected_context
 from state_switch import OWNERS, SwitchControl, SwitchReceipt
 
 
@@ -106,12 +106,7 @@ def _sandbox_image(engine: Path, context: str) -> str:
     import install
     import sandbox_devkit
 
-    def docker_runner(command, **kwargs):
-        env = os.environ.copy()
-        env.pop("DOCKER_HOST", None)
-        env.pop("DOCKER_CONTEXT", None)
-        return subprocess.run(["docker", "--context", context, *command[1:]], env=env, timeout=600, **kwargs)
-
+    docker_runner = bound_subprocess(context, timeout=600)
     plan = sandbox_devkit.image_plan(
         engine.parent, engine, install.harness_epoch(), user=pwd.getpwuid(os.getuid()).pw_name,
         uid=str(os.getuid()), gid=str(os.getgid()),
@@ -235,3 +230,23 @@ def remove_docker_state(engine: Path) -> Path:
         state_transfer.verify_archive(archive, native.instance_id, expected=record.manifest)
         control.advance(record, "removed")
         return archive
+
+
+def clear_removed_native_state(engine: Path) -> Path:
+    """Clear inactive DB artifacts, keeping operator files and Mac archives."""
+    with _stopped_installation(engine, command="state-remove-native") as (_, native, control):
+        record = control.read()
+        if (record.operation, record.phase) != ("remove", "removed"):
+            raise relocation.RelocationError("verify the removal archive before clearing Mac database files")
+        state_transfer.verify_archive(control.archive(record), native.instance_id, expected=record.manifest)
+        for path in (native.database, native.snapshot, native.database_generation):
+            path.unlink(missing_ok=True)
+        for suffix in ("-wal", "-shm", "-journal"):
+            Path(str(native.database) + suffix).unlink(missing_ok=True)
+        for stage in native.root.glob("switch-stage-*"):
+            if not instance_state._valid_instance_id(stage.name.removeprefix("switch-stage-")):
+                continue
+            relocation._ensure_private_directory(stage, create=False)
+            shutil.rmtree(stage)
+        relocation._fsync_directory(native.root)
+        return native.root

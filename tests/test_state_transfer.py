@@ -100,6 +100,26 @@ class OwnerTransferTests(unittest.TestCase):
             self.assertEqual(runtime.main(["restore", reported_id]), 0)
         restore.assert_called_once_with(self.engine, archive_id)
 
+    def test_removal_clears_stale_native_db_without_opening_it_or_deleting_operator_files(self):
+        record = self.ready_docker_receipt()
+        archive = self.control.archive(record)
+        cache = self.native.root / "browser-token"
+        cache.write_text("operator fixture")
+        self.native.database.write_text("inactive database must not be opened")
+        with self.control.fence(exclusive=True):
+            pending = self.control.begin_archive_action(record, "remove", record.transfer, record.manifest)
+            self.control.advance(pending, "removed")
+        with (
+            mock.patch.object(darwin_state_control.sys, "platform", "darwin"),
+            mock.patch.object(darwin_state_control, "_refuse_loaded_review"),
+            mock.patch.object(relocation, "refuse_live_database_owners"),
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.native_home)}),
+        ):
+            self.assertEqual(darwin_state_control.clear_removed_native_state(self.engine), self.native.root)
+        self.assertFalse(self.native.database.exists())
+        self.assertEqual(cache.read_text(), "operator fixture")
+        state_transfer.verify_archive(archive, self.native.instance_id, expected=record.manifest)
+
     def test_closed_transfer_excludes_host_artifacts_and_survives_partial_publication(self):
         self.native.snapshot.write_text("snapshot at native owner")
         (self.native.root / "web_search.json").write_text("fixture Tavily key")
