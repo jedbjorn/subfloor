@@ -196,7 +196,8 @@ class QueryVerbTests(unittest.TestCase):
         driver.connect.assert_not_called()
 
     def test_no_db_block_is_a_clean_error(self):
-        with mock.patch.object(dbq, "read", return_value=None):
+        with mock.patch.object(dbq, "read", return_value=None), \
+             mock.patch.object(dbq.broker_policy, "checkout_block", return_value=None):
             result = dbq.do_query("SELECT 1")
         self.assertFalse(result["ok"])
         self.assertIn("db-init", result["error"])
@@ -289,6 +290,64 @@ class QueryVerbTests(unittest.TestCase):
             self.assertEqual(dbq.main(["configured"]), 1)
 
 
+class HostPolicyTests(unittest.TestCase):
+    """Flag #789: access_mode, dsn_env_file and allow_tables came from the
+    sandbox-writable instance.json. Only the host-private policy counts now."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)
+        self.store = Path(self._dir.name) / "broker-policy.json"
+        patcher = mock.patch.object(dbq.broker_policy, "STORE", self.store)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.checkout = {**BLOCK, "access_mode": "read_write", "allow_tables": ["*"],
+                         "dsn_env_file": "/home/operator/.config/other/db-broker.env"}
+        patcher = mock.patch.object(
+            dbq.broker_policy.ports, "resolve",
+            return_value={"port": 8837, "db": self.checkout})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def driver(self):
+        conn = mock.MagicMock()
+        conn.__enter__.return_value = conn
+        cursor = conn.cursor.return_value
+        cursor.__enter__.return_value = cursor
+        cursor.description = [SimpleNamespace(name="x")]
+        cursor.fetchmany.return_value = [(1,)]
+        cursor.nextset.return_value = None
+        return SimpleNamespace(Error=DriverError, connect=mock.Mock(return_value=conn))
+
+    def test_an_unconfirmed_checkout_block_is_never_used(self):
+        driver = self.driver()
+        with mock.patch.dict(sys.modules, {"psycopg": driver}):
+            result = dbq.do_query("DROP TABLE models")
+        self.assertFalse(result["ok"])
+        self.assertIn("./sc broker-policy adopt db", result["error"])
+        driver.connect.assert_not_called()
+
+    def test_the_host_policy_decides_access_whatever_the_checkout_says(self):
+        dbq.write(BLOCK)
+        driver = self.driver()
+        with mock.patch.dict(sys.modules, {"psycopg": driver}), \
+             mock.patch.dict(os.environ, {"SC_TEST_RO_DSN": "postgresql://ro@h/db"}):
+            denied = dbq.do_query("DROP TABLE models")
+            allowed = dbq.do_query("SELECT 1 FROM models")
+        self.assertFalse(denied["ok"])
+        self.assertTrue(allowed["ok"])
+        self.assertIn("default_transaction_read_only=on",
+                      driver.connect.call_args.kwargs["options"])
+
+    def test_malformed_policy_is_refused_before_saving(self):
+        for block in ({"access_mode": "superuser"}, {"allow_tables": "models"},
+                      {"row_cap": 0}, {"row_cap": True}, {"dsn_env_file": 3},
+                      {"broker_python": ["python3"]}):
+            with self.subTest(block=block), self.assertRaises(ValueError):
+                dbq.write({**BLOCK, **block})
+        self.assertFalse(self.store.exists())
+
+
 class SocketTransportTests(unittest.TestCase):
     """A live broker on a temp socket, driven by the real broker_call client —
     proves the unix-socket HTTP transport the container relies on actually works."""
@@ -317,6 +376,14 @@ class SocketTransportTests(unittest.TestCase):
             r = dbq.broker_call("GET", "/health")
         self.assertTrue(r["ok"])
         self.assertEqual(r["database"], "db")
+
+    def test_health_with_an_unreadable_policy_store_is_a_json_503(self):
+        failure = dbq.broker_policy.PolicyUnavailable("cannot read broker-policy.json")
+        with mock.patch.object(dbq, "read", side_effect=failure):
+            r = dbq.broker_call("GET", "/health")
+        self.assertFalse(r["ok"])
+        self.assertIn("broker-policy.json", r["error"])
+        self.assertTrue(dbq.broker_call("GET", "/health") is not None)
 
     def test_unknown_route_is_404_shaped(self):
         r = dbq.broker_call("GET", "/nope")

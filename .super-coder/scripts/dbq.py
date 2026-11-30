@@ -4,6 +4,9 @@
 The host owns the DSN; shells submit SQL over the shared unix socket. Config
 selects read_only (legacy default) or read_write access. Read/write mode executes
 SQL unchanged, including diagnostics, DDL, repairs, and transaction scripts.
+The config is the `db` entry of the host-private broker policy
+(scripts/broker_policy.py; decision #479): only the host operator sets it, and
+the sandbox can neither read nor change it.
 A request commits on success and rolls back on failure unless the SQL explicitly
 controls its own transactions or autocommit is requested for maintenance.
 Persistent host env-file settings take precedence over inherited environment.
@@ -19,6 +22,7 @@ import shlex
 import sys
 from pathlib import Path
 
+import broker_policy
 import ports
 
 # The broker listens here — a unix socket inside the bind-mounted engine dir, so
@@ -34,21 +38,42 @@ DEFAULT_TIMEOUT_MS = 5000
 DEFAULT_DSN_ENV = "SC_RO_DSN"
 
 
-# -- config (instance.json `db` block) ----------------------------------------
+# -- config (host-private broker policy, `db` entry) --------------------------
+
+ACCESS_MODES = ("read_only", "read_write")
+
 
 def read() -> dict | None:
-    """The persisted db block, or None if the fork has not linked a live DB."""
-    return ports.resolve(persist=False).get("db")
+    """The operator's db policy, or None if no live DB is linked."""
+    return broker_policy.read("db")
+
+
+def block_error(block: dict) -> str | None:
+    """Why `block` must not be saved, or None."""
+    for key in ("dsn_env", "dsn_env_file", "broker_python"):
+        if block.get(key) is not None and not isinstance(block[key], str):
+            return f"{key} must be a string"
+    tables = block.get("allow_tables")
+    if tables is not None and not (
+        isinstance(tables, list) and all(isinstance(t, str) and t for t in tables)
+    ):
+        return "allow_tables must be a list of table names"
+    for key in ("row_cap", "statement_timeout_ms"):
+        value = block.get(key)
+        if value is not None and (isinstance(value, bool)
+                                  or not isinstance(value, int) or value < 1):
+            return f"{key} must be a positive integer"
+    if block.get("access_mode", "read_only") not in ACCESS_MODES:
+        return "access_mode must be read_only or read_write"
+    return None
 
 
 def write(db: dict | None) -> dict | None:
-    """Persist (or clear) the db block, preserving every other config key
-    (ports, and the pm2/vm/ts blocks — all coexist)."""
-    if db:
-        ports.update({"db": db})
-    else:
-        ports.update({}, remove=("db",))
-    return db
+    """Persist (or clear) the db policy; the other services' entries are
+    kept. A block that fails `block_error` raises ValueError, nothing saved."""
+    if db and (problem := block_error(db)):
+        raise ValueError(problem)
+    return broker_policy.write("db", db)
 
 
 def _policy(cfg: dict) -> dict:
@@ -184,7 +209,7 @@ def do_query(sql: str, *, autocommit: bool = False) -> dict:
     """
     cfg = read()
     if cfg is None:
-        return {"ok": False, "error": "no `db` block in instance.json — run `./sc db-init`"}
+        return {"ok": False, "error": broker_policy.unconfigured("db")}
     if not isinstance(sql, str) or not isinstance(autocommit, bool):
         return {"ok": False, "error": "sql must be a string and autocommit must be a boolean"}
     try:
@@ -305,7 +330,10 @@ def main(argv: list[str]) -> int:
         print(SOCKET)
         return 0
     if args.mode == "configured":
-        return 0 if read() else 1
+        try:
+            return 0 if read() else 1
+        except broker_policy.PolicyUnavailable as exc:
+            sys.exit(f"db: {exc}")
     if args.sql is not None and args.file:
         parser.error("use SQL text or --file, not both")
     try:
@@ -317,7 +345,7 @@ def main(argv: list[str]) -> int:
             result = {"ok": ok, "reason": reason}
         else:
             result = broker_call("POST", "/query", {"sql": sql, "autocommit": args.autocommit})
-    except (OSError, ConnectionError) as exc:
+    except (OSError, ConnectionError, broker_policy.PolicyUnavailable) as exc:
         result = {"ok": False, "error": str(exc)}
     print(json.dumps(result))
     return 0 if result.get("ok") else 1

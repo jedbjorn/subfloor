@@ -3,7 +3,9 @@
 
 GET /health tests the actual DB connection. POST /query accepts SQL and an
 optional autocommit boolean. Credentials stay on the host; SQL permissions are
-selected by instance configuration and the connected PostgreSQL role.
+selected by the host-private `db` broker policy (scripts/broker_policy.py,
+decision #479), which only the host operator sets, and the connected
+PostgreSQL role.
 """
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from broker_socket import UnixHTTPServer, serve  # noqa: E402
+import broker_policy  # noqa: E402  (the host-private policy store)
 import dbq  # noqa: E402  (config + validation + the query verb + socket path)
 
 
@@ -47,7 +50,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/health":
-            result = dbq.health()
+            try:
+                result = dbq.health()
+            except broker_policy.PolicyUnavailable as exc:  # holds no secret
+                result = {"ok": False, "service": "db-broker", "error": str(exc)}
             return self._send(200 if result["ok"] else 503, result)
         return self._send(404, {"ok": False, "error": "no such route"})
 

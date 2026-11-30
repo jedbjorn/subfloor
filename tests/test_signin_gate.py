@@ -2490,7 +2490,7 @@ class AuditedCliCallers(GateCase):
             "scripts/sprint_close.py": ["/api/conversations/"],
             # Prose: docstrings, operator hints, a README.
             "scripts/shell_factory.py": ["/api/shells"],
-            "scripts/services.py": ["/api/pm2", "/api/pm2/status",
+            "scripts/services.py": ["/api/pm2/status",
                                     "/api/pm2/validate/", "/api/ts/status"],
             "scripts/preview.py": ["/api/"],
             "scripts/cli_credential.py": ["/api/", "/api/cli-token."],

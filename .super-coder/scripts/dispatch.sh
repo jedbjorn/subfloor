@@ -887,6 +887,14 @@ sc_vm_broker_uninstall() {
 TS_BROKER_PID="$ENGINE/run/ts-broker.pid"
 TS_BROKER_UNIT="sc-ts-broker-$(basename "$here").service"
 
+# A broker installed as a systemd --user unit must find the same host-private
+# policy store as the CLI that wrote it (scripts/broker_policy.py), so a
+# non-default XDG_STATE_HOME is carried into the unit: quoted, with systemd's
+# % specifier escaped. Prints nothing for the default.
+sc_unit_state_home() {
+  [ -n "${XDG_STATE_HOME:-}" ] || return 0
+  printf 'Environment="XDG_STATE_HOME=%s"\n' "$(printf '%s' "$XDG_STATE_HOME" | sed -e 's/[\\"]/\\&/g' -e 's/%/%%/g')"
+}
 sc_ts_broker_alive() {
   sock="$("$PY" "$S/ts.py" sock)"
   [ -S "$sock" ] || return 1
@@ -894,8 +902,9 @@ sc_ts_broker_alive() {
 }
 sc_ts_broker_up() {
   if ! "$PY" "$S/ts.py" configured; then
-    echo "→ ts-broker: NOT started — no tailnet linked (instance.json has no \`ts\` block), so there is nothing to serve"
+    echo "→ ts-broker: NOT started — no tailnet linked (no host \`ts\` broker policy), so there is nothing to serve"
     echo "  link one first: ./sc ts init --ssh-user <user> --allowed-host <host>"
+    echo "  (an instance.json \`ts\` block is not used until you confirm it: ./sc broker-policy adopt ts)"
     return 0
   fi
   if sc_darwin; then sc_launchd ts-broker up; return; fi
@@ -927,6 +936,7 @@ Description=super-coder ts-broker ($(basename "$here")) — host-side tailnet br
 After=network.target tailscaled.service
 
 [Service]
+$(sc_unit_state_home)
 ExecStart=$PY $ENGINE/api/ts_broker.py
 Restart=on-failure
 RestartSec=2
@@ -973,7 +983,9 @@ sc_pm2_broker_alive() {
 }
 sc_pm2_broker_up() {
   if ! "$PY" "$S/pm2.py" configured; then
-    echo "→ pm2-broker: no process stack linked (instance.json has no \`pm2\` block) — nothing to serve"; return 0
+    echo "→ pm2-broker: no process stack linked (no host \`pm2\` broker policy) — nothing to serve"
+    echo "  set one: ./sc broker-policy set pm2 '{\"processes\": [\"<name>\"]}'  (or review an instance.json block: ./sc broker-policy adopt pm2)"
+    return 0
   fi
   if sc_darwin; then sc_launchd pm2-broker up; return; fi
   if sc_pm2_broker_alive; then echo "→ pm2-broker already serving $("$PY" "$S/pm2.py" sock)"; return 0; fi
@@ -1004,6 +1016,7 @@ Description=super-coder pm2-broker ($(basename "$here")) — host-side pm2 broke
 After=network.target
 
 [Service]
+$(sc_unit_state_home)
 ExecStart=$PY $ENGINE/api/pm2_broker.py
 Restart=on-failure
 RestartSec=2
@@ -1070,7 +1083,7 @@ sc_db_broker_alive() {
 }
 sc_db_broker_up() {
   if ! "$PY" "$S/dbq.py" configured; then
-    echo "→ db-broker: no live DB linked (instance.json has no \`db\` block) — nothing to serve"; return 0
+    echo "→ db-broker: no live DB linked (no host \`db\` broker policy) — nothing to serve; ./sc db-init sets one"; return 0
   fi
   if sc_darwin; then
     broker_python="$(sc_db_broker_python)" || return 1
@@ -1139,6 +1152,7 @@ Description=super-coder db-broker ($(basename "$ROOT")) — host-side applicatio
 After=network.target
 
 [Service]
+$(sc_unit_state_home)
 EnvironmentFile=-$envfile
 ExecStart="$broker_python" "$ENGINE/api/db_broker.py"
 Restart=on-failure
@@ -1166,12 +1180,15 @@ sc_db_broker_uninstall() {
   echo "→ db-broker systemd unit removed ($DB_BROKER_UNIT)"
 }
 sc_db_init() {
-  f="$ENGINE/instance.json"
-  if [ -f "$f" ] && "$PY" -c "import json,sys; d=json.load(open('$f')); sys.exit(0 if 'db' in d else 1)" 2>/dev/null; then
-    echo "→ db: already configured in $f"
+  if "$PY" "$S/dbq.py" configured; then
+    echo "→ db: host broker policy already set (./sc broker-policy show db)"
+  elif "$PY" "$S/broker_policy.py" pending db; then
+    echo "→ db: instance.json holds a \`db\` block the broker does not use until you confirm it:"
+    echo "    ./sc broker-policy adopt db    (review it, then confirm with --yes <digest>)"
+    return 1
   else
-    "$PY" "$S/instance_state.py" config-set "$f" db '{"dsn_env":"SC_RO_DSN","allow_tables":["skill_runs","tool_call_attempts","models"],"row_cap":1000,"statement_timeout_ms":5000}' || return 1
-    echo "→ db: added to $f"
+    "$PY" "$S/broker_policy.py" set db '{"dsn_env":"SC_RO_DSN","allow_tables":["skill_runs","tool_call_attempts","models"],"row_cap":1000,"statement_timeout_ms":5000}' >/dev/null || return 1
+    echo "→ db: host broker policy set (./sc broker-policy show db)"
   fi
   echo "  Host-side setup (the sandbox never sees the credential):"
   echo "    1. Provision a read-only role on the live DB, e.g.:"
@@ -1182,7 +1199,7 @@ sc_db_init() {
   echo "    2. Export its DSN for the broker's environment:"
   echo "         export SC_RO_DSN=postgresql://sc_ro:…@<host>:5432/<db>"
   echo "    3. Start it host-side: ./sc db-broker-up   (or ./sc db-broker-install)"
-  echo "  Widen allow_tables (+ the role's GRANTs) to expose more; content tables stay gated."
+  echo "  Widen allow_tables (+ the role's GRANTs) with ./sc broker-policy set db '<json>'; content tables stay gated."
 }
 
 # ── Postgres sidecar (HOST-side Docker container on $SC_NET — APP-ONLY) ───────
@@ -1452,7 +1469,7 @@ esac
 # migrate) probes first because it executes host Python. Container entry
 # deliberately remains a Docker handoff rather than a host-runtime gate.
 case "$cmd" in
-  install|ensure-harness|doctor|darwin-provider|manager|harness-cleanup|update|update-harnesses|harness-status|docker-cache-gc|rollback|feature|runtime|artifact-mode|eject|remove|init|rebuild|migrate|migration|snapshot|mem|token|persist|job|visual-qa|actions-artifacts|sql|sql-rw|map-sql|map-sql-rw|map-schema|map-extractor|context|render|render-check|map|map-setup|analytics|models|seed-skills|skill|search|ports|url|preview|serve|vm|remote|vm-broker|vm-bake|vm-broker-up|vm-broker-down|vm-broker-sock|vm-mcp-relay|vm-broker-install|vm-broker-uninstall|ts|ts-broker|ts-broker-up|ts-broker-down|ts-broker-sock|ts-broker-install|ts-broker-uninstall|pm2-broker|pm2-broker-up|pm2-broker-down|pm2-broker-sock|pm2-broker-install|pm2-broker-uninstall|engine-ops|engine-ops-up|engine-ops-down|engine-ops-port|engine-ops-pin|auth|db|db-broker|db-broker-up|db-broker-down|db-broker-sock|db-broker-install|db-broker-uninstall|db-init|pg-init|pg-up|pg-down|admin|boot|boot-*|run|deps|test|lint|typecheck|launch|down|restart|build|verify|health|clean-db)
+  install|ensure-harness|doctor|darwin-provider|manager|harness-cleanup|update|update-harnesses|harness-status|docker-cache-gc|rollback|feature|runtime|artifact-mode|eject|remove|init|rebuild|migrate|migration|snapshot|mem|token|persist|job|visual-qa|actions-artifacts|sql|sql-rw|map-sql|map-sql-rw|map-schema|map-extractor|context|render|render-check|map|map-setup|analytics|models|seed-skills|skill|search|ports|url|preview|serve|vm|remote|vm-broker|vm-bake|vm-broker-up|vm-broker-down|vm-broker-sock|vm-mcp-relay|vm-broker-install|vm-broker-uninstall|ts|ts-broker|ts-broker-up|ts-broker-down|ts-broker-sock|ts-broker-install|ts-broker-uninstall|pm2-broker|pm2-broker-up|pm2-broker-down|pm2-broker-sock|pm2-broker-install|pm2-broker-uninstall|engine-ops|engine-ops-up|engine-ops-down|engine-ops-port|engine-ops-pin|auth|db|db-broker|db-broker-up|db-broker-down|db-broker-sock|db-broker-install|db-broker-uninstall|db-init|broker-policy|pg-init|pg-up|pg-down|admin|boot|boot-*|run|deps|test|lint|typecheck|launch|down|restart|build|verify|health|clean-db)
     case "$cmd" in
       deps|test|lint|typecheck)
         sc_devkit_help_form "$@" || sc_python_probe ;;
@@ -1780,6 +1797,12 @@ case "$cmd" in
   db-broker-install)   sc_db_broker_install ;;
   db-broker-uninstall) sc_db_broker_uninstall ;;
   db-init)      sc_db_init ;;
+  # ── broker policy (HOST-private — decision #479). What the ts, pm2 and db
+  # brokers may do is the operator's alone: kept outside every sandbox mount,
+  # set only from a host terminal in the main checkout.
+  broker-policy)      sc_help_form "$@" || sc_refuse_linked broker-policy "the broker policy of $LIVE_ROOT"
+                      sc_help_form "$@" || sc_refuse_sandbox broker-policy
+                      exec "$PY" "$S/broker_policy.py" "$@" ;;
   # ── Postgres sidecar (app-only) ──
   pg-init)      if sc_darwin; then sc_refuse_linked pg-init "the private sidecar of $LIVE_ROOT"; fi
                 sc_pg_init ;;
@@ -2585,7 +2608,10 @@ Subfloor — forkable shell substrate — full command reference (./sc help for 
   ./sc db query --file FILE  execute a transaction script (commits on success)
   ./sc db query --autocommit "VACUUM table_name"  maintenance outside a transaction
   See .super-coder/docs/db-broker.md.
-  ./sc db-init             add the "db" block to instance.json + print host setup steps
+  ./sc db-init             set the host-private db broker policy + print host setup steps
+  ./sc broker-policy show|set|adopt|clear [ts|pm2|db]
+                           the host-private ts/pm2/db broker policy (host terminal only);
+                           adopt makes a reviewed instance.json block the policy
   ./sc db-broker           run the broker in the foreground (unix socket)
   ./sc db-broker-up        start it in the background (nohup + pidfile); self-skips if unlinked/already up
   ./sc db-broker-down      stop the backgrounded broker

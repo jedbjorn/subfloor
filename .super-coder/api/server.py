@@ -137,12 +137,22 @@ from quota_probes import dispatch as quota_dispatch  # noqa: E402  (account quot
 import vm as vm_mod  # noqa: E402  (Windows Test VM — config + live checks)
 import ts as ts_mod  # noqa: E402  (tailnet — config + live checks)
 import pm2 as pm2_mod  # noqa: E402  (host pm2 stack — config + live checks)
+import broker_policy as broker_policy_mod  # noqa: E402  (host-private ts/pm2/db policy)
 import browser as browser_mod
 import services as services_mod  # noqa: E402  (Scripts-page service toggles)
 import web_search as web_search_mod  # noqa: E402  (Tavily — key store + client, doc #215)
 import task_context  # noqa: E402  (six-part task/work-unit projection, doc #187)
 sys.path.insert(0, str(ENGINE / "render"))
 import flat as flat_render  # noqa: E402  (document render-path ownership)
+
+# Broker policy is set only by the host operator with the host CLI (decision
+# #479, flag #789); no API route writes it or runs a check on a candidate.
+_POLICY_HOST_ONLY = {
+    "ok": False, "error": "policy_host_only",
+    "message": ("broker policy is host-private: the host operator sets it in a "
+                "host terminal with ./sc ts init / add-host / remove-host or "
+                "./sc broker-policy set|adopt <ts|pm2|db>"),
+}
 
 # Startup validates ``instance_state.active_database_path`` in ``main`` before
 # this recovery-safe target is opened by any route or daemon.
@@ -6073,8 +6083,21 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._require_browser_operator(con, "web search config"):
                     return
                 return self._send(200, web_search_mod.status())
-            if path == "/api/ts":
-                return self._send(200, {"ts": ts_mod.read()})
+            if path in ("/api/ts", "/api/pm2"):
+                # The operator's host-private policy. In the sandbox only its
+                # broker can read it.
+                key = path.rsplit("/", 1)[1]
+                mod = ts_mod if key == "ts" else pm2_mod
+                if not os.environ.get("SC_SANDBOX"):
+                    return self._send(200, {key: mod.read()})
+                try:
+                    return self._send(200, {key: mod.broker_call("GET", f"/{key}").get(key)})
+                except ConnectionError:
+                    return self._send(503, {
+                        "ok": False,
+                        "output": f"the {key} policy is read through the host "
+                                  f"{key}-broker; start it with ./sc {key}-broker-up "
+                                  "on the host."})
             if path == "/api/ts/status":
                 # Live tailnet view. Needs the host node, so proxy to the
                 # ts-broker in the sandbox; call directly on the no-docker host.
@@ -6087,8 +6110,6 @@ class Handler(BaseHTTPRequestHandler):
                             "output": "tailnet status needs the host ts-broker — "
                                       "start it with `./sc ts-broker-up` on the host."})
                 return self._send(200, ts_mod.do_status())
-            if path == "/api/pm2":
-                return self._send(200, {"pm2": pm2_mod.read()})
             if path == "/api/pm2/status":
                 # Live process view. Needs the host's pm2, so proxy to the
                 # pm2-broker in the sandbox; call directly on the no-docker host.
@@ -6300,14 +6321,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(404, {"error": "no such check"})
                 return self._send(200, r)
             if path.startswith("/api/ts/validate/"):
-                # One live tailnet check against the candidate `ts` block. The
-                # checks run the tailscale CLI, which only works on the HOST; in
-                # the sandbox, proxy to the ts-broker. Mirror of the vm path.
+                # One live tailnet check against the operator's saved policy;
+                # a candidate block is refused (decision #479). The checks run
+                # the tailscale CLI, which only works on the HOST; in the
+                # sandbox, proxy to the ts-broker.
                 check = path.rsplit("/", 1)[1]
-                cfg = self._body().get("ts") or {}
+                if "ts" in self._body():
+                    return self._send(403, _POLICY_HOST_ONLY)
                 if os.environ.get("SC_SANDBOX"):
                     try:
-                        r = ts_mod.broker_call("POST", f"/validate/{check}", {"ts": cfg})
+                        r = ts_mod.broker_call("POST", f"/validate/{check}", {})
                     except ConnectionError:
                         return self._send(503, {
                             "ok": False, "check": check,
@@ -6316,19 +6339,25 @@ class Handler(BaseHTTPRequestHandler):
                     if r.get("error") == "no such check":
                         return self._send(404, {"error": "no such check"})
                     return self._send(200, r)
+                cfg = ts_mod.read()
+                if not cfg:
+                    return self._send(200, {"ok": False, "check": check,
+                                            "output": broker_policy_mod.unconfigured("ts")})
                 r = ts_mod.validate(check, cfg)
                 if r is None:
                     return self._send(404, {"error": "no such check"})
                 return self._send(200, r)
             if path.startswith("/api/pm2/validate/"):
-                # One live check against the candidate `pm2` block. The checks
-                # run pm2 + curl the app's local port, which only work on the
+                # One live check against the operator's saved policy; a
+                # candidate block is refused (decision #479). The checks run
+                # pm2 + fetch the app's local port, which only work on the
                 # HOST; in the sandbox, proxy to the pm2-broker. Mirror of ts.
                 check = path.rsplit("/", 1)[1]
-                cfg = self._body().get("pm2") or {}
+                if "pm2" in self._body():
+                    return self._send(403, _POLICY_HOST_ONLY)
                 if os.environ.get("SC_SANDBOX"):
                     try:
-                        r = pm2_mod.broker_call("POST", f"/validate/{check}", {"pm2": cfg})
+                        r = pm2_mod.broker_call("POST", f"/validate/{check}", {})
                     except ConnectionError:
                         return self._send(503, {
                             "ok": False, "check": check,
@@ -6337,6 +6366,10 @@ class Handler(BaseHTTPRequestHandler):
                     if r.get("error") == "no such check":
                         return self._send(404, {"error": "no such check"})
                     return self._send(200, r)
+                cfg = pm2_mod.read()
+                if not cfg:
+                    return self._send(200, {"ok": False, "check": check,
+                                            "output": broker_policy_mod.unconfigured("pm2")})
                 r = pm2_mod.validate(check, cfg)
                 if r is None:
                     return self._send(404, {"error": "no such check"})
@@ -6477,8 +6510,8 @@ class Handler(BaseHTTPRequestHandler):
         #   PUT /api/flavors/{flavor}/skills/{skill_id}  {granted: bool}
         #   PUT /api/shells/{id}/skills/{skill_id}        {granted: bool}
         # vm block:     PUT /api/vm  {vm: {...}}  (persists to instance.json)
-        # ts block:     PUT /api/ts  {ts: {...}}  (persists to instance.json)
-        # pm2 block:    PUT /api/pm2  {pm2: {...}}  (persists to instance.json)
+        # ts / pm2:     PUT /api/ts, PUT /api/pm2 are refused (403): that
+        #               policy is host-private, set with the host CLI (#479)
         path = urlparse(self.path).path
         parts = path.strip("/").split("/")
         if len(parts) == 4 and parts[:3] == ["_sc", "skills", "retire"]:
@@ -6557,32 +6590,8 @@ class Handler(BaseHTTPRequestHandler):
                 if vm is not None and not isinstance(vm, dict):
                     return self._send(400, {"error": "vm must be an object"})
                 return self._send(200, {"ok": True, "vm": vm_mod.write(vm)})
-            if path == "/api/ts":
-                tsb = self._body().get("ts")
-                if tsb is not None and not isinstance(tsb, dict):
-                    return self._send(400, {"error": "ts must be an object"})
-                # Same replies as the ts-broker's PUT /ts: a bad host or user
-                # name is the caller's error (400, nothing saved), and a save
-                # that fails says so by code instead of a bare 500 string.
-                try:
-                    saved = ts_mod.write(tsb)
-                except ts_mod.BlockInvalid as exc:
-                    return self._send(400, {
-                        "ok": False, "error": "ts_block_invalid",
-                        "message": f"the ts block was not saved: {exc}"})
-                except Exception as exc:  # noqa: BLE001 — report, keep serving
-                    traceback.print_exc()
-                    return self._send(500, {
-                        "ok": False, "error": "ts_write_failed",
-                        "message": ("the ts block was not saved "
-                                    f"({type(exc).__name__}: {exc}); the "
-                                    "previous block is still in effect")})
-                return self._send(200, {"ok": True, "ts": saved})
-            if path == "/api/pm2":
-                pb = self._body().get("pm2")
-                if pb is not None and not isinstance(pb, dict):
-                    return self._send(400, {"error": "pm2 must be an object"})
-                return self._send(200, {"ok": True, "pm2": pm2_mod.write(pb)})
+            if path in ("/api/ts", "/api/pm2"):
+                return self._send(403, _POLICY_HOST_ONLY)
             if path == "/api/web-search":
                 # Set or rotate: replaces the stored key atomically; the next
                 # /_sc/search reads the new one. Operator + same-origin only.

@@ -4,13 +4,13 @@
 Link-only by design: the sandbox never gets a pm2 binary or a route to the
 host's ports. The operator brings a host whose app stack is already pm2-managed
 (`make deploy` or equivalent, host-side). These checks validate that the
-operator-supplied `pm2` block matches reality BEFORE it is saved to
-instance.json — and the loop verbs (status / app-health / logs / restart) then
+operator-supplied `pm2` policy matches reality — and the loop verbs (status / app-health / logs / restart) then
 drive that stack through the host's pm2.
 
-The config lives under the `pm2` key of `.super-coder/instance.json` (so there
-is no schema migration — the process stack is a host resource, not shell
-state). It holds no secret material; the block only configures *use*:
+The config is the `pm2` entry of the host-private broker policy
+(scripts/broker_policy.py; decision #479): only the host operator sets it, with
+`./sc broker-policy set pm2 '<json>'`, and the sandbox cannot change it (its
+broker serves it read-only on GET /pm2). It holds no secret material; the block only configures *use*:
 
     processes        the pm2 process names this fork may see + act on
                      (fail-closed scoping — empty/absent denies every verb)
@@ -39,6 +39,7 @@ import time
 import urllib.error
 import urllib.request
 
+import broker_policy
 import ports
 
 CHECKS = ("daemon", "procs", "health")
@@ -54,21 +55,40 @@ LIFECYCLE_ALWAYS = ("restart",)          # allowlisted procs only
 LIFECYCLE_GATED = ("stop", "start")      # + allow_lifecycle: true
 
 
-# -- config (instance.json `pm2` block) ---------------------------------------
+# -- config (host-private broker policy, `pm2` entry) -------------------------
 
 def read() -> dict | None:
-    """The persisted pm2 block, or None if the fork has not linked its stack."""
-    return ports.resolve(persist=False).get("pm2")
+    """The operator's pm2 policy, or None if no stack is linked."""
+    return broker_policy.read("pm2")
+
+
+def block_error(block: dict) -> str | None:
+    """Why `block` must not be saved, or None."""
+    processes = block.get("processes")
+    if processes is not None and not (
+        isinstance(processes, list) and all(isinstance(p, str) and p for p in processes)
+    ):
+        return "processes must be a list of pm2 process names"
+    url = block.get("health_url")
+    if url not in (None, "") and not (
+        isinstance(url, str) and url.startswith(("http://", "https://"))
+    ):
+        return "health_url must be an http:// or https:// URL"
+    binary = block.get("pm2_bin")
+    if binary is not None and not isinstance(binary, str):
+        return "pm2_bin must be a string"
+    lifecycle = block.get("allow_lifecycle")
+    if lifecycle is not None and not isinstance(lifecycle, bool):
+        return "allow_lifecycle must be true or false"
+    return None
 
 
 def write(pm2: dict | None) -> dict | None:
-    """Persist (or clear) the pm2 block, preserving every other config key
-    (ports, and the `vm` / `ts` blocks — all coexist)."""
-    if pm2:
-        ports.update({"pm2": pm2})
-    else:
-        ports.update({}, remove=("pm2",))
-    return pm2
+    """Persist (or clear) the pm2 policy; the other services' entries are
+    kept. A block that fails `block_error` raises ValueError, nothing saved."""
+    if pm2 and (problem := block_error(pm2)):
+        raise ValueError(problem)
+    return broker_policy.write("pm2", pm2)
 
 
 # -- primitives ---------------------------------------------------------------
@@ -91,6 +111,8 @@ def _denied(cfg: dict, proc: str) -> str | None:
     """Fail-closed scoping. `processes` is the set a fork may see + act on;
     empty/absent denies all, so an admin shell must declare its stack and a
     compromised sandbox cannot enumerate or touch arbitrary host processes."""
+    if not cfg:
+        return broker_policy.unconfigured("pm2")
     allowed = cfg.get("processes") or []
     if not allowed:
         return ("no processes in the `pm2` block — every verb is denied until "
@@ -255,7 +277,10 @@ def _fetch(url: str, timeout: int = 10) -> dict:
 
 def do_health() -> dict:
     """Curl the saved health_url host-side. Returns {ok, code, body}."""
-    cfg = read() or {}
+    cfg = read()
+    if not cfg:
+        return {"ok": False, "code": None, "body": "",
+                "error": broker_policy.unconfigured("pm2")}
     url = str(cfg.get("health_url") or "").strip()
     if not url:
         return {"ok": False, "code": None, "body": "",
@@ -357,7 +382,10 @@ def main(argv: list[str]) -> int:
         print(SOCKET)
     elif mode == "configured":
         # exit 0 if this fork has linked its stack (so the launch hook self-skips)
-        return 0 if read() else 1
+        try:
+            return 0 if read() else 1
+        except broker_policy.PolicyUnavailable as exc:
+            sys.exit(f"pm2: {exc}")
     elif mode == "status":
         print(json.dumps(do_status()))
     elif mode == "health":

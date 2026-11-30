@@ -18,7 +18,6 @@ sys.path.insert(0, str(SCRIPTS))
 
 import ports  # noqa: E402
 import remote  # noqa: E402
-import ts  # noqa: E402
 import vm  # noqa: E402
 
 
@@ -181,7 +180,9 @@ class GlobalPortNamespaceTest(unittest.TestCase):
             "vm": {"domain": "old"},
             "future_extension": {"opaque": True},
         }
-        for order in (("vm", "ts"), ("ts", "vm")):
+        # `pg` stands for any other scoped writer of instance.json (the ts
+        # block moved to host-private broker policy, decision #479).
+        for order in (("vm", "pg"), ("pg", "vm")):
             with self.subTest(order=order):
                 self.current_config.write_text(json.dumps(stored))
                 with mock.patch.object(ports, "CONFIG", self.current_config):
@@ -190,17 +191,18 @@ class GlobalPortNamespaceTest(unittest.TestCase):
                     second = ports.resolve(persist=False)
                     values = {
                         "vm": {"domain": "new"},
-                        "ts": {"hosts": ["build"]},
+                        "pg": {"image": "postgres:17"},
                     }
                     first[order[0]] = values[order[0]]
                     second[order[1]] = values[order[1]]
-                    writers = {"vm": vm.write, "ts": ts.write}
+                    writers = {"vm": vm.write,
+                               "pg": lambda block: ports.update({"pg": block})}
                     writers[order[0]](first[order[0]])
                     writers[order[1]](second[order[1]])
 
                     persisted = json.loads(self.current_config.read_text())
                     self.assertEqual(persisted["vm"], values["vm"])
-                    self.assertEqual(persisted["ts"], values["ts"])
+                    self.assertEqual(persisted["pg"], values["pg"])
                     self.assertEqual(persisted["instance_id"], "a" * 32)
                     self.assertEqual(
                         persisted["future_extension"], {"opaque": True}
@@ -209,7 +211,7 @@ class GlobalPortNamespaceTest(unittest.TestCase):
                     vm.write(None)
                     persisted = json.loads(self.current_config.read_text())
                     self.assertNotIn("vm", persisted)
-                    self.assertEqual(persisted["ts"], values["ts"])
+                    self.assertEqual(persisted["pg"], values["pg"])
                     self.assertEqual(persisted["instance_id"], "a" * 32)
 
     def test_named_remotes_are_a_scoped_managed_block(self) -> None:
