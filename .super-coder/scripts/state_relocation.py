@@ -570,6 +570,16 @@ def relocate_legacy_state(
             ensure_database_generation(resolved)
             return RelocationResult(resolved.database, resolved, False, False)
 
+        if os.environ.get("SC_SANDBOX"):
+            # The sandbox binds a private state directory only once the DB is
+            # already private. Before that the directory resolves into the
+            # container's writable layer, which the next launch discards along
+            # with a DB published there (flag #793). Stay on the legacy DB and
+            # leave the move to the host.
+            print("state-relocation: deferred in the sandbox; the engine DB stays "
+                  "in the checkout until ./sc update runs on the host",
+                  file=sys.stderr)
+            return RelocationResult(legacy, resolved, False, False)
         refuse_live_database_owners(legacy, proc_root=proc_root)
         fingerprint = database_fingerprint(legacy)
         backup = _verified_backup(legacy, resolved, fingerprint)

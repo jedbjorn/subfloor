@@ -1618,8 +1618,11 @@ def _migrate_with_service_cutover(*, backup: bool, reconcile) -> None:
                 )
             bind_cutover_state(database)
             # A legacy relocation already created and verified the one preupdate
-            # restore point. An already-private update retains the ordinary backup.
-            migrate_or_rebuild(backup=backup and not legacy_was_present)
+            # restore point. An already-private update, or one whose relocation
+            # was deferred, retains the ordinary backup.
+            migrate_or_rebuild(
+                backup=backup and not (legacy_was_present and relocation.relocated)
+            )
             if reconcile is not None:
                 reconcile()
     except (

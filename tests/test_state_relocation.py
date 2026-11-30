@@ -119,6 +119,29 @@ class StateRelocationTests(RelocationFixture):
         finally:
             connection.close()
 
+    def test_sandbox_defers_the_move_and_keeps_legacy_authoritative(self):
+        # Flag #793: before the DB is private the sandbox has no bound state
+        # directory, so a move there would publish into the container layer.
+        self.create_database()
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {"SC_SANDBOX": "1"}), \
+                contextlib.redirect_stderr(stderr):
+            result = self.relocate()
+
+        self.assertFalse(result.relocated)
+        self.assertEqual(result.database, self.legacy)
+        self.assertIn("deferred in the sandbox", stderr.getvalue())
+        self.assertTrue(self.legacy.exists())
+        self.assertFalse(self.state.database.exists())
+        self.assertFalse(self.state.relocation_receipt.exists())
+        self.assertFalse(self.state.backups.exists())
+        self.assertEqual(
+            instance_state.active_database_path(
+                self.engine, private_state=self.state
+            ),
+            self.legacy,
+        )
+
     def test_retry_is_idempotent_after_private_publication(self):
         self.create_database()
         first = self.relocate()

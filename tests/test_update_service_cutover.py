@@ -548,6 +548,37 @@ class UpdateServiceCutoverTest(unittest.TestCase):
             ],
         )
 
+    def test_preupdate_backup_is_skipped_only_after_a_real_relocation(self):
+        # A completed legacy move already made the restore point; a move the
+        # sandbox deferred made none, so the ordinary backup must still run.
+        legacy = mock.Mock()
+        legacy.exists.return_value = True
+        for relocated, expected in ((True, False), (False, True)):
+            with self.subTest(relocated=relocated), mock.patch.object(
+                update, "stop_docker_review_server", return_value=None
+            ), mock.patch.object(
+                update, "stop_pm2_review_server", return_value=None
+            ), mock.patch.object(
+                update, "stop_host_review_server", return_value=None
+            ), mock.patch.object(
+                update.instance_state, "resolve", return_value=mock.Mock()
+            ), mock.patch.object(
+                update.instance_state, "legacy_database_path", return_value=legacy
+            ), mock.patch.object(
+                update.instance_state, "active_database_path",
+                return_value=update.DB_PATH,
+            ), mock.patch.object(
+                update.state_relocation, "exclusive_maintenance",
+                return_value=contextlib.nullcontext(),
+            ), mock.patch.object(
+                update.state_relocation, "relocate_legacy_state",
+                return_value=mock.Mock(database=update.DB_PATH, relocated=relocated),
+            ), mock.patch.object(update, "bind_cutover_state"), mock.patch.object(
+                update, "migrate_or_rebuild"
+            ) as migrate, mock.patch.object(update, "restart_review_servers"):
+                update.migrate_with_service_cutover()
+            migrate.assert_called_once_with(backup=expected)
+
     def test_post_stop_failure_keeps_both_runtimes_down(self):
         with mock.patch.object(
             update, "stop_docker_review_server", return_value=("docker", "sc-example")
