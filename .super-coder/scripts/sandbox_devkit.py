@@ -2283,6 +2283,7 @@ def docker_run(
     *,
     runner: Runner = subprocess.run,
     memory_policy: sandbox_resources.MemoryPolicy | None = None,
+    darwin_brokers: str | None = None,
 ) -> None:
     if arguments.count(MOUNT_MARKER) != 1:
         raise SandboxImageError(
@@ -2333,11 +2334,13 @@ def docker_run(
     # session-hash directory is reached only by the read-only mount above.
     guard_engine_ops_state(command, plan.engine.parent)
     if darwin:
+        from darwin_broker_forward import verify_mounts
         from darwin_lima import Lima
 
         context = os.environ.get("DOCKER_CONTEXT", "")
         try:
             Lima.load(context).guard_mounts(bind_sources(command))
+            verify_mounts(command, darwin_brokers)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             raise SandboxImageError(f"refusing Mac sandbox mounts: {exc}") from exc
     # `docker run -d` prints only the container ID.  Suppress that transport
@@ -3030,6 +3033,7 @@ def launch_container(
     lock_timeout: float = 30.0,
     emit: bool = True,
     replace_existing: bool = True,
+    darwin_brokers: str | None = None,
 ) -> dict[str, Any]:
     # Resolve and validate host capacity before any existing container is
     # removed. A malformed or unsafe operator override must leave the healthy
@@ -3042,7 +3046,8 @@ def launch_container(
     def start(selected: ImagePlan) -> None:
         if replace_existing:
             _remove_container(container, runner=runner)
-        docker_run(selected, arguments, runner=runner, memory_policy=memory_policy)
+        options = {"darwin_brokers": darwin_brokers} if darwin_brokers else {}
+        docker_run(selected, arguments, runner=runner, memory_policy=memory_policy, **options)
 
     status = _read_status(plan)
     if status is not None and status.get("native_packages") == "advisory":

@@ -14,7 +14,7 @@ import instance_state
 from darwin_docker_state import _daemon, selected_context
 from state_relocation import RelocationError
 
-ENROLL = "./sc darwin-provider enroll <LIMA_HOME> <instance>"
+ENROLL = "./sc darwin-provider enroll <LIMA_HOME> <instance> [--broker-ref <commit>]"
 REMEDY = (
     f"Enroll the local Lima Docker provider with `{ENROLL}`; see "
     ".super-coder/docs/engine-ops.md for the host-alias firewall and external DNS settings"
@@ -89,7 +89,8 @@ class Lima:
         return binding
 
     def guard_mounts(self, sources: list[str]) -> None:
-        protected = (_private_dir().resolve(), Path(self.lima_home), Path(self.ssh_config))
+        sockets = Path("/private/tmp") / f"subfloor-brokers-{self.uid}"
+        protected = (_private_dir().resolve(), Path(self.lima_home), Path(self.ssh_config), sockets)
         for source in sources:
             for item in protected:
                 if _same_or_nested(Path(source).resolve(), item):
@@ -117,7 +118,9 @@ def main(argv: list[str]) -> int:
     if argv in (["--help"], ["-h"]):
         print(f"usage: {ENROLL}")
         return 0
-    if sys.platform != "darwin" or os.environ.get("SC_SANDBOX") or len(argv) != 3 or argv[0] != "enroll":
+    broker_ref = argv[4] if len(argv) == 5 and argv[3] == "--broker-ref" else None
+    if (sys.platform != "darwin" or os.environ.get("SC_SANDBOX") or
+            not (len(argv) == 3 or broker_ref) or argv[0] != "enroll"):
         sys.exit(f"Run `{ENROLL}` from the Mac host")
     try:
         binding = Lima._derive(Path(argv[1]).expanduser(), argv[2], selected_context())
@@ -127,6 +130,10 @@ def main(argv: list[str]) -> int:
         root.parent.mkdir(parents=True, exist_ok=True)
         uid = os.geteuid()
         instance_state._ensure_owned_directory(root, "Lima enrollment directory", uid, create=True)
+        if broker_ref:
+            from darwin_broker_code import install
+
+            install(root, broker_ref)
         instance_state._atomic_write_json(root / "binding.json", asdict(binding), uid, label="Lima enrollment")
     except (RelocationError, instance_state.InstanceStateError, OSError, subprocess.SubprocessError) as exc:
         sys.exit(f"Darwin provider enrollment: {exc}")

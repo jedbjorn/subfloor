@@ -10,13 +10,17 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from fcntl import F_GETFL, F_SETFL, LOCK_EX, LOCK_NB, fcntl, flock
 from pathlib import Path
 
 import instance_state
 import state_relocation as relocation
 import state_transfer
+from broker_client_socket import DARWIN_ENDPOINTS, DARWIN_MARKER
+from darwin_broker_forward import broker_binding
+from darwin_broker_forward import lease as broker_lease
+from darwin_broker_forward import recover as recover_brokers
 from darwin_docker_state import LABEL, VOLUME_ROOT, DockerOwner, _mount
 from darwin_sidecar import SandboxSidecar
 from state_switch import SwitchControl
@@ -92,11 +96,12 @@ def sidecar_control(control: SwitchControl, docker: DockerOwner) -> Iterator[San
         yield SandboxSidecar(docker)
 
 
-def _wait_for_runtime(docker: DockerOwner) -> None:
+def _wait_for_runtime(docker: DockerOwner, container_id: str | None = None) -> None:
     while True:
         try:
             current = docker.runtime_container()
-            if current is None or not current["State"]["Running"]:
+            if (current is None or not current["State"]["Running"]
+                    or (container_id is not None and current["Id"] != container_id)):
                 return
             docker._invoke("wait", current["Id"], timeout=None)
         except LIFECYCLE_ERRORS as exc:
@@ -151,25 +156,43 @@ def _supervise_container(status_fd, descriptor, control, docker, checkout, engin
         if not existing["State"]["Running"]:
             raise relocation.MaintenanceBusy("the sandbox container stopped; run ./sc down before launching")
         _report(status_fd, 0, "sandbox already running on the bound Docker context")
+        _wait_for_runtime(docker, existing["Id"])
     else:
         docker.refuse_attached_containers()
         plan = sandbox_devkit.image_plan(checkout, engine, epoch, user=user, uid=uid, gid=gid)
         image = sandbox_devkit._selected_tag(plan)
         docker.validate_runtime_image(image)
-        try:
-            with sidecar_control(control, docker):
-                bridge = preflight(docker, keep_network=True)
-                sandbox_devkit.launch_container(
-                    plan, docker.container, docker_arguments(
+        with ExitStack() as stack:
+            started_id = None
+            try:
+                with sidecar_control(control, docker):
+                    bridge = preflight(docker, keep_network=True)
+                    arguments = docker_arguments(
                         args, checkout, docker, image=image, user=user, verified_bridge=bridge,
-                    ),
-                    replace_existing=False,
-                )
-        except (*LIFECYCLE_ERRORS, sandbox_devkit.SandboxImageError) as exc:
-            _report(status_fd, 1, str(exc))
-        else:
-            _report(status_fd, 0)
-    _wait_for_runtime(docker)
+                    )
+                    source = stack.enter_context(broker_lease(control, docker, arguments, user=user, uid=uid))
+                    arguments[:0] = ["-e", f"{DARWIN_MARKER}=1"]
+                    if source:
+                        arguments[:0] = ["--mount", _mount("bind", source, DARWIN_ENDPOINTS, "readonly")]
+                    sandbox_devkit.launch_container(
+                        plan, docker.container, arguments, replace_existing=False, darwin_brokers=source,
+                    )
+                    if source:
+                        started = docker.runtime_container()
+                        if not started or not started["State"]["Running"]:
+                            raise relocation.RelocationError("the broker lease's sandbox exited during startup")
+                        started_id = started["Id"]
+                        mounted = [m for m in started["Mounts"] if m["Destination"] == str(DARWIN_ENDPOINTS)]
+                        if len(mounted) != 1 or (
+                            mounted[0]["Type"], mounted[0]["Source"], mounted[0]["RW"],
+                        ) != ("bind", source, False):
+                            docker._invoke("rm", "-f", started_id)
+                            raise relocation.RelocationError("Docker did not mount the broker lease read-only")
+            except (*LIFECYCLE_ERRORS, sandbox_devkit.SandboxImageError) as exc:
+                _report(status_fd, 1, str(exc))
+            else:
+                _report(status_fd, 0)
+            _wait_for_runtime(docker, started_id)
 
 
 def launch(engine: Path, args: Sequence[str]) -> None:
@@ -270,6 +293,7 @@ def _down(control: SwitchControl, docker: DockerOwner) -> None:
             raise relocation.MaintenanceBusy("sandbox startup or teardown is still in progress; retry ./sc down")
         if docker.runtime_container() is not None:
             raise relocation.RelocationError("could not verify removal of the sandbox container")
+        recover_brokers(control.root, broker_binding(docker), docker.instance_id, docker.container)
     if container is not None:
         print("→ sandbox stopped")
 
