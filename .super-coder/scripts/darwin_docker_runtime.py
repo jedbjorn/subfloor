@@ -18,10 +18,12 @@ import instance_state
 import state_relocation as relocation
 import state_transfer
 from darwin_docker_state import LABEL, VOLUME_ROOT, DockerOwner, _mount
+from darwin_sidecar import SandboxSidecar
 from state_switch import SwitchControl
 
 START_TIMEOUT = 600
 RUNTIME_LOCK = "docker-runtime.lock"
+SIDECAR_LOCK = "docker-sidecar.lock"
 LIFECYCLE_ERRORS = (instance_state.InstanceStateError, relocation.RelocationError, OSError, subprocess.SubprocessError)
 
 
@@ -64,11 +66,27 @@ def docker_arguments(
     result[checkout_index - 1:checkout_index + 1] = ["--mount", _mount("bind", checkout, checkout)]
     result[home_index] = f"HOME=/home/{user}"
     result[restart_index] = "no"
+    networks = [result[index + 1] for index, arg in enumerate(result[:image_index]) if arg == "--network"]
+    network = docker.network
+    if networks and networks != [network]:
+        raise relocation.RelocationError("Mac sandbox must use this installation's private Docker network")
     return [
+        *([] if networks else ["--network", network]),
         "--label", f"{LABEL}={docker.instance_id}", "--mount", docker.volume_mount,
         "-e", f"XDG_STATE_HOME={VOLUME_ROOT}", "-e", f"{instance_state.DARWIN_VOLUME_STATE_ENV}=1",
         *result,
     ]
+
+
+@contextmanager
+def sidecar_control(control: SwitchControl, docker: DockerOwner) -> Iterator[SandboxSidecar]:
+    descriptor = relocation._safe_lock_file(control.root / SIDECAR_LOCK)
+    with os.fdopen(descriptor, "rb"):
+        try:
+            flock(descriptor, LOCK_EX | LOCK_NB)
+        except BlockingIOError as exc:
+            raise relocation.MaintenanceBusy("another operation is managing this installation's private network") from exc
+        yield SandboxSidecar(docker)
 
 
 def _wait_for_runtime(docker: DockerOwner) -> None:
@@ -107,14 +125,14 @@ def _supervise(status_fd: int) -> int:
             os.environ["DOCKER_CONTEXT"] = docker.binding.context
             descriptor = relocation._safe_lock_file(control.root / RUNTIME_LOCK)
             with os.fdopen(descriptor, "rb"):
-                _supervise_container(status_fd, descriptor, docker, checkout, engine, epoch, user, uid, gid, extra[2:])
+                _supervise_container(status_fd, descriptor, control, docker, checkout, engine, epoch, user, uid, gid, extra[2:])
     except (*LIFECYCLE_ERRORS, sandbox_devkit.SandboxImageError) as exc:
         _report(status_fd, 1, str(exc))
         return 1
     return 0
 
 
-def _supervise_container(status_fd, descriptor, docker, checkout, engine, epoch, user, uid, gid, args) -> None:
+def _supervise_container(status_fd, descriptor, control, docker, checkout, engine, epoch, user, uid, gid, args) -> None:
     import sandbox_devkit
 
     try:
@@ -136,10 +154,12 @@ def _supervise_container(status_fd, descriptor, docker, checkout, engine, epoch,
         image = sandbox_devkit._selected_tag(plan)
         docker.validate_runtime_image(image)
         try:
-            sandbox_devkit.launch_container(
-                plan, docker.container, docker_arguments(args, checkout, docker, image=image, user=user),
-                replace_existing=False,
-            )
+            with sidecar_control(control, docker) as sidecar:
+                sidecar.ensure_network()
+                sandbox_devkit.launch_container(
+                    plan, docker.container, docker_arguments(args, checkout, docker, image=image, user=user),
+                    replace_existing=False,
+                )
         except (*LIFECYCLE_ERRORS, sandbox_devkit.SandboxImageError) as exc:
             _report(status_fd, 1, str(exc))
         else:
@@ -240,8 +260,10 @@ def main(argv: list[str]) -> int:
         sys.exit("Mac sandbox lifecycle runs on the Mac host")
     if len(argv) == 2 and argv[0] == "supervise":
         return _supervise(int(argv[1]))
-    if len(argv) != 1 or argv[0] not in {"binding", "down", "backup"}:
-        sys.exit("Mac sandbox lifecycle expects binding, down or backup")
+    one_arg = len(argv) == 1 and argv[0] in {"binding", "down", "backup", "pg-down", "pg-health"}
+    pg_up = len(argv) == 2 and argv[0] == "pg-up"
+    if not (one_arg or pg_up):
+        sys.exit("Mac sandbox lifecycle expects binding, down, backup, pg-up, pg-down or pg-health")
     engine = Path(__file__).resolve().parents[1]
     try:
         with bound_owner(engine) as (control, docker):
@@ -249,8 +271,18 @@ def main(argv: list[str]) -> int:
                 print(docker.binding.context, docker.instance_id)
             elif argv[0] == "backup":
                 print(f"Verified Mac archive at {backup_runtime(control, docker)}")
-            else:
+            elif argv[0] == "down":
                 _down(control, docker)
+                with sidecar_control(control, docker) as sidecar:
+                    sidecar.down()
+            else:
+                with sidecar_control(control, docker) as sidecar:
+                    if pg_up:
+                        sidecar.up(argv[1])
+                    elif argv[0] == "pg-down":
+                        sidecar.down()
+                    else:
+                        return 0 if sidecar.ready() else 1
     except LIFECYCLE_ERRORS as exc:
         sys.exit(f"Mac sandbox: {exc}")
     return 0

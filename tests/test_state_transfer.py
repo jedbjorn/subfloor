@@ -330,9 +330,16 @@ class OwnerTransferTests(unittest.TestCase):
         self.assertIn('"source=' + str(checkout).replace('"', '""') + '"', arguments[-2])
         self.assertIn("XDG_STATE_HOME=/var/lib/subfloor-state", arguments)
         self.assertIn("HOME=/home/jed", arguments)
+        self.assertEqual(arguments[arguments.index("--network") + 1], owner.network)
         self.assertEqual(arguments[arguments.index("--restart") + 1], "no")
         self.assertEqual(arguments[-1], self.binding.image)
         self.assertNotIn(str(self.native.root), "\n".join(arguments))
+        with self.assertRaisesRegex(relocation.RelocationError, "installation's private Docker network"):
+            darwin_docker_runtime.docker_arguments(
+                ["--network", "foreign", "--restart", "no", "-e", "HOME=/Users/jed",
+                 "-v", f"{checkout}:{checkout}", "sandbox-image"],
+                checkout, owner, image="sandbox-image", user="jed",
+            )
 
     def test_stream_preserves_archive_and_refuses_non_state_entries(self):
         with self.control.fence(exclusive=True):

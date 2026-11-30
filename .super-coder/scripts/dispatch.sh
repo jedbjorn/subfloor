@@ -283,6 +283,7 @@ sc_runtime() {
   fi
 }
 sc_host_runtime() { [ "$(sc_runtime)" = host ]; }
+sc_darwin_sandbox() { sc_darwin && [ "$sc_darwin_runtime_mode" = sandbox ]; }
 sc_darwin_docker_binding() {
   binding="$("$PY" "$S/darwin_docker_runtime.py" binding)" || return 1
   IFS=' ' read -r DOCKER_CONTEXT darwin_instance <<EOF
@@ -561,6 +562,7 @@ drootless() {
 # container<->container only: host port publishing stays 127.0.0.1-bound, so no
 # new host exposure. A fork that wants isolation sets SC_NET to its own name.
 dnet() {
+  sc_darwin_sandbox && return 0  # the supervisor owns the instance network
   docker network inspect "$SC_NET" >/dev/null 2>&1 \
     || docker network create "$SC_NET" >/dev/null
 }
@@ -1193,6 +1195,10 @@ sc_pg_up() {
   if ! sc_pg_configured; then
     echo "→ pg: no \`pg\` key in instance.json — skipping (run: ./sc pg-init)"; return 0
   fi
+  if sc_darwin_sandbox; then
+    "$PY" "$S/darwin_docker_runtime.py" pg-up "$SC_PG_SHM"
+    return $?
+  fi
   if sc_pg_alive; then echo "→ pg already running ($PGNAME)"; return 0; fi
   dnet
   docker volume create "$PGVOL" >/dev/null
@@ -1207,6 +1213,10 @@ sc_pg_up() {
   echo "→ pg 17 up ($PGNAME on $SC_NET) · DATABASE_URL=postgresql://sc:sc@$PGNAME:5432/sc"
 }
 sc_pg_down() {
+  if sc_darwin_sandbox; then
+    "$PY" "$S/darwin_docker_runtime.py" pg-down
+    return $?
+  fi
   remove_rc=0
   docker rm -f "$PGNAME" >/dev/null 2>&1 || remove_rc=$?
   if sc_pg_absent; then
@@ -1295,6 +1305,10 @@ sc_sandbox_alive() {
 }
 
 sc_pg_healthy() {
+  if sc_darwin_sandbox; then
+    "$PY" "$S/darwin_docker_runtime.py" pg-health >/dev/null 2>&1
+    return $?
+  fi
   sc_pg_alive && docker exec "$PGNAME" pg_isready -U sc -d sc >/dev/null 2>&1
 }
 
@@ -1435,9 +1449,13 @@ case "$cmd" in
 esac
 
 sc_darwin_runtime_mode=""
+if [ -n "${SC_DARWIN_VOLUME_STATE:-}" ]; then
+  case "$cmd" in pg-init|pg-up|pg-down) sc_refuse_sandbox "$cmd" ;; esac
+fi
 if sc_darwin && ! sc_help_form "$@"; then
   case "$cmd" in
-    launch|down|restart|build|enter|enter-*|logs|update-harnesses|harness-status)
+    launch|down|restart|build|enter|enter-*|logs|update-harnesses|harness-status|pg-up|pg-down)
+      case "$cmd" in pg-up|pg-down) sc_refuse_linked "$cmd" "the private sidecar of $LIVE_ROOT" ;; esac
       case "$cmd" in enter|enter-*|logs) sc_python_probe ;; esac
       sc_darwin_runtime_mode="$("$PY" "$S/runtime.py" get)" || exit 1
       if [ "$sc_darwin_runtime_mode" = sandbox ]; then sc_darwin_docker_binding || exit 1; fi ;;
@@ -1746,7 +1764,8 @@ case "$cmd" in
   db-broker-uninstall) sc_db_broker_uninstall ;;
   db-init)      sc_db_init ;;
   # ── Postgres sidecar (app-only) ──
-  pg-init)      sc_pg_init ;;
+  pg-init)      if sc_darwin; then sc_refuse_linked pg-init "the private sidecar of $LIVE_ROOT"; fi
+                sc_pg_init ;;
   pg-up)        sc_pg_up ;;
   pg-down)      sc_pg_down ;;
   admin)
@@ -1986,7 +2005,7 @@ case "$cmd" in
     # on the host; it needs no linked block, so it always comes up.
     sc_engine_ops_up || true
     # Start the PG sidecar when configured — self-skips otherwise.
-    sc_pg_up || true ;;
+    if sc_darwin_sandbox; then sc_pg_up; else sc_pg_up || true; fi ;;
   enter)
     sc_help_form "$@" || sc_harness_cleanup
     if sc_host_runtime; then sc_host_enter "" "$@"; fi
@@ -2050,6 +2069,7 @@ case "$cmd" in
                 sc_pm2_broker_down
                 sc_db_broker_down
                 sc_engine_ops_down
+                if sc_darwin_sandbox; then exit 0; fi
                 sc_pg_down ;;
   # restart is a hard bounce — down runs `docker rm -f`, which SIGKILLs every
   # live session inside the sandbox along with whatever those sessions had not

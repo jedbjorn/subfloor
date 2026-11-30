@@ -18,6 +18,7 @@ import launchd_services
 import state_relocation as relocation
 import state_transfer
 from darwin_docker_state import DockerOwner, bound_subprocess, check_checkout, selected_context
+from darwin_sidecar import SandboxSidecar
 from state_switch import OWNERS, SwitchControl, SwitchReceipt
 
 
@@ -155,6 +156,7 @@ def switch_owner(engine: Path, destination: str, *, image: str | None = None) ->
                 docker.run("check")
                 if record.active == destination:
                     return record
+                SandboxSidecar(docker).require_stopped()
                 record = control.begin(record.active, destination, record.binding, previous=record)
         else:
             if destination != "docker":
@@ -169,6 +171,7 @@ def switch_owner(engine: Path, destination: str, *, image: str | None = None) ->
                 image = _sandbox_image(engine_root, context)
             docker = DockerOwner.discover(engine_root, native.instance_id, image, context=context)
             docker.refuse_legacy_container(engine_root.parent)
+            SandboxSidecar(docker).require_stopped()
             if docker.volume_exists():
                 raise relocation.RelocationError("cannot prove ownership of an existing Docker state volume")
             record = control.begin("native", destination, docker.binding, previous=None)

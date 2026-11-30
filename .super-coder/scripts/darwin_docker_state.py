@@ -220,6 +220,10 @@ class DockerOwner:
     def container(self) -> str:
         return f"sc-{self.instance_id}"
 
+    @property
+    def network(self) -> str:
+        return f"sc-net-{self.instance_id}"
+
     def runtime_container(self) -> dict | None:
         """Prove that the stable runtime name and volume still name this installation."""
         self.validate_backend(require_image=False)
@@ -234,6 +238,7 @@ class DockerOwner:
             or labels.get(LABEL) != self.instance_id
             or len(mounted) != 1
             or (mounted[0].get("Type"), mounted[0].get("Name")) != ("volume", self.binding.volume)
+            or set(details["NetworkSettings"]["Networks"]) != {self.network}
         ):
             raise relocation.RelocationError("refusing a foreign container at the bound sandbox name")
         return details
