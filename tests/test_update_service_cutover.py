@@ -559,10 +559,16 @@ class UpdateServiceCutoverTest(unittest.TestCase):
             update.state_relocation, "require_bound_sandbox_state",
             side_effect=refusal,
         ) as gate, mock.patch.object(
+            update.instance_state, "darwin_owner_managed"
+        ) as owner, mock.patch.object(
+            update.instance_state, "native_owner_fence"
+        ) as fence, mock.patch.object(
             update, "_main", side_effect=AssertionError("update ran past the gate")
         ), self.assertRaises(SystemExit) as exit_:
             update.main(["--no-fetch"])
         gate.assert_called_once_with(update.ENGINE)
+        owner.assert_not_called()
+        fence.assert_not_called()
         self.assertIn("Run ./sc update on the host", str(exit_.exception.code))
 
     def test_post_stop_failure_keeps_both_runtimes_down(self):
