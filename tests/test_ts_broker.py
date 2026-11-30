@@ -295,12 +295,47 @@ class SocketTransportTests(unittest.TestCase):
         r = ts.broker_call("GET", "/nope")
         self.assertFalse(r["ok"])
 
-    def test_validate_proxies_the_candidate_cfg_in_the_body(self):
+    def test_validate_runs_against_the_saved_policy(self):
         # The in-sandbox server proxies validate through exactly this path.
-        with mock.patch.object(ts, "_run", return_value=(True, STATUS_JSON)):
-            r = ts.broker_call("POST", "/validate/auth", {"ts": SAVED})
+        with mock.patch.object(ts, "read", return_value=SAVED), \
+             mock.patch.object(ts, "_run", return_value=(True, STATUS_JSON)) as run:
+            r = ts.broker_call("POST", "/validate/auth", {})
         self.assertTrue(r["ok"])
         self.assertEqual(r["check"], "auth")
+        self.assertEqual(run.call_args[0][0][0], "tailscale")
+
+    def test_validate_refuses_a_candidate_block_and_runs_nothing(self):
+        # Flag #789: the candidate's tailscale_bin was executed on the host.
+        candidate = dict(SAVED, tailscale_bin="/checkout/payload")
+        with mock.patch.object(ts, "read", return_value=SAVED), \
+             mock.patch.object(ts, "_run") as run:
+            r = ts.broker_call("POST", "/validate/daemon", {"ts": candidate})
+        self.assertEqual(r["error"], "policy_host_only")
+        run.assert_not_called()
+
+    def test_validate_without_a_policy_runs_nothing(self):
+        with mock.patch.object(ts, "read", return_value=None), \
+             mock.patch.object(ts.broker_policy, "checkout_block", return_value=None), \
+             mock.patch.object(ts, "_run") as run:
+            r = ts.broker_call("POST", "/validate/daemon", {})
+        self.assertFalse(r["ok"])
+        self.assertIn("./sc ts init", r["output"])
+        run.assert_not_called()
+
+    def test_verbs_without_a_policy_run_nothing_and_name_the_adopt_step(self):
+        # A pre-#479 instance.json block is not policy until the operator
+        # confirms it, however the sandbox has edited it.
+        with mock.patch.object(ts, "read", return_value=None), \
+             mock.patch.object(ts.broker_policy, "checkout_block", return_value=SAVED), \
+             mock.patch("subprocess.run") as run, \
+             mock.patch.object(ts, "_run") as status_run:
+            exec_reply = ts.broker_call(
+                "POST", "/exec", {"host": "build-box", "command": "id"})
+            status_reply = ts.broker_call("GET", "/status")
+        run.assert_not_called()
+        status_run.assert_not_called()
+        self.assertIn("./sc broker-policy adopt ts", exec_reply["stderr"])
+        self.assertIn("./sc broker-policy adopt ts", status_reply["output"])
 
     def test_exec_round_trips_over_the_socket(self):
         fake = mock.Mock(returncode=2, stdout="out", stderr="err")
@@ -328,18 +363,14 @@ class SocketTransportTests(unittest.TestCase):
         self.assertTrue(r["ok"])
         self.assertEqual(r["backend"], "Running")
 
-    def test_failed_config_save_is_a_structured_reply_not_an_empty_one(self):
-        # Issue #1576: an exception in the PUT handler closed the connection
-        # with no reply. The save failure must come back as JSON and the
-        # broker must keep serving.
-        with mock.patch.object(
-            ts, "write", side_effect=PermissionError(13, "Permission denied")
-        ):
+    def test_put_is_refused_and_writes_nothing(self):
+        # Flag #789: a sandbox caller set the policy (and the binary) here.
+        with mock.patch.object(ts, "write") as write:
             r = ts.broker_call("PUT", "/ts", {"ts": dict(SAVED)})
         self.assertFalse(r["ok"])
-        self.assertEqual(r["error"], "ts_write_failed")
-        self.assertIn("not saved", r["message"])
+        self.assertEqual(r["error"], "policy_host_only")
         self.assertIn("./sc ts init", r["message"])
+        write.assert_not_called()
         self.assertTrue(ts.broker_call("GET", "/health")["ok"])
 
     def test_a_fault_in_a_get_route_is_still_json(self):
@@ -349,10 +380,10 @@ class SocketTransportTests(unittest.TestCase):
         self.assertIn("boom", r["error"])
 
     def test_validate_passes_the_host_scope_through(self):
-        with mock.patch.object(ts, "_run", return_value=(True, "ok")) as run:
+        with mock.patch.object(ts, "read", return_value=SAVED), \
+             mock.patch.object(ts, "_run", return_value=(True, "ok")) as run:
             r = ts.broker_call(
-                "POST", "/validate/ssh",
-                {"ts": dict(SAVED), "hosts": ["deploy-target"]},
+                "POST", "/validate/ssh", {"hosts": ["deploy-target"]},
             )
         self.assertTrue(r["ok"])
         self.assertEqual(run.call_count, 1)
@@ -467,24 +498,29 @@ class ClientTests(unittest.TestCase):
         self.assertFalse(result["broker"]["ready"])
         self.assertEqual(result["broker"]["start_command"], "./sc ts-broker-up")
 
-    def test_init_writes_only_ts_and_preserves_vm_and_ports(self):
+    def test_init_writes_the_host_store_and_leaves_instance_json_alone(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "instance.json"
+            store = Path(directory) / "broker-policy.json"
             vm_block = {"domain": "dev-vm", "snapshot": "clean"}
-            initial = {"port": 8837, "dev_port": 4173, "vm": vm_block}
+            initial = {"port": 8837, "dev_port": 4173, "vm": vm_block,
+                       "ts": {"allowed_hosts": ["stale"]}}
             config.write_text(json.dumps(initial) + "\n")
+            store.write_text(json.dumps({"pm2": {"processes": ["app"]}}))
             with mock.patch.object(ts.ports, "CONFIG", config), \
+                 mock.patch.object(ts.broker_policy, "STORE", store), \
                  mock.patch.object(ts, "broker_call", side_effect=ConnectionError("down")):
                 code, result = self._run([
                     "init", "--ssh-user", "ops", "--readonly-host", "production",
                     "--no-verify",
                 ])
             written = json.loads(config.read_text())
+            policy = json.loads(store.read_text())
         self.assertEqual(code, 0)
-        self.assertEqual(written["port"], initial["port"])
-        self.assertEqual(written["dev_port"], initial["dev_port"])
-        self.assertEqual(written["vm"], vm_block)
-        self.assertEqual(written["ts"], result["ts"])
+        self.assertEqual(written, initial)
+        self.assertEqual(policy["ts"], result["ts"])
+        self.assertEqual(policy["pm2"], {"processes": ["app"]})
+        self.assertEqual(result["ts"]["readonly_hosts"], ["production"])
 
     def test_init_adds_to_the_saved_hosts_instead_of_replacing_them(self):
         # Issue #1598: `init --ssh-user jedi --allowed-host mac-test` dropped
@@ -721,25 +757,20 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(result["broker"]["start_command"], "./sc ts-broker-up")
         self.assertIn("not writable", result["broker"]["detail"])
 
-    def test_a_sandboxed_caller_verifies_through_the_broker_and_never_starts_it(self):
-        seen = []
-
-        def broker(method, path, body=None, timeout=130):
-            seen.append((method, path, body))
-            return {"ok": True, "output": "fine"}
-
+    def test_a_sandboxed_caller_cannot_save_the_policy(self):
+        # The store lives outside every sandbox mount; the real store_path
+        # refuses before anything is read or written.
         ts.os.environ["SC_SANDBOX"] = "1"
-        with mock.patch.object(ts, "read", return_value=None), \
-             mock.patch.object(ts, "write"), \
-             mock.patch.object(ts, "broker_call", side_effect=broker):
+        with mock.patch.object(ts.broker_policy, "STORE", None), \
+             mock.patch.object(ts.broker_policy, "write") as write, \
+             mock.patch.object(ts, "broker_call") as broker:
             code, result = self._run(
                 ["init", "--ssh-user", "ops", "--allowed-host", "build-box"])
-        self.assertEqual(code, 0)
-        self.assertIn(
-            ("POST", "/validate/ssh",
-             {"ts": result["ts"], "hosts": ["build-box"]}),
-            seen,
-        )
+        self.assertEqual(code, 1)
+        self.assertEqual(result["error"], "policy_unavailable")
+        self.assertIn("host-private", result["message"])
+        write.assert_not_called()
+        broker.assert_not_called()
 
     def test_a_failed_save_is_never_reported_as_saved(self):
         with mock.patch.object(ts, "read", return_value=None), \
@@ -753,21 +784,20 @@ class ClientTests(unittest.TestCase):
 class _StatefulClient(unittest.TestCase):
     """Runs client verbs against an in-memory block through the REAL
     `ts.write` (so its validation and tier normalization are exercised); only
-    the instance-file write underneath is replaced."""
+    the policy-store write underneath is replaced."""
 
     def setUp(self):
         self.block: dict | None = None
 
-        def update(values, remove=()):
-            if "ts" in values:
-                self.block = json.loads(json.dumps(values["ts"]))
-            if "ts" in remove:
-                self.block = None
+        def update(service, block):
+            self.assertEqual(service, "ts")
+            self.block = json.loads(json.dumps(block)) if block else None
+            return block or None
 
         for target, name, kwargs in (
             (ts, "read", {"side_effect": lambda: (
                 json.loads(json.dumps(self.block)) if self.block else None)}),
-            (ts.ports, "update", {"side_effect": update}),
+            (ts.broker_policy, "write", {"side_effect": update}),
             (ts, "broker_call", {"return_value": {"ok": True}}),
             (ts, "validate", {"side_effect": lambda check, cfg, hosts=None: {
                 "ok": True, "output": "fine", "check": check}}),
@@ -982,7 +1012,7 @@ class NameValidationTests(_StatefulClient):
 
 
 class PutValidationTests(unittest.TestCase):
-    """`PUT /ts` accepted any ssh_users map unvalidated."""
+    """`PUT /ts` let a sandbox caller set the policy, binary included (#789)."""
 
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
@@ -991,11 +1021,8 @@ class PutValidationTests(unittest.TestCase):
         patcher = mock.patch.object(ts, "SOCKET", self.sock)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.updates = []
-        patcher = mock.patch.object(
-            ts.ports, "update",
-            side_effect=lambda values, remove=(): self.updates.append(values))
-        patcher.start()
+        patcher = mock.patch.object(ts.broker_policy, "write")
+        self.write = patcher.start()
         self.addCleanup(patcher.stop)
         self.srv = ts_broker.UnixHTTPServer(str(self.sock), ts_broker.Handler)
         thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
@@ -1003,34 +1030,25 @@ class PutValidationTests(unittest.TestCase):
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
 
-    def test_put_refuses_option_shaped_names_and_saves_nothing(self):
+    def test_put_refuses_every_block_and_saves_nothing(self):
         for block in (
             {"allowed_hosts": ["h"], "ssh_users": {"h": "-oProxyCommand=x"}},
-            {"allowed_hosts": ["-oFoo"]},
-            {"readonly_hosts": ["h"], "ssh_user": "-l"},
+            {"ssh_user": "ops", "allowed_hosts": ["seat"]},
+            {"allowed_hosts": ["seat"], "tailscale_bin": "/checkout/payload"},
+            None,
         ):
             with self.subTest(block=block):
                 reply = ts.broker_call("PUT", "/ts", {"ts": block})
                 self.assertFalse(reply["ok"])
-                self.assertEqual(reply["error"], "ts_block_invalid")
-                self.assertIn("not saved", reply["message"])
-        self.assertEqual(self.updates, [])
+                self.assertEqual(reply["error"], "policy_host_only")
+        self.write.assert_not_called()
         self.assertTrue(ts.broker_call("GET", "/health")["ok"])
-
-    def test_put_saves_a_valid_block_with_per_host_users(self):
-        block = {"ssh_user": "ops", "allowed_hosts": ["seat"],
-                 "readonly_hosts": ["prod"], "ssh_users": {"seat": "jedi"}}
-        reply = ts.broker_call("PUT", "/ts", {"ts": block})
-        self.assertTrue(reply["ok"])
-        self.assertEqual(self.updates, [{"ts": block}])
 
 
 class ApiRouteTests(unittest.TestCase):
-    """`PUT /api/ts` (the GUI's seat form) answers like the broker's PUT /ts.
-
-    Before, a refused name or a failed save fell through to the server's
-    generic handler: 500 `{"error": "<exception text>"}`.
-    """
+    """The review server's `/api/ts` and `/api/pm2` routes cannot set broker
+    policy or run a check on a candidate block (#789). Before, `PUT` wrote it
+    and `validate` executed the candidate's binary on a no-docker host."""
 
     @classmethod
     def setUpClass(cls):
@@ -1053,20 +1071,20 @@ class ApiRouteTests(unittest.TestCase):
         cls.tmp.cleanup()
 
     def setUp(self):
-        self.updates = []
-        patcher = mock.patch.object(
-            ts.ports, "update",
-            side_effect=lambda values, remove=(): self.updates.append(values))
+        patcher = mock.patch.object(ts.broker_policy, "write")
+        self.write = patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.dict(ts.os.environ)
         patcher.start()
         self.addCleanup(patcher.stop)
+        ts.os.environ.pop("SC_SANDBOX", None)
 
-    def put(self, block):
+    def call(self, method, path, body):
         import urllib.error
         import urllib.request
 
         request = urllib.request.Request(
-            self.base + "/api/ts", method="PUT",
-            data=json.dumps({"ts": block}).encode(),
+            self.base + path, method=method, data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"},
         )
         try:
@@ -1076,37 +1094,31 @@ class ApiRouteTests(unittest.TestCase):
             with exc:
                 return exc.code, json.loads(exc.read())
 
-    def test_a_bad_name_is_a_400_with_the_broker_shape_and_nothing_saved(self):
-        for block in (
-            {"allowed_hosts": ["h"], "ssh_users": {"h": "-oProxyCommand=x"}},
-            {"allowed_hosts": ["-oFoo"]},
-        ):
-            with self.subTest(block=block):
-                status, reply = self.put(block)
-                self.assertEqual(status, 400)
-                self.assertFalse(reply["ok"])
-                self.assertEqual(reply["error"], "ts_block_invalid")
-                self.assertIn("not saved", reply["message"])
-        self.assertEqual(self.updates, [])
+    def test_put_is_refused_for_ts_and_pm2_and_nothing_is_saved(self):
+        for path, body in (("/api/ts", {"ts": dict(SAVED)}),
+                           ("/api/pm2", {"pm2": {"processes": ["app"]}})):
+            with self.subTest(path=path):
+                status, reply = self.call("PUT", path, body)
+                self.assertEqual(status, 403)
+                self.assertEqual(reply["error"], "policy_host_only")
+        self.write.assert_not_called()
 
-    def test_a_failed_save_is_named_as_one(self):
-        with mock.patch.object(
-            ts.ports, "update", side_effect=PermissionError(13, "Permission denied")
-        ), mock.patch.object(self.server.traceback, "print_exc"):
-            status, reply = self.put(dict(SAVED))
-        self.assertEqual(status, 500)
-        self.assertFalse(reply["ok"])
-        self.assertEqual(reply["error"], "ts_write_failed")
-        self.assertIn("previous block is still in effect", reply["message"])
+    def test_a_candidate_block_is_never_validated(self):
+        candidate = dict(SAVED, tailscale_bin="/checkout/payload")
+        with mock.patch.object(ts, "_run") as run:
+            status, reply = self.call(
+                "POST", "/api/ts/validate/daemon", {"ts": candidate})
+        self.assertEqual(status, 403)
+        self.assertEqual(reply["error"], "policy_host_only")
+        run.assert_not_called()
 
-    def test_a_valid_block_is_saved_with_its_tiers_disjoint(self):
-        block = {"ssh_user": "ops", "allowed_hosts": ["seat", "prod"],
-                 "readonly_hosts": ["prod"], "ssh_users": {"seat": "jedi"}}
-        status, reply = self.put(block)
+    def test_validate_runs_the_saved_policy_on_a_host_runtime(self):
+        with mock.patch.object(ts, "read", return_value=SAVED), \
+             mock.patch.object(ts, "_run", return_value=(True, STATUS_JSON)) as run:
+            status, reply = self.call("POST", "/api/ts/validate/auth", {})
         self.assertEqual(status, 200)
         self.assertTrue(reply["ok"])
-        self.assertEqual(reply["ts"]["allowed_hosts"], ["seat"])
-        self.assertEqual(self.updates, [{"ts": reply["ts"]}])
+        self.assertEqual(run.call_args[0][0][0], "tailscale")
 
 
 if __name__ == "__main__":

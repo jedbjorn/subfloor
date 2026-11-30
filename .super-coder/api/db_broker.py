@@ -3,7 +3,9 @@
 
 GET /health tests the actual DB connection. POST /query accepts SQL and an
 optional autocommit boolean. Credentials stay on the host; SQL permissions are
-selected by instance configuration and the connected PostgreSQL role.
+selected by the host-private `db` broker policy (scripts/broker_policy.py,
+decision #479), which only the host operator sets, and the connected
+PostgreSQL role.
 """
 from __future__ import annotations
 

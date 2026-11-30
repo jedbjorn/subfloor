@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import sys
 import zlib
+from pathlib import Path
 
 import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1] / ".super-coder" / "scripts"
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -55,3 +59,17 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     if dropped:
         config.hook.pytest_deselected(items=dropped)
         items[:] = [item for item in items if owned(item)]
+
+
+@pytest.fixture(autouse=True)
+def _isolated_broker_policy(tmp_path: Path):
+    """No test reads or writes the operator's real host-private broker policy
+    (scripts/broker_policy.py, decision #479): each test gets an empty store."""
+    if str(SCRIPTS) not in sys.path:
+        sys.path.append(str(SCRIPTS))
+    import broker_policy  # noqa: PLC0415  (scripts/, added above)
+
+    saved = broker_policy.STORE
+    broker_policy.STORE = tmp_path / "broker-policy.json"
+    yield
+    broker_policy.STORE = saved

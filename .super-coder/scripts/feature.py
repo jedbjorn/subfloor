@@ -7,8 +7,10 @@ fork-specific operating procedure belongs in a DB-canonical local skill designed
 by the Planner with `fork_skill_design`.
 
 The vm/ts/pm2 blocks carry operator-verified host configuration and therefore
-remain link-only. Postgres needs no host input, so its block can be created
-directly.
+remain link-only. The ts and pm2 settings are host-private broker policy
+(scripts/broker_policy.py, decision #479), not instance.json blocks: list and
+disable read and clear that policy. Postgres needs no host input, so its block
+can be created directly.
 
 Usage:
     ./sc feature                      # = list
@@ -23,6 +25,7 @@ import os
 import sys
 from pathlib import Path
 
+import broker_policy
 import instance_state
 
 ENGINE = Path(__file__).resolve().parents[1]
@@ -81,7 +84,7 @@ FEATURES: dict[str, dict] = {
         "link": [
             (
                 "./sc ts init --ssh-user U --allowed-host H [--readonly-host H]   "
-                "# writes only the `ts` block and reports broker health "
+                "# writes only the host-private `ts` policy and reports broker health "
                 "(allowed_hosts is unrestricted, readonly_hosts is the "
                 "diagnostic verb table) — see "
                 ".super-coder/docs/tailscale-broker.md"
@@ -95,10 +98,10 @@ FEATURES: dict[str, dict] = {
         "block_auto": False,
         "link": [
             (
-                "hand-fill the `pm2` block in .super-coder/instance.json "
-                "(processes is the fail-closed scope; health_url optional; "
-                "stop/start stay gated behind allow_lifecycle) — see README "
-                "→ 'pm2 broker'"
+                "./sc broker-policy set pm2 '{\"processes\": [\"<name>\"]}'   "
+                "# the host-private pm2 policy (processes is the fail-closed "
+                "scope; health_url optional; stop/start stay gated behind "
+                "allow_lifecycle) — see .super-coder/docs/pm2-broker.md"
             ),
             "./sc launch   # brings the pm2-broker up once a stack is linked",
         ],
@@ -121,12 +124,22 @@ def _update_instance(
     instance_state.merge_instance_config(INSTANCE, changes, remove=remove)
 
 
+def _linked(blk: str, cfg: dict) -> bool:
+    """Broker policy lives in the host-private store; the rest in instance.json."""
+    if blk not in broker_policy.SERVICES:
+        return blk in cfg
+    try:
+        return broker_policy.read(blk) is not None
+    except broker_policy.PolicyUnavailable as exc:
+        sys.exit(f"feature: {exc}")
+
+
 def cmd_list() -> int:
     cfg = _instance()
     print("opt-in features — enable with: ./sc feature enable <name>\n")
     for name, f in FEATURES.items():
         blk = f["block"]
-        linked = blk in cfg
+        linked = _linked(blk, cfg)
         blk_state = f"✓ `{blk}` linked" if linked else (
             f"✗ `{blk}` block absent" + ("" if f["block_auto"] else " (operator-linked)"))
         print(f"  {name:10} {f['title']}")
@@ -168,8 +181,8 @@ def cmd_enable(name: str) -> int:
 
     cfg = _instance()
     blk = f["block"]
-    if blk in cfg:
-        print(f"  config `{blk}` already linked in instance.json")
+    if _linked(blk, cfg):
+        print(f"  config `{blk}` already linked")
     elif f["block_auto"]:
         _update_instance({blk: {}})
         print(f"  config `{blk}` added to instance.json")
@@ -196,6 +209,13 @@ def cmd_disable(name: str) -> int:
         browser.operate("disable")
         _browser_grants(False)
         print("  browser processes stopped; browser block removed")
+        return 0
+    if blk in broker_policy.SERVICES:
+        if _linked(blk, cfg):
+            broker_policy.write(blk, None)
+            print(f"  host `{blk}` broker policy cleared; its broker now refuses every verb")
+        else:
+            print(f"  config `{blk}` was not linked")
         return 0
     if blk in cfg:
         _update_instance({}, remove=(blk,))

@@ -639,7 +639,7 @@ class ProductionSeamInventoryTests(unittest.TestCase):
             '"$S/instance_state.py" active-database "$ENGINE"',
             dispatcher,
         )
-        self.assertEqual(dispatcher.count('instance_state.py" config-set'), 2)
+        self.assertEqual(dispatcher.count('instance_state.py" config-set'), 1)
         self.assertNotIn("p.write_text(json.dumps(d", dispatcher)
         self.assertNotIn('> "$f"', dispatcher)
         for relative in (
@@ -649,14 +649,18 @@ class ProductionSeamInventoryTests(unittest.TestCase):
             source = (ROOT / relative).read_text()
             self.assertIn("instance_state.merge_instance_config", source, relative)
             self.assertNotRegex(source, r"INSTANCE\.write_text|CONFIG\.write_text")
+        vm_source = (ROOT / ".super-coder/scripts/vm.py").read_text()
+        self.assertIn("ports.update", vm_source)
+        self.assertNotIn("ports.save", vm_source)
+        # Broker policy is host-private (decision #479): never instance.json.
         for relative in (
-            ".super-coder/scripts/vm.py",
             ".super-coder/scripts/ts.py",
             ".super-coder/scripts/pm2.py",
             ".super-coder/scripts/dbq.py",
         ):
             source = (ROOT / relative).read_text()
-            self.assertIn("ports.update", source, relative)
+            self.assertIn("broker_policy.write", source, relative)
+            self.assertNotIn("ports.update", source, relative)
             self.assertNotIn("ports.save", source, relative)
         driver = (ROOT / ".super-coder/scripts/db_driver.py").read_text()
         self.assertIn("instance_state.active_database_path", driver)

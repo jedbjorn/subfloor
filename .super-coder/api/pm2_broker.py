@@ -15,18 +15,20 @@ host process holds the capability so nothing downstream needs it. Spec:
 Routes (all JSON `{ok, ...}`):
 
     GET  /health               liveness (of the broker, not the app)
-    GET  /pm2                  read the saved pm2 block
-    PUT  /pm2       {pm2}       write the pm2 block
+    GET  /pm2                  read the operator's pm2 policy
+    PUT  /pm2                  refused (403 policy_host_only): host CLI only
     GET  /status                parsed `pm2 jlist`, declared processes only
     GET  /app-health            curl the app's local health_url, host-side
     POST /logs      {proc, lines?}  tail one process's out+err logs
     POST /restart   {proc}      pm2 restart (allowlisted procs)
     POST /stop      {proc}      pm2 stop  (+ allow_lifecycle gate)
     POST /start     {proc}      pm2 start (+ allow_lifecycle gate)
-    POST /validate/{check}      one live setup check against the body's candidate cfg
+    POST /validate/{check}      one live setup check against the saved policy
+                                (a candidate `pm2` block is refused, 403)
 
-Verbs act on the SAVED `pm2` block; `/validate` tests the CANDIDATE block in
-the body (before save). Every verb is fail-closed on the block's `processes`
+Every route acts on the operator's host-private `pm2` policy
+(scripts/broker_policy.py, decision #479): nothing a caller sends chooses the
+pm2 binary, the health URL or the processes. Every verb is fail-closed on the block's `processes`
 allowlist — the sandbox can only see + bounce what the fork declared. The
 socket is fs-perm gated (0600) — reachable only by processes sharing the bind
 mount; no network surface, no auth token.
@@ -45,7 +47,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from broker_socket import UnixHTTPServer, serve  # noqa: E402
+import broker_policy  # noqa: E402  (the host-private policy store)
 import pm2  # noqa: E402  (config + checks + loop verbs + socket path)
+
+HOST_ONLY = {
+    "ok": False, "error": "policy_host_only",
+    "message": ("the pm2 broker policy is host-private: only the host operator "
+                "changes it, with ./sc broker-policy set pm2 '<json>' in a "
+                "host terminal"),
+}
 
 
 __all__ = ["UnixHTTPServer", "Handler", "main"]
@@ -91,10 +101,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:
         if self.path == "/pm2":
-            block = self._body().get("pm2")
-            if block is not None and not isinstance(block, dict):
-                return self._send(400, {"ok": False, "error": "pm2 must be an object"})
-            return self._send(200, {"ok": True, "pm2": pm2.write(block)})
+            return self._send(403, HOST_ONLY)
         return self._send(404, {"ok": False, "error": "no such route"})
 
     def do_POST(self) -> None:
@@ -107,8 +114,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, pm2.do_lifecycle(self.path.lstrip("/"),
                                                         self._body().get("proc", "")))
             if self.path.startswith("/validate/"):
-                r = pm2.validate(self.path.rsplit("/", 1)[1],
-                                 self._body().get("pm2") or {})
+                if "pm2" in self._body():
+                    return self._send(403, HOST_ONLY)
+                check = self.path.rsplit("/", 1)[1]
+                cfg = pm2.read()
+                if not cfg:
+                    return self._send(200, {"ok": False, "check": check,
+                                            "output": broker_policy.unconfigured("pm2")})
+                r = pm2.validate(check, cfg)
                 if r is None:
                     return self._send(404, {"ok": False, "error": "no such check"})
                 return self._send(200, r)

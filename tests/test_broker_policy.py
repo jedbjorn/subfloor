@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Host-private broker policy (scripts/broker_policy.py; decision #479, flag #789).
+
+The store is the real one: a file in the engine-ops private directory, pointed
+at a temporary directory in code (`engine_ops.PRIVATE_DIR`). No broker, binary
+or network is touched; the services' own validators run for real.
+
+Run:
+    python3 tests/test_broker_policy.py
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+ENGINE = Path(__file__).resolve().parents[1] / ".super-coder"
+sys.path.insert(0, str(ENGINE / "scripts"))
+sys.path.insert(0, str(ENGINE / "api"))
+
+import broker_policy  # noqa: E402
+import engine_ops  # noqa: E402
+
+TS = {"ssh_user": "ops", "allowed_hosts": ["seat"], "readonly_hosts": ["prod"]}
+PM2 = {"processes": ["app"], "health_url": "http://127.0.0.1:8000/health"}
+
+
+class _Store(unittest.TestCase):
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)
+        self.private = Path(self._dir.name) / "engine-ops"
+        self.checkout: dict = {"port": 8837}
+        for target, name, value in (
+            (engine_ops, "PRIVATE_DIR", self.private),
+            (broker_policy, "STORE", None),
+        ):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for target, name, kwargs in (
+            (engine_ops, "in_sandbox", {"return_value": False}),
+            (broker_policy.ports, "resolve",
+             {"side_effect": lambda persist=True: json.loads(json.dumps(self.checkout))}),
+        ):
+            patcher = mock.patch.object(target, name, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def cli(self, *argv):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = broker_policy.main(list(argv))
+        text = output.getvalue()
+        return code, json.loads(text) if text else None
+
+    @property
+    def store(self) -> Path:
+        return self.private / broker_policy.FILE_NAME
+
+    def saved(self) -> dict:
+        return json.loads(self.store.read_text()) if self.store.exists() else {}
+
+
+class StoreTests(_Store):
+    def test_round_trip_keeps_other_services_and_is_owner_only(self):
+        broker_policy.write("ts", TS)
+        broker_policy.write("pm2", PM2)
+        broker_policy.write("ts", None)
+        self.assertIsNone(broker_policy.read("ts"))
+        self.assertEqual(broker_policy.read("pm2"), PM2)
+        self.assertEqual(stat.S_IMODE(self.private.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.store.stat().st_mode), 0o600)
+
+    def test_the_sandbox_can_neither_read_nor_write(self):
+        broker_policy.write("pm2", PM2)
+        with mock.patch.object(engine_ops, "in_sandbox", return_value=True):
+            with self.assertRaises(broker_policy.PolicyUnavailable):
+                broker_policy.read("pm2")
+            with self.assertRaises(broker_policy.PolicyUnavailable):
+                broker_policy.write("pm2", dict(PM2, allow_lifecycle=True))
+            code, result = self.cli("set", "pm2", json.dumps(PM2))
+        self.assertEqual(code, 1)
+        self.assertEqual(result["error"], "policy_unavailable")
+        self.assertEqual(self.saved(), {"pm2": PM2})
+
+    def test_a_linked_store_is_refused(self):
+        self.private.mkdir(mode=0o700)
+        target = Path(self._dir.name) / "elsewhere.json"
+        target.write_text(json.dumps({"db": {"access_mode": "read_write"}}))
+        self.store.symlink_to(target)
+        with self.assertRaises(broker_policy.PolicyUnavailable):
+            broker_policy.read("db")
+
+    def test_a_checkout_block_is_not_policy(self):
+        self.checkout["pm2"] = dict(PM2, pm2_bin="/checkout/payload")
+        self.assertIsNone(broker_policy.read("pm2"))
+        self.assertIn("./sc broker-policy adopt pm2", broker_policy.unconfigured("pm2"))
+
+
+class CliTests(_Store):
+    def test_set_validates_with_the_service_rules(self):
+        for service, block in (("pm2", {"health_url": "file:///etc/shadow"}),
+                               ("ts", {"allowed_hosts": ["-oProxyCommand=x"]}),
+                               ("db", {"access_mode": "superuser"})):
+            with self.subTest(service=service):
+                code, result = self.cli("set", service, json.dumps(block))
+                self.assertEqual(code, 1)
+                self.assertEqual(result["error"], "policy_invalid")
+        self.assertEqual(self.saved(), {})
+
+    def test_set_then_show_then_clear(self):
+        self.assertEqual(self.cli("set", "pm2", json.dumps(PM2))[0], 0)
+        code, shown = self.cli("show", "pm2")
+        self.assertEqual(code, 0)
+        self.assertEqual(shown["services"]["pm2"]["policy"], PM2)
+        self.assertEqual(self.cli("clear", "pm2")[0], 0)
+        self.assertEqual(self.saved(), {})
+
+    def test_adopt_needs_explicit_confirmation(self):
+        self.checkout["ts"] = TS
+        self.assertEqual(self.cli("pending", "ts")[0], 0)
+        code, preview = self.cli("adopt", "ts")
+        self.assertEqual(code, 1)
+        self.assertEqual(preview["error"], "confirmation_required")
+        self.assertEqual(preview["checkout_block"], TS)
+        self.assertEqual(self.saved(), {})
+
+        code, result = self.cli("adopt", "ts", "--yes")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.saved()["ts"], result["policy"])
+        self.assertEqual(result["policy"]["readonly_hosts"], ["prod"])
+        self.assertEqual(self.cli("pending", "ts")[0], 1)
+        self.assertEqual(self.checkout["ts"], TS)  # left in place for rollback
+
+    def test_adopt_still_validates(self):
+        self.checkout["pm2"] = {"processes": "app", "pm2_bin": "/checkout/payload"}
+        code, result = self.cli("adopt", "pm2", "--yes")
+        self.assertEqual(code, 1)
+        self.assertEqual(result["error"], "policy_invalid")
+        self.assertEqual(self.saved(), {})
+
+    def test_adopt_without_a_checkout_block_says_so(self):
+        code, result = self.cli("adopt", "db", "--yes")
+        self.assertEqual(code, 1)
+        self.assertEqual(result["error"], "no_checkout_block")
+
+
+class DockerClientTests(_Store):
+    """The operator sets policy with the host CLI; a sandboxed (Linux Docker)
+    client then uses the approved verbs over the real broker sockets and
+    cannot change that policy. Host effects are doubles: no tailscale, pm2 or
+    network call is made."""
+
+    def setUp(self):
+        super().setUp()
+        import threading
+
+        import pm2
+        import pm2_broker
+        import ts
+        import ts_broker
+
+        self.ts, self.pm2 = ts, pm2
+        for module, broker in ((ts, ts_broker), (pm2, pm2_broker)):
+            sock = Path(self._dir.name) / f"{broker.__name__}.sock"
+            patcher = mock.patch.object(module, "SOCKET", sock)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            server = broker.UnixHTTPServer(str(sock), broker.Handler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        self.assertEqual(self.cli("set", "ts", json.dumps(TS))[0], 0)
+        self.assertEqual(self.cli("set", "pm2", json.dumps(PM2))[0], 0)
+        # From here on the caller is the sandbox. The brokers run in this
+        # process too, so they keep reading the store through the test seam.
+        patcher = mock.patch.dict(os.environ, {"SC_SANDBOX": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(broker_policy, "STORE", self.store)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_approved_verbs_work_from_the_sandbox(self):
+        done = mock.Mock(returncode=0, stdout="ok", stderr="")
+        with mock.patch("subprocess.run", return_value=done) as run:
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = self.ts.client_main(["exec", "seat", "--", "id"])
+            restart = self.pm2.broker_call("POST", "/restart", {"proc": "app"})
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertTrue(restart["ok"])
+        argvs = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(argvs, [["tailscale", "ssh", "ops@seat", "id"],
+                                 ["pm2", "restart", "app"]])
+
+    def test_the_sandbox_cannot_change_or_substitute_policy(self):
+        with mock.patch("subprocess.run") as run, \
+             mock.patch.object(self.pm2, "_fetch") as fetch:
+            replies = [
+                self.ts.broker_call("PUT", "/ts", {"ts": {"allowed_hosts": ["prod"]}}),
+                self.ts.broker_call("POST", "/validate/daemon",
+                                    {"ts": {"tailscale_bin": "/checkout/x"}}),
+                self.pm2.broker_call("PUT", "/pm2", {"pm2": {"allow_lifecycle": True}}),
+                self.pm2.broker_call("POST", "/validate/health",
+                                     {"pm2": {"health_url": "http://127.0.0.1:8837/"}}),
+            ]
+            stop = self.pm2.broker_call("POST", "/stop", {"proc": "app"})
+            undeclared = self.ts.broker_call("POST", "/exec",
+                                             {"host": "elsewhere", "command": "id"})
+        for reply in replies:
+            self.assertEqual(reply["error"], "policy_host_only")
+        self.assertIn("allow_lifecycle", stop["stderr"])
+        self.assertFalse(undeclared["ok"])
+        run.assert_not_called()
+        fetch.assert_not_called()
+        self.assertEqual(self.saved()["ts"]["allowed_hosts"], ["seat"])
+        self.assertNotIn("allow_lifecycle", self.saved()["pm2"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

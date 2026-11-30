@@ -58,6 +58,7 @@ class ServicesStatusTest(unittest.TestCase):
     def test_configured_running_and_supervisor_projection(self):
         cfg = {"ts": {"allowed_hosts": ["a"]}, "pg": {}}
         with mock.patch.object(services.ports, "resolve", return_value=cfg), \
+             mock.patch.object(services.broker_policy, "read", side_effect=cfg.get), \
              mock.patch.object(services, "_broker_running", return_value=True), \
              mock.patch.object(services, "_systemd_state", return_value=(True, True)), \
              mock.patch.object(services, "_sidecar_running", return_value=True):
@@ -104,7 +105,11 @@ class ServicesLifecycleTest(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
 
     def _cfg(self, cfg):
+        # ts/pm2/db are host-private broker policy (decision #479); vm/pg
+        # stay instance.json blocks. One dict stands for both stores here.
         p = mock.patch.object(services.ports, "resolve", return_value=cfg)
+        p.start(); self.addCleanup(p.stop)
+        p = mock.patch.object(services.broker_policy, "read", side_effect=cfg.get)
         p.start(); self.addCleanup(p.stop)
 
     def _verbs(self):

@@ -13,19 +13,20 @@ downstream needs it. Spec: .super-coder/docs/tailscale-broker.md.
 Routes (all JSON `{ok, ...}`):
 
     GET  /health               liveness
-    GET  /ts                   read the saved ts block
-    PUT  /ts        {ts}        write the ts block; host and user names are
-                               validated ({error: ts_block_invalid}) and a
-                               failed save answers {error: ts_write_failed}
+    GET  /ts                   read the operator's ts policy
+    PUT  /ts                   refused (403 policy_host_only): the policy is
+                               host-private and set only with the host CLI
     GET  /status               `tailscale status --json` -> self + peers summary
     POST /exec      {host,command,timeout?}  tailscale ssh -> {ok, exit, stdout, stderr}
                     readonly_hosts are limited to ts.READONLY_COMMANDS and
                     refuse unsafe input as {error: readonly_refused, token}
-    POST /validate/{check}     one live setup check against the body's candidate cfg
-                               ({ts, hosts?}: hosts narrows peer/ssh)
+    POST /validate/{check}     one live setup check against the saved policy
+                               ({hosts?} narrows peer/ssh; a candidate `ts`
+                               block is refused, 403 policy_host_only)
 
-Verbs act on the SAVED `ts` block + a caller-named host; `/validate` tests the
-CANDIDATE block in the body (the form, before save). The socket is fs-perm gated
+Every route acts on the operator's host-private `ts` policy
+(scripts/broker_policy.py, decision #479). Nothing a caller sends chooses the
+binary, the hosts or the users. The socket is fs-perm gated
 (0600) — reachable only by processes sharing the bind mount; no network surface,
 no auth token.
 
@@ -43,7 +44,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from broker_socket import UnixHTTPServer, serve  # noqa: E402
+import broker_policy  # noqa: E402  (the host-private policy store)
 import ts  # noqa: E402  (config + checks + loop verbs + socket path)
+
+HOST_ONLY = {
+    "ok": False, "error": "policy_host_only",
+    "message": ("the tailnet broker policy is host-private: only the host "
+                "operator changes it, with ./sc ts init / add-host / "
+                "remove-host in a host terminal"),
+}
 
 
 __all__ = ["UnixHTTPServer", "Handler", "main"]
@@ -99,28 +108,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _do_put(self) -> None:
         if self.path == "/ts":
-            block = self._body().get("ts")
-            if block is not None and not isinstance(block, dict):
-                return self._send(400, {"ok": False, "error": "ts must be an object"})
-            try:
-                saved = ts.write(block)
-            except ts.BlockInvalid as e:  # a bad name is refused, not saved
-                return self._send(400, {
-                    "ok": False, "error": "ts_block_invalid",
-                    "message": f"the ts block was not saved: {e}",
-                })
-            except Exception as e:  # the save failed: say so, keep serving
-                return self._send(500, {
-                    "ok": False, "error": "ts_write_failed",
-                    "message": (
-                        f"the ts block was not saved ({type(e).__name__}: {e}); "
-                        "the previous block is still in effect. The broker "
-                        "process could not write the instance file - run "
-                        "`./sc ts init` or `./sc ts add-host` in the host "
-                        "operator's own terminal, which writes it directly."
-                    ),
-                })
-            return self._send(200, {"ok": True, "ts": saved})
+            return self._send(403, HOST_ONLY)
         return self._send(404, {"ok": False, "error": "no such route"})
 
     def do_POST(self) -> None:
@@ -132,11 +120,15 @@ class Handler(BaseHTTPRequestHandler):
                                                   int(b.get("timeout", 120))))
             if self.path.startswith("/validate/"):
                 body = self._body()
+                if "ts" in body:
+                    return self._send(403, HOST_ONLY)
+                check = self.path.rsplit("/", 1)[1]
+                cfg = ts.read()
+                if not cfg:
+                    return self._send(200, {"ok": False, "check": check,
+                                            "output": broker_policy.unconfigured("ts")})
                 hosts = body.get("hosts")
-                r = ts.validate(
-                    self.path.rsplit("/", 1)[1], body.get("ts") or {},
-                    hosts if isinstance(hosts, list) else None,
-                )
+                r = ts.validate(check, cfg, hosts if isinstance(hosts, list) else None)
                 if r is None:
                     return self._send(404, {"ok": False, "error": "no such check"})
                 return self._send(200, r)

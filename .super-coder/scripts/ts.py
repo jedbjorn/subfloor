@@ -4,13 +4,14 @@
 Link-only by design: the engine never joins the tailnet. The operator brings a
 host that is already `tailscale up` (authenticated once, host-side). These checks
 validate that the operator-supplied `ts` block actually reaches a logged-in node
-that can see the named hosts BEFORE it is saved to instance.json — and the loop
+that can see the named hosts as the operator saves it — and the loop
 verbs (status / exec) then drive the tailnet through that host node.
 
-The config lives under the `ts` key of `.super-coder/instance.json` (so there is
-no schema migration — the tailnet is a host resource, not shell state). It holds
-NO secret material: the host node's identity is the credential, and it stays on
-the host. The block only configures *use*:
+The config is the `ts` entry of the host-private broker policy
+(scripts/broker_policy.py; decision #479): only the host operator sets it, with
+`./sc ts init` / `add-host` / `remove-host`, and the sandbox can neither read
+nor change it. It holds NO secret material: the host node's identity is the
+credential, and it stays on the host. The block only configures *use*:
 
     ssh_user       default remote user for `tailscale ssh` (user@host)
     ssh_users      optional {host: user} overrides of ssh_user, per host
@@ -40,6 +41,7 @@ import subprocess
 import sys
 import time
 
+import broker_policy
 import ports
 
 CHECKS = ("daemon", "auth", "peer", "ssh")
@@ -92,11 +94,11 @@ RUN_DIR = ports.ENGINE / "run"
 SOCKET = RUN_DIR / "ts-broker.sock"
 
 
-# -- config (instance.json `ts` block) ---------------------------------------
+# -- config (host-private broker policy, `ts` entry) -------------------------
 
 def read() -> dict | None:
-    """The persisted ts block, or None if the fork has not linked a tailnet."""
-    return ports.resolve(persist=False).get("ts")
+    """The operator's ts policy, or None if no tailnet is linked."""
+    return broker_policy.read("ts")
 
 
 # Host and user names end up as ONE argv element of `tailscale ssh`
@@ -135,6 +137,9 @@ def block_error(block: dict) -> str | None:
     user = block.get("ssh_user")
     if user not in (None, "") and not valid_user(user):
         return f"ssh_user is not a valid user name: {user!r}"
+    binary = block.get("tailscale_bin")
+    if binary is not None and not isinstance(binary, str):
+        return "tailscale_bin must be a string"
     users = block.get("ssh_users")
     if users is not None:
         if not isinstance(users, dict):
@@ -148,8 +153,7 @@ def block_error(block: dict) -> str | None:
 
 
 def write(ts: dict | None) -> dict | None:
-    """Persist (or clear) the ts block, preserving every other config key
-    (ports, and the `vm` block written by vm.py — both coexist).
+    """Persist (or clear) the ts policy; the other services' entries are kept.
 
     Two things hold for every block that is saved, whoever sends it: its
     names pass `block_error` (BlockInvalid otherwise, nothing written), and no
@@ -163,10 +167,7 @@ def write(ts: dict | None) -> dict | None:
         if readonly and any(h in readonly for h in ts.get("allowed_hosts") or []):
             ts = {**ts, "allowed_hosts": [
                 h for h in ts["allowed_hosts"] if h not in readonly]}
-        ports.update({"ts": ts})
-    else:
-        ports.update({}, remove=("ts",))
-    return ts
+    return broker_policy.write("ts", ts)
 
 
 # -- primitives --------------------------------------------------------------
@@ -396,7 +397,9 @@ def validate(check: str, cfg: dict, hosts: list[str] | None = None) -> dict | No
 def do_status() -> dict:
     """Summarize the tailnet from the host node's view: backend state, self, and
     every peer (host, MagicDNS name, IP, online)."""
-    cfg = read() or {}
+    cfg = read()
+    if not cfg:
+        return {"ok": False, "output": broker_policy.unconfigured("ts")}
     ok, data = _status_json(cfg, timeout=20)
     if not ok:
         return {"ok": False, "output": str(data)}
@@ -421,7 +424,10 @@ def do_status() -> dict:
 def do_exec(host: str, command: str, timeout: int = 120) -> dict:
     """Run one command on a tailnet host over `tailscale ssh`. Scoped by
     allowed_hosts (fail-closed). Returns {ok, exit, stdout, stderr}."""
-    cfg = read() or {}
+    cfg = read()
+    if not cfg:
+        return {"ok": False, "exit": -1, "stdout": "",
+                "stderr": broker_policy.unconfigured("ts")}
     if not str(host).strip():
         return {"ok": False, "exit": -1, "stdout": "", "stderr": "exec: no host named"}
     if not str(command).strip():
@@ -497,7 +503,6 @@ NOT_LINKED_MESSAGE = (
 BROKER_START_WAIT = 20
 BROKER_START_INTERVAL = 1
 BROKER_START_TIMEOUT = 120
-LINK_CHECK_TIMEOUT = 150
 LINK_NEXT = {
     "daemon": (
         "start tailscaled on the host (`sudo systemctl enable --now "
@@ -593,17 +598,9 @@ def ensure_broker() -> dict:
 
 
 def _link_check(check: str, cfg: dict, hosts: list[str]) -> dict | None:
-    """One validator result, or None when it could not be run at all. The
-    tailscale CLI lives on the host; a sandboxed caller asks the broker."""
-    if not os.environ.get("SC_SANDBOX"):
-        return validate(check, cfg, hosts)
-    try:
-        response = broker_call("POST", f"/validate/{check}",
-                               {"ts": cfg, "hosts": hosts},
-                               timeout=LINK_CHECK_TIMEOUT)
-    except ConnectionError:
-        return None
-    return response if isinstance(response.get("ok"), bool) else None
+    """One validator result. The policy is saved only on the host (a sandbox
+    cannot reach the store), so the check runs here, never through the broker."""
+    return validate(check, cfg, hosts)
 
 
 def verify_link(cfg: dict, hosts: list[str]) -> dict:
@@ -757,9 +754,8 @@ def _save_and_report(operation: str, block: dict, changes: dict,
     except Exception as exc:  # a failed save must never look like a save
         return {"ok": False, "error": "ts_write_failed", "operation": operation,
                 "message": (f"the ts block could not be saved "
-                            f"({type(exc).__name__}: {exc}) - check that "
-                            f"{ports.CONFIG} and its directory are writable "
-                            "by this user")}
+                            f"({type(exc).__name__}: {exc}); the previous "
+                            "policy is still in effect")}
     result = {"ok": True, "operation": operation, "ts": block, "hosts": changes}
     if not verify:
         return {**result, "verified": False, "broker": _broker_health()}
@@ -828,9 +824,9 @@ def client_main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     current: dict = {}
-    if args.operation in ("init", "add-host", "remove-host"):
-        current = read() or {}
     try:
+        if args.operation in ("init", "add-host", "remove-host"):
+            current = read() or {}
         if args.operation == "init":
             if args.ssh_user not in (None, "") and not valid_user(args.ssh_user):
                 raise ValueError(f"not a user name: {args.ssh_user!r}")
@@ -902,6 +898,10 @@ def client_main(argv: list[str]) -> int:
                         f"and stays read-only; ./sc ts remove-host {exc.host} "
                         "first to change its tier"),
         }
+    except broker_policy.PolicyUnavailable as exc:
+        result = {"ok": False, "error": "policy_unavailable",
+                  "operation": args.operation,
+                  "message": f"nothing was saved: {exc}"}
     except ValueError as exc:
         result = {"ok": False, "error": "host_invalid",
                   "operation": args.operation,
@@ -920,7 +920,10 @@ def main(argv: list[str]) -> int:
         print(SOCKET)
     elif mode == "configured":
         # exit 0 if this fork has linked a tailnet (so the launch hook self-skips)
-        return 0 if read() else 1
+        try:
+            return 0 if read() else 1
+        except broker_policy.PolicyUnavailable as exc:
+            sys.exit(f"ts: {exc}")
     elif mode == "status":
         print(json.dumps(do_status()))
     elif mode == "exec":

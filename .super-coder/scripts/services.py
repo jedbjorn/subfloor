@@ -2,7 +2,8 @@
 """Operational services the GUI's Scripts page toggles: the four HOST-side
 brokers (vm / ts / pm2 / db) and the Postgres sidecar.
 
-Status is read in-process — the instance.json block says "configured", the
+Status is read in-process — the host-private broker policy (ts/pm2/db; the
+instance.json block for vm and pg) says "configured", the
 broker's unix socket (bind-mounted, so it answers from the host AND the
 sandbox) says "running", `systemctl --user` says "supervised by systemd", and
 `docker inspect` says whether the sidecar container is up. Lifecycle goes
@@ -22,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import broker_policy  # noqa: E402
 import dbq  # noqa: E402
 import pm2  # noqa: E402
 import ports  # noqa: E402
@@ -35,8 +37,9 @@ DISPATCH = ENGINE / "scripts" / "dispatch.sh"
 BROKER_ACTIONS = ("up", "down", "install", "uninstall")
 SIDECAR_ACTIONS = ("up", "down")
 
-# Display order. `block` is the instance.json key that marks the service as
-# configured; `verb` is the dispatcher verb prefix (`<verb>-up`, `<verb>-down`,
+# Display order. `block` is the key that marks the service as configured: the
+# host-private broker policy entry for ts/pm2/db, the instance.json key for
+# vm/pg; `verb` is the dispatcher verb prefix (`<verb>-up`, `<verb>-down`,
 # and for brokers `<verb>-install` / `<verb>-uninstall`); `unit` is the systemd
 # --user unit dispatch.sh writes on install (the fork's repo basename fills in).
 # `onboarding` is what the GUI shows when the operator switches on a service
@@ -54,7 +57,7 @@ SERVICES: dict[str, dict] = {
             "hosts shells may reach: `./sc ts init --ssh-user deploy "
             "--allowed-host build-box` for a disposable test seat, "
             "`--readonly-host <host>` for a machine in real use (diagnostic "
-            "commands only). It saves the `ts` block, starts the broker and "
+            "commands only). It saves the host-private `ts` policy, starts the broker and "
             "tests the link, printing pass/fail per check; `./sc ts add-host "
             "<host>` adds one more later without dropping the rest. "
             "3. The broker switch here then shows it running. "
@@ -86,11 +89,11 @@ SERVICES: dict[str, dict] = {
         "unit": "sc-pm2-broker-{repo}.service",
         "onboarding": (
             "No pm2 stack is linked. On the host: 1. Confirm `pm2 jlist` lists "
-            "your app processes. 2. Add a `pm2` block to "
-            ".super-coder/instance.json naming the processes shells may manage, "
-            "e.g. {\"processes\": [\"myapp-api\"], \"health_url\": "
-            "\"http://127.0.0.1:8000/health\"} (PUT /api/pm2 writes it; "
-            "POST /api/pm2/validate/{daemon|procs|health} tests it). "
+            "your app processes. 2. Set the host-private pm2 policy naming the "
+            "processes shells may manage: ./sc broker-policy set pm2 "
+            "'{\"processes\": [\"myapp-api\"], \"health_url\": "
+            "\"http://127.0.0.1:8000/health\"}' (POST "
+            "/api/pm2/validate/{daemon|procs|health} then tests it). "
             "3. Switch the broker on here. See .super-coder/docs/pm2-broker.md."),
     },
     "db": {
@@ -100,8 +103,9 @@ SERVICES: dict[str, dict] = {
         "kind": "broker", "block": "db", "verb": "db-broker", "module": dbq,
         "unit": "sc-db-broker-{repo}.service",
         "onboarding": (
-            "No live DB is linked. On the host: 1. `./sc db-init` adds the `db` "
-            "block (dsn_env, allow_tables, row_cap) and prints the setup. "
+            "No live DB is linked. On the host: 1. `./sc db-init` sets the "
+            "host-private db policy (dsn_env, allow_tables, row_cap) and prints "
+            "the setup. "
             "2. Provision a read-only role and GRANT SELECT on the allowlisted "
             "tables. 3. `export SC_RO_DSN=postgresql://sc_ro:…@host:5432/db` in "
             "the broker's environment. 4. Switch the broker on here. "
@@ -132,7 +136,14 @@ def in_sandbox() -> bool:
 
 
 def _configured(spec: dict, cfg: dict) -> bool:
-    return spec["block"] in cfg
+    if spec["block"] not in broker_policy.SERVICES:
+        return spec["block"] in cfg
+    try:
+        return spec["module"].read() is not None
+    except broker_policy.PolicyUnavailable:
+        # The sandbox cannot read the host policy. A broker starts only when
+        # its policy is set, so a running one answers for it.
+        return _broker_running(spec)
 
 
 def _broker_running(spec: dict) -> bool:

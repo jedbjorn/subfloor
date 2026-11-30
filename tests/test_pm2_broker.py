@@ -264,17 +264,78 @@ class SocketTransportTests(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertIn("allow_lifecycle", r["stderr"])
 
-    def test_validate_proxies_the_candidate_cfg_in_the_body(self):
+    def test_validate_runs_against_the_saved_policy(self):
         # The in-sandbox server proxies validate through exactly this path.
-        with mock.patch.object(pm2, "_run", return_value=(True, JLIST)):
-            r = pm2.broker_call("POST", "/validate/daemon", {"pm2": SAVED})
+        with mock.patch.object(pm2, "read", return_value=SAVED), \
+             mock.patch.object(pm2, "_run", return_value=(True, JLIST)):
+            r = pm2.broker_call("POST", "/validate/daemon", {})
         self.assertTrue(r["ok"])
         self.assertEqual(r["check"], "daemon")
+
+    def test_validate_refuses_a_candidate_block_and_runs_nothing(self):
+        # Flag #789: the candidate's pm2_bin ran on the host and its
+        # health_url was fetched host-side with the reply returned.
+        candidate = dict(SAVED, pm2_bin="/checkout/payload",
+                         health_url="http://127.0.0.1:8837/api/secret")
+        with mock.patch.object(pm2, "read", return_value=SAVED), \
+             mock.patch.object(pm2, "_run") as run, \
+             mock.patch.object(pm2, "_fetch") as fetch:
+            for check in ("daemon", "health"):
+                r = pm2.broker_call("POST", f"/validate/{check}", {"pm2": candidate})
+                self.assertEqual(r["error"], "policy_host_only")
+        run.assert_not_called()
+        fetch.assert_not_called()
+
+    def test_put_is_refused_and_writes_nothing(self):
+        with mock.patch.object(pm2.broker_policy, "write") as write:
+            r = pm2.broker_call("PUT", "/pm2", {"pm2": dict(SAVED, allow_lifecycle=True)})
+        self.assertEqual(r["error"], "policy_host_only")
+        write.assert_not_called()
+        self.assertTrue(pm2.broker_call("GET", "/health")["ok"])
+
+    def test_verbs_without_a_policy_run_nothing_and_name_the_adopt_step(self):
+        with mock.patch.object(pm2, "read", return_value=None), \
+             mock.patch.object(pm2.broker_policy, "checkout_block", return_value=SAVED), \
+             mock.patch("subprocess.run") as run, \
+             mock.patch.object(pm2, "_run") as jlist, \
+             mock.patch.object(pm2, "_fetch") as fetch:
+            replies = [
+                pm2.broker_call("GET", "/status")["output"],
+                pm2.broker_call("GET", "/app-health")["error"],
+                pm2.broker_call("POST", "/restart", {"proc": "myapp-api"})["stderr"],
+                pm2.broker_call("POST", "/logs", {"proc": "myapp-api"})["output"],
+                pm2.broker_call("POST", "/validate/daemon", {})["output"],
+            ]
+        run.assert_not_called()
+        jlist.assert_not_called()
+        fetch.assert_not_called()
+        for reply in replies:
+            self.assertIn("./sc broker-policy adopt pm2", reply)
+
 
     def test_broker_call_raises_when_nothing_listens(self):
         pm2.SOCKET = self.sock.with_name("_absent.sock")
         with self.assertRaises(ConnectionError):
             pm2.broker_call("GET", "/health")
+
+
+class BlockValidationTests(unittest.TestCase):
+    """The host CLI refuses a malformed pm2 policy before saving it."""
+
+    def test_bad_blocks_raise_and_save_nothing(self):
+        with mock.patch.object(pm2.broker_policy, "write") as write:
+            for block in ({"processes": "app"}, {"processes": [1]},
+                          {"health_url": "file:///etc/passwd"},
+                          {"pm2_bin": ["pm2"]}, {"allow_lifecycle": "yes"}):
+                with self.subTest(block=block), self.assertRaises(ValueError):
+                    pm2.write(block)
+        write.assert_not_called()
+
+    def test_a_good_block_is_stored_under_pm2(self):
+        with mock.patch.object(pm2.broker_policy, "write",
+                               side_effect=lambda service, block: block) as write:
+            self.assertEqual(pm2.write(SAVED), SAVED)
+        write.assert_called_once_with("pm2", SAVED)
 
 
 if __name__ == "__main__":
