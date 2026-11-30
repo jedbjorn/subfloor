@@ -41,6 +41,7 @@ import hashlib
 import importlib
 import json
 import os
+import stat
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -149,21 +150,65 @@ def path_error(block: dict) -> str | None:
         roots = ops.sandbox_visible_roots()
     except ops.StateError as exc:
         raise PolicyUnavailable(f"cannot check policy paths: {exc}") from exc
+    identities = {}
+    for root in roots:
+        try:
+            info = os.stat(root)
+        except OSError:
+            continue
+        identities[(info.st_dev, info.st_ino)] = root
     for key, value in named.items():
-        # Every directory the path passes through as written, not only where
-        # it ends: a link inside a sandbox root that points outside today can
-        # be re-pointed by the sandbox after this check.
-        parts = Path(value).parts
-        prefix = Path(parts[0])
-        for part in parts[1:]:
-            prefix = prefix / part
-            real = Path(os.path.realpath(prefix))
-            for root in roots:
-                if real == root or root in real.parents:
-                    return (f"{key} {value!r} passes through {prefix} (-> {real}), "
-                            f"inside {root}, which is reachable from a sandbox "
-                            "of this install; name a file whose whole path lies "
-                            "outside the checkout and the sandbox mounts")
+        if hit := _reaches_root(value, identities):
+            visited, root = hit
+            return (f"{key} {value!r} passes through {visited}, which is {root}, "
+                    "reachable from a sandbox of this install; name a file "
+                    "whose whole path, links included, lies outside the "
+                    "checkout and the sandbox mounts")
+    return None
+
+
+MAX_LINK_HOPS = 40
+
+
+def _reaches_root(value: str, identities: dict) -> tuple[str, Path] | None:
+    """Resolve `value` one component at a time, following every link (and
+    every link a link's target passes through), and return the first
+    directory or file visited that IS a sandbox root, or None.
+
+    Identity is the file itself (st_dev, st_ino), never its spelling: a
+    case-insensitive volume or a bind mount names a root by another string,
+    and a link the sandbox can re-point is only ever reached through its
+    root. A component that does not exist ends the walk: only a directory
+    already visited (and found clear) could create it.
+    """
+    parts = Path(value).parts
+    current = Path(parts[0])
+    pending = list(parts[1:])
+    hops = 0
+    while pending:
+        name = pending.pop(0)
+        if name in ("", "."):
+            continue
+        candidate = current.parent if name == ".." else current / name
+        try:
+            info = os.lstat(candidate)
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            hops += 1
+            if hops > MAX_LINK_HOPS:
+                return str(candidate), Path("a link loop")
+            target = Path(os.readlink(candidate))
+            if target.is_absolute():
+                current = Path(target.parts[0])
+                pending = list(target.parts[1:]) + pending
+            else:
+                pending = list(target.parts) + pending
+            continue
+        current = candidate
+        root = identities.get((info.st_dev, info.st_ino))
+        if root is not None:
+            return str(candidate), root
     return None
 
 

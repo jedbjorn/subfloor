@@ -250,6 +250,46 @@ class SandboxPathTests(_Store):
                 self.assertIn("passes through", result["message"])
         self.assertEqual(self.saved(), {})
 
+    def test_a_link_outside_that_leads_into_the_checkout_is_refused(self):
+        # Round-4 finding: ~/bin -> <checkout>/tools/bin, with tools/bin a
+        # link the sandbox points outside during the check.
+        host = Path(self._dir.name) / "host"
+        (host / "bin").mkdir(parents=True)
+        (self.mounted / "tools").mkdir()
+        (self.mounted / "tools" / "bin").symlink_to(host / "bin")
+        operator_bin = Path(self._dir.name) / "home-bin"
+        operator_bin.symlink_to(self.mounted / "tools" / "bin")
+        code, result = self.cli("set", "pm2", json.dumps(
+            dict(PM2, pm2_bin=str(operator_bin / "pm2"))))
+        self.assertEqual(code, 1)
+        self.assertIn("passes through", result["message"])
+
+    def test_a_link_loop_is_refused(self):
+        loop = Path(self._dir.name) / "loop"
+        loop.symlink_to(loop)
+        code, result = self.cli("set", "pm2", json.dumps(
+            dict(PM2, pm2_bin=str(loop / "pm2"))))
+        self.assertEqual(code, 1)
+        self.assertIn("link loop", result["message"])
+
+    def test_a_root_is_recognised_by_identity_not_spelling(self):
+        # Round-4 finding: on a case-insensitive volume (macOS APFS) the
+        # checkout written in another case is the same directory.
+        alias = str(self.mounted.parent / self.mounted.name.upper())
+        real_lstat = broker_policy.os.lstat
+
+        def case_insensitive(path, *args, **kwargs):
+            text = str(path)
+            if text.startswith(alias):
+                text = str(self.mounted) + text[len(alias):]
+            return real_lstat(text, *args, **kwargs)
+
+        with mock.patch.object(broker_policy.os, "lstat", case_insensitive):
+            code, result = self.cli("set", "pm2", json.dumps(
+                dict(PM2, pm2_bin=alias + "/BIN/pm2")))
+        self.assertEqual(code, 1)
+        self.assertIn("passes through", result["message"])
+
     def test_an_empty_path_means_the_default(self):
         block = {"dsn_env": "SC_RO_DSN", "dsn_env_file": "", "broker_python": ""}
         self.assertEqual(self.cli("set", "db", json.dumps(block))[0], 0)
