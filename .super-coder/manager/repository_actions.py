@@ -316,10 +316,13 @@ class Actions:
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             record.update(status="failed", detail=str(exc))
         finally:
+            # Release the repository before publishing the final status: a
+            # caller that sees the operation settled must be able to start the
+            # next one, not be told one is still running.
             try:
-                self.finish(record)
-            finally:
                 leases.close()
+            finally:
+                self.finish(record)
 
     def output(self, token):
         if len(token) != 32 or any(ch not in "0123456789abcdef" for ch in token):
