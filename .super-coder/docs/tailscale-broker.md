@@ -82,10 +82,15 @@ hosts come in two tiers, one per class above:
 
 ## Link config — the `ts` block: `allowed_hosts` and `readonly_hosts`
 
-Lives under the `ts` key of `.super-coder/instance.json` (gitignored, per-instance
-— so there is no schema migration; the tailnet is a host resource, not shell
-state). It coexists with the `vm` block; `ports.py` preserves keys it does not
-own. It holds **no secret material** — the host node's identity is the credential
+Lives under the `ts` key of the host-private broker policy
+(`scripts/broker_policy.py`, decision #479): `broker-policy.json` in the
+engine-ops private directory, named from the checkout's own path, outside every
+sandbox mount, owner-only. Only the host operator sets it, with the verbs below
+in a host terminal; the sandbox can neither read nor change it, and no broker
+or review-server route writes it. A `ts` block left in `.super-coder/instance.json`
+by an older engine is **not** used until the operator reviews it and runs
+`./sc broker-policy adopt ts --yes` (it stays in place so a rollback still finds
+it). It holds **no secret material** — the host node's identity is the credential
 and it never leaves the host:
 
 ```json
@@ -124,7 +129,7 @@ Write it with the client, not by hand:
 - **`[USER@]HOST`** on `--allowed-host`, `--readonly-host` and `add-host`
   records that host's own user in `ssh_users`.
 - **Names are validated wherever a block is written** — these verbs and
-  `PUT /ts` alike. A host is a tailnet machine name, MagicDNS name or IPv4
+  `./sc broker-policy set|adopt ts` alike. A host is a tailnet machine name, MagicDNS name or IPv4
   address (`[A-Za-z0-9._-]`, starting and ending alphanumeric); a user is a
   plain account name (`[A-Za-z0-9_.-]`, not starting with `.` or `-`).
   Neither may begin with a dash: both become one argument of `tailscale ssh`,
@@ -185,17 +190,18 @@ not rejected.
 
 ## Routes
 
-All JSON `{ok, ...}`. The broker acts on the **saved** `ts` block + a caller-named
-host; `/validate` tests a **candidate** block passed in the body (before save).
+All JSON `{ok, ...}`. Every route acts on the operator's **saved** `ts` policy
++ a caller-named host; nothing a caller sends chooses the binary, the hosts or
+the users. With no policy saved, every verb refuses and runs nothing.
 
 | Method | Route | Does |
 |---|---|---|
 | `GET` | `/health` | liveness |
-| `GET` | `/ts` | read the saved `ts` block |
-| `PUT` | `/ts` `{ts}` | write the `ts` block. Host and user names are validated (`ts_block_invalid`, nothing saved) and a read-only host is dropped from `allowed_hosts`; a failed save answers `{ok: false, error: ts_write_failed, message}` instead of closing the connection |
+| `GET` | `/ts` | read the saved `ts` policy |
+| `PUT` | `/ts` | refused: `403 {error: policy_host_only}`; nothing is written |
 | `GET` | `/status` | `tailscale status --json` → self + peers summary |
 | `POST` | `/exec` `{host, command, timeout?}` | `tailscale ssh` → `{ok, exit, stdout, stderr}`; on a `readonly_hosts` entry, off-table input → `{error: readonly_refused, token}` |
-| `POST` | `/validate/{check}` `{ts, hosts?}` | one live setup check: `daemon` · `auth` · `peer` · `ssh`; `hosts` narrows `peer`/`ssh` to the named declared hosts (without it `ssh` probes the first declared host) |
+| `POST` | `/validate/{check}` `{hosts?}` | one live setup check of the saved policy: `daemon` · `auth` · `peer` · `ssh`; `hosts` narrows `peer`/`ssh` to the named declared hosts (without it `ssh` probes the first declared host). A body carrying a candidate `ts` block is refused, `403 policy_host_only` |
 
 ## Running it (on the HOST — never in the sandbox)
 
@@ -239,14 +245,16 @@ The `error` field of a failed result. Act on the code.
 
 | Code | Meaning | Next |
 |---|---|---|
-| `ts_not_linked` | no `ts` block exists, so there is nothing for the broker to serve — `./sc ts-broker-up` starts nothing in this state | `./sc ts init --ssh-user <user> --allowed-host <host>` |
+| `ts_not_linked` | no `ts` policy is saved, so there is nothing for the broker to serve — `./sc ts-broker-up` starts nothing in this state | `./sc ts init --ssh-user <user> --allowed-host <host>` |
 | `broker_unreachable` | a tailnet **is** linked but the broker is not answering; the result names the operation, the transport error and `start_command` | `./sc ts-broker-up` on the host |
 | `ts_verify_failed` | the block is saved (`saved: true`) but a setup check failed; `verify.checks[]` carries `check`, `ok`, `skipped`, `output` and `next` | the `next` of each failed check |
-| `ts_write_failed` | the block could **not** be saved; the previous block is still in effect. From `PUT /ts` this means the broker process could not write the instance file | run `./sc ts init` / `./sc ts add-host` in the operator's own terminal, which writes the file directly |
+| `ts_write_failed` | the block could **not** be saved; the previous policy is still in effect | read the message; the policy store must be writable by the operator |
+| `policy_unavailable` | the policy store cannot be reached from here — always the case in the sandbox | run the command in a host terminal |
+| `policy_host_only` | a broker or review-server route was asked to write the policy or check a candidate block | the host operator uses the CLI verbs above |
 | `host_not_declared` | `remove-host` named a host in neither list; nothing changed | `./sc ts init` output or `GET /ts` lists the declared hosts |
 | `host_is_readonly` | `init --allowed-host` or `add-host` named a host that is read-only in the saved block; nothing changed (`host` names it) | `./sc ts remove-host <host>`, then `add-host` |
 | `host_invalid` | a `[USER@]HOST` argument or `--ssh-user` is not a valid name (see the rules above); nothing changed | fix the argument |
-| `ts_block_invalid` | a block being written carries an invalid host or user name, from a client verb or `PUT /ts`; nothing was saved. Also how a client verb reports an invalid entry already in the file | fix the name; a bad saved entry is dropped with `./sc ts remove-host -- <entry>` |
+| `ts_block_invalid` | a block being written carries an invalid host or user name; nothing was saved. Also how a client verb reports an invalid entry already in the file | fix the name; a bad saved entry is dropped with `./sc ts remove-host -- <entry>` |
 | `readonly_refused` | `exec` on a `readonly_hosts` entry used input outside the diagnostic table; `token` names what was refused | a refusal is a stop, not something to rephrase around |
 
 A refused `exec` for an undeclared host answers `{ok: false, exit: -1,
@@ -256,8 +264,9 @@ stderr: "host '<h>' is not in allowed_hosts or readonly_hosts"}` with no
 ## Limits
 
 - **GUI wizard** for the `ts` link — not built. Link from the CLI with
-  `./sc ts init` / `./sc ts add-host`; the `GET/PUT /api/ts` and `POST
-  /api/ts/validate/{check}` endpoints exist for a future form.
+  `./sc ts init` / `./sc ts add-host`. `GET /api/ts` reads the policy and
+  `POST /api/ts/validate/{check}` checks it; `PUT /api/ts` is refused
+  (decision #479), so a form can show and test the policy, never set it.
 - **`/push`** (artifact transfer over the tailnet) — `exec` closes the primary loop.
 - **`tailscale up` / node provisioning** from the broker — stays **link-only**, like
   vm; the operator authenticates the host node once.

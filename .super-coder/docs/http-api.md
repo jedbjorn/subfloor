@@ -206,7 +206,8 @@ the last column. Every write additionally needs this origin's `Origin`.
 | `/api/analytics/{sessions,tokens,usage,filters}` | session | `#view-analytics`; all take the shared filter query |
 | `/api/analytics/quota` | session | one entry per provider — `{providers:[{provider,status,detail,captured_at,windows}], ttl_seconds, probed, notes}`. Probes only when this process's last probe *attempt* is older than the TTL; never at boot, never on a timer. Carries no operator identity by design |
 | `/api/scripts`, `/api/services` | session | `#view-scripts`, including broker/sidecar configured/running/persistent state |
-| `/api/vm`, `/api/ts`, `/api/pm2` | session | the stored `instance.json` block |
+| `/api/vm` | session | the stored `instance.json` block |
+| `/api/ts`, `/api/pm2` | session | the host-private broker policy (decision #479); read through the host broker under `SC_SANDBOX`, `503` when its socket is absent |
 | `/api/ts/status`, `/api/pm2/status` | session | live tailnet / process view; proxied to the host broker under `SC_SANDBOX`, `503` with the exact `./sc …-broker-up` command when that socket is absent |
 | `/api/browser`, `/api/web-search` | session | config + status. The web-search key itself never crosses this boundary |
 | `/api/engine-ops` | session | where the host-side engine-ops service is: `{port, url, up, up_source, runtime, ops, recovery_cli, start_cli}`. The service itself, not this API, runs update / restart / harness update — see [engine-ops.md](engine-ops.md) |
@@ -228,14 +229,16 @@ the last column. Every write additionally needs this origin's `Origin`.
 | `POST /api/publish` | session | **`410 Gone`** — retired |
 | `POST /api/scripts/{key}` | session; `snapshot` also takes a CLI credential | run one registered script; `404 no such script`, `500` on failure. `./sc snapshot` and `./sc update` present the engine CLI credential to `/api/scripts/snapshot` and to no other key |
 | `POST /api/services/{key}/{up\|down\|install\|uninstall}` | session | sidecars accept `up`/`down` only; `{init:true}` enables-and-starts the sidecar. `404` unknown pair, `409 not_configured`, `503 host_required` (brokers are host processes) |
-| `POST /api/{vm,ts,pm2}/validate/{check}` | session | run one live check against the candidate config in the body, test-before-save. A failed check is `200 {ok:false}`, not an error; `404` unknown check, `503` when the host broker is unreachable |
+| `POST /api/vm/validate/{check}` | session | run one live check against the candidate config in the body, test-before-save. A failed check is `200 {ok:false}`, not an error; `404` unknown check, `503` when the host broker is unreachable |
+| `POST /api/{ts,pm2}/validate/{check}` | session | run one live check against the saved host-private policy; a body carrying a candidate block is `403 policy_host_only`. A failed check is `200 {ok:false}`; `404` unknown check, `503` when the host broker is unreachable |
 | `POST /api/browser`, `POST /api/web-search/validate` | session | `{action, config}` link/validate |
 | `PATCH /api/shells/{id}` | session | operational fields only — seed and L&S have no write endpoint at all, by law |
 | `PATCH /api/flags/{id}`, `PATCH /api/roadmap/{id}`, `PATCH /api/documents/{id}` | session | frozen documents refuse body edits |
 | `PATCH /api/sprints/{id}` | session | FnB lifecycle actions from the board |
 | `PUT /api/shells/{id}/skills/{skill_id}`, `PUT /api/flavors/{flavor}/skills/{skill_id}` | session | `{granted}`. `409` when the shell inherits from a flavor pack; `500 {ok:false, committed:true}` when the write landed but projection failed |
 | `PUT /api/roadmap/{id}/blockers` | session | `{blocked_by:[ids]}` replaces the set; empty clears it |
-| `PUT /api/vm`, `PUT /api/ts`, `PUT /api/pm2` | session | persist the block to `instance.json`; no key material |
+| `PUT /api/vm` | session | persist the block to `instance.json`; no key material |
+| `PUT /api/ts`, `PUT /api/pm2` | session | refused, `403 policy_host_only`: broker policy is set only with the host CLI (decision #479) |
 | `PUT /api/web-search`, `DELETE /api/web-search` | session | set/rotate or clear the stored key |
 | `DELETE /api/shells/{id}` | session | soft delete (`is_deleted=1`); `404` if already gone |
 
