@@ -17,6 +17,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR supersedes the run for the commit before it. Without this
+# every push queues another full gate behind results nobody will read.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   db-broker-postgres:
     name: DB broker PostgreSQL transactions
@@ -81,13 +87,16 @@ jobs:
           node-version: '22'
       # The test runner and the engine's pinned runtime dependencies.
       - name: Install Python test and runtime dependencies
-        run: pip install pytest -r requirements.txt
+        run: pip install pytest pytest-xdist -r requirements.txt
       - name: Install exact OpenCode compatibility binary
         run: npm install --global opencode-ai@1.18.9
       - name: Install and exercise the current browser MCP
         run: npm install --prefix .super-coder/browser --ignore-scripts --no-audit --no-fund --package-lock=false
+      # One worker per runner core. `loadfile` keeps each test file on a single
+      # worker, so module- and class-level fixtures still run once and tests
+      # that share state inside a file keep their order.
       - name: Run the suite
-        run: ./sc test tests/ -q
+        run: ./sc test tests/ -q -n auto --dist loadfile --durations=25
         env:
           SC_REQUIRE_OPENCODE_CANARY: '1'
           SC_REQUIRE_BROWSER_PACKAGE_CANARY: '1'
