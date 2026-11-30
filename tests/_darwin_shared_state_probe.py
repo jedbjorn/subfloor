@@ -1,4 +1,4 @@
-"""Check a macOS Docker context's state bind using only disposable files."""
+"""Disposable fixture for reproducing lock and WAL failures on shared storage."""
 from __future__ import annotations
 
 import csv
@@ -89,7 +89,10 @@ def _run_probe(scratch: Path, identity: str, phase: str) -> None:
 
 
 def check_state_mount(instance_config: Path, *, rootless: bool) -> None:
-    target = instance_state.prospective_state_mount(instance_config)
+    collection = instance_state._state_home(os.environ) / instance_state.STATE_VENDOR / instance_state.STATE_COLLECTION
+    config = instance_state._read_instance_config(instance_config, os.geteuid())
+    instance_id = instance_state._persisted_instance_id(config)
+    target = collection / instance_id if instance_id else collection
     # A fresh install has no instance identity or state directory yet. Probe
     # the filesystem that will hold it without creating that namespace.
     parent = next(path for path in (target, *target.parents) if path.is_dir())

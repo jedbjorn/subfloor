@@ -1198,7 +1198,7 @@ class SourceRepoDispatcherReconciliationTest(unittest.TestCase):
         )
 
     def test_update_reconciliation_uses_source_tree_dispatcher(self):
-        source = inspect.getsource(update.reconcile_under_cutover)
+        source = inspect.getsource(update.reconcile_host_release)
         self.assertIn("elif source:", source)
         self.assertIn("target_bytes=canonical.read_bytes()", source)
 
@@ -1490,6 +1490,25 @@ class UpdateRefPublicationTest(unittest.TestCase):
 
 
 class GeneratedArtifactMigrationTest(unittest.TestCase):
+    def test_mac_local_artifact_migration_never_resolves_the_owner_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / ".sc-state"
+            local = state / "local"
+            state.mkdir()
+            (state / "content.sql").write_text("inactive legacy fixture\n")
+            (state / "skills_retired.json").write_text("[]\n")
+
+            with (
+                mock.patch.object(update, "REPO_ROOT", root),
+                mock.patch.multiple(update.artifact_policy, STATE_DIR=state, LOCAL_DIR=local),
+                mock.patch.object(update.artifact_policy, "content_path", side_effect=AssertionError("snapshot lookup")),
+            ):
+                update.migrate_generated_artifacts_local(include_snapshot=False)
+
+            self.assertEqual((local / "skills_retired.json").read_text(), "[]\n")
+            self.assertFalse((local / "content.sql").exists())
+
     def test_legacy_artifacts_are_preserved_locally_then_untracked(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

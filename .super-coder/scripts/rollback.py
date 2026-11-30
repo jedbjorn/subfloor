@@ -25,6 +25,7 @@ Usage:
 """
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
 import sys
@@ -42,16 +43,16 @@ import callable_floor  # noqa: E402
 import db_backup as db_backup_mod  # noqa: E402
 import engine_manifest  # noqa: E402
 import instance_state  # noqa: E402
-import rebuild as rebuild_mod  # noqa: E402  (BACKUP_DIR, backup_db, prune_backups, KEEP_BACKUPS)
 import state_relocation  # noqa: E402
 import update as update_mod  # noqa: E402  (materialize_engine, super_coder_remote, git)
 
-DB_PATH = instance_state.active_database_path(ENGINE)
+if instance_state.darwin_owner_managed(ENGINE):
+    DB_PATH = BACKUP_DIR = rebuild_mod = None
+else:
+    import rebuild as rebuild_mod  # noqa: E402
 
-# Compatibility alias for callers that inspect the preferred location. Runtime
-# reads/writes use rebuild_mod.backup_dir() so every seat shares the same
-# fallback selection as rebuild and restart.
-BACKUP_DIR = rebuild_mod.BACKUP_DIR
+    DB_PATH = instance_state.active_database_path(ENGINE)
+    BACKUP_DIR = rebuild_mod.BACKUP_DIR
 
 
 def latest_db_restore_point() -> Path | None:
@@ -83,7 +84,7 @@ def restore_db(src: Path) -> None:
     print(f"→ restored DB from {src.name}")
 
 
-def restore_engine(prev_sha: str) -> None:
+def restore_engine(prev_sha: str, *, installed_sha: str | None = None) -> None:
     """Re-materialize the engine at the prior pin. The SHA should already be in
     the object store (it is the ref we updated *from*); fetch as a fallback."""
     fallback_used: list[bool] = []
@@ -92,7 +93,7 @@ def restore_engine(prev_sha: str) -> None:
         repo_root=REPO_ROOT,
         fallback_used=fallback_used,
     )
-    current_sha = ENGINE_REF.read_text().strip() if ENGINE_REF.exists() else ""
+    current_sha = installed_sha or (ENGINE_REF.read_text().strip() if ENGINE_REF.exists() else "")
     current_paths = (
         update_mod._engine_paths_for(
             current_sha,
@@ -157,7 +158,9 @@ def restore_engine(prev_sha: str) -> None:
         expected_ref=prev_sha,
         context="rollback",
     )
-    ENGINE_REF.write_text(prev_sha + "\n")
+    pending_ref = ENGINE_REF.with_suffix(".ref.pending")
+    pending_ref.write_text(prev_sha + "\n")
+    pending_ref.replace(ENGINE_REF)
     # Re-baseline the hash manifest at the restored engine — without this, the
     # next update would read every rolled-back file as a "local edit" and block.
     engine_manifest.write_manifest(
@@ -301,12 +304,41 @@ def _main_under_lease(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if os.environ.get(instance_state.DARWIN_VOLUME_STATE_ENV):
+        sys.exit("rollback: run this command from the Mac host's main checkout")
+    if instance_state.darwin_owner_managed(ENGINE):
+        from darwin_release import docker_release
+
+        try:
+            with docker_release(ENGINE, command="rollback") as release:
+                if release is not None:
+                    if argv:
+                        sys.exit("rollback: Docker-owned releases require the paired engine and database rollback")
+                    if update_mod.EJECTED_MARKER.exists() or update_mod.is_source_repo():
+                        sys.exit("rollback: Docker-owned release rollback requires an installed fork")
+                    release.rollback(
+                        callable_floor.read_engine_ref(REPO_ROOT),
+                        validate=update_mod.require_docker_release_floor, restore_engine=restore_engine,
+                    )
+                    ENGINE_REF_PREV.unlink(missing_ok=True)
+                    return 0
+        except (instance_state.InstanceStateError, state_relocation.RelocationError) as exc:
+            sys.exit(f"rollback: {exc}")
     # A durable publishing receipt has exactly one recovery verb: update.
     active = instance_state.active_database_path(ENGINE)
-    state = instance_state.maintenance_state(ENGINE)
-    with state_relocation.exclusive_maintenance(state, command="rollback"):
+    with state_relocation.native_maintenance(ENGINE, command="rollback"):
         state_relocation.refuse_live_database_owners(active)
+        if rebuild_mod is None:
+            bind_native_targets(active)
         return _main_under_lease(argv)
+
+
+def bind_native_targets(active: Path) -> None:
+    global DB_PATH, BACKUP_DIR, rebuild_mod
+    import rebuild as rebuild_mod
+
+    DB_PATH = active
+    BACKUP_DIR = rebuild_mod.BACKUP_DIR
 
 
 if __name__ == "__main__":

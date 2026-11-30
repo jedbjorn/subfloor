@@ -103,6 +103,10 @@ def _dev_offset(port: int, avoid: set[int] | None = None) -> int:
 
 
 def _sibling_ports() -> set[int]:
+    return _sibling_ports_for(REPO_ROOT, CONFIG)
+
+
+def _sibling_ports_for(checkout: Path, config: Path) -> set[int]:
     """Read both assigned ports from every sibling fork we can discover.
 
     Installed forks conventionally share one parent (for example ``~/Repos``).
@@ -112,12 +116,12 @@ def _sibling_ports() -> set[int]:
     """
     occupied: set[int] = set()
     try:
-        children = REPO_ROOT.parent.iterdir()
+        children = checkout.parent.iterdir()
     except OSError:
         return occupied
     for child in children:
         candidate = child / ".super-coder" / "instance.json"
-        if candidate == CONFIG or not candidate.is_file():
+        if candidate == config or not candidate.is_file():
             continue
         try:
             sibling = json.loads(candidate.read_text())
@@ -129,6 +133,21 @@ def _sibling_ports() -> set[int]:
             if isinstance(value, int):
                 occupied.add(value)
     return occupied
+
+
+def prospective(checkout: Path) -> dict:
+    """Resolve the unpublished fork's ports from its final checkout path."""
+    occupied = _sibling_ports_for(checkout, checkout / ".super-coder" / "instance.json")
+    review = _resolve_offset(_offset(str(checkout)), occupied)
+    preview = _resolve_offset(_offset(f"{checkout}:dev"), occupied | {review})
+    return {"port": review, "dev_port": preview}
+
+
+def _allocate_engine_ops_port(checkout: Path, cfg: dict) -> int:
+    occupied = _sibling_ports_for(checkout, checkout / ".super-coder" / "instance.json")
+    occupied.update(cfg[key] for key in ("port", "dev_port", "browser_port", "browser_proxy_port")
+                    if type(cfg.get(key)) is int)
+    return _resolve_offset(_offset(f"{checkout}:engine-ops"), occupied)
 
 
 def _derive(avoid: set[int] | None = None) -> dict:

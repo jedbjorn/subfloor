@@ -83,9 +83,7 @@ import shell_alias  # noqa: E402
 import instance_state  # noqa: E402
 import migrate as migrate_mod  # noqa: E402
 import ports  # noqa: E402
-import rebuild as rebuild_mod  # noqa: E402
 import seed_skills  # noqa: E402
-import shell_factory  # noqa: E402
 import skill_projection  # noqa: E402
 import state_relocation  # noqa: E402
 sys.path.insert(0, str(ENGINE / "render"))
@@ -94,7 +92,15 @@ import flat  # noqa: E402
 # Update is the one recovery command allowed to import while a durable
 # relocation publication is incomplete. It must run relocation under the
 # maintenance lease before this target is opened.
-DB_PATH = instance_state.maintenance_database_path(ENGINE)
+if instance_state.darwin_owner_managed(ENGINE):
+    # Git and release orchestration on the Mac must work while Docker owns
+    # the DB or a paired release receipt has fenced both runtimes.
+    DB_PATH = None
+    rebuild_mod = None
+else:
+    import rebuild as rebuild_mod  # noqa: E402
+
+    DB_PATH = instance_state.maintenance_database_path(ENGINE)
 
 EJECTED_MARKER = STATE_DIR / "ejected"
 
@@ -181,13 +187,19 @@ def snapshot_under_cutover() -> None:
 
 def bind_cutover_state(database: Path) -> None:
     """Rebind every imported state owner to the relocated canonical pair."""
-    global DB_PATH
+    global DB_PATH, rebuild_mod
     import snapshot as snapshot_mod
 
+    if rebuild_mod is None:
+        import rebuild as rebuild_mod
     DB_PATH = Path(database)
     snapshot_path = instance_state.active_snapshot_path(REPO_ROOT)
     rebuild_mod.bind_state_targets(database=DB_PATH, snapshot=snapshot_path)
     snapshot_mod.bind_state_targets(database=DB_PATH, snapshot=snapshot_path)
+
+
+def _database_path() -> Path:
+    return DB_PATH if DB_PATH is not None else instance_state.active_database_path(ENGINE)
 
 
 def run_update_compat() -> None:
@@ -1112,14 +1124,15 @@ LEGACY_GENERATED_PATHS = (
 )
 
 
-def migrate_generated_artifacts_local() -> None:
+def migrate_generated_artifacts_local(*, include_snapshot: bool = True) -> None:
     """Preserve legacy tracked state locally, then remove it from Git's index."""
-    copied = artifact_policy.prepare_local_state()
+    copied = artifact_policy.prepare_local_state(include_snapshot=include_snapshot)
     if copied:
         print(f"→ artifacts: localized {len(copied)} legacy state file(s)")
     tracked = [
         path for path in LEGACY_GENERATED_PATHS
-        if git("ls-files", "--error-unmatch", "--", path,
+        if (include_snapshot or path != ".sc-state/content.sql")
+        and git("ls-files", "--error-unmatch", "--", path,
                check=False).returncode == 0
     ]
     if not tracked:
@@ -1560,6 +1573,11 @@ def restart_review_servers(
 
 def migrate_with_service_cutover(*, backup: bool = True, reconcile=None) -> None:
     """Run all update reconciliation under one stopped-runtime lease."""
+    with instance_state.native_owner_fence(ENGINE):
+        _migrate_with_service_cutover(backup=backup, reconcile=reconcile)
+
+
+def _migrate_with_service_cutover(*, backup: bool, reconcile) -> None:
     state = instance_state.resolve(instance_config=ENGINE / "instance.json")
     try:
         runtime_intent = _load_runtime_intent(state)
@@ -1641,7 +1659,7 @@ def sync_skills() -> None:
         return
     seed_skills.validate_upstream_skill_namespace(
         seed_skills.seeded_skill_names())
-    con = db_driver.connect(DB_PATH)
+    con = db_driver.connect(_database_path())
     try:
         con.executescript(seed.read_text())
         con.commit()
@@ -1667,7 +1685,9 @@ def sync_skills() -> None:
 
 
 def regrant() -> int:
-    con = db_driver.connect(DB_PATH)
+    import shell_factory
+
+    con = db_driver.connect(_database_path())
     try:
         # Newly-added COMMON skills join every standard flavor pack and every
         # Bespoke shell. Opt-ins stay exactly where the operator assigned them.
@@ -1710,7 +1730,7 @@ def reconcile_skill_projections() -> dict:
         "complete": True,
         "render_issues": [],
     }
-    con = db_driver.connect(DB_PATH)
+    con = db_driver.connect(_database_path())
     try:
         try:
             summary = skill_projection.reconcile_existing_checkouts(con)
@@ -1798,13 +1818,24 @@ def reconcile_under_cutover(
 ) -> None:
     """Reconcile the new floor while relocation ownership is still held."""
     refresh_installed_brokers()
+    reconcile_database()
+    print("→ wire map automation + map the repo")
+    run_script("map_setup.py", update_target_ref=target_sha)
+    print("→ snapshot the live state")
+    snapshot_under_cutover()
+    reconcile_host_release(source=source, target_sha=target_sha, worktrees=worktrees, target_source=target_source)
+
+
+def reconcile_database() -> None:
+    """Reconcile the catalogue and projections where the DB lease is held."""
+    import shell_factory
 
     print("→ sync skills catalogue (id-stable)")
     sync_skills()
     print("→ re-grant catalogue skills to all shells")
     grant_changes = regrant()
     print(f"  {grant_changes} grant change(s)")
-    con = db_driver.connect(DB_PATH)
+    con = db_driver.connect(_database_path())
     try:
         prompt_changes = shell_factory.refresh_standard_prompts(con)
         con.commit()
@@ -1829,11 +1860,11 @@ def reconcile_under_cutover(
             "  note: DB and disk are current; already-running harness sessions may "
             "retain previously loaded skill text until reboot"
         )
-    print("→ wire map automation + map the repo")
-    run_script("map_setup.py", update_target_ref=target_sha)
-    print("→ snapshot the live state")
-    snapshot_under_cutover()
 
+
+def reconcile_host_release(
+    *, source: bool, target_sha: str | None, worktrees: tuple[Path, ...], target_source: str | None,
+) -> None:
     # The `subfloor` operator command (bash + fish function) rides every
     # update so a host whose shell config was reset gets it back; the bridge
     # in update_compat.py does the same from a newly materialized engine.
@@ -1863,6 +1894,14 @@ def reconcile_under_cutover(
             reconcile_linked_dispatchers(dispatcher_ref, worktrees=worktrees)
 
 
+def require_docker_release_floor(sha: str) -> None:
+    if not _engine_path_exists_at(sha, ".super-coder/scripts/darwin_release.py", repo_root=REPO_ROOT):
+        raise state_relocation.RelocationError(
+            "this engine ref cannot maintain Docker-owned Mac state; select a supported ref "
+            "or explicitly switch the stopped installation to the native owner first"
+        )
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="sc update", description=__doc__.split("\n")[0])
     parser.add_argument("--no-fetch", action="store_true", help="reconcile the current tree")
@@ -1871,9 +1910,30 @@ def main(argv: list[str]) -> int:
     target.add_argument("--branch", default="main", help="upstream branch to track")
     target.add_argument("--ref", help="exact upstream tag or commit")
     args = parser.parse_args(argv)
+    if os.environ.get(instance_state.DARWIN_VOLUME_STATE_ENV):
+        sys.exit("update: run this command from the Mac host's main checkout")
+    try:
+        if instance_state.darwin_owner_managed(ENGINE):
+            from darwin_release import docker_release
+
+            with docker_release(ENGINE, command="update") as release:
+                if release is not None:
+                    return _main(args, release=release)
+        with instance_state.native_owner_fence(ENGINE):
+            return _main(args)
+    except (instance_state.InstanceStateError, state_relocation.RelocationError) as exc:
+        sys.exit(f"update: {exc}")
+
+
+def _main(args: argparse.Namespace, *, release=None) -> int:
     no_fetch, force, branch, ref = args.no_fetch, args.force, args.branch, args.ref
     reset_update_report()
-    run_update_compat()
+    if release is None:
+        run_update_compat()
+
+    pending = release.pending_target() if release is not None else None
+    if pending is not None and not no_fetch and ref is not None and ref != pending:
+        raise state_relocation.RelocationError(f"retry with ./sc update --ref {pending} or run ./sc rollback")
 
     source = is_source_repo()
     if EJECTED_MARKER.exists() and not source:
@@ -1897,19 +1957,32 @@ def main(argv: list[str]) -> int:
     # is deliberately advisory: dirty, detached, offline, or diverged checkouts
     # warn and continue from their current tree. The one allowed mutation is an
     # explicit fast-forward; update never creates a merge, rebase, or reset.
-    if not no_fetch:
+    if not no_fetch and pending is None:
         sync_repo_checkout()
 
     target_sha = None
     target_source = None
-    if not source and not no_fetch:
-        target_sha = fetch_update_ref(branch, ref=ref)
+    if not source and (not no_fetch or pending is not None):
+        target_sha = pending or fetch_update_ref(branch, ref=ref)
         target_source = resolve_engine_source()
         if target_source is None:
             sys.exit(
                 "update: fetched engine remote has no supported absolute source "
                 "locator; engine.ref was not advanced"
             )
+    if release is not None:
+        previous = callable_floor.read_engine_ref(REPO_ROOT)
+        if source:
+            previous = git("rev-parse", "HEAD").stdout.strip()
+        if not previous:
+            raise state_relocation.RelocationError("update requires a valid previous engine ref to pair with the Docker DB")
+        require_docker_release_floor(previous)
+        require_docker_release_floor(target_sha or previous)
+        if pending is None and target_sha is not None:
+            check_local_edits(force, target_ref=target_sha)
+        release.prepare(previous, target_sha or previous)
+        if pending is not None and target_sha != previous:
+            no_fetch = False
     if source:
         # The source repo IS the engine — it has no upstream to materialize from
         # and must keep tracking .super-coder/. Reconcile its own tree only.
@@ -1928,12 +2001,17 @@ def main(argv: list[str]) -> int:
             sys.exit(f"update: {exc}")
         if changed_gitignore:
             print("→ .gitignore: installed canonical subfloor ignore block")
-        migrate_generated_artifacts_local()
+        if release is None:
+            migrate_generated_artifacts_local()
+        else:
+            # The snapshot stays with the Docker database. Only Mac-local
+            # artifacts are migrated here before owner reconciliation runs.
+            migrate_generated_artifacts_local(include_snapshot=False)
 
     if no_fetch:
         print("→ --no-fetch: reconciling against the current working tree "
               "(engine + engine.ref unchanged)")
-    else:
+    elif release is None or callable_floor.read_engine_ref(REPO_ROOT) != target_sha:
         assert target_sha is not None
         materialize_fetched_engine(
             target_sha, force=force, publish_ref=False
@@ -1962,19 +2040,35 @@ def main(argv: list[str]) -> int:
 
     # …and that covers the HOST only — see expire_sandbox_harnesses() for the
     # half of the fleet ensure_harnesses() cannot reach.
-    epoch = expire_sandbox_harnesses()
+    if release is None:
+        epoch = expire_sandbox_harnesses()
+    else:
+        # The release controller already proved the bound Docker runtime.
+        # Ordinary runtime selection remains fenced during publication.
+        epoch = install_mod.roll_harness_epoch()
     if epoch:
         print(f"→ expire the sandbox's baked harness CLIs (epoch {epoch})")
         print("  they reinstall on the next image build — normal `subfloor restart`")
 
-    migrate_with_service_cutover(
-        reconcile=lambda: reconcile_under_cutover(
+    if release is None:
+        migrate_with_service_cutover(reconcile=lambda: reconcile_under_cutover(
             source=source,
             target_sha=target_sha,
             worktrees=worktrees,
             target_source=target_source,
-        )
-    )
+        ))
+    else:
+        import map_setup
+        import update_compat
+
+        update_compat.reconcile_host_wrapper()
+        refresh_installed_brokers()
+        map_setup.wire_hooks()
+        if map_setup.map_repo.main():
+            raise state_relocation.RelocationError("map setup failed before the Docker release could be reconciled")
+        release.reconcile()
+        reconcile_host_release(source=source, target_sha=target_sha, worktrees=worktrees, target_source=target_source)
+        release.finish()
 
     print("\nupdate: done — new floor laid in place; your rows are intact.")
     render_update_report()

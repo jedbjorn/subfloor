@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".super-coder" / "scripts"))
-import darwin_sandbox_state as preflight
+import _darwin_shared_state_probe as preflight
 
 
 class StateMountTest(unittest.TestCase):

@@ -7077,13 +7077,12 @@ def main(argv):
     if port is None:
         port = ports_mod.resolve().get("port", 8800)
     try:
-        instance_state.active_database_path(ENGINE)
-        state = instance_state.maintenance_state(ENGINE)
-        # `_run_server` retains the combined on_started=_on_listening callback
-        # (which runs start_runtime_services) while this outer scope retains
-        # runtime ownership.
-        with state_relocation.shared_runtime(state, command="api-server"):
-            return _run_server(port)
+        with instance_state.native_owner_fence(ENGINE):
+            instance_state.active_database_path(ENGINE)
+            state = instance_state.maintenance_state(ENGINE)
+            # Keep the owner lease for the server and its runtime services.
+            with state_relocation.shared_runtime(state, command="api-server"):
+                return _run_server(port)
     except instance_state.MaintenanceCutoverRequired as exc:
         sys.exit(f"server: {exc}")
     except state_relocation.MaintenanceBusy as exc:

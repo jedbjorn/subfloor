@@ -6,6 +6,7 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,28 @@ import engine_identity  # noqa: E402
 
 class Stop(Exception):
     """Sentinel proving main reached the service cutover seam."""
+
+
+class DockerOwnerReleaseImportTest(unittest.TestCase):
+    def test_host_release_imports_do_not_resolve_the_inactive_database(self):
+        result = subprocess.run(
+            [sys.executable, "-c", """
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import instance_state
+with (
+    patch.object(instance_state, 'darwin_owner_managed', return_value=True),
+    patch.object(instance_state, 'active_database_path', side_effect=AssertionError('DB lookup')),
+    patch.object(instance_state, 'maintenance_database_path', side_effect=AssertionError('DB lookup')),
+):
+    import update
+    import rollback
+    assert update.DB_PATH is None and rollback.DB_PATH is None
+""", str(ENGINE / "scripts")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class UpdateServiceCutoverTest(unittest.TestCase):

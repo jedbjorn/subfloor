@@ -2896,4 +2896,4 @@ def set_terminal_tab_title(name: str) -> None:
 if __name__ == "__main__":
     from cli_entry import run_cli
 
-    run_cli(main)
+    run_cli(main, native_database=ENGINE)

@@ -11,6 +11,7 @@ harnesses, credentials, shared engine-base images, project files, branches, and
 unrelated Git configuration are outside this command's ownership boundary.
 Install-labeled fork-extension images and dependency volumes are removed only
 after the verified backup gate.
+Managed Mac installs retain the verified owner archive outside the checkout.
 
 Usage:
     ./sc remove [--dry-run] [--yes]
@@ -28,6 +29,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -170,18 +172,21 @@ def engine_drift(repo_root: Path) -> tuple[dict[str, str], list[str]]:
 
 def show_plan(
     repo_root: Path,
-    database: Path,
+    database: Path | str,
     worktrees: list[Path],
     edits: dict[str, str],
     added: list[str],
+    *,
+    mac_archive: Path | None = None,
 ) -> None:
     print("subfloor remove — teardown plan")
     print(f"  repository : {repo_root}")
-    print(f"  database   : {database if database.exists() else '(no live DB)'}")
-    print(
-        "  backups    : "
-        f"{instance_state.removal_backup_root(repo_root) / 'removal'}/<UTC timestamp>/"
-    )
+    display = "(no live DB)" if isinstance(database, Path) and not database.exists() else database
+    print(f"  database   : {display}")
+    if mac_archive is None:
+        print(f"  backups    : {instance_state.removal_backup_root(repo_root) / 'removal'}/<UTC timestamp>/")
+    else:
+        print(f"  backups    : verified Mac archive under {mac_archive}")
     print(f"  worktrees  : {len(worktrees)} clean managed worktree(s)")
     if edits or added:
         print(f"  engine drift: {len(edits)} changed + {len(added)} added file(s)")
@@ -225,14 +230,18 @@ def ensure_backup_ignore(repo_root: Path) -> None:
     )
 
 
-def new_backup_dir(repo_root: Path) -> Path:
-    private_state = instance_state._bound_private_state(repo_root / ".super-coder")
-    if private_state is not None and instance_state.active_database_path(
-        repo_root / ".super-coder", private_state=private_state
-    ) == private_state.database:
-        root = state_relocation.prepare_removal_archive(private_state) / "removal"
+def new_backup_dir(repo_root: Path, *, mac_archive: Path | None = None) -> Path:
+    if mac_archive is not None:
+        root = mac_archive / "removal"
+        state_relocation._ensure_private_directory(root)
     else:
-        root = instance_state.removal_backup_root(repo_root) / "removal"
+        private_state = instance_state._bound_private_state(repo_root / ".super-coder")
+        if private_state is not None and instance_state.active_database_path(
+            repo_root / ".super-coder", private_state=private_state
+        ) == private_state.database:
+            root = state_relocation.prepare_removal_archive(private_state) / "removal"
+        else:
+            root = instance_state.removal_backup_root(repo_root) / "removal"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     destination = root / stamp
     destination.mkdir(parents=True, mode=0o700)
@@ -267,18 +276,14 @@ def write_manifest(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
-def backup_database(
-    repo_root: Path,
-    destination: Path,
-    source: Path,
-) -> tuple[Path | None, dict]:
+def removal_manifest(repo_root: Path, destination: Path) -> dict:
     engine_ref_path = repo_root / ".sc-state" / "engine.ref"
     engine_ref = ""
     try:
         engine_ref = engine_ref_path.read_text().strip()
     except OSError:
         pass
-    data: dict = {
+    return {
         "format_version": 1,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "repository": str(repo_root),
@@ -288,6 +293,14 @@ def backup_database(
         "preserved": [str(destination)],
         "errors": [],
     }
+
+
+def backup_database(
+    repo_root: Path,
+    destination: Path,
+    source: Path,
+) -> tuple[Path | None, dict]:
+    data = removal_manifest(repo_root, destination)
     if not source.exists():
         data["database"] = None
         data["status"] = "backed_up"
@@ -349,27 +362,22 @@ def _pg_configured(repo_root: Path) -> bool:
     return "pg" in instance
 
 
-def quiesce_runtime(repo_root: Path) -> None:
-    stop_running_jobs(repo_root)
+def quiesce_runtime(repo_root: Path, *, mac_phase: str | None = None) -> None:
     docker = shutil.which("docker")
-    result = _run(str(repo_root / "sc"), "down", cwd=repo_root)
-    if result.stdout:
-        print(result.stdout.rstrip())
-    if result.returncode != 0:
-        # `sc down` ends with its PostgreSQL absence proof.  On a deliberately
-        # no-Docker host that proof cannot run even when this fork never
-        # configured a sidecar; all preceding host-broker shutdowns have still
-        # completed.  Accept only that narrow case, then prove the engine API
-        # listener is absent below.  A configured sidecar remains fail-closed.
-        if sys.platform != "darwin" and docker is None and not _pg_configured(repo_root):
-            print(
-                "→ no Docker CLI and no configured PG sidecar; checking host listener"
-            )
-        else:
-            raise RemoveError(
-                "runtime shutdown failed: "
-                + ((result.stderr or result.stdout).strip() or str(result.returncode))
-            )
+    if mac_phase not in ("removing", "removed"):
+        stop_running_jobs(repo_root)
+        result = _run(str(repo_root / "sc"), "down", cwd=repo_root)
+        if result.stdout:
+            print(result.stdout.rstrip())
+        if result.returncode != 0:
+            # A no-Docker Linux host cannot run the sidecar absence check.
+            if sys.platform != "darwin" and docker is None and not _pg_configured(repo_root):
+                print("→ no Docker CLI and no configured PG sidecar; checking host listener")
+            else:
+                raise RemoveError(
+                    "runtime shutdown failed: "
+                    + ((result.stderr or result.stdout).strip() or str(result.returncode))
+                )
     if sys.platform == "darwin":
         from launchd_services import BROKERS, Job, ServiceError
 
@@ -378,7 +386,7 @@ def quiesce_runtime(repo_root: Path) -> None:
                 Job(kind).stop(uninstall=True)
         except (OSError, ValueError, ServiceError, subprocess.SubprocessError) as exc:
             raise RemoveError(f"launchd broker shutdown failed: {exc}") from exc
-    if docker:
+    if docker and mac_phase is None:
         names = _run(
             docker,
             "ps",
@@ -561,13 +569,58 @@ def remove_installation(repo_root: Path) -> tuple[list[str], list[str]]:
     return removed, preserved
 
 
-def cleanup_devkit_resources(repo_root: Path) -> list[str]:
+def cleanup_devkit_resources(repo_root: Path, *, docker_binding=None) -> list[str]:
     if shutil.which("docker") is None:
         return []
+    runner = subprocess.run
+    if docker_binding is not None:
+        from darwin_docker_state import DockerOwner, bound_subprocess
+
+        engine = repo_root / ".super-coder"
+        native = instance_state.resolve(instance_config=engine / "instance.json", create=False)
+        docker = DockerOwner(engine, native.instance_id, docker_binding)
+        docker.validate_backend(require_image=False)
+        runner = bound_subprocess(docker.binding.context, timeout=60)
     try:
-        return sandbox_devkit.cleanup_owned_resources(repo_root / ".super-coder")
+        return sandbox_devkit.cleanup_owned_resources(repo_root / ".super-coder", runner=runner)
     except sandbox_devkit.SandboxImageError as exc:
         raise RemoveError(f"could not remove owned dev-kit resources: {exc}") from exc
+
+
+def inspect_mac_removal(engine: Path, private_state: instance_state.InstanceState | None):
+    if not instance_state.darwin_owner_managed(engine):
+        return None
+    from state_switch import SwitchControl
+
+    if private_state is None:
+        raise RemoveError("cannot establish the Mac installation's state identity")
+    control = SwitchControl(private_state)
+    with control.fence(exclusive=False):
+        record = control.read()
+        if record.operation != "remove":
+            _ = record.active
+    return control, record
+
+
+def backup_and_remove_mac_owner(repo_root: Path, destination: Path, record) -> dict:
+    import darwin_state_control
+    import state_transfer
+
+    archive = darwin_state_control.remove_docker_state(repo_root / ".super-coder")
+    verified = state_transfer.verify_archive(archive, record.instance_id)
+    backup = archive / state_transfer.DATABASE
+    data = removal_manifest(repo_root, destination)
+    data["preserved"].append(str(archive))
+    data["database"] = {
+        "file": str(backup),
+        "bytes": backup.stat().st_size,
+        "sha256": verified["files"][state_transfer.DATABASE],
+        "user_version": verified["database"]["user_version"],
+        "integrity_check": verified["database"]["integrity"],
+    }
+    data["removed"].append(f"docker volume {record.binding.volume}")
+    data["status"] = "backed_up"
+    return data
 
 
 def verify_removed(repo_root: Path) -> list[str]:
@@ -619,12 +672,23 @@ def main(argv: list[str]) -> int:
     args = build_parser().parse_args(argv)
     manifest_path: Path | None = None
     data: dict | None = None
-    maintenance_lease = None
+    maintenance = ExitStack()
     try:
+        if os.environ.get("SC_SANDBOX") and os.environ.get(instance_state.DARWIN_VOLUME_STATE_ENV):
+            raise RemoveError("remove this installation from the Mac host's main checkout")
         repo_root = validate_target()
         engine = repo_root / ".super-coder"
         private_state = instance_state._bound_private_state(engine)
-        database = instance_state.active_database_path(engine)
+        managed_mac = inspect_mac_removal(engine, private_state)
+        if managed_mac is None:
+            database = instance_state.active_database_path(engine)
+            show_database = database
+            mac_archive = None
+        else:
+            control, record = managed_mac
+            mac_archive = control.root
+            owner = record.source if record.operation == "remove" else record.active
+            show_database = f"Docker volume {record.binding.volume}" if owner == "docker" else private_state.database
         worktrees = managed_worktrees(repo_root)
         dirty = dirty_worktrees(worktrees)
         if dirty:
@@ -637,26 +701,30 @@ def main(argv: list[str]) -> int:
             install.validate_gitignore(repo_root)
         except install.GitignoreError as exc:
             raise RemoveError(str(exc)) from exc
-        show_plan(repo_root, database, worktrees, edits, added)
+        show_plan(repo_root, show_database, worktrees, edits, added, mac_archive=mac_archive)
         if args.dry_run:
             print("dry-run: no services stopped and no files changed")
             return 0
         if not args.yes:
             confirm(repo_root)
 
+        if managed_mac is None:
+            maintenance.enter_context(instance_state.native_owner_fence(engine))
         ensure_backup_ignore(repo_root)
-        destination = new_backup_dir(repo_root)
+        destination = new_backup_dir(repo_root, mac_archive=mac_archive)
         print(f"→ backup destination ready: {destination}")
-        quiesce_runtime(repo_root)
-        lease_state = private_state or instance_state.maintenance_state(engine)
-        maintenance_lease = state_relocation.exclusive_maintenance(
-            lease_state, command="remove"
-        )
-        maintenance_lease.__enter__()
-        state_relocation.refuse_live_database_owners(database)
-        remove_worktrees(repo_root, worktrees)
-
-        _backup, data = backup_database(repo_root, destination, database)
+        if managed_mac is None:
+            quiesce_runtime(repo_root)
+            lease_state = private_state or instance_state.maintenance_state(engine)
+            maintenance.enter_context(
+                state_relocation.exclusive_maintenance(lease_state, command="remove")
+            )
+            state_relocation.refuse_live_database_owners(database)
+            remove_worktrees(repo_root, worktrees)
+            _backup, data = backup_database(repo_root, destination, database)
+        else:
+            quiesce_runtime(repo_root, mac_phase=record.phase)
+            data = backup_and_remove_mac_owner(repo_root, destination, record)
         manifest_path = destination / "manifest.json"
         _ACTIVE_DATA = data
         _ACTIVE_MANIFEST = manifest_path
@@ -668,11 +736,18 @@ def main(argv: list[str]) -> int:
                 f"→ verified WAL-safe DB backup: {destination / data['database']['file']}"
             )
 
-        data["removed"].extend(cleanup_devkit_resources(repo_root))
+        if managed_mac is None:
+            data["removed"].extend(cleanup_devkit_resources(repo_root))
+        else:
+            from darwin_state_control import clear_removed_native_state
+
+            remove_worktrees(repo_root, worktrees)
+            data["removed"].extend(cleanup_devkit_resources(repo_root, docker_binding=record.binding))
+            data["preserved"].append(str(clear_removed_native_state(engine)))
         removed, preserved = remove_installation(repo_root)
         data["removed"].extend(removed)
         data["preserved"].extend(preserved)
-        if private_state is not None and database == private_state.database:
+        if managed_mac is None and private_state is not None and database == private_state.database:
             if _backup is None:
                 raise RemoveError("private live state disappeared before removal")
             state_relocation.remove_private_state(
@@ -704,7 +779,10 @@ def main(argv: list[str]) -> int:
         print(f"  preserved backup: {destination}")
         print("  review and commit the teardown with: git status")
         return 0
-    except (RemoveError, OSError, sqlite3.Error) as exc:
+    except (
+        RemoveError, instance_state.InstanceStateError,
+        state_relocation.RelocationError, OSError, sqlite3.Error, subprocess.SubprocessError,
+    ) as exc:
         if manifest_path is not None and data is not None:
             data["status"] = "partial"
             data.setdefault("errors", []).append(str(exc))
@@ -716,8 +794,7 @@ def main(argv: list[str]) -> int:
         print(f"remove: {exc}", file=sys.stderr)
         return 1
     finally:
-        if maintenance_lease is not None:
-            maintenance_lease.__exit__(None, None, None)
+        maintenance.close()
 
 
 if __name__ == "__main__":

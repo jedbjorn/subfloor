@@ -23,7 +23,7 @@ import instance_state
 
 RECEIPT_VERSION = 1
 GENERATION_LENGTH = 32
-DATABASE_SUFFIXES = ("", "-wal", "-shm")
+DATABASE_SUFFIXES = ("", "-wal", "-shm", "-journal")
 
 
 class RelocationError(RuntimeError):
@@ -121,8 +121,12 @@ def _ensure_private_directory(path: Path, *, create: bool = True) -> None:
     if not (path.exists() or path.is_symlink()):
         if not create:
             raise RelocationError(f"private directory is missing: {path.name}")
-        path.mkdir(parents=True, mode=0o700)
-        os.chmod(path, 0o700)
+        try:
+            path.mkdir(parents=True, mode=0o700)
+        except FileExistsError:
+            pass  # A concurrent owner may have created the same directory.
+        else:
+            os.chmod(path, 0o700)
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         raise RelocationError(f"refusing unsafe private directory: {path.name}")
@@ -169,6 +173,19 @@ def exclusive_maintenance(
 
 
 @contextmanager
+def native_maintenance(
+    engine: Path, *, command: str, state: instance_state.InstanceState | None = None,
+) -> Iterator[None]:
+    """Keep the installation's Mac fence and owner lease through maintenance."""
+    with instance_state.native_owner_fence(engine) as native:
+        lease_state = state or instance_state.maintenance_state(engine)
+        if native is not None and lease_state != native:
+            raise RelocationError("maintenance state does not match the fenced Mac owner")
+        with exclusive_maintenance(lease_state, command=command):
+            yield
+
+
+@contextmanager
 def shared_runtime(
     state: instance_state.InstanceState,
     *,
@@ -209,7 +226,7 @@ def refuse_live_database_owners(
     *,
     proc_root: Path = Path("/proc"),
 ) -> None:
-    """Refuse a legacy process holding the DB or either SQLite sidecar open."""
+    """Refuse a legacy process holding the DB or a SQLite sidecar open."""
     targets = tuple(Path(str(database) + suffix) for suffix in DATABASE_SUFFIXES)
     if sys.platform == "darwin":
         existing = [str(path) for path in targets if path.exists()]
@@ -289,7 +306,7 @@ def refuse_live_database_owners(
 def database_fingerprint(path: Path) -> dict:
     if not path.is_file() or path.is_symlink():
         raise RelocationError(f"refusing missing, symlinked, or non-file DB: {path}")
-    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    connection = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)
     try:
         integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
         if integrity != "ok":
@@ -326,7 +343,7 @@ def database_fingerprint(path: Path) -> dict:
 def _sqlite_backup(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     destination.unlink(missing_ok=True)
-    source_connection = sqlite3.connect(source)
+    source_connection = sqlite3.connect(f"{source.absolute().as_uri()}?mode=ro", uri=True)
     destination_connection = sqlite3.connect(destination)
     try:
         with destination_connection:
@@ -352,6 +369,11 @@ def _verified_backup(
     return destination
 
 
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 def _copy_file_verified(source: Path, destination: Path) -> None:
     if source.is_symlink() or not source.is_file():
         raise RelocationError(f"refusing unsafe legacy state file: {source}")
@@ -359,19 +381,17 @@ def _copy_file_verified(source: Path, destination: Path) -> None:
     if destination.exists():
         if destination.is_symlink() or not destination.is_file():
             raise RelocationError(f"refusing unsafe private state file: {destination}")
-        if hashlib.sha256(destination.read_bytes()).digest() != hashlib.sha256(
-            source.read_bytes()
-        ).digest():
+        if _file_sha256(destination) != _file_sha256(source):
             raise RelocationError(f"conflicting legacy and private state: {source.name}")
         return
     temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
     shutil.copy2(source, temporary)
     os.chmod(temporary, 0o600)
-    if hashlib.sha256(temporary.read_bytes()).digest() != hashlib.sha256(
-        source.read_bytes()
-    ).digest():
+    if _file_sha256(temporary) != _file_sha256(source):
         temporary.unlink(missing_ok=True)
         raise RelocationError(f"state copy verification failed: {source.name}")
+    with temporary.open("rb") as handle:
+        os.fsync(handle.fileno())
     os.replace(temporary, destination)
     _fsync_directory(destination.parent)
 
@@ -500,7 +520,7 @@ def relocate_legacy_state(
     lease = (
         nullcontext()
         if lease_held
-        else exclusive_maintenance(resolved, command=command)
+        else native_maintenance(engine, state=resolved, command=command)
     )
     with lease:
         receipt = _read_receipt(resolved)
@@ -600,7 +620,7 @@ def restore_legacy_for_old_floor(
     lease = (
         nullcontext()
         if lease_held
-        else exclusive_maintenance(state, command="rollback-to-legacy")
+        else native_maintenance(engine, state=state, command="rollback-to-legacy")
     )
     with lease:
         refuse_live_database_owners(state.database, proc_root=proc_root)

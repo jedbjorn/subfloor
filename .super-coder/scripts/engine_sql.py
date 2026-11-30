@@ -81,6 +81,11 @@ def main(argv: list[str]) -> int:
         sys.exit("usage: engine_sql.py <read-only|read-write> [sqlite3 args]")
     mode, sqlite_args = argv[0], argv[1:]
     token = _admin_token()
+    with instance_state.native_database_access(ENGINE, command="engine-sql"):
+        return _run_local(token, mode, sqlite_args)
+
+
+def _run_local(token: str, mode: str, sqlite_args: list[str]) -> int:
     db_path = instance_state.active_database_path(ENGINE)
     _require_local_admin(token, db_path)
 
