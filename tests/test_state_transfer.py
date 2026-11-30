@@ -137,6 +137,21 @@ class OwnerTransferTests(unittest.TestCase):
         with closing(sqlite3.connect(archive / state_transfer.DATABASE)) as backup:
             self.assertEqual(backup.execute("SELECT id FROM fixture ORDER BY id").fetchall(), [(1,), (2,)])
 
+    def test_pending_owner_migration_fences_runtime_until_verified_restore_finishes(self):
+        ready = self.ready_docker_receipt()
+        with self.control.fence(exclusive=True):
+            pending = self.control.begin_migration(ready.transfer, "a" * 64, ready.manifest)
+            with self.assertRaisesRegex(relocation.MaintenanceBusy, "migration is pending"):
+                self.control.read()
+            self.assertEqual(self.control.read(resume_migration=True), ready)
+            restoring = self.control.begin_migration_restore(pending)
+            self.assertEqual(self.control.pending_migration(), restoring)
+            self.assertEqual(restoring["phase"], "restoring")
+            with self.assertRaisesRegex(relocation.RelocationError, "changed during maintenance"):
+                self.control.finish_migration(pending)
+            self.control.finish_migration(restoring)
+            self.assertEqual(self.control.read(), ready)
+
     def test_closed_transfer_excludes_host_artifacts_and_survives_partial_publication(self):
         self.native.snapshot.write_text("snapshot at native owner")
         (self.native.root / "web_search.json").write_text("fixture Tavily key")

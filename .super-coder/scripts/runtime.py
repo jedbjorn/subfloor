@@ -23,7 +23,7 @@ Usage:
 On macOS, stop the installation with ./sc down before switching. The switch
 copies the engine state between the Mac and its bound Linux Docker volume.
     ./sc runtime backup              # save a stopped owner's state on the Mac
-    ./sc runtime restore ARCHIVE_ID  # restore a missing bound Docker volume
+    ./sc runtime restore ARCHIVE_ID  # restore a lost volume or interrupted migration
 """
 from __future__ import annotations
 

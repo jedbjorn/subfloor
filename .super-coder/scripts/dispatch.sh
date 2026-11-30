@@ -1530,7 +1530,11 @@ case "$cmd" in
   # after the help question, before the action.
   rebuild)      sc_help_form "$@" || sc_refuse_linked rebuild "$(sc_engine_db)"
                 exec "$PY" "$S/rebuild.py" "$@" ;;
-  migrate)      sc_help_form "$@" || sc_refuse_linked migrate "$(sc_engine_db)"
+  migrate)      if sc_darwin && [ "$#" -eq 0 ]; then
+                  sc_refuse_linked migrate "the engine state owner of $LIVE_ROOT"
+                  exec "$PY" "$S/migrate.py" --installed-mac-owner
+                fi
+                sc_help_form "$@" || sc_refuse_linked migrate "$(sc_engine_db)"
                 exec "$PY" "$S/migrate.py" "$(sc_engine_db)" "$@" ;;
   migration)    exec "$PY" "$CALLER_ENGINE/scripts/migration.py" "$@" ;;
   # snapshot/render name the artifact they would overwrite as well as the DB

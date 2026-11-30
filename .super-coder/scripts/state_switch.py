@@ -17,6 +17,7 @@ import state_transfer
 OWNERS = frozenset({"native", "docker"})
 RECEIPT = "switch.json"
 VERSION = 1
+MIGRATION_RECEIPT = "owner-migration.json"
 
 
 def receipt_path(instance_id: str, instance_root: Path) -> Path:
@@ -126,8 +127,11 @@ class SwitchControl:
             raise relocation.RelocationError("invalid Mac state archive identifier")
         return self.root / f"archive-{transfer}"
 
-    def read(self) -> SwitchReceipt:
+    def read(self, *, resume_migration: bool = False) -> SwitchReceipt:
         relocation._ensure_private_directory(self.root, create=False)
+        pending = self.root / MIGRATION_RECEIPT
+        if not resume_migration and (pending.exists() or pending.is_symlink()):
+            raise relocation.MaintenanceBusy("Docker owner migration is pending; check recovery with ./sc migrate")
         instance_state._lstat_owned_regular(self.receipt, "state switch receipt", os.geteuid())
         raw = instance_state._load_json_object(self.receipt, "state switch receipt")
         if raw.pop("version", None) != VERSION:
@@ -197,3 +201,42 @@ class SwitchControl:
         if self.read() != previous or previous.active != "docker":
             raise relocation.RelocationError("cannot change a stale or inactive runtime image binding")
         return self._write(replace(previous, binding=replace(previous.binding, image=image)))
+
+    def pending_migration(self) -> dict | None:
+        path = self.root / MIGRATION_RECEIPT
+        if not (path.exists() or path.is_symlink()):
+            return None
+        instance_state._lstat_owned_regular(path, "owner migration receipt", os.geteuid())
+        record = instance_state._load_json_object(path, "owner migration receipt")
+        if (
+            record.get("version") != VERSION or record.get("instance_id") != self.instance_id
+            or not instance_state._valid_instance_id(record.get("transfer"))
+            or not state_transfer._hex(record.get("migration_digest"), 64)
+            or record.get("phase") not in ("migrating", "restoring")
+        ):
+            raise relocation.RelocationError("invalid Docker owner migration receipt")
+        state_transfer.validate_manifest(record.get("archive"), self.instance_id)
+        return record
+
+    def begin_migration(self, transfer: str, migration_digest: str, archive: dict) -> dict:
+        if self.pending_migration() is not None or self.read().active != "docker":
+            raise relocation.RelocationError("cannot begin a second Docker owner migration")
+        record = {
+            "version": VERSION, "instance_id": self.instance_id, "transfer": transfer,
+            "phase": "migrating", "migration_digest": migration_digest, "archive": archive,
+        }
+        relocation._atomic_write_json(self.root / MIGRATION_RECEIPT, record)
+        return record
+
+    def begin_migration_restore(self, record: dict) -> dict:
+        if self.pending_migration() != record:
+            raise relocation.RelocationError("Docker owner migration receipt changed before recovery")
+        record = {**record, "phase": "restoring"}
+        relocation._atomic_write_json(self.root / MIGRATION_RECEIPT, record)
+        return record
+
+    def finish_migration(self, record: dict) -> None:
+        if self.pending_migration() != record:
+            raise relocation.RelocationError("Docker owner migration receipt changed during maintenance")
+        (self.root / MIGRATION_RECEIPT).unlink()
+        relocation._fsync_directory(self.root)

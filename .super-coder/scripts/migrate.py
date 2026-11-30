@@ -17,7 +17,9 @@ Usage:
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -39,6 +41,17 @@ _TXN_BEGIN = re.compile(r"^\s*BEGIN(\s+TRANSACTION)?\s*;\s*$", re.IGNORECASE)
 _TXN_COMMIT = re.compile(r"^\s*(COMMIT|END\s+TRANSACTION)\s*;\s*$", re.IGNORECASE)
 _FOREIGN_KEYS_OFF = "-- migrate: foreign-keys-off"
 _GOVERNING_REVISION_MIGRATION = "0204_sprint_governing_revision_evidence.sql"
+
+
+def source_digest() -> str:
+    """Bind the exact runner and SQL set across retries and seats."""
+    if not MIGRATIONS_DIR.is_dir():
+        raise OSError(f"installed migrations directory is missing: {MIGRATIONS_DIR}")
+    digest = hashlib.sha256()
+    for path in (Path(__file__), *sorted(MIGRATIONS_DIR.glob("*.sql"))):
+        digest.update(path.name.encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def applied_set(con) -> set[str]:
@@ -211,9 +224,25 @@ def parse_args(argv: list[str]) -> str:
 
 
 def cli_main(argv: list[str]) -> int:
+    if sys.platform == "darwin" and argv == ["--installed-mac-owner"]:
+        from darwin_state_control import migrate_if_docker_owner
+
+        try:
+            if migrate_if_docker_owner(ENGINE):
+                return 0
+            return migrate_canonical()
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            print(f"migrate: {exc}", file=sys.stderr)
+            return 1
     db_path = parse_args(argv)
+    if os.environ.get(instance_state.DARWIN_VOLUME_STATE_ENV):
+        sys.exit("migrate: stop the sandbox and run ./sc migrate on the Mac host")
+    return migrate_canonical(db_path)
+
+
+def migrate_canonical(db_path: str | None = None) -> int:
     active = instance_state.active_database_path(ENGINE)
-    target = Path(db_path).resolve()
+    target = Path(db_path).resolve() if db_path is not None else active.resolve()
     if target != active.resolve():
         raise SystemExit(
             f"migrate: refusing non-canonical target {target}; expected {active}"

@@ -55,6 +55,13 @@ def _capture_archive(
         return state_transfer.read_stream(stream, archive, native.instance_id)
 
 
+def _stage_docker(docker: DockerOwner, archive: Path, arguments: tuple[str, str]) -> None:
+    with tempfile.TemporaryFile(dir=archive.parent) as stream:
+        state_transfer.write_stream(archive, docker.instance_id, stream)
+        stream.seek(0)
+        docker.run("stage", *arguments, source=stream)
+
+
 def _advance(
     native: instance_state.InstanceState, docker: DockerOwner, control: SwitchControl,
     record: SwitchReceipt,
@@ -70,10 +77,7 @@ def _advance(
 
     if record.phase == "preparing":
         if docker_target:
-            with tempfile.TemporaryFile(dir=control.root) as stream:
-                state_transfer.write_stream(archive, native.instance_id, stream)
-                stream.seek(0)
-                docker.run("stage", *arguments, source=stream)
+            _stage_docker(docker, archive, arguments)
         else:
             state_transfer.stage(archive, stage, native.instance_id, expected=manifest)
         record = control.advance(record, "staged", manifest=manifest)
@@ -190,12 +194,16 @@ def backup_owner(engine: Path) -> Path:
 
 
 def restore_missing_volume(engine: Path, archive_id: str) -> SwitchReceipt:
-    """Restore the exact missing Docker owner's DB from an explicitly selected backup."""
+    """Restore a lost volume or recover a pending migration from its backup."""
     with _stopped_installation(engine, command="state-restore") as (engine_root, native, control):
-        record = control.read()
+        record = control.read(resume_migration=True)
         archive = control.archive_path(archive_id)
         docker = DockerOwner(engine_root, native.instance_id, record.binding)
         docker.validate_backend()
+        migration = control.pending_migration()
+        if migration is not None:
+            _restore_migration(record, migration, archive_id, control, docker)
+            return record
         if record.operation == "restore" and record.phase != "ready":
             if record.transfer != archive_id:
                 raise relocation.RelocationError("resume the restoration with the originally selected archive")
@@ -206,6 +214,24 @@ def restore_missing_volume(engine: Path, archive_id: str) -> SwitchReceipt:
             manifest = state_transfer.verify_archive(archive, native.instance_id)
             record = control.begin_archive_action(record, "restore", archive_id, manifest)
         return _resume(native, docker, control, record)
+
+
+def _restore_migration(
+    record: SwitchReceipt, migration: dict, archive_id: str, control: SwitchControl, docker: DockerOwner,
+) -> None:
+    if record.active != "docker" or migration["transfer"] != archive_id:
+        raise relocation.RelocationError("recover using the exact pre-migration Mac archive")
+    archive = control.archive_path(archive_id)
+    manifest = state_transfer.verify_archive(archive, docker.instance_id, expected=migration["archive"])
+    pending = control.begin_migration_restore(migration)
+    if not docker.volume_exists():
+        docker.initialize_volume()
+    arguments = archive_id, json.dumps(manifest, separators=(",", ":"))
+    _stage_docker(docker, archive, arguments)
+    docker.run("publish", *arguments)
+    docker.run("verify", *arguments)
+    state_transfer.verify_archive(archive, docker.instance_id, expected=manifest)
+    control.finish_migration(pending)
 
 
 def remove_docker_state(engine: Path) -> Path:
@@ -265,3 +291,42 @@ def rebind_runtime_image(engine: Path, image: str) -> None:
             candidate = DockerOwner(engine_root, native.instance_id, replace(record.binding, image=image_id))
             candidate.run("check")
             control.rebind_image(record, image_id)
+
+
+def migrate_if_docker_owner(engine: Path) -> bool:
+    """Migrate the selected Linux owner and keep a verified pre-migration archive."""
+    import migrate
+
+    if not instance_state.darwin_owner_managed(engine):
+        return False
+    native = instance_state.resolve(instance_config=engine / "instance.json", create=False)
+    control = SwitchControl(native)
+    with control.fence(exclusive=False):
+        if control.read(resume_migration=True).active != "docker":
+            return False
+    with _stopped_installation(engine, command="owner-migration") as (engine_root, native, control):
+        record = control.read(resume_migration=True)
+        if record.active != "docker":
+            raise relocation.RelocationError("the Docker owner changed before migration")
+        docker = DockerOwner(engine_root, native.instance_id, record.binding)
+        digest = migrate.source_digest()
+        pending = control.pending_migration()
+        if pending is None:
+            transfer = secrets.token_hex(16)
+            archive = control.archive_path(transfer)
+            manifest = _capture_archive(native, docker, "docker", archive)
+            pending = control.begin_migration(transfer, digest, manifest)
+        elif pending["phase"] == "restoring":
+            raise relocation.RelocationError(f"continue with ./sc runtime restore {pending['transfer']}")
+        elif pending["migration_digest"] != digest:
+            raise relocation.RelocationError(
+                "restore the originally installed migration sources before retrying or "
+                f"recover the previous DB with ./sc runtime restore {pending['transfer']}"
+            )
+        archive = control.archive_path(pending["transfer"])
+        state_transfer.verify_archive(archive, native.instance_id, expected=pending["archive"])
+        print(f"Verified pre-migration Mac archive at {archive}", flush=True)
+        print(docker.run("migrate", digest).decode(), end="")
+        state_transfer.verify_archive(archive, native.instance_id, expected=pending["archive"])
+        control.finish_migration(pending)
+    return True
