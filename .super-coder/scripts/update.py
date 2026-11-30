@@ -1124,14 +1124,15 @@ LEGACY_GENERATED_PATHS = (
 )
 
 
-def migrate_generated_artifacts_local() -> None:
+def migrate_generated_artifacts_local(*, include_snapshot: bool = True) -> None:
     """Preserve legacy tracked state locally, then remove it from Git's index."""
-    copied = artifact_policy.prepare_local_state()
+    copied = artifact_policy.prepare_local_state(include_snapshot=include_snapshot)
     if copied:
         print(f"→ artifacts: localized {len(copied)} legacy state file(s)")
     tracked = [
         path for path in LEGACY_GENERATED_PATHS
-        if git("ls-files", "--error-unmatch", "--", path,
+        if (include_snapshot or path != ".sc-state/content.sql")
+        and git("ls-files", "--error-unmatch", "--", path,
                check=False).returncode == 0
     ]
     if not tracked:
@@ -2000,7 +2001,12 @@ def _main(args: argparse.Namespace, *, release=None) -> int:
             sys.exit(f"update: {exc}")
         if changed_gitignore:
             print("→ .gitignore: installed canonical subfloor ignore block")
-        migrate_generated_artifacts_local()
+        if release is None:
+            migrate_generated_artifacts_local()
+        else:
+            # The snapshot stays with the Docker database. Only Mac-local
+            # artifacts are migrated here before owner reconciliation runs.
+            migrate_generated_artifacts_local(include_snapshot=False)
 
     if no_fetch:
         print("→ --no-fetch: reconciling against the current working tree "
