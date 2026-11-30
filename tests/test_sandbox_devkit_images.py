@@ -1050,7 +1050,10 @@ class SandboxImagePlanTest(unittest.TestCase):
                 )
             return docker(command, **kwargs)
 
-        with mock.patch.object(sandbox_devkit.sys, "platform", "darwin"):
+        with (
+            mock.patch.object(sandbox_devkit.sys, "platform", "darwin"),
+            mock.patch("darwin_lima.Lima.load"),
+        ):
             with self.assertRaisesRegex(SandboxImageError, "selected Mac context") as error:
                 docker_run(
                     plan, ("-d", "-e", f"MISTRAL_API_KEY={fixture_key}", MOUNT_MARKER,

@@ -46,6 +46,7 @@ def bound_owner(engine: Path) -> Iterator[tuple[SwitchControl, DockerOwner]]:
 
 def docker_arguments(
     args: Sequence[str], checkout: Path, docker: DockerOwner, *, image: str, user: str,
+    verified_bridge: str | None = None,
 ) -> list[str]:
     """Use the exact Linux-local volume and image with one portable checkout bind."""
     result = list(args)
@@ -70,8 +71,10 @@ def docker_arguments(
     network = docker.network
     if networks and networks != [network]:
         raise relocation.RelocationError("Mac sandbox must use this installation's private Docker network")
+    if networks and verified_bridge is not None:
+        result[result.index("--network") + 1] = verified_bridge
     return [
-        *([] if networks else ["--network", network]),
+        *([] if networks else ["--network", verified_bridge or network]),
         "--label", f"{LABEL}={docker.instance_id}", "--mount", docker.volume_mount,
         "-e", f"XDG_STATE_HOME={VOLUME_ROOT}", "-e", f"{instance_state.DARWIN_VOLUME_STATE_ENV}=1",
         *result,
@@ -154,10 +157,12 @@ def _supervise_container(status_fd, descriptor, control, docker, checkout, engin
         image = sandbox_devkit._selected_tag(plan)
         docker.validate_runtime_image(image)
         try:
-            with sidecar_control(control, docker) as sidecar:
-                sidecar.ensure_network()
+            with sidecar_control(control, docker):
+                bridge = preflight(docker, keep_network=True)
                 sandbox_devkit.launch_container(
-                    plan, docker.container, docker_arguments(args, checkout, docker, image=image, user=user),
+                    plan, docker.container, docker_arguments(
+                        args, checkout, docker, image=image, user=user, verified_bridge=bridge,
+                    ),
                     replace_existing=False,
                 )
         except (*LIFECYCLE_ERRORS, sandbox_devkit.SandboxImageError) as exc:
@@ -207,6 +212,17 @@ def _prepare_runtime_image(engine: Path, args: Sequence[str]) -> None:
         if docker.runtime_container() is not None or docker.runtime_image_id(image) == docker.binding.image:
             return
     rebind_runtime_image(engine, image)
+
+
+def preflight(docker: DockerOwner, *, keep_network: bool = False) -> str:
+    import darwin_bridge
+    import ports
+
+    try:
+        targets = darwin_bridge.installation_ports(ports.resolve(), checkout=docker.scripts.parent.parent)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise relocation.RelocationError("cannot determine the Mac sandbox's review and engine-ops ports") from exc
+    return darwin_bridge.validate(docker, targets, keep_network=keep_network)
 
 
 def backup_runtime(control: SwitchControl, docker: DockerOwner) -> Path:
@@ -263,7 +279,7 @@ def main(argv: list[str]) -> int:
         sys.exit("Mac sandbox lifecycle runs on the Mac host")
     if len(argv) == 2 and argv[0] == "supervise":
         return _supervise(int(argv[1]))
-    one_arg = len(argv) == 1 and argv[0] in {"binding", "down", "backup", "pg-down", "pg-health"}
+    one_arg = len(argv) == 1 and argv[0] in {"binding", "preflight", "down", "backup", "pg-down", "pg-health"}
     pg_up = len(argv) == 2 and argv[0] == "pg-up"
     if not (one_arg or pg_up):
         sys.exit("Mac sandbox lifecycle expects binding, down, backup, pg-up, pg-down or pg-health")
@@ -272,6 +288,9 @@ def main(argv: list[str]) -> int:
         with bound_owner(engine) as (control, docker):
             if argv[0] == "binding":
                 print(docker.binding.context, docker.instance_id)
+            elif argv[0] == "preflight":
+                with sidecar_control(control, docker):
+                    preflight(docker)
             elif argv[0] == "backup":
                 print(f"Verified Mac archive at {backup_runtime(control, docker)}")
             elif argv[0] == "down":

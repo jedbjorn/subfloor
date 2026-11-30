@@ -37,6 +37,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -603,7 +604,7 @@ def report_host_runtime_selected() -> None:
     print("            docker is not probed, built, or started. Switch: ./sc runtime sandbox")
 
 
-def check_darwin_runtime(selected_runtime: str) -> None:
+def check_darwin_runtime(selected_runtime: str, *, bootstrap_checkout: Path | None = None) -> str | None:
     if selected_runtime == RUNTIME_HOST:
         import launchd_services
 
@@ -611,12 +612,17 @@ def check_darwin_runtime(selected_runtime: str) -> None:
             launchd_services.require_login()
         except (launchd_services.ServiceError, OSError, subprocess.SubprocessError) as exc:
             sys.exit(f"install: {exc}")
-        return
+        return None
+    from darwin_bridge import installation_ports, validate
     from darwin_docker_state import DockerOwner, check_checkout, selected_context
+    from darwin_lima import REMEDY, Lima
     from sandbox_devkit import DEFAULT_PARENT_IMAGE
     from state_switch import SwitchControl
 
     try:
+        checkout = bootstrap_checkout or REPO_ROOT
+        config = ports_mod.resolve() if bootstrap_checkout is None else ports_mod.prospective(checkout)
+        targets = installation_ports(config, checkout=checkout)
         if ports_mod.CONFIG.exists() and instance_state.darwin_owner_managed(ENGINE):
             native = instance_state.resolve(instance_config=ports_mod.CONFIG, create=False)
             control = SwitchControl(native)
@@ -626,14 +632,24 @@ def check_darwin_runtime(selected_runtime: str) -> None:
                 docker = DockerOwner(ENGINE, native.instance_id, record.binding)
                 docker.validate_backend()
                 docker.verify_volume()
-                check_checkout(REPO_ROOT, context=docker.binding.context, image=docker.binding.image)
+                validate(docker, targets)
+                check_checkout(checkout, context=docker.binding.context, image=docker.binding.image)
+                candidate = native.instance_id
         else:
-            check_checkout(REPO_ROOT, context=selected_context(), image=DEFAULT_PARENT_IMAGE, pull="missing")
-    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            context = selected_context()
+            provider = Lima.load(context)
+            provider.guard_mounts([str(checkout)])
+            uid = os.geteuid()
+            stored = instance_state._read_instance_config(ports_mod.CONFIG, uid)
+            candidate = instance_state._persisted_instance_id(stored) or secrets.token_hex(16)
+            check_checkout(checkout, context=context, image=DEFAULT_PARENT_IMAGE, pull="missing")
+            docker = DockerOwner.discover(ENGINE, candidate, DEFAULT_PARENT_IMAGE, context=context)
+            validate(docker, targets)
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         sys.exit(f"install: Mac Docker checkout check failed: {exc}. "
-                 "Choose a reachable local Docker context with write access to the checkout, "
-                 "or use ./sc install --runtime host.")
-    print("  docker    ✓ Linux checkout access and file ownership")
+                 f"{REMEDY}, or use ./sc install --runtime host.")
+    print("  docker    ✓ Linux checkout ownership and isolated production bridge")
+    return candidate
 
 
 # ── Harness login preflight ──────────────────────────────────────────────────
@@ -1049,7 +1065,18 @@ def main(argv: list[str]) -> int:
         sys.exit("install: the optional systemd-managed Subfloor Manager is unavailable on macOS")
     if "--check-install-runtime" in argv:
         if darwin:
-            check_darwin_runtime(selected_runtime)
+            staged = os.environ.get("SC_BOOTSTRAP_CHECKOUT")
+            checkout = Path(staged).resolve(strict=True) if staged else None
+            if checkout is not None and (
+                REPO_ROOT.parent != checkout / ".sc-state" / "local"
+                or not REPO_ROOT.name.startswith("engine-bootstrap.")
+            ):
+                sys.exit("install: invalid staged bootstrap checkout")
+            candidate = check_darwin_runtime(selected_runtime, bootstrap_checkout=checkout)
+            if staged and candidate:
+                # Publish the challenged ID with the staged engine, never an
+                # untested production bridge chosen after materialization.
+                instance_state.ensure_instance_id(ports_mod.CONFIG, id_factory=lambda: candidate)
         return 0
 
     # Standalone: refresh every harness through its managed distribution.
@@ -1122,8 +1149,7 @@ def main(argv: list[str]) -> int:
     except GitignoreError as exc:
         sys.exit(f"install: {exc}")
     pinned, source = install_provenance()
-    if darwin:
-        check_darwin_runtime(selected_runtime)
+    candidate = check_darwin_runtime(selected_runtime) if darwin else None
 
     # Bind this installation before creating any database, snapshot, map, or
     # other per-instance artifact. Retries and --force validate and retain the
@@ -1131,7 +1157,10 @@ def main(argv: list[str]) -> int:
     step("Establishing installation identity")
     installation_state = instance_state.resolve(
         instance_config=ports_mod.CONFIG,
+        id_factory=(lambda: candidate) if candidate is not None else None,
     )
+    if candidate is not None and installation_state.instance_id != candidate:
+        sys.exit("install: installation identity changed during the bridge challenge; retry")
     print(f"  instance : {installation_state.instance_id}")
 
     # 2. Requirements ---------------------------------------------------------

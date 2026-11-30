@@ -2332,6 +2332,14 @@ def docker_run(
     # that overlaps the engine-ops service's private state, and the
     # session-hash directory is reached only by the read-only mount above.
     guard_engine_ops_state(command, plan.engine.parent)
+    if darwin:
+        from darwin_lima import Lima
+
+        context = os.environ.get("DOCKER_CONTEXT", "")
+        try:
+            Lima.load(context).guard_mounts(bind_sources(command))
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            raise SandboxImageError(f"refusing Mac sandbox mounts: {exc}") from exc
     # `docker run -d` prints only the container ID.  Suppress that transport
     # detail here so callers can leave provisioning output visible. The Mac
     # supervisor forwards a bounded receipt, so report daemon diagnostics

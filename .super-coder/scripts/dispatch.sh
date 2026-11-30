@@ -286,9 +286,16 @@ sc_host_runtime() { [ "$(sc_runtime)" = host ]; }
 sc_darwin_sandbox() { sc_darwin && [ "$sc_darwin_runtime_mode" = sandbox ]; }
 sc_darwin_docker_binding() {
   binding="$("$PY" "$S/darwin_docker_runtime.py" binding)" || return 1
-  IFS=' ' read -r DOCKER_CONTEXT darwin_instance <<EOF
+  IFS=' ' read -r darwin_context darwin_instance <<EOF
 $binding
 EOF
+  if [ "$cmd" = launch ] &&
+     { [ -n "${DOCKER_HOST:-}" ] ||
+       [ "$(docker context show 2>/dev/null)" != "$darwin_context" ]; }; then
+    echo "✗ Mac sandbox launch: select the enrolled Docker context '$darwin_context' and unset DOCKER_HOST." >&2
+    return 1
+  fi
+  DOCKER_CONTEXT="$darwin_context"
   export DOCKER_CONTEXT
   unset DOCKER_HOST
   CNAME="sc-$darwin_instance"
@@ -1438,7 +1445,7 @@ esac
 # migrate) probes first because it executes host Python. Container entry
 # deliberately remains a Docker handoff rather than a host-runtime gate.
 case "$cmd" in
-  install|ensure-harness|doctor|manager|harness-cleanup|update|update-harnesses|harness-status|docker-cache-gc|rollback|feature|runtime|artifact-mode|eject|remove|init|rebuild|migrate|migration|snapshot|mem|token|persist|job|visual-qa|actions-artifacts|sql|sql-rw|map-sql|map-sql-rw|map-schema|map-extractor|context|render|render-check|map|map-setup|analytics|models|seed-skills|skill|search|ports|url|preview|serve|vm|remote|vm-broker|vm-bake|vm-broker-up|vm-broker-down|vm-broker-sock|vm-mcp-relay|vm-broker-install|vm-broker-uninstall|ts|ts-broker|ts-broker-up|ts-broker-down|ts-broker-sock|ts-broker-install|ts-broker-uninstall|pm2-broker|pm2-broker-up|pm2-broker-down|pm2-broker-sock|pm2-broker-install|pm2-broker-uninstall|engine-ops|engine-ops-up|engine-ops-down|engine-ops-port|engine-ops-pin|auth|db|db-broker|db-broker-up|db-broker-down|db-broker-sock|db-broker-install|db-broker-uninstall|db-init|pg-init|pg-up|pg-down|admin|boot|boot-*|run|deps|test|lint|typecheck|launch|down|restart|build|verify|health|clean-db)
+  install|darwin-provider|ensure-harness|doctor|manager|harness-cleanup|update|update-harnesses|harness-status|docker-cache-gc|rollback|feature|runtime|artifact-mode|eject|remove|init|rebuild|migrate|migration|snapshot|mem|token|persist|job|visual-qa|actions-artifacts|sql|sql-rw|map-sql|map-sql-rw|map-schema|map-extractor|context|render|render-check|map|map-setup|analytics|models|seed-skills|skill|search|ports|url|preview|serve|vm|remote|vm-broker|vm-bake|vm-broker-up|vm-broker-down|vm-broker-sock|vm-mcp-relay|vm-broker-install|vm-broker-uninstall|ts|ts-broker|ts-broker-up|ts-broker-down|ts-broker-sock|ts-broker-install|ts-broker-uninstall|pm2-broker|pm2-broker-up|pm2-broker-down|pm2-broker-sock|pm2-broker-install|pm2-broker-uninstall|engine-ops|engine-ops-up|engine-ops-down|engine-ops-port|engine-ops-pin|auth|db|db-broker|db-broker-up|db-broker-down|db-broker-sock|db-broker-install|db-broker-uninstall|db-init|pg-init|pg-up|pg-down|admin|boot|boot-*|run|deps|test|lint|typecheck|launch|down|restart|build|verify|health|clean-db)
     case "$cmd" in
       deps|test|lint|typecheck)
         sc_devkit_help_form "$@" || sc_python_probe ;;
@@ -1468,6 +1475,8 @@ case "$cmd" in
                    sc_help_form "$@" || sc_refuse_sandbox manager
                    exec "$PY" "$ENGINE/manager/manage.py" "$@" ;;
   install)         exec "$PY" "$S/install.py" "$@" ;;
+  darwin-provider) sc_refuse_sandbox darwin-provider
+                   exec "$PY" "$S/darwin_lima.py" "$@" ;;
   harness-cleanup) exec "$PY" "$S/global_pointer.py" "$@" ;;
   ensure-harness)  exec "$PY" "$S/install.py" --ensure-harness ;;
   doctor)          exec "$PY" "$S/install.py" --check-docker ;;
@@ -1810,7 +1819,12 @@ case "$cmd" in
       shift
     done
     if sc_darwin; then
-      if sc_host_runtime; then sc_launchd review preflight || exit 1; else dcheck; fi
+      if sc_host_runtime; then
+        sc_launchd review preflight || exit 1
+      else
+        dcheck
+        "$PY" "$S/darwin_docker_runtime.py" preflight || exit 1
+      fi
     fi
     sc_harness_cleanup
     # Land the engine pin on the fork's default branch (decision #459): warns,
@@ -1999,8 +2013,16 @@ case "$cmd" in
     # Bring the VM broker up alongside the sandbox when a VM is linked (self-skips
     # otherwise, and no-ops if systemd already owns it). The shells need it to
     # drive the VM; this keeps it from being a forgotten manual step.
-    # The Mac sandbox needs its separately qualified broker transport.
-    if ! sc_darwin; then
+    if sc_darwin; then
+      if sc_vm_broker_configured; then
+        echo "→ vm-broker: unavailable in the Mac sandbox. Use the downstream Mac VM integration from the host." >&2
+      fi
+      for broker in ts pm2 db; do
+        if "sc_${broker}_broker_configured"; then
+          echo "→ $broker-broker: no qualified Mac sandbox transport. Use ./sc $broker-broker-up and the broker client in a Mac host terminal." >&2
+        fi
+      done
+    else
       sc_vm_broker_up || true
       sc_ts_broker_up || true
       sc_pm2_broker_up || true
