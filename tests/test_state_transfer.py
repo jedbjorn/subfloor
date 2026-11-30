@@ -11,19 +11,29 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / ".super-coder" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(SCRIPTS.parent / "api"))
+import browser
 import cli_entry
 import darwin_docker_runtime
 import darwin_docker_state
 import darwin_state_control
+import engine_ops
+import host_auth
 import instance_state
 import runtime
 import state_relocation as relocation
 import state_switch
 import state_transfer
+import web_search
+
+
+def darwin_sys():
+    return SimpleNamespace(**(vars(sys) | {"platform": "darwin"}))
 
 
 class OwnerTransferTests(unittest.TestCase):
@@ -70,7 +80,7 @@ class OwnerTransferTests(unittest.TestCase):
     def test_runtime_command_resumes_a_pending_switch_without_reading_the_active_owner(self):
         with (
             mock.patch.object(runtime, "INSTANCE", self.config),
-            mock.patch.object(runtime.sys, "platform", "darwin"),
+            mock.patch.object(runtime, "sys", darwin_sys()),
             mock.patch.object(runtime, "read_mode", side_effect=AssertionError("pending selector")),
             mock.patch.object(darwin_state_control, "select_runtime") as select,
         ):
@@ -90,7 +100,8 @@ class OwnerTransferTests(unittest.TestCase):
             return 0
 
         with (
-            mock.patch.object(instance_state.sys, "platform", "darwin"),
+            mock.patch.object(instance_state, "sys", darwin_sys()),
+            mock.patch.object(cli_entry, "sys", darwin_sys()),
             mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.native_home)}),
         ):
             self.assertEqual(cli_entry.run_cli(run, native_database=self.engine), 0)
@@ -137,7 +148,7 @@ class OwnerTransferTests(unittest.TestCase):
         archive = self.control.archive_path(archive_id)
         with (
             mock.patch.object(runtime, "INSTANCE", self.config),
-            mock.patch.object(runtime.sys, "platform", "darwin"),
+            mock.patch.object(runtime, "sys", darwin_sys()),
             mock.patch.object(darwin_state_control, "backup_owner", return_value=archive),
             mock.patch.object(darwin_state_control, "restore_missing_volume") as restore,
             mock.patch("sys.stdout", new_callable=io.StringIO) as output,
@@ -158,7 +169,8 @@ class OwnerTransferTests(unittest.TestCase):
             pending = self.control.begin_archive_action(record, "remove", record.transfer, record.manifest)
             self.control.advance(pending, "removed")
         with (
-            mock.patch.object(darwin_state_control.sys, "platform", "darwin"),
+            mock.patch.object(darwin_state_control, "sys", darwin_sys()),
+            mock.patch.object(instance_state, "sys", darwin_sys()),
             mock.patch.object(darwin_state_control, "_refuse_loaded_review"),
             mock.patch.object(relocation, "refuse_live_database_owners"),
             mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.native_home)}),
@@ -299,8 +311,10 @@ class OwnerTransferTests(unittest.TestCase):
         instance_state.update_bound_instance_config(
             self.config, {instance_state.DARWIN_OWNER_MANAGED: True, "runtime": "host"},
         )
-        with mock.patch.object(instance_state.sys, "platform", "darwin"), mock.patch.dict(
-            os.environ, {"XDG_STATE_HOME": str(self.native_home)},
+        with (
+            mock.patch.object(instance_state, "sys", darwin_sys()),
+            mock.patch.object(runtime, "sys", darwin_sys()),
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.native_home)}),
         ):
             with self.assertRaisesRegex(instance_state.InstanceStateError, "state switch receipt"):
                 instance_state.active_database_path(self.engine)
@@ -332,7 +346,8 @@ class OwnerTransferTests(unittest.TestCase):
 
     def test_first_switch_receipt_fences_native_before_config_write(self):
         with (
-            mock.patch.object(instance_state.sys, "platform", "darwin"),
+            mock.patch.object(instance_state, "sys", darwin_sys()),
+            mock.patch.object(darwin_state_control, "sys", darwin_sys()),
             mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.native_home)}),
             mock.patch.object(darwin_state_control, "_refuse_loaded_review"),
             mock.patch.object(relocation, "refuse_live_database_owners"),
@@ -352,9 +367,38 @@ class OwnerTransferTests(unittest.TestCase):
             with self.assertRaisesRegex(relocation.RelocationError, "pending switch to docker"):
                 darwin_state_control.switch_owner(self.engine, "native")
 
+    def test_mac_host_access_keeps_authentication_and_operator_artifacts_separate(self):
+        owner = self.ready_docker_receipt()
+        instance_state.update_bound_instance_config(self.config, {instance_state.DARWIN_OWNER_MANAGED: True})
+        store = self.native.root / web_search.STORE_NAME
+        with (
+            mock.patch.object(instance_state, "sys", darwin_sys()),
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.native_home)}),
+            mock.patch.object(engine_ops, "ENGINE", self.engine),
+            mock.patch.object(host_auth, "ENGINE_DB", None),
+            mock.patch.object(browser, "ENGINE", self.engine),
+            mock.patch.object(web_search, "ENGINE", self.engine),
+            mock.patch.object(instance_state, "active_database_path") as database_path,
+        ):
+            with self.assertRaisesRegex(engine_ops.StateError, "Docker owns this engine's state"):
+                host_auth.engine_users()
+            engine_ops.sandbox_visible_roots()
+            database_path.assert_not_called()
+            self.assertEqual(browser.private(), self.native.root / "browser")
+            self.assertEqual(web_search.store_path(), store)
+            self.assertTrue(web_search.write("fixture-only-key")["configured"])
+            archive = self.control.archive(owner)
+            state_transfer.verify_archive(archive, self.native.instance_id, expected=owner.manifest)
+            self.assertFalse((archive / web_search.STORE_NAME).exists())
+            with mock.patch.dict(os.environ, {"SC_SANDBOX": "1", instance_state.DARWIN_VOLUME_STATE_ENV: "1"}):
+                with self.assertRaisesRegex(ValueError, "unsupported seat"):
+                    browser.private()
+                with self.assertRaisesRegex(web_search.WebSearchError, "Mac host"):
+                    web_search.status()
+
     def test_native_maintenance_holds_both_locks_before_first_switch(self):
         with (
-            mock.patch.object(instance_state.sys, "platform", "darwin"),
+            mock.patch.object(instance_state, "sys", darwin_sys()),
             mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.native_home)}),
         ):
             with relocation.native_maintenance(self.engine, command="fixture"):
@@ -379,7 +423,8 @@ class OwnerTransferTests(unittest.TestCase):
     def test_restore_requires_missing_volume_and_verified_archive(self):
         ready = self.ready_docker_receipt()
         with (
-            mock.patch.object(instance_state.sys, "platform", "darwin"),
+            mock.patch.object(instance_state, "sys", darwin_sys()),
+            mock.patch.object(darwin_state_control, "sys", darwin_sys()),
             mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.native_home)}),
             mock.patch.object(darwin_state_control, "_refuse_loaded_review"),
             mock.patch.object(relocation, "refuse_live_database_owners"),

@@ -153,6 +153,7 @@ PRODUCTION_CONSUMERS = (
         (
             ".super-coder/scripts/install.py",
             ".super-coder/scripts/update.py",
+            ".super-coder/scripts/darwin_release.py",
             ".super-coder/scripts/engine_manifest.py",
         ),
         "fresh identity creation and stopped-runtime relocation",

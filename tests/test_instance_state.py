@@ -1,7 +1,6 @@
 """Focused contract tests for the private instance-state resolver."""
 from __future__ import annotations
 
-import importlib.util
 import json
 import multiprocessing
 import os
@@ -16,11 +15,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / ".super-coder" / "scripts" / "instance_state.py"
-SPEC = importlib.util.spec_from_file_location("instance_state", MODULE_PATH)
-assert SPEC is not None and SPEC.loader is not None
-instance_state = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = instance_state
-SPEC.loader.exec_module(instance_state)
+sys.path.insert(0, str(MODULE_PATH.parent))
+import instance_state
 
 
 def _concurrent_resolve_worker(config, state_home, candidate, barrier, results):
