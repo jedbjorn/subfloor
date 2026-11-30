@@ -169,6 +169,9 @@ def _supervise_container(status_fd, descriptor, control, docker, checkout, engin
 
 def launch(engine: Path, args: Sequence[str]) -> None:
     """Wait for startup while the detached Mac process retains the runtime fence."""
+    native = instance_state.resolve(instance_config=engine / "instance.json", create=False)
+    if native.root.is_relative_to(engine.parent.resolve()):
+        raise relocation.RelocationError("Mac engine state must stay outside the sandbox checkout mount")
     _prepare_runtime_image(engine, args)
     with bound_owner(engine) as (control, _), open_runtime_log(control) as log:
         read_fd, write_fd = os.pipe()

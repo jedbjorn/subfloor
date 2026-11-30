@@ -24,7 +24,7 @@ LABEL = "io.subfloor.instance-state"
 DOCKER_TIMEOUT = 20
 TRANSFER_TIMEOUT = 180
 MACHINE_ARCH = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "amd64", "amd64": "amd64"}
-OPERATIONS = frozenset({"initialize", "check", "export", "stage", "publish", "verify", "migrate"})
+OPERATIONS = frozenset({"initialize", "check", "export", "stage", "publish", "verify", "migrate", "release"})
 
 CHECKOUT_PROBE = """
 import os
@@ -304,17 +304,26 @@ class DockerOwner:
         capabilities = ["--cap-drop", "ALL"]
         if operation == "prepare-mount":
             capabilities.extend(("--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE"))
-        migration_mount = []
+        entrypoint = SCRIPTS_ROOT / Path(__file__).name
+        source_mounts = ["--mount", _mount("bind", self.scripts, SCRIPTS_ROOT, "readonly")]
         if operation == "migrate":
-            migration_mount = ["--mount", _mount("bind", self.scripts.parent / "migrations", SCRIPTS_ROOT.parent / "migrations", "readonly")]
+            source_mounts.extend(("--mount", _mount("bind", self.scripts.parent / "migrations", SCRIPTS_ROOT.parent / "migrations", "readonly")))
+        if operation == "release":
+            checkout = self.scripts.parent.parent
+            native = instance_state.resolve(instance_config=self.scripts.parent / "instance.json", create=False)
+            if native.instance_id != self.instance_id or native.root.is_relative_to(checkout):
+                raise relocation.RelocationError("release requires host-private engine state outside the checkout")
+            entrypoint = self.scripts / Path(__file__).name
+            source_mounts = ["--mount", _mount("bind", checkout, checkout),
+                             "-e", f"XDG_STATE_HOME={VOLUME_ROOT}",
+                             "-e", f"{instance_state.DARWIN_VOLUME_STATE_ENV}=1"]
         command = [
             "run", "--rm", "--interactive", "--name", name, "--label", f"{LABEL}={self.instance_id}",
             "--pull", "never", "--network", "none", "--read-only",
             "--security-opt", "no-new-privileges", *capabilities, "--tmpfs", "/tmp:mode=1777",
-            "--mount", self.volume_mount, "--mount", _mount("bind", self.scripts, SCRIPTS_ROOT, "readonly"),
-            *migration_mount,
+            "--mount", self.volume_mount, *source_mounts,
             "--user", uid_gid, "--entrypoint", "python3", self.binding.image,
-            "-B", str(SCRIPTS_ROOT / Path(__file__).name), self.instance_id, operation, *arguments,
+            "-B", str(entrypoint), self.instance_id, operation, *arguments,
         ]
         try:
             return self._invoke(
@@ -386,13 +395,24 @@ def _worker(instance_id: str, operation: str, arguments: list[str]) -> None:
             return
         with relocation.exclusive_maintenance(state, command=f"owner-{operation}"):
             relocation.refuse_live_database_owners(state.database)
-            if operation == "migrate":
+            if operation in ("migrate", "release"):
                 import migrate
 
                 if arguments != [migrate.source_digest()]:
                     raise relocation.RelocationError("the installed migration sources changed before execution")
                 instance_state._lstat_owned_regular(state.database, "live database", os.geteuid())
+                if operation == "release":
+                    import update
+
+                    if not os.environ.get(instance_state.DARWIN_VOLUME_STATE_ENV):
+                        raise relocation.RelocationError("release reconciliation requires the selected Docker state mount")
+                    if instance_state.active_database_path(update.ENGINE) != state.database:
+                        raise relocation.RelocationError("the release checkout is bound to a different engine database")
+                    update.bind_cutover_state(state.database)
                 migrate.migrate(str(state.database), backup=False)
+                if operation == "release":
+                    update.reconcile_database()
+                    update.snapshot_under_cutover()
                 if arguments != [migrate.source_digest()]:
                     raise relocation.RelocationError("the installed migration sources changed during execution")
                 relocation.database_fingerprint(state.database)

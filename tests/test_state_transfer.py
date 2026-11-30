@@ -75,6 +75,31 @@ class OwnerTransferTests(unittest.TestCase):
             self.assertEqual(runtime.main(["set", "sandbox"]), 0)
         select.assert_called_once_with(self.engine, "sandbox")
 
+    def test_release_and_rollback_fence_activation_until_the_receipt_is_finished(self):
+        owner = self.ready_docker_receipt()
+        previous, target = "1" * 40, "2" * 40
+        with self.control.fence(exclusive=True):
+            release = self.control.begin_release(previous, target, owner.transfer, owner.manifest)
+            with self.assertRaisesRegex(relocation.MaintenanceBusy, "release is updating"):
+                self.control.read()
+            reopened = state_switch.SwitchControl(self.native)
+            self.assertEqual(reopened.read_release(), release)
+            self.assertEqual(reopened.read(resume_release=True), owner)
+
+            ready = reopened.finish_release(release)
+            self.assertEqual(reopened.read().active, "docker")
+            with self.assertRaisesRegex(relocation.RelocationError, "stale"):
+                reopened.finish_release(release)
+            with self.assertRaisesRegex(relocation.RelocationError, "distinct archive"):
+                reopened.begin_release_rollback(ready, owner.transfer, owner.manifest)
+            pending = reopened.begin_release_rollback(ready, "c" * 32, owner.manifest)
+            with self.assertRaisesRegex(relocation.MaintenanceBusy, "release is rolling-back"):
+                reopened.read()
+            rolled_back = reopened.finish_release(pending)
+            self.assertEqual(rolled_back.archive_id, owner.transfer)
+            self.assertEqual(rolled_back.later_archive_id, "c" * 32)
+            self.assertEqual(reopened.read().active, "docker")
+
     def test_mac_sandbox_cannot_edit_the_runtime_selector(self):
         with (
             mock.patch.dict(os.environ, {"SC_SANDBOX": "1", "SC_DARWIN_VOLUME_STATE": "1"}),

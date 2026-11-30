@@ -18,6 +18,7 @@ OWNERS = frozenset({"native", "docker"})
 RECEIPT = "switch.json"
 VERSION = 1
 MIGRATION_RECEIPT = "owner-migration.json"
+RELEASE_RECEIPT = "owner-release.json"
 
 
 def receipt_path(instance_id: str, instance_root: Path) -> Path:
@@ -94,6 +95,35 @@ class SwitchReceipt:
         self.binding.validate(instance_id)
 
 
+@dataclass(frozen=True)
+class ReleaseReceipt:
+    instance_id: str
+    previous: str
+    target: str
+    archive_id: str
+    archive: dict
+    phase: str = "updating"
+    later_archive_id: str | None = None
+    later_archive: dict | None = None
+
+    def validate(self, instance_id: str) -> None:
+        if (
+            self.instance_id != instance_id
+            or not state_transfer._hex(self.previous, 40)
+            or not state_transfer._hex(self.target, 40)
+            or not instance_state._valid_instance_id(self.archive_id)
+            or self.phase not in ("updating", "ready", "rolling-back", "rolled-back")
+        ):
+            raise relocation.RelocationError("invalid Docker owner release receipt")
+        state_transfer.validate_manifest(self.archive, instance_id)
+        if self.phase in ("rolling-back", "rolled-back"):
+            if not instance_state._valid_instance_id(self.later_archive_id) or self.archive_id == self.later_archive_id:
+                raise relocation.RelocationError("rollback requires a distinct archive of the current Docker state")
+            state_transfer.validate_manifest(self.later_archive, instance_id)
+        elif self.later_archive_id is not None or self.later_archive is not None:
+            raise relocation.RelocationError("unexpected rollback archive in the Docker release receipt")
+
+
 class SwitchControl:
     """Use one directory outside both database ownership roots."""
 
@@ -127,11 +157,16 @@ class SwitchControl:
             raise relocation.RelocationError("invalid Mac state archive identifier")
         return self.root / f"archive-{transfer}"
 
-    def read(self, *, resume_migration: bool = False) -> SwitchReceipt:
+    def read(self, *, resume_migration: bool = False, resume_release: bool = False) -> SwitchReceipt:
         relocation._ensure_private_directory(self.root, create=False)
         pending = self.root / MIGRATION_RECEIPT
         if not resume_migration and (pending.exists() or pending.is_symlink()):
             raise relocation.MaintenanceBusy("Docker owner migration is pending; check recovery with ./sc migrate")
+        if not resume_release:
+            release = self.read_release()
+            if release is not None and release.phase in ("updating", "rolling-back"):
+                verb = "update or ./sc rollback" if release.phase == "updating" else "rollback"
+                raise relocation.MaintenanceBusy(f"Docker owner release is {release.phase}; recover with ./sc {verb}")
         instance_state._lstat_owned_regular(self.receipt, "state switch receipt", os.geteuid())
         raw = instance_state._load_json_object(self.receipt, "state switch receipt")
         if raw.pop("version", None) != VERSION:
@@ -240,3 +275,46 @@ class SwitchControl:
             raise relocation.RelocationError("Docker owner migration receipt changed during maintenance")
         (self.root / MIGRATION_RECEIPT).unlink()
         relocation._fsync_directory(self.root)
+
+    def read_release(self) -> ReleaseReceipt | None:
+        path = self.root / RELEASE_RECEIPT
+        if not (path.exists() or path.is_symlink()):
+            return None
+        instance_state._lstat_owned_regular(path, "Docker owner release receipt", os.geteuid())
+        raw = instance_state._load_json_object(path, "Docker owner release receipt")
+        if raw.pop("version", None) != VERSION:
+            raise relocation.RelocationError("unrecognized Docker owner release version")
+        try:
+            record = ReleaseReceipt(**raw)
+        except TypeError as exc:
+            raise relocation.RelocationError("malformed Docker owner release receipt") from exc
+        record.validate(self.instance_id)
+        return record
+
+    def _write_release(self, record: ReleaseReceipt) -> ReleaseReceipt:
+        record.validate(self.instance_id)
+        relocation._atomic_write_json(self.root / RELEASE_RECEIPT, {"version": VERSION, **asdict(record)})
+        return record
+
+    def begin_release(self, previous: str, target: str, archive_id: str, archive: dict) -> ReleaseReceipt:
+        if self.read().active != "docker":
+            raise relocation.RelocationError("cannot begin a release outside the Docker state owner")
+        return self._write_release(ReleaseReceipt(self.instance_id, previous, target, archive_id, archive))
+
+    def begin_release_rollback(
+        self, record: ReleaseReceipt, archive_id: str, archive: dict,
+    ) -> ReleaseReceipt:
+        if (
+            self.read_release() != record or record.phase not in ("updating", "ready")
+            or self.read(resume_release=True).active != "docker"
+        ):
+            raise relocation.RelocationError("cannot roll back a stale Docker owner release receipt")
+        return self._write_release(replace(
+            record, phase="rolling-back", later_archive_id=archive_id, later_archive=archive,
+        ))
+
+    def finish_release(self, record: ReleaseReceipt) -> ReleaseReceipt:
+        phase = {"updating": "ready", "rolling-back": "rolled-back"}.get(record.phase)
+        if self.read_release() != record or phase is None:
+            raise relocation.RelocationError("cannot finish a stale Docker owner release receipt")
+        return self._write_release(replace(record, phase=phase))

@@ -1198,7 +1198,7 @@ class SourceRepoDispatcherReconciliationTest(unittest.TestCase):
         )
 
     def test_update_reconciliation_uses_source_tree_dispatcher(self):
-        source = inspect.getsource(update.reconcile_under_cutover)
+        source = inspect.getsource(update.reconcile_host_release)
         self.assertIn("elif source:", source)
         self.assertIn("target_bytes=canonical.read_bytes()", source)
 
