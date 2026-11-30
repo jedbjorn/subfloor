@@ -43,6 +43,7 @@ import time
 
 import broker_policy
 import ports
+from broker_client_socket import client_socket
 
 CHECKS = ("daemon", "auth", "peer", "ssh")
 
@@ -474,7 +475,7 @@ def broker_call(method: str, path: str, body: dict | None = None,
     s.settimeout(timeout)
     chunks: list[bytes] = []
     try:
-        s.connect(str(SOCKET))
+        s.connect(str(client_socket(SOCKET)))
         s.sendall(req)
         while True:
             b = s.recv(65536)
@@ -482,7 +483,7 @@ def broker_call(method: str, path: str, body: dict | None = None,
                 break
             chunks.append(b)
     except (FileNotFoundError, ConnectionRefusedError, OSError) as e:
-        raise ConnectionError(f"ts-broker not reachable at {SOCKET}: {e}") from e
+        raise ConnectionError(f"ts-broker not reachable at {client_socket(SOCKET)}: {e}") from e
     finally:
         s.close()
     _, _, raw_body = b"".join(chunks).partition(b"\r\n\r\n")
@@ -924,7 +925,7 @@ def main(argv: list[str]) -> int:
     if mode == "client":
         return client_main(argv[1:])
     if mode == "sock":
-        print(SOCKET)
+        print(client_socket(SOCKET))
     elif mode == "configured":
         # exit 0 if this fork has linked a tailnet (so the launch hook self-skips)
         try:

@@ -2057,11 +2057,6 @@ case "$cmd" in
       if sc_vm_broker_configured; then
         echo "→ vm-broker: unavailable in the Mac sandbox. Use the downstream Mac VM integration from the host." >&2
       fi
-      for broker in ts pm2 db; do
-        if "sc_${broker}_broker_configured"; then
-          echo "→ $broker-broker: no qualified Mac sandbox transport. Use ./sc $broker-broker-up and the broker client in a Mac host terminal." >&2
-        fi
-      done
     else
       sc_vm_broker_up || true
       sc_ts_broker_up || true
@@ -2324,7 +2319,7 @@ Subfloor — forkable shell substrate — full command reference (./sc help for 
   ./sc ensure-harness      install claude + opencode + codex + vibe + kimi if missing (official native installers, no npm)
   ./sc doctor              runtime readiness: docker (rootless/rootful) + harness login — or, under
                              runtime host, the host process contract + harness login
-  ./sc darwin-provider enroll <LIMA_HOME> <instance>
+  ./sc darwin-provider enroll <LIMA_HOME> <instance> [--broker-ref <commit>]
                            enroll the selected Lima instance and Docker context for macOS sandboxes
   ./sc update              fetch + materialize the engine (gitignored dep) + reconcile IN PLACE (migrate, sync skills, map);
                              --no-fetch skips the fetch · --ref <tag|sha> pins a version · --branch <name> tracks a
