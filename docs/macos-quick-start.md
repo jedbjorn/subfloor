@@ -131,7 +131,10 @@ account session that will run the turn. In this test, the `doctor` summary
 reported a saved Claude login even though the SSH session could not use it.
 
 On the integrated candidate, a fresh install and repeated launch passed. A
-Codex terminal session ran the project's declared hook.
+Codex terminal session ran the project's declared hook. A separate regression
+on the updated engine used a test harness launched through `subfloor enter`.
+The job finished after the terminal exited. Re-entry succeeded after completion,
+and the shell read exit `0`, the retained log and its inbox result.
 
 One fork refused to launch when its loopback port was occupied. After the
 listener stopped, the retry passed. The second fork stayed healthy through
@@ -144,6 +147,8 @@ earlier candidate. Repeating `./sc update --ref` with the same target advanced
 the pin. The fixture's API-written memory value was readable after the update
 and restart. The update fixture skipped downloads for the two absent optional
 harnesses to preserve the shared Mac account's installed tools.
+The same interruption and retry also passed when updating from
+`859ecde99dd8` to the engine with the terminal job change.
 
 Intel Macs, other macOS versions and browser operation are outside this test
 record. Reviewer repetition is pending.
