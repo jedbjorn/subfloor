@@ -34,9 +34,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      # The runner's toolcache Python is uv-managed and refuses a direct pip
+      # install (PEP 668), so the test dependencies go into a job-local venv
+      # that every later step picks up from PATH.
       - name: Install exact test dependencies
         run: |
-          pip install pytest -r requirements.txt
+          python -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/venv/bin/pip" install pytest -r requirements.txt
           npm install --global opencode-ai@1.18.9
       - name: Run Python 3.14 host contract
         run: >-
@@ -95,6 +100,15 @@ jobs:
           if sys.version_info[:2] != (3, 14):
               raise SystemExit(f"running engine uses unsupported Python {platform.python_version()}")
           PY
+      # `./sc down` removes the container, so a failed launch leaves nothing
+      # to inspect unless its state is printed first.
+      - name: Capture Docker failure evidence
+        if: failure()
+        run: |
+          set +e
+          docker ps -a --no-trunc
+          docker port "$SC_CI_CONTAINER"
+          docker logs --tail 300 "$SC_CI_CONTAINER"
       - name: Stop the managed sandbox
         if: always()
         run: ./sc down
