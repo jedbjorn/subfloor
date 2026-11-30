@@ -72,6 +72,29 @@ Subfloor checks the resulting connectivity. The operator manages firewall and
 DNS configuration. See the [Lima networking guide](https://lima-vm.io/docs/config/network/user/)
 and the [Lima 2.3.0 template](https://github.com/lima-vm/lima/blob/v2.3.0/templates/default.yaml).
 
+### Tailscale, PM2 and database brokers on the enrolled Mac sandbox
+
+Enroll the provider with `./sc darwin-provider enroll <LIMA_HOME> <instance>
+--broker-ref <full Subfloor commit SHA>`. Use a trusted Subfloor release
+containing the Darwin broker service, and choose the ref from the host.
+Enrollment fetches that commit into host-private state. The forwarding worker
+uses those modules and an isolated host Python. Refresh the enrolled ref from
+the host when updating the broker code. A running sandbox retains its lease
+until it stops.
+
+Configure the three brokers through the host's `./sc broker-policy`
+commands. For DB, `./sc db-init` prepares the driver, or the operator can
+select a protected Python with the driver installed in the host policy. The
+sandbox sees a read-only endpoint directory containing one Unix socket for
+each enabled broker. Use `./sc ts-broker-sock`, `./sc pm2-broker-sock` or
+`./sc db-broker-sock` to locate it. Forwarded clients can use the saved
+operation policy. Configuration and validation run from the host.
+
+The Mac runtime supervisor owns the forwarding lease. If the connection to
+Lima drops, run `./sc down` and relaunch after the enrolled context is
+reachable. Launch, down and remove recover a prior lease using the record for
+that instance. Docker Desktop remains unqualified for this forwarding path.
+
 **Reaching the port is not enough.** That isolation is the launcher's default,
 not a guarantee: a sandbox launched on the host's network (`SC_NET=host`)
 shares the host's loopback and can connect, and it can write any `Host` and

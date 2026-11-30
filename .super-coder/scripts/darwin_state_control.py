@@ -240,8 +240,12 @@ def _restore_migration(
 def remove_docker_state(engine: Path) -> Path:
     """Verify an external backup and remove the exact Docker volume, with retry."""
     with _stopped_installation(engine, command="state-remove") as (engine_root, native, control):
+        from darwin_broker_forward import broker_binding, recover
+
         record = control.read()
         docker = DockerOwner(engine_root, native.instance_id, record.binding)
+        docker.refuse_attached_containers()
+        recover(control.root, broker_binding(docker), docker.instance_id, docker.container)
         if record.operation != "remove":
             source = record.active
             docker.run("check")

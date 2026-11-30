@@ -41,6 +41,7 @@ import urllib.request
 
 import broker_policy
 import ports
+from broker_client_socket import client_socket
 
 CHECKS = ("daemon", "procs", "health")
 
@@ -355,7 +356,7 @@ def broker_call(method: str, path: str, body: dict | None = None,
     s.settimeout(timeout)
     chunks: list[bytes] = []
     try:
-        s.connect(str(SOCKET))
+        s.connect(str(client_socket(SOCKET)))
         s.sendall(req)
         while True:
             b = s.recv(65536)
@@ -363,7 +364,7 @@ def broker_call(method: str, path: str, body: dict | None = None,
                 break
             chunks.append(b)
     except (FileNotFoundError, ConnectionRefusedError, OSError) as e:
-        raise ConnectionError(f"pm2-broker not reachable at {SOCKET}: {e}") from e
+        raise ConnectionError(f"pm2-broker not reachable at {client_socket(SOCKET)}: {e}") from e
     finally:
         s.close()
     _, _, raw_body = b"".join(chunks).partition(b"\r\n\r\n")
@@ -379,7 +380,7 @@ def broker_call(method: str, path: str, body: dict | None = None,
 def main(argv: list[str]) -> int:
     mode = argv[0] if argv else "sock"
     if mode == "sock":
-        print(SOCKET)
+        print(client_socket(SOCKET))
     elif mode == "configured":
         # exit 0 if this fork has linked its stack (so the launch hook self-skips)
         try:
