@@ -1735,6 +1735,41 @@ class LauncherGrammarParityTest(unittest.TestCase):
         ):
             self.assertIn(formula, text)
 
+    def test_rootless_overlays_the_state_namespace_even_with_a_legacy_db(self):
+        """Flag #792: a rootless launch of an install whose instance ID is
+        bound but whose DB is still the legacy one got no overlay, so the
+        container (uid 0) refused the image's uid-owned namespace and
+        crash-looped. The dispatcher's own block runs here under sh."""
+        import subprocess
+
+        text = self.DISPATCH.read_text()
+        start = text.index('    state_mount=""\n    state_namespace_mounts=""')
+        end = text.index("    # Pinned-interpreter passthrough.", start)
+        block = text[start:end]
+        engine = "/repo/.super-coder"
+        cases = {
+            # (rootless, engine DB): (namespace overlay?, instance bind?)
+            ("--rootless", f"{engine}/shell_db.db"): (True, False),
+            ("--rootless", "/state/subfloor/instances/abc/shell_db.db"): (True, True),
+            ("", f"{engine}/shell_db.db"): (False, False),
+            ("", "/state/subfloor/instances/abc/shell_db.db"): (False, True),
+        }
+        for (rootless, database), (overlay, bind) in cases.items():
+            with self.subTest(rootless=rootless, database=database):
+                script = (
+                    "sc_darwin() { return 1; }\n"
+                    f"sc_engine_db() {{ echo '{database}'; }}\n"
+                    f"ENGINE='{engine}'; HOME=/home/op; github_auth_rootless='{rootless}'\n"
+                    + block
+                    + 'printf "%s\\n%s\\n" "$state_namespace_mounts" "$state_mount"\n'
+                )
+                out = subprocess.run(["sh", "-c", script], capture_output=True,
+                                     text=True, check=True).stdout.split("\n")
+                self.assertEqual(bool(out[0]), overlay, out)
+                self.assertEqual(bool(out[1]), bind, out)
+                if overlay:
+                    self.assertIn("/home/op/.local/state/subfloor:uid=0,gid=0,mode=0700", out[0])
+
     def test_real_launch_arguments_pass_the_guard_and_reach_docker_unchanged(self):
         cases = {
             # A spaced home and a checkout with a space and a comma: the

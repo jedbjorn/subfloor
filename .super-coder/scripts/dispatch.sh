@@ -1912,15 +1912,18 @@ case "$cmd" in
     if ! sc_darwin && [ "$state_dir" != "$ENGINE" ]; then
       state_target="$HOME/.local/state/subfloor/instances/$(basename "$state_dir")"
       state_mount="-v $state_dir:$state_target"
-      # Rootless Docker maps container root to the invoking host user.  The
-      # selected bind leaf therefore appears root-owned inside, while the image
-      # namespace was built for the host numeric uid.  Overlay only the empty
-      # namespace ancestors with private root-owned tmpfs mounts so the strict
-      # resolver sees one coherent owner.  The selected instance remains the
-      # sole host-state bind; rootful launch keeps the image-owned uid tree.
-      if [ -n "$github_auth_rootless" ]; then
-        state_namespace_mounts="--tmpfs $HOME/.local/state:uid=0,gid=0,mode=0700 --tmpfs $HOME/.local/state/subfloor:uid=0,gid=0,mode=0700 --tmpfs $HOME/.local/state/subfloor/instances:uid=0,gid=0,mode=0700"
-      fi
+    fi
+    # Rootless Docker maps container root to the invoking host user.  A bound
+    # instance leaf therefore appears root-owned inside, while the image
+    # namespace was built for the host numeric uid.  Overlay only the empty
+    # namespace ancestors with private root-owned tmpfs mounts so the strict
+    # resolver sees one coherent owner.  This holds whether or not the DB is
+    # private yet: an install that has its instance ID but still uses the
+    # legacy DB is resolved inside too, and must reach "no instance directory"
+    # (legacy) rather than refusing the image-owned namespace (flag #792).
+    # Rootful launch keeps the image-owned uid tree.
+    if ! sc_darwin && [ -n "$github_auth_rootless" ]; then
+      state_namespace_mounts="--tmpfs $HOME/.local/state:uid=0,gid=0,mode=0700 --tmpfs $HOME/.local/state/subfloor:uid=0,gid=0,mode=0700 --tmpfs $HOME/.local/state/subfloor/instances:uid=0,gid=0,mode=0700"
     fi
     # Pinned-interpreter passthrough. When the fork's .venv was built from an
     # out-of-tree interpreter — a uv-managed standalone CPython under $HOME, used
