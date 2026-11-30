@@ -71,22 +71,25 @@ def _closed_database(database: Path) -> None:
         raise relocation.RelocationError(f"cannot use a closed transfer with {sidecar.name}")
 
 
-def _close_archived_database(database: Path, archived: dict) -> None:
-    """Let SQLite recover a stopped owner after verifying its retained archive."""
+def _close_destination_database(database: Path, archived: dict | None) -> None:
+    """Seal a stopped destination's SQLite sidecars before replacing its files."""
     sidecars = list(_database_sidecars(database))
     if not sidecars:
         return
     for path in (database, *sidecars):
         instance_state._lstat_owned_regular(path, "database artifact", os.geteuid())
     try:
-        if relocation.database_fingerprint(database) != archived:
+        before = relocation.database_fingerprint(database)
+        if archived is not None and before != archived:
             raise relocation.RelocationError("the live database differs from the verified rollback archive")
         with closing(sqlite3.connect(f"{database.as_uri()}?mode=rw", uri=True, timeout=5)) as connection:
             if connection.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
-                raise relocation.RelocationError("could not close the archived rollback database")
+                raise relocation.RelocationError("could not close the destination database")
+        _closed_database(database)
+        if relocation.database_fingerprint(database) != before:
+            raise relocation.RelocationError("closing SQLite sidecars changed the destination database")
     except sqlite3.Error as exc:
-        raise relocation.RelocationError(f"could not close the archived rollback database: {exc}") from exc
-    _closed_database(database)
+        raise relocation.RelocationError(f"could not close the destination database: {exc}") from exc
 
 
 def _manifest(root: Path, instance_id: str) -> dict:
@@ -248,9 +251,7 @@ def publish(
     """
     verify_archive(staged, state.instance_id, expected=expected)
     relocation.refuse_live_database_owners(state.database)
-    if replaced_archive is not None:
-        _close_archived_database(state.database, replaced_archive["database"])
-    _closed_database(state.database)
+    _close_destination_database(state.database, replaced_archive["database"] if replaced_archive else None)
     with tempfile.TemporaryDirectory(prefix=".owner-publish-", dir=state.root) as temporary:
         candidates = Path(temporary)
         for name in _files(staged):

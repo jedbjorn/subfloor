@@ -694,7 +694,13 @@ sc_models() {
     refresh|resolve) : ;;
     *) exec "$PY" "$S/models.py" "$@" ;;
   esac
-  if [ -n "${SC_SANDBOX:-}" ] || [ -n "${SC_API_TOKEN:-}" ] || sc_host_runtime; then
+  if [ -n "${SC_SANDBOX:-}" ] || [ -n "${SC_API_TOKEN:-}" ]; then
+    exec "$PY" "$S/models.py" "$@"
+  fi
+  if sc_darwin; then
+    sc_darwin_runtime_mode="$("$PY" "$S/runtime.py" get)" || exit 3
+  fi
+  if sc_host_runtime; then
     exec "$PY" "$S/models.py" "$@"
   fi
   if ! command -v docker >/dev/null 2>&1; then
@@ -702,6 +708,7 @@ sc_models() {
     echo "  Setup (one-time):  ./sc doctor      Shells on this host instead:  ./sc runtime host" >&2
     exit 3
   fi
+  if sc_darwin_sandbox; then sc_darwin_docker_binding || exit 3; fi
   if ! docker info >/dev/null 2>&1; then
     echo "✗ ./sc models $1: this install runs shells in the sandbox, and the docker daemon is not reachable." >&2
     echo "  Start the daemon (./sc doctor checks it), then ./sc launch and ./sc models $1." >&2

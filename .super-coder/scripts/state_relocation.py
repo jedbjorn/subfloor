@@ -23,7 +23,7 @@ import instance_state
 
 RECEIPT_VERSION = 1
 GENERATION_LENGTH = 32
-DATABASE_SUFFIXES = ("", "-wal", "-shm")
+DATABASE_SUFFIXES = ("", "-wal", "-shm", "-journal")
 
 
 class RelocationError(RuntimeError):
@@ -226,7 +226,7 @@ def refuse_live_database_owners(
     *,
     proc_root: Path = Path("/proc"),
 ) -> None:
-    """Refuse a legacy process holding the DB or either SQLite sidecar open."""
+    """Refuse a legacy process holding the DB or a SQLite sidecar open."""
     targets = tuple(Path(str(database) + suffix) for suffix in DATABASE_SUFFIXES)
     if sys.platform == "darwin":
         existing = [str(path) for path in targets if path.exists()]

@@ -275,6 +275,44 @@ sc_wait_until probe 120 || exit 1
         self.assertEqual(explicit.returncode, 1)
         self.assertIn("reports 3.9.6", explicit.stderr)
 
+    def test_darwin_models_uses_enrolled_context_and_container_only_for_host_probes(self):
+        self.configure_host("Darwin")
+        scripts = self.dispatch.parent
+        (scripts / "runtime.py").write_text("print('sandbox')\n")
+        (scripts / "darwin_docker_runtime.py").write_text("print('enrolled instance-id')\n")
+        (scripts / "models.py").write_text("import sys\nprint('local', *sys.argv[1:])\n")
+        docker = self.root / "docker"
+        docker.write_text(
+            "#!/bin/sh\n"
+            "[ \"$DOCKER_CONTEXT\" = enrolled ] && [ -z \"${DOCKER_HOST+x}\" ] || exit 99\n"
+            "case \"$1\" in\n"
+            "  info) exit 0 ;;\n"
+            "  inspect) [ \"$4\" = sc-instance-id ] && echo true ;;\n"
+            "  exec) [ \"$2\" = sc-instance-id ] || exit 99; printf '%s\\n' \"$*\" ;;\n"
+            "esac\n"
+        )
+        docker.chmod(0o700)
+        env = {"PATH": f"{self.root}:{os.environ['PATH']}", "DOCKER_CONTEXT": "ambient",
+               "DOCKER_HOST": "unix:///legacy.sock", "SC_SANDBOX": "", "SC_API_TOKEN": ""}
+        for argv in (("refresh",), ("resolve", "codex", "fixture", "--json")):
+            with self.subTest(argv=argv):
+                result = self.invoke(sys.executable, "models", *argv, extra_env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.split(),
+                                 ["exec", "sc-instance-id", "python3", str(scripts / "models.py"), *argv])
+        for argv, token in (("list", ""), ("refresh", "shell-token")):
+            result = self.invoke(sys.executable, "models", argv, extra_env={**env, "SC_API_TOKEN": token})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), f"local {argv}")
+        (scripts / "darwin_docker_runtime.py").write_text("raise SystemExit('invalid binding')\n")
+        refused = self.invoke(sys.executable, "models", "resolve", extra_env=env)
+        self.assertEqual(refused.returncode, 3, refused.stderr)
+        self.assertIn("invalid binding", refused.stderr)
+        (scripts / "runtime.py").write_text("print('host')\n")
+        native = self.invoke(sys.executable, "models", "refresh", extra_env=env)
+        self.assertEqual(native.returncode, 0, native.stderr)
+        self.assertEqual(native.stdout.strip(), "local refresh")
+
     def test_installer_banner_uses_the_subfloor_command(self) -> None:
         installer = (ENGINE / "scripts" / "install.py").read_text()
         alias = subprocess.run(

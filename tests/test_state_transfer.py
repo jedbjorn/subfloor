@@ -216,8 +216,6 @@ class OwnerTransferTests(unittest.TestCase):
         with relocation.exclusive_maintenance(self.native, command="fixture-rollback"):
             archived = state_transfer.capture(self.native, later)
             state_transfer.stage(before, stage, self.native.instance_id, expected=original)
-            with self.assertRaisesRegex(relocation.RelocationError, "closed transfer"):
-                state_transfer.publish(self.native, stage, expected=original)
             with self.assertRaisesRegex(relocation.RelocationError, "differs.*rollback archive"):
                 state_transfer.publish(self.native, stage, expected=original, replaced_archive=original)
             self.assertTrue(wal.is_file())
@@ -227,6 +225,34 @@ class OwnerTransferTests(unittest.TestCase):
         state_transfer.verify_archive(later, self.native.instance_id, expected=archived)
         with closing(sqlite3.connect(later / state_transfer.DATABASE)) as con:
             self.assertEqual(con.execute("SELECT id FROM fixture ORDER BY id").fetchall(), [(1,), (2,)])
+
+    def test_switch_publication_refuses_live_or_unverified_destination_sidecars(self):
+        archive = self.control.archive_path("a" * 32)
+        stage = self.native.root / "staged"
+        with relocation.exclusive_maintenance(self.native, command="switch"):
+            manifest = state_transfer.capture(self.native, archive)
+            state_transfer.stage(archive, stage, self.native.instance_id, expected=manifest)
+            with subprocess.Popen(
+                [sys.executable, "-c", "import sqlite3, sys\n"
+                 "con = sqlite3.connect(sys.argv[1])\n"
+                 "con.execute('SELECT * FROM fixture').fetchall()\n"
+                 "print('ready', flush=True)\n"
+                 "sys.stdin.read()\n", str(self.native.database)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            ) as peer:
+                try:
+                    self.assertEqual(peer.stdout.readline(), b"ready\n")
+                    with self.assertRaises(relocation.MaintenanceBusy):
+                        state_transfer.publish(self.native, stage, expected=manifest)
+                finally:
+                    peer.stdin.close()
+            wal = self.native.database.with_suffix(".db-wal")
+            wal.unlink(missing_ok=True)
+            wal.symlink_to(archive / state_transfer.DATABASE)
+            with self.assertRaisesRegex(instance_state.InstanceStateError, "database artifact"):
+                state_transfer.publish(self.native, stage, expected=manifest)
+            self.assertTrue(wal.is_symlink())
+            state_transfer.verify_archive(archive, self.native.instance_id, expected=manifest)
 
     def test_pending_owner_migration_fences_runtime_until_verified_restore_finishes(self):
         ready = self.ready_docker_receipt()
@@ -242,6 +268,51 @@ class OwnerTransferTests(unittest.TestCase):
                 self.control.finish_migration(pending)
             self.control.finish_migration(restoring)
             self.assertEqual(self.control.read(), ready)
+
+    def test_switch_back_resumes_publication_to_each_closed_wal_owner(self):
+        def docker_run(operation, *arguments, source=None, destination=None):
+            with (
+                mock.patch.object(darwin_docker_state, "VOLUME_ROOT", self.root / "linux"),
+                mock.patch.object(sys, "stdin", SimpleNamespace(buffer=source)),
+                mock.patch.object(sys, "stdout", SimpleNamespace(buffer=destination)),
+            ):
+                darwin_docker_state._worker(self.native.instance_id, operation, list(arguments))
+
+        docker = SimpleNamespace(instance_id=self.native.instance_id, run=docker_run)
+        with (
+            self.control.fence(exclusive=True),
+            relocation.exclusive_maintenance(self.native, command="switch"),
+        ):
+            record = darwin_state_control._advance(self.native, docker, self.control, self.begin())
+            for row, old_owner, new_owner, source, target in (
+                (2, "docker", "native", self.linux, self.native),
+                (3, "native", "docker", self.native, self.linux),
+            ):
+                with self.subTest(destination=new_owner):
+                    with closing(sqlite3.connect(source.database)) as connection:
+                        connection.execute("PRAGMA journal_mode=WAL")
+                        connection.execute("INSERT INTO fixture VALUES (?)", (row,))
+                        connection.commit()
+
+                    # Seed the actual SQLite read-only side effect, including
+                    # where the local SQLite build cleans up on its own.
+                    if not target.database.with_suffix(".db-wal").exists():
+                        target.database.with_suffix(".db-wal").touch()
+                    record = self.control.begin(old_owner, new_owner, self.binding, previous=record)
+
+                    with (
+                        mock.patch.object(state_transfer, "publish", side_effect=OSError("interrupted publication")),
+                        self.assertRaisesRegex(OSError, "interrupted"),
+                    ):
+                        darwin_state_control._advance(self.native, docker, self.control, record)
+                    pending = self.control.read()
+                    self.assertEqual(pending.phase, "publishing")
+                    record = darwin_state_control._advance(self.native, docker, self.control, pending)
+                    self.assertEqual(record.active, new_owner)
+                    state_transfer.verify_published(target, expected=record.manifest)
+
+        with closing(sqlite3.connect(self.linux.database)) as connection:
+            self.assertEqual(connection.execute("SELECT id FROM fixture ORDER BY id").fetchall(), [(1,), (2,), (3,)])
 
     def test_closed_transfer_excludes_host_artifacts_and_survives_partial_publication(self):
         self.native.snapshot.write_text("snapshot at native owner")
