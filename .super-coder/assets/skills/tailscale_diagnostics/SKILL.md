@@ -25,11 +25,12 @@ owner's call (decision #434; `remote_seats` holds the seat rules).
 
 The ts-broker runs on the host with the host's Tailscale identity and serves
 two verbs over a unix socket; `./sc ts` is the client. Keeping that identity
-host-side is hygiene, not a mechanism that confines you. The fork's `ts` block
-names `readonly_hosts` (machines in real use: diagnostic verbs only) and
-`allowed_hosts` (unrestricted exec as the configured `ssh_user`; a test seat
-belongs here). A host in `readonly_hosts` is implicitly allowed; a host in
-neither list is refused.
+host-side is hygiene, not a mechanism that confines you. Its policy is
+host-private: only the host operator sets it, and nothing in the checkout or
+the sandbox can change it. The policy names `readonly_hosts` (machines in
+real use: diagnostic verbs only) and `allowed_hosts` (unrestricted exec as
+the configured `ssh_user`; a test seat belongs here). A host in
+`readonly_hosts` is implicitly allowed; a host in neither list is refused.
 
 ```bash
 ./sc ts status                        # tailnet backend, self, peers
@@ -37,8 +38,11 @@ neither list is refused.
 ./sc ts init --ssh-user <user> [--allowed-host H]... [--readonly-host H]... [--tailscale-bin <path>]
 ```
 
-`init` writes only the `ts` block and prints whether the broker is ready and
-the command that starts it (`./sc ts-broker-up`). Every result is one JSON
+`init` is a host command: it writes the host-private `ts` policy and prints
+whether the broker is ready and the command that starts it
+(`./sc ts-broker-up`). Inside the sandbox it is refused. A `ts` block in
+`instance.json` is not used until the operator confirms it with
+`./sc broker-policy adopt ts`. Every result is one JSON
 object: `{ok, exit, stdout, stderr}` for `exec`.
 
 ## Read-only doctrine
@@ -85,7 +89,8 @@ real use stays read-only unless your mandate or an explicit FnB assignment
 covers the change.
 
 Other refusals: `not in allowed_hosts or readonly_hosts` means the fork has
-not declared the host — ask the FnB; `ts_not_linked` means no `ts` block
-exists, so `./sc ts-broker-up` starts nothing — ask the FnB to run
-`./sc ts init`; `broker_unreachable` means a tailnet is linked but the
-ts-broker is down — report the printed start command.
+not declared the host — ask the FnB; `ts_not_linked` means no host `ts`
+policy is set, so `./sc ts-broker-up` starts nothing — ask the FnB to run
+`./sc ts init`, or `./sc broker-policy adopt ts` when the message names an
+unconfirmed `instance.json` block; `broker_unreachable` means a tailnet is
+linked but the ts-broker is down — report the printed start command.
