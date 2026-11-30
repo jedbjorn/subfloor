@@ -2040,7 +2040,12 @@ def _main(args: argparse.Namespace, *, release=None) -> int:
 
     # …and that covers the HOST only — see expire_sandbox_harnesses() for the
     # half of the fleet ensure_harnesses() cannot reach.
-    epoch = expire_sandbox_harnesses()
+    if release is None:
+        epoch = expire_sandbox_harnesses()
+    else:
+        # The release controller already proved the bound Docker runtime.
+        # Ordinary runtime selection remains fenced during publication.
+        epoch = install_mod.roll_harness_epoch()
     if epoch:
         print(f"→ expire the sandbox's baked harness CLIs (epoch {epoch})")
         print("  they reinstall on the next image build — normal `subfloor restart`")
