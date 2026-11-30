@@ -249,8 +249,17 @@ launch, check the guest firewall and DNS settings. For a provider outage while
 running, restore the context, then run `./sc down` and relaunch to recover the
 broker lease and services.
 
-From the primary checkout, use `./sc update`, `./sc restart` and `./sc health`
-for maintenance. To uninstall, use `./sc down`, review the plan with
+Stop the sandbox before updating. From the primary checkout, run these
+commands in order.
+
+```zsh
+./sc down
+./sc update
+./sc launch
+./sc health
+```
+
+To uninstall, use `./sc down`, review the plan with
 `./sc remove --dry-run`, then confirm `./sc remove`. Keep the verified backup
 location printed by removal.
 
@@ -278,6 +287,12 @@ session asked for Claude sign-in and exited `1`. Check authentication from the
 account session that will run the turn. In this test, the `doctor` summary
 reported a saved Claude login even though the SSH session could not use it.
 See the [native installed-turn receipts](https://github.com/jedbjorn/subfloor/pull/1868#developer-evidence).
+
+The release review repeated both native turns at
+[`015e0d6e0d90`](https://github.com/jedbjorn/subfloor/commit/015e0d6e0d90c450b1a7c91f00fd7b167388f2c5).
+Codex returned `S39_REV2_178_CODEX_OK` and Claude returned
+`S39_REV2_178_CLAUDE_OK` in the signed-in desktop login domain. Both reported
+the exact model and medium effort and exited `0`.
 
 On the native candidate, a fresh install and repeated launch passed. A
 Codex terminal session ran the project's declared hook. A separate regression

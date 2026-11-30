@@ -66,6 +66,31 @@ class LegacyUpdateCompatTest(unittest.TestCase):
         self.cleanup_mock.start()
         self.addCleanup(self.cleanup_mock.stop)
 
+    def test_materialized_runtime_reads_legacy_mac_config(self) -> None:
+        legacy_state = types.ModuleType("instance_state")
+        with mock.patch.dict(sys.modules, {"instance_state": legacy_state}):
+            read_mode = runpy.run_path(str(SCRIPTS / "runtime.py"))["read_mode"]
+            read_mode.__globals__["sys"] = types.SimpleNamespace(platform="darwin")
+            with tempfile.TemporaryDirectory() as td:
+                config = Path(td) / "instance.json"
+                config.write_text('{"runtime": "host"}')
+                self.assertEqual("host", read_mode(config))
+
+    def test_materialized_runtime_honors_current_mac_owner_and_errors(self) -> None:
+        current_state = types.ModuleType("instance_state")
+        current_state.darwin_active_owner = mock.Mock(return_value="docker")
+        with mock.patch.dict(sys.modules, {"instance_state": current_state}):
+            read_mode = runpy.run_path(str(SCRIPTS / "runtime.py"))["read_mode"]
+            read_mode.__globals__["sys"] = types.SimpleNamespace(platform="darwin")
+            with tempfile.TemporaryDirectory() as td:
+                config = Path(td) / "instance.json"
+                config.write_text('{"runtime": "host"}')
+                self.assertEqual("sandbox", read_mode(config))
+                current_state.darwin_active_owner.assert_called_once_with(config.parent)
+                current_state.darwin_active_owner.side_effect = AttributeError("broken current owner selector")
+                with self.assertRaisesRegex(AttributeError, "broken current owner selector"):
+                    read_mode(config)
+
     def test_old_visual_qa_reader_can_cross_retirement(self) -> None:
         """The old loaded updater still reads both templates after materialize."""
         templates = ROOT / ".super-coder" / "templates" / "fork"

@@ -67,9 +67,12 @@ def read_mode(config_path: Path = INSTANCE) -> str:
     if sys.platform == "darwin":
         import instance_state
 
-        owner = instance_state.darwin_active_owner(Path(config_path).parent)
-        if owner is not None:
-            return SANDBOX if owner == "docker" else HOST
+        # A legacy updater can import this file after materializing the new
+        # engine while its pre-owner instance_state module is still loaded.
+        if hasattr(instance_state, "darwin_active_owner"):
+            owner = instance_state.darwin_active_owner(Path(config_path).parent)
+            if owner is not None:
+                return SANDBOX if owner == "docker" else HOST
     try:
         payload = json.loads(Path(config_path).read_text())
     except (OSError, json.JSONDecodeError):
