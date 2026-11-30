@@ -75,8 +75,15 @@ jobs:
           tests.test_worktree_sync
           tests.test_branch_guard
 
-  tests:
+  # The full engine suite, dealt across four runners by test file
+  # (tests/conftest.py --shard). Every shard runs the same steps.
+  suite:
+    name: suite (${{ matrix.shard }}/4)
     runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -96,10 +103,20 @@ jobs:
       # worker, so module- and class-level fixtures still run once and tests
       # that share state inside a file keep their order.
       - name: Run the suite
-        run: ./sc test tests/ -q -n auto --dist loadfile --durations=25
+        run: ./sc test tests/ -q -n auto --dist loadfile --durations=25 --shard ${{ matrix.shard }}/4
         env:
           SC_REQUIRE_OPENCODE_CANARY: '1'
           SC_REQUIRE_BROWSER_PACKAGE_CANARY: '1'
+
+  # The required `tests` check. It passes only when every suite shard passed,
+  # so branch protection keeps one stable name however the suite is split.
+  tests:
+    if: always()
+    needs: suite
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Require every suite shard to pass
+        run: test "${{ needs.suite.result }}" = success
 
   # The end-to-end proof `./sc verify` runs in a disposable candidate: rebuild
   # from committed text, flat-render, then a render-only boot without changing

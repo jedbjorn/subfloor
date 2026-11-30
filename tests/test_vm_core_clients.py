@@ -330,10 +330,20 @@ class BrokerReadinessTests(unittest.TestCase):
         )
 
     def test_powered_off_reset_fails_when_final_state_is_not_confirmed(self):
+        # The domain never powers off, so the graceful stop runs out its whole
+        # wait. Advance a fake clock instead of sleeping through it.
+        clock = [0.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
         with mock.patch.object(vm, "read", return_value=SAVED), \
              mock.patch.object(vm, "_run", return_value=(True, "reverted")), \
-             mock.patch.object(vm, "_domain_state", return_value=(True, "running")):
+             mock.patch.object(vm, "_domain_state", return_value=(True, "running")), \
+             mock.patch.object(vm.time, "monotonic", side_effect=lambda: clock[0]), \
+             mock.patch.object(vm.time, "sleep", side_effect=sleep):
             result = vm.do_reset(running=False)
+        self.assertEqual(clock[0], vm.DOMAIN_STOP_TIMEOUT)
         self.assertEqual(result, {
             "ok": False,
             "output": (

@@ -51,6 +51,11 @@ class TimeoutReceiptTest(unittest.TestCase):
     def setUp(self):
         self._pause = mem._RETRY_PAUSE
         mem._RETRY_PAUSE = 0.0
+        # Own the base URL: relying on one a previously run module left behind
+        # makes these tests depend on suite order.
+        base = mock.patch.object(mem, "SC_API_BASE", "http://127.0.0.1:1")
+        base.start()
+        self.addCleanup(base.stop)
 
     def tearDown(self):
         mem._RETRY_PAUSE = self._pause
