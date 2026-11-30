@@ -162,14 +162,14 @@ set -eu
 test -t 0
 test "$SC_SEAT" = tui
 if [ ! -e "$RELEASE_TERMINAL_JOB" ]; then
-    exec sc job start --timeout 30 --label terminal-reentry -- /bin/sh -c '
+    exec ./sc job start --timeout 30 --label terminal-reentry -- /bin/sh -c '
         while [ ! -e "$RELEASE_TERMINAL_JOB" ]; do sleep 0.1; done
         printf "terminal-job-ok\\n"
     '
 fi
-sc job status "$TERMINAL_JOB_ID"
-sc job tail "$TERMINAL_JOB_ID"
-sc mem message check
+./sc job status "$TERMINAL_JOB_ID"
+./sc job tail "$TERMINAL_JOB_ID"
+./sc mem message check
 """, encoding="utf-8")
         harness.chmod(0o755)
         release = self.root / "release-job"
