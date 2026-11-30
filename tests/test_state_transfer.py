@@ -52,6 +52,16 @@ class OwnerTransferTests(unittest.TestCase):
     def begin(self):
         return self.control.begin("native", "docker", self.binding, previous=None)
 
+    def ready_docker_receipt(self):
+        with self.control.fence(exclusive=True):
+            record = self.begin()
+            with relocation.exclusive_maintenance(self.native, command="fixture"):
+                manifest = state_transfer.capture(self.native, self.control.archive(record))
+            record = self.control.advance(record, "staged", manifest=manifest)
+            record = self.control.advance(record, "publishing")
+            record = self.control.advance(record, "published")
+            return self.control.advance(record, "ready")
+
     def test_closed_transfer_excludes_host_artifacts_and_survives_partial_publication(self):
         self.native.snapshot.write_text("snapshot at native owner")
         (self.native.root / "web_search.json").write_text("fixture Tavily key")
@@ -193,6 +203,26 @@ class OwnerTransferTests(unittest.TestCase):
                 relocation.native_maintenance(self.engine, command="fixture recovery"),
             ):
                 self.fail("ordinary maintenance admitted while the switch was pending")
+
+    def test_restore_requires_missing_volume_and_verified_archive(self):
+        ready = self.ready_docker_receipt()
+        with (
+            mock.patch.object(instance_state.sys, "platform", "darwin"),
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.native_home)}),
+            mock.patch.object(darwin_state_control, "_refuse_loaded_review"),
+            mock.patch.object(relocation, "refuse_live_database_owners"),
+            mock.patch.object(darwin_state_control, "DockerOwner") as docker_owner,
+        ):
+            docker = docker_owner.return_value
+            docker.volume_exists.return_value = True
+            with self.assertRaisesRegex(relocation.RelocationError, "volume to be missing"):
+                darwin_state_control.restore_missing_volume(self.engine, ready.transfer)
+            docker.volume_exists.return_value = False
+            (self.control.archive(ready) / "manifest.json").write_text("{}")
+            with self.assertRaisesRegex(relocation.RelocationError, "transfer identity or generation"):
+                darwin_state_control.restore_missing_volume(self.engine, ready.transfer)
+            self.assertEqual(self.control.read(), ready)
+            docker.initialize_volume.assert_not_called()
 
     def test_stream_preserves_archive_and_refuses_non_state_entries(self):
         with self.control.fence(exclusive=True):

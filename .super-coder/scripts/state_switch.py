@@ -52,9 +52,14 @@ class SwitchReceipt:
     binding: DockerBinding
     manifest: dict | None
     provision: bool = False
+    operation: str = "switch"
 
     @property
     def active(self) -> str:
+        if self.operation == "remove":
+            raise instance_state.MaintenanceCutoverRequired(
+                f"Docker state removal is {self.phase}; finish removing this installation on the Mac host"
+            )
         if self.phase != "ready":
             raise instance_state.MaintenanceCutoverRequired(
                 f"state switch is {self.phase}; recover the pending switch on the Mac host"
@@ -64,17 +69,27 @@ class SwitchReceipt:
     def validate(self, instance_id: str) -> None:
         if self.instance_id != instance_id or not instance_state._valid_instance_id(self.transfer):
             raise relocation.RelocationError("switch receipt belongs to a different installation or transfer")
-        if {self.source, self.destination} != OWNERS:
-            raise relocation.RelocationError("unknown or ambiguous switch owners")
-        if not isinstance(self.provision, bool) or (self.provision and self.source != "native"):
+        if not isinstance(self.provision, bool):
             raise relocation.RelocationError("invalid Docker volume provisioning state")
-        if self.phase == "preparing":
+        allowed_phases = {"preparing", "staged", "publishing", "published", "ready"}
+        if self.operation == "switch":
+            valid_owner = {self.source, self.destination} == OWNERS and (
+                not self.provision or self.source == "native"
+            )
+        elif self.operation == "restore":
+            valid_owner = self.source == self.destination == "docker" and self.provision
+        elif self.operation == "remove":
+            valid_owner = self.source == self.destination and self.source in OWNERS and not self.provision
+            allowed_phases = {"removing", "removed"}
+        else:
+            raise relocation.RelocationError("unknown state switch operation")
+        if not valid_owner or self.phase not in allowed_phases:
+            raise relocation.RelocationError("unknown or ambiguous switch owners or phase")
+        if self.phase == "preparing" and self.operation == "switch":
             if self.manifest is not None:
                 raise relocation.RelocationError("unexpected manifest for a switch in preparation")
-        elif self.phase in {"staged", "publishing", "published", "ready"}:
-            state_transfer.validate_manifest(self.manifest, instance_id)
         else:
-            raise relocation.RelocationError("unknown switch phase")
+            state_transfer.validate_manifest(self.manifest, instance_id)
         self.binding.validate(instance_id)
 
 
@@ -104,7 +119,12 @@ class SwitchControl:
 
     def archive(self, record: SwitchReceipt) -> Path:
         record.validate(self.instance_id)
-        return self.root / f"archive-{record.transfer}"
+        return self.archive_path(record.transfer)
+
+    def archive_path(self, transfer: str) -> Path:
+        if not instance_state._valid_instance_id(transfer):
+            raise relocation.RelocationError("invalid Mac state archive identifier")
+        return self.root / f"archive-{transfer}"
 
     def read(self) -> SwitchReceipt:
         relocation._ensure_private_directory(self.root, create=False)
@@ -149,11 +169,25 @@ class SwitchControl:
         next_phase = {
             "preparing": "staged", "staged": "publishing",
             "publishing": "published", "published": "ready",
+            "removing": "removed",
         }
         if self.read() != record or next_phase.get(record.phase) != phase:
             raise relocation.RelocationError("cannot advance a stale or out-of-order switch receipt")
-        if manifest is not None and record.phase != "preparing":
+        if manifest is not None and (record.phase != "preparing" or record.manifest not in (None, manifest)):
             raise relocation.RelocationError("cannot change the verified switch manifest")
         return self._write(replace(
             record, phase=phase, manifest=manifest if manifest is not None else record.manifest,
+        ))
+
+    def begin_archive_action(
+        self, previous: SwitchReceipt, operation: str, transfer: str, manifest: dict,
+    ) -> SwitchReceipt:
+        """Fence restoration or removal against an already-verified Mac archive."""
+        if operation not in {"restore", "remove"} or self.read() != previous:
+            raise relocation.RelocationError("cannot replace the current state switch receipt")
+        active = previous.active
+        phase = "preparing" if operation == "restore" else "removing"
+        return self._write(SwitchReceipt(
+            self.instance_id, transfer, active, active, phase, previous.binding, manifest,
+            provision=operation == "restore", operation=operation,
         ))

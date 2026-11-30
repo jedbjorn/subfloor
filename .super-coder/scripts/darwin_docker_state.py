@@ -149,7 +149,7 @@ class DockerOwner:
         return _mount("volume", self.binding.volume, VOLUME_ROOT, "volume-nocopy")
 
     def initialize_volume(self) -> None:
-        """Create only the exact local volume during recorded first setup."""
+        """Create only the exact local volume during recorded setup or restoration."""
         self.validate_backend()
         if not self.volume_exists():
             created = self._invoke(
@@ -164,6 +164,16 @@ class DockerOwner:
             "prepare-mount", [str(os.getuid()), str(os.getgid())], uid_gid="0:0",
         )
         self.run("initialize")
+
+    def remove_volume(self) -> None:
+        """Delete only the bound, quiescent engine volume without forcing Docker."""
+        self.validate_backend(require_image=False)
+        if not self.volume_exists():
+            return
+        self.run("check")
+        removed = self._invoke("volume", "rm", self.binding.volume)
+        if removed.decode().strip() != self.binding.volume or self.volume_exists():
+            raise relocation.RelocationError("could not verify removal of the engine state volume")
 
     def _run_worker(
         self, operation: str, arguments: list[str], *, uid_gid: str,

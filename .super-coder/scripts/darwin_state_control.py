@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import instance_state
@@ -21,12 +24,26 @@ def _refuse_loaded_review(engine: Path) -> None:
         raise relocation.MaintenanceBusy("unload the native review service with ./sc down first")
 
 
-def _external_archive(
-    native: instance_state.InstanceState, docker: DockerOwner, record: SwitchReceipt, archive: Path,
+@contextmanager
+def _stopped_installation(
+    engine: Path, *, command: str,
+) -> Iterator[tuple[Path, instance_state.InstanceState, SwitchControl]]:
+    if sys.platform != "darwin":
+        raise relocation.RelocationError("manage the state owner on the Mac host")
+    engine = engine.resolve(strict=True)
+    native = instance_state.resolve(instance_config=engine / "instance.json", create=False)
+    control = SwitchControl(native)
+    control.initialize()
+    with control.fence(exclusive=True), relocation.exclusive_maintenance(native, command=command):
+        _refuse_loaded_review(engine)
+        relocation.refuse_live_database_owners(native.database)
+        yield engine, native, control
+
+
+def _capture_archive(
+    native: instance_state.InstanceState, docker: DockerOwner, source: str, archive: Path,
 ) -> dict:
-    if archive.exists() or archive.is_symlink() or record.manifest is not None:
-        return state_transfer.verify_archive(archive, native.instance_id, expected=record.manifest)
-    if record.source == "native":
+    if source == "native":
         return state_transfer.capture(native, archive)
     with tempfile.TemporaryFile(dir=archive.parent) as stream:
         docker.run("export", destination=stream)
@@ -39,7 +56,10 @@ def _advance(
     record: SwitchReceipt,
 ) -> SwitchReceipt:
     archive = control.archive(record)
-    manifest = _external_archive(native, docker, record, archive)
+    if archive.exists() or archive.is_symlink() or record.manifest is not None:
+        manifest = state_transfer.verify_archive(archive, native.instance_id, expected=record.manifest)
+    else:
+        manifest = _capture_archive(native, docker, record.source, archive)
     docker_target = record.destination == "docker"
     arguments = record.transfer, json.dumps(manifest, separators=(",", ":"))
     stage = native.root / f"switch-stage-{record.transfer}"
@@ -69,25 +89,28 @@ def _advance(
     return control.advance(record, "ready")
 
 
+def _resume(
+    native: instance_state.InstanceState, docker: DockerOwner, control: SwitchControl,
+    record: SwitchReceipt,
+) -> SwitchReceipt:
+    if record.phase == "preparing" and record.provision:
+        docker.initialize_volume()
+    docker.run("check")
+    return _advance(native, docker, control, record)
+
+
 def switch_owner(engine: Path, destination: str, *, image: str | None = None) -> SwitchReceipt:
     """Switch the DB owner or resume the same recorded publication after a failure."""
-    if sys.platform != "darwin" or destination not in OWNERS:
+    if destination not in OWNERS:
         raise relocation.RelocationError("select the native or Docker state owner on macOS")
-    engine = engine.resolve(strict=True)
-    config = engine / "instance.json"
-    native = instance_state.resolve(instance_config=config, create=False)
-    control = SwitchControl(native)
-    control.initialize()
-    with control.fence(exclusive=True), relocation.exclusive_maintenance(native, command="state-switch"):
-        _refuse_loaded_review(engine)
-        relocation.refuse_live_database_owners(native.database)
-        if instance_state.darwin_owner_managed(engine):
+    with _stopped_installation(engine, command="state-switch") as (engine_root, native, control):
+        if instance_state.darwin_owner_managed(engine_root):
             record = control.read()
-            if record.destination != destination and record.phase != "ready":
+            if record.phase != "ready" and (record.operation != "switch" or record.destination != destination):
                 raise relocation.RelocationError(
-                    f"recover the pending switch to {record.destination} before choosing an owner"
+                    f"recover the pending {record.operation} to {record.destination} before choosing an owner"
                 )
-            docker = DockerOwner(engine, native.instance_id, record.binding)
+            docker = DockerOwner(engine_root, native.instance_id, record.binding)
             docker.validate_backend()
             if record.phase == "ready":
                 docker.run("check")
@@ -97,14 +120,69 @@ def switch_owner(engine: Path, destination: str, *, image: str | None = None) ->
         else:
             if destination != "docker" or image is None:
                 raise relocation.RelocationError("the first switch needs the existing Docker engine image")
-            if instance_state.active_database_path(engine) != native.database or not native.database.is_file():
+            if instance_state.active_database_path(engine_root) != native.database or not native.database.is_file():
                 raise relocation.RelocationError("finish native private-state setup before switching owners")
-            docker = DockerOwner.discover(engine, native.instance_id, image)
+            docker = DockerOwner.discover(engine_root, native.instance_id, image)
             if docker.volume_exists():
                 raise relocation.RelocationError("cannot prove ownership of an existing Docker state volume")
             record = control.begin("native", destination, docker.binding, previous=None)
-        instance_state.update_bound_instance_config(config, {instance_state.DARWIN_OWNER_MANAGED: True})
-        if record.phase == "preparing" and record.provision:
-            docker.initialize_volume()
+        instance_state.update_bound_instance_config(
+            engine_root / "instance.json", {instance_state.DARWIN_OWNER_MANAGED: True},
+        )
+        return _resume(native, docker, control, record)
+
+
+def backup_owner(engine: Path) -> Path:
+    """Return a new verified Mac archive of the selected, stopped database."""
+    with _stopped_installation(engine, command="state-backup") as (engine_root, native, control):
+        record = control.read()
+        source = record.active
+        docker = DockerOwner(engine_root, native.instance_id, record.binding)
         docker.run("check")
-        return _advance(native, docker, control, record)
+        archive = control.archive_path(secrets.token_hex(16))
+        _capture_archive(native, docker, source, archive)
+        return archive
+
+
+def restore_missing_volume(engine: Path, archive_id: str) -> SwitchReceipt:
+    """Restore the exact missing Docker owner's DB from an explicitly selected backup."""
+    with _stopped_installation(engine, command="state-restore") as (engine_root, native, control):
+        record = control.read()
+        archive = control.archive_path(archive_id)
+        docker = DockerOwner(engine_root, native.instance_id, record.binding)
+        docker.validate_backend()
+        if record.operation == "restore" and record.phase != "ready":
+            if record.transfer != archive_id:
+                raise relocation.RelocationError("resume the restoration with the originally selected archive")
+            state_transfer.verify_archive(archive, native.instance_id, expected=record.manifest)
+        else:
+            if record.active != "docker" or docker.volume_exists():
+                raise relocation.RelocationError("restoration requires the selected Docker state volume to be missing")
+            manifest = state_transfer.verify_archive(archive, native.instance_id)
+            record = control.begin_archive_action(record, "restore", archive_id, manifest)
+        return _resume(native, docker, control, record)
+
+
+def remove_docker_state(engine: Path) -> Path:
+    """Verify an external backup and remove the exact Docker volume, with retry."""
+    with _stopped_installation(engine, command="state-remove") as (engine_root, native, control):
+        record = control.read()
+        docker = DockerOwner(engine_root, native.instance_id, record.binding)
+        if record.operation != "remove":
+            source = record.active
+            docker.run("check")
+            transfer = secrets.token_hex(16)
+            archive = control.archive_path(transfer)
+            manifest = _capture_archive(native, docker, source, archive)
+            record = control.begin_archive_action(record, "remove", transfer, manifest)
+        archive = control.archive(record)
+        state_transfer.verify_archive(archive, native.instance_id, expected=record.manifest)
+        if record.phase == "removed":
+            docker.validate_backend(require_image=False)
+            if docker.volume_exists():
+                raise relocation.RelocationError("the removed state volume name is now in use")
+            return archive
+        docker.remove_volume()
+        state_transfer.verify_archive(archive, native.instance_id, expected=record.manifest)
+        control.advance(record, "removed")
+        return archive
