@@ -3,6 +3,7 @@ import socket
 import sys
 from pathlib import Path
 from threading import Thread
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,6 +11,9 @@ ENGINE = Path(__file__).resolve().parents[1] / ".super-coder"
 sys.path.insert(0, str(ENGINE / "scripts"))
 sys.path.insert(0, str(ENGINE / "api"))
 
+import broker_policy
+import darwin_broker_code
+import darwin_broker_forward
 from broker_client_socket import DARWIN_ENDPOINTS, DARWIN_MARKER, client_socket
 from broker_socket import UnixHTTPServer
 from darwin_broker_forward import verify_mounts
@@ -43,6 +47,27 @@ def test_exact_readonly_private_mount():
     arguments[3] = _mount("bind", SOURCE, Path("/another-location"), "readonly")
     with pytest.raises(RelocationError, match="private Lima endpoint"):
         verify_mounts(arguments, None)
+
+
+@pytest.mark.parametrize(("uid", "message"), [
+    ("501", "trusted release unavailable"),
+    ("502", "UID does not match"),
+])
+def test_lease_checks_the_launcher_uid_against_the_enrolled_owner(monkeypatch, tmp_path, uid, message):
+    def unavailable_release(_):
+        raise RelocationError("trusted release unavailable")
+
+    monkeypatch.setattr(broker_policy, "read", lambda service: {"enabled": True} if service == "ts" else None)
+    monkeypatch.setattr(darwin_broker_forward, "_bound_provider", lambda binding: SimpleNamespace(uid=501))
+    monkeypatch.setattr(darwin_broker_code, "entry", unavailable_release)
+    docker = SimpleNamespace(
+        binding=SimpleNamespace(context="fixture", endpoint="fixture", daemon="fixture"),
+        instance_id="a" * 32,
+        container="sc-" + "a" * 32,
+    )
+    with pytest.raises(RelocationError, match=f"ts-broker:.*{message}"):
+        with darwin_broker_forward.lease(SimpleNamespace(root=tmp_path), docker, [], user="jed", uid=uid):
+            pytest.fail("the lease started without a trusted broker release")
 
 
 def test_symlink_to_code_in_a_mount_is_refused(tmp_path):

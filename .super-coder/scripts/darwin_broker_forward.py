@@ -239,7 +239,7 @@ def _run_worker(configuration: dict) -> None:
 
 
 @contextmanager
-def lease(control, docker, arguments, *, user: str, uid: int):
+def lease(control, docker, arguments, *, user: str, uid: str | int):
     import broker_policy
     import sandbox_devkit
     from darwin_broker_code import entry
@@ -260,7 +260,7 @@ def lease(control, docker, arguments, *, user: str, uid: int):
     private_policy = broker_policy.store_path()
     try:
         provider = _bound_provider(binding)
-        if uid != provider.uid:
+        if str(uid) != str(provider.uid):
             raise RelocationError("Mac sandbox UID does not match the enrolled Lima owner")
         script = entry(_private_dir())
         python = Path(sys.executable)
