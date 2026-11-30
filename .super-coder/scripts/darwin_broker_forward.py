@@ -14,7 +14,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-if __name__ == "__main__":
+if __name__ == "__main__" and sys.flags.isolated:
     # The worker is started with -I -S from the enrolled release.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -318,7 +318,14 @@ def lease(control, docker, arguments, *, user: str, uid: str | int):
             _stop_child(child)
 
 
-if __name__ == "__main__":
-    if sys.platform != "darwin" or sys.argv[1:] != ["worker"] or os.environ.get("SC_SANDBOX"):
+def main(argv: list[str]) -> int:
+    if sys.platform != "darwin" or argv != ["worker"] or os.environ.get("SC_SANDBOX"):
         sys.exit("the Darwin forwarding worker only runs on the Mac host")
     _run_worker(json.loads(sys.stdin.buffer.readline()))
+    return 0
+
+
+if __name__ == "__main__":
+    from cli_entry import run_cli
+
+    sys.exit(run_cli(main, sys.argv[1:]))
