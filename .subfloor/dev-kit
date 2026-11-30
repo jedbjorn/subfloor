@@ -36,7 +36,7 @@ case "${1:-}" in
     }
     if [ -n "$hostmanaged" ]; then
       echo "→ deps: host-managed venv detected in Docker; verifying without pip"
-      missing="$("$venv/bin/python" - requirements.txt pytest pytest-xdist httpx coverage ruff mypy datasette <<'PY'
+      missing="$("$venv/bin/python" - requirements.txt pytest httpx coverage ruff mypy datasette <<'PY'
 import importlib.metadata as metadata
 import re
 import sys
@@ -86,7 +86,7 @@ PY
     echo "→ deps: install Subfloor runtime and test requirements"
     "$venv/bin/python" -m pip install -q -r requirements.txt
     "$venv/bin/python" -m pip install -q --upgrade-strategy only-if-needed \
-      pytest pytest-xdist httpx coverage ruff mypy datasette
+      pytest httpx coverage ruff mypy datasette
     echo "✓ deps: done"
     ;;
   test)

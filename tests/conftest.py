@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import zlib
+
 import pytest
 
 
@@ -10,7 +12,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--shard",
         default=None,
         metavar="I/N",
-        help="run only shard I of N; test files are dealt across shards in sorted order",
+        help="run only shard I of N; each test file belongs to one shard by a hash of its path",
     )
 
 
@@ -29,18 +31,20 @@ def pytest_configure(config: pytest.Config) -> None:
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Keep the test files this shard owns.
 
-    Every collected file belongs to exactly one shard: the sorted file list is
-    dealt out in turn, so the shards of one commit cover the suite with no
-    overlap and no file can fall outside all of them.
+    A file's shard is a hash of its path, so every file belongs to exactly one
+    shard and adding or removing a file never moves another. A shard therefore
+    runs the same files in the same order on every run.
     """
     value = config.getoption("--shard")
     if not value:
         return
     index, count = _shard(value)
-    files = sorted({item.nodeid.partition("::")[0] for item in items})
-    owned = set(files[index - 1 :: count])
-    kept = [item for item in items if item.nodeid.partition("::")[0] in owned]
-    dropped = [item for item in items if item.nodeid.partition("::")[0] not in owned]
+
+    def owned(item: pytest.Item) -> bool:
+        path = item.nodeid.partition("::")[0]
+        return zlib.crc32(path.encode()) % count == index - 1
+
+    dropped = [item for item in items if not owned(item)]
     if dropped:
         config.hook.pytest_deselected(items=dropped)
-        items[:] = kept
+        items[:] = [item for item in items if owned(item)]

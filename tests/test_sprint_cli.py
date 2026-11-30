@@ -91,6 +91,7 @@ class SprintCliDispatcherTest(unittest.TestCase):
         }
         with (
             mock.patch.object(mem, "_api", return_value=response) as api,
+            mock.patch.object(mem, "_require_api"),
             contextlib.redirect_stdout(output),
         ):
             self.assertEqual(

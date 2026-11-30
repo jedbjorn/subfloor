@@ -75,15 +75,18 @@ jobs:
           tests.test_worktree_sync
           tests.test_branch_guard
 
-  # The full engine suite, dealt across four runners by test file
-  # (tests/conftest.py --shard). Every shard runs the same steps.
+  # The full engine suite, split across six runners by test file
+  # (tests/conftest.py --shard). Each shard runs its files serially in a fixed
+  # order: several test modules still lean on state an earlier module left
+  # behind, so a scheduler that reorders files per run would make this gate
+  # flaky. Every shard runs the same steps.
   suite:
-    name: suite (${{ matrix.shard }}/4)
+    name: suite (${{ matrix.shard }}/6)
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -94,16 +97,13 @@ jobs:
           node-version: '22'
       # The test runner and the engine's pinned runtime dependencies.
       - name: Install Python test and runtime dependencies
-        run: pip install pytest pytest-xdist -r requirements.txt
+        run: pip install pytest -r requirements.txt
       - name: Install exact OpenCode compatibility binary
         run: npm install --global opencode-ai@1.18.9
       - name: Install and exercise the current browser MCP
         run: npm install --prefix .super-coder/browser --ignore-scripts --no-audit --no-fund --package-lock=false
-      # One worker per runner core. `loadfile` keeps each test file on a single
-      # worker, so module- and class-level fixtures still run once and tests
-      # that share state inside a file keep their order.
       - name: Run the suite
-        run: ./sc test tests/ -q -n auto --dist loadfile --durations=25 --shard ${{ matrix.shard }}/4
+        run: ./sc test tests/ -q --durations=25 --shard ${{ matrix.shard }}/6
         env:
           SC_REQUIRE_OPENCODE_CANARY: '1'
           SC_REQUIRE_BROWSER_PACKAGE_CANARY: '1'
