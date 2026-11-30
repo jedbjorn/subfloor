@@ -24,7 +24,9 @@ LABEL = "io.subfloor.instance-state"
 DOCKER_TIMEOUT = 20
 TRANSFER_TIMEOUT = 180
 MACHINE_ARCH = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "amd64", "amd64": "amd64"}
-OPERATIONS = frozenset({"initialize", "check", "export", "stage", "publish", "verify", "migrate", "release"})
+OPERATIONS = frozenset({
+    "initialize", "check", "export", "stage", "publish", "verify", "migrate", "release", "rollback-release",
+})
 
 CHECKOUT_PROBE = """
 import os
@@ -420,8 +422,10 @@ def _worker(instance_id: str, operation: str, arguments: list[str]) -> None:
                 archive = scratch / "archive"
                 state_transfer.capture(state, archive)
                 state_transfer.write_stream(archive, instance_id, sys.stdout.buffer)
-            elif operation in {"stage", "publish", "verify"}:
-                transfer_id, raw_manifest = arguments
+            elif operation in {"stage", "publish", "verify", "rollback-release"}:
+                if len(arguments) != (3 if operation == "rollback-release" else 2):
+                    raise relocation.RelocationError("invalid state publication arguments")
+                transfer_id, raw_manifest = arguments[:2]
                 if not instance_state._valid_instance_id(transfer_id):
                     raise relocation.RelocationError("invalid state transfer identifier")
                 expected = json.loads(raw_manifest)
@@ -433,6 +437,10 @@ def _worker(instance_id: str, operation: str, arguments: list[str]) -> None:
                     state_transfer.stage(received, stage, instance_id, expected=expected)
                 elif operation == "publish":
                     state_transfer.publish(state, stage, expected=expected)
+                elif operation == "rollback-release":
+                    replaced_archive = json.loads(arguments[2])
+                    state_transfer.validate_manifest(replaced_archive, instance_id)
+                    state_transfer.publish(state, stage, expected=expected, replaced_archive=replaced_archive)
                 else:
                     state_transfer.verify_published(state, expected=expected)
 

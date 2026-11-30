@@ -58,11 +58,35 @@ def _files(root: Path) -> tuple[str, ...]:
     return REQUIRED_FILES
 
 
-def _closed_database(database: Path) -> None:
+def _database_sidecars(database: Path) -> Iterator[Path]:
     for suffix in ("-wal", "-shm", "-journal"):
         sidecar = database.with_name(database.name + suffix)
         if sidecar.exists() or sidecar.is_symlink():
-            raise relocation.RelocationError(f"cannot use a closed transfer with {sidecar.name}")
+            yield sidecar
+
+
+def _closed_database(database: Path) -> None:
+    sidecar = next(_database_sidecars(database), None)
+    if sidecar is not None:
+        raise relocation.RelocationError(f"cannot use a closed transfer with {sidecar.name}")
+
+
+def _close_archived_database(database: Path, archived: dict) -> None:
+    """Let SQLite recover a stopped owner after verifying its retained archive."""
+    sidecars = list(_database_sidecars(database))
+    if not sidecars:
+        return
+    for path in (database, *sidecars):
+        instance_state._lstat_owned_regular(path, "database artifact", os.geteuid())
+    try:
+        if relocation.database_fingerprint(database) != archived:
+            raise relocation.RelocationError("the live database differs from the verified rollback archive")
+        with closing(sqlite3.connect(f"{database.as_uri()}?mode=rw", uri=True, timeout=5)) as connection:
+            if connection.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                raise relocation.RelocationError("could not close the archived rollback database")
+    except sqlite3.Error as exc:
+        raise relocation.RelocationError(f"could not close the archived rollback database: {exc}") from exc
+    _closed_database(database)
 
 
 def _manifest(root: Path, instance_id: str) -> dict:
@@ -213,7 +237,10 @@ def verify_published(state: instance_state.InstanceState, *, expected: dict) -> 
         raise relocation.RelocationError("published state does not match the switch receipt")
 
 
-def publish(state: instance_state.InstanceState, staged: Path, *, expected: dict) -> None:
+def publish(
+    state: instance_state.InstanceState, staged: Path, *, expected: dict,
+    replaced_archive: dict | None = None,
+) -> None:
     """Replay a publication under the destination lease and durable switch fence.
 
     The owner selector stays fenced across every individual rename. A crash
@@ -221,6 +248,8 @@ def publish(state: instance_state.InstanceState, staged: Path, *, expected: dict
     """
     verify_archive(staged, state.instance_id, expected=expected)
     relocation.refuse_live_database_owners(state.database)
+    if replaced_archive is not None:
+        _close_archived_database(state.database, replaced_archive["database"])
     _closed_database(state.database)
     with tempfile.TemporaryDirectory(prefix=".owner-publish-", dir=state.root) as temporary:
         candidates = Path(temporary)

@@ -94,7 +94,7 @@ class DockerRelease:
         self._verify(record.later_archive_id, record.later_archive)
         arguments = record.archive_id, json.dumps(record.archive, separators=(",", ":"))
         _stage_docker(self.docker, archive, arguments)
-        self.docker.run("publish", *arguments)
+        self.docker.run("rollback-release", *arguments, json.dumps(record.later_archive, separators=(",", ":")))
         self.docker.run("verify", *arguments)
         restore_engine(record.previous, installed_sha=record.target)
         self._verify(record.later_archive_id, record.later_archive)

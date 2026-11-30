@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import os
 import sqlite3
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -183,6 +184,37 @@ class OwnerTransferTests(unittest.TestCase):
         self.assertEqual(set(manifest["files"]), {state_transfer.DATABASE, state_transfer.GENERATION})
         with closing(sqlite3.connect(archive / state_transfer.DATABASE)) as backup:
             self.assertEqual(backup.execute("SELECT id FROM fixture ORDER BY id").fetchall(), [(1,), (2,)])
+
+    def test_release_rollback_recovers_closed_owner_wal_only_after_archiving_its_rows(self):
+        before = self.control.archive_path("a" * 32)
+        later = self.control.archive_path("b" * 32)
+        stage = self.native.root / "staged"
+        with relocation.exclusive_maintenance(self.native, command="fixture-backup"):
+            original = state_transfer.capture(self.native, before)
+        subprocess.run(
+            [sys.executable, "-c", "import os, sqlite3, sys\n"
+             "con = sqlite3.connect(sys.argv[1])\n"
+             "con.execute('INSERT INTO fixture VALUES (2)')\n"
+             "con.commit()\n"
+             "os._exit(0)\n", str(self.native.database)],
+            check=True,
+        )
+        wal = self.native.database.with_suffix(".db-wal")
+        self.assertTrue(wal.is_file())
+        with relocation.exclusive_maintenance(self.native, command="fixture-rollback"):
+            archived = state_transfer.capture(self.native, later)
+            state_transfer.stage(before, stage, self.native.instance_id, expected=original)
+            with self.assertRaisesRegex(relocation.RelocationError, "closed transfer"):
+                state_transfer.publish(self.native, stage, expected=original)
+            with self.assertRaisesRegex(relocation.RelocationError, "differs.*rollback archive"):
+                state_transfer.publish(self.native, stage, expected=original, replaced_archive=original)
+            self.assertTrue(wal.is_file())
+            state_transfer.publish(self.native, stage, expected=original, replaced_archive=archived)
+            state_transfer.verify_published(self.native, expected=original)
+        self.assertFalse(wal.exists())
+        state_transfer.verify_archive(later, self.native.instance_id, expected=archived)
+        with closing(sqlite3.connect(later / state_transfer.DATABASE)) as con:
+            self.assertEqual(con.execute("SELECT id FROM fixture ORDER BY id").fetchall(), [(1,), (2,)])
 
     def test_pending_owner_migration_fences_runtime_until_verified_restore_finishes(self):
         ready = self.ready_docker_receipt()
