@@ -204,6 +204,7 @@ PRODUCTION_CONSUMERS = (
             ".super-coder/scripts/state_relocation.py",
             ".super-coder/scripts/state_transfer.py",
             ".super-coder/scripts/darwin_docker_state.py",
+            ".super-coder/scripts/darwin_docker_runtime.py",
             ".super-coder/scripts/darwin_state_control.py",
         ),
         "legacy fallback classification and candidate-only verification",
@@ -715,22 +716,26 @@ def darwin_owner_managed(engine: Path) -> bool:
     return True
 
 
-def _require_local_darwin_owner(engine: Path) -> None:
+def darwin_active_owner(engine: Path) -> str | None:
+    """Read the durable Mac selector without opening either owner's database."""
     if not darwin_owner_managed(engine):
-        return
+        return None
     import state_relocation
     import state_switch
 
     try:
         native = resolve(instance_config=engine / "instance.json", create=False)
-        active = state_switch.SwitchControl(native).read().active
+        return state_switch.SwitchControl(native).read().active
     except MaintenanceCutoverRequired:
         raise
     except (InstanceStateError, state_relocation.RelocationError, OSError) as exc:
         raise MaintenanceCutoverRequired(
             f"cannot verify the Mac state owner: {exc}; recover the switch on the Mac host"
         ) from exc
-    if active != "native":
+
+
+def _require_local_darwin_owner(engine: Path) -> None:
+    if darwin_active_owner(engine) == "docker":
         raise MaintenanceCutoverRequired(
             "Docker owns this engine's state; use the selected owner's runtime "
             "or an owner-local maintenance command"
@@ -774,13 +779,18 @@ def native_owner_fence(engine: Path) -> Iterator[InstanceState | None]:
 @contextmanager
 def native_database_access(engine: Path, *, command: str) -> Iterator[None]:
     """Retain both owner locks around a native Mac database read."""
-    import state_relocation
-
     with native_owner_fence(engine) as native:
         if native is None:
             yield
             return
-        with state_relocation.shared_runtime(native, command=command):
+
+        import state_relocation
+
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(state_relocation.shared_runtime(native, command=command))
+            except state_relocation.MaintenanceBusy as exc:
+                raise MaintenanceCutoverRequired(str(exc)) from exc
             yield
 
 

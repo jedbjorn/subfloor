@@ -23,6 +23,7 @@ Usage:
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -49,12 +50,20 @@ def validate(mode: str) -> str:
 
 
 def read_mode(config_path: Path = INSTANCE) -> str:
-    """The selected runtime; `sandbox` when unset, missing, or unreadable.
+    """Resolve a managed Mac through its receipt and older installs through config.
 
     Unreadable config never escalates here: the dispatcher asks this question
     before it decides which lifecycle to run, and the sandbox path is the one
     every install had before the key existed.
     """
+    if os.environ.get("SC_SANDBOX") and os.environ.get("SC_DARWIN_VOLUME_STATE"):
+        return SANDBOX
+    if sys.platform == "darwin":
+        import instance_state
+
+        owner = instance_state.darwin_active_owner(Path(config_path).parent)
+        if owner is not None:
+            return SANDBOX if owner == "docker" else HOST
     try:
         payload = json.loads(Path(config_path).read_text())
     except (OSError, json.JSONDecodeError):
@@ -90,10 +99,10 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "get":
         # Bare value on stdout for the dispatcher — never decorated.
-        print(read_mode())
+        print(_read_cli_mode())
         return 0
     if cmd == "show":
-        mode = read_mode()
+        mode = _read_cli_mode()
         print(f"runtime: {mode}")
         if mode == HOST:
             print("  review server runs as a supervised host process; shells boot on the host")
@@ -109,7 +118,7 @@ def main(argv: list[str]) -> int:
         value = validate(cmd)
     except RuntimeError_ as exc:
         sys.exit(f"runtime: {exc}")
-    current = read_mode()
+    current = _read_cli_mode()
     if not INSTANCE.exists():
         sys.exit(
             f"runtime: {INSTANCE} does not exist — run ./sc install "
@@ -126,6 +135,13 @@ def main(argv: list[str]) -> int:
         print("  takes effect on the next ./sc launch; services started by the")
         print(f"  previous runtime are still running — stop them first (./sc runtime {current}; ./sc down)")
     return 0
+
+
+def _read_cli_mode() -> str:
+    try:
+        return read_mode()
+    except (RuntimeError, OSError) as exc:
+        sys.exit(f"runtime: {exc}")
 
 
 if __name__ == "__main__":

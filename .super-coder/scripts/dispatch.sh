@@ -275,8 +275,26 @@ devport() { "$PY" "$S/ports.py" devport; }
 # directly on this host — no image or container anywhere in the path. An absent
 # key reads as `sandbox`, so every existing install keeps its behavior.
 # `./sc install --runtime host` or `./sc runtime host` selects it.
-sc_runtime() { "$PY" "$S/runtime.py" get 2>/dev/null || echo sandbox; }
+sc_runtime() {
+  if [ -n "${sc_darwin_runtime_mode:-}" ]; then
+    printf '%s\n' "$sc_darwin_runtime_mode"
+  else
+    "$PY" "$S/runtime.py" get 2>/dev/null || echo sandbox
+  fi
+}
 sc_host_runtime() { [ "$(sc_runtime)" = host ]; }
+sc_darwin_docker_binding() {
+  binding="$("$PY" "$S/darwin_docker_runtime.py" binding)" || return 1
+  IFS=' ' read -r DOCKER_CONTEXT darwin_instance <<EOF
+$binding
+EOF
+  export DOCKER_CONTEXT
+  unset DOCKER_HOST
+  CNAME="sc-$darwin_instance"
+  SC_NET="sc-net-$darwin_instance"
+  PGNAME="sc-pg-$darwin_instance"
+  PGVOL="$PGNAME-data"
+}
 sc_launchd() {
   sc_refuse_linked "$cmd" "the launchd services of $LIVE_ROOT"
   sc_refuse_sandbox "$cmd"
@@ -1416,6 +1434,16 @@ case "$cmd" in
     esac ;;
 esac
 
+sc_darwin_runtime_mode=""
+if sc_darwin && ! sc_help_form "$@"; then
+  case "$cmd" in
+    launch|down|restart|build|enter|enter-*|logs|update-harnesses|harness-status)
+      case "$cmd" in enter|enter-*|logs) sc_python_probe ;; esac
+      sc_darwin_runtime_mode="$("$PY" "$S/runtime.py" get)" || exit 1
+      if [ "$sc_darwin_runtime_mode" = sandbox ]; then sc_darwin_docker_binding || exit 1; fi ;;
+  esac
+fi
+
 case "$cmd" in
   manager)         sc_help_form "$@" || sc_refuse_linked manager "the host user's manager"
                    sc_help_form "$@" || sc_refuse_sandbox manager
@@ -1825,10 +1853,12 @@ case "$cmd" in
     # the image's private, pre-created state namespace.  The instance ID stays
     # identical, so the in-container resolver selects this exact directory even
     # when the host uses a non-default XDG_STATE_HOME.
-    state_dir="$(dirname "$(sc_engine_db)")"
     state_mount=""
     state_namespace_mounts=""
-    if [ "$state_dir" != "$ENGINE" ]; then
+    if ! sc_darwin; then
+      state_dir="$(dirname "$(sc_engine_db)")"
+    fi
+    if ! sc_darwin && [ "$state_dir" != "$ENGINE" ]; then
       state_target="$HOME/.local/state/subfloor/instances/$(basename "$state_dir")"
       state_mount="-v $state_dir:$state_target"
       # Rootless Docker maps container root to the invoking host user.  The
@@ -1854,7 +1884,7 @@ case "$cmd" in
     # interpreter is a system path (don't shadow /usr) or already inside the repo
     # mount; a fork with a plain `python3 -m venv` host venv gets nothing here.
     py_mount=""
-    if [ -e "$here/.venv/bin/python" ]; then
+    if ! sc_darwin && [ -e "$here/.venv/bin/python" ]; then
       pybin="$(readlink -f "$here/.venv/bin/python" 2>/dev/null || true)"
       case "$pybin" in
         "$here"/*) : ;;                         # already under the repo bind-mount
@@ -1935,14 +1965,13 @@ case "$cmd" in
     # Bring the VM broker up alongside the sandbox when a VM is linked (self-skips
     # otherwise, and no-ops if systemd already owns it). The shells need it to
     # drive the VM; this keeps it from being a forgotten manual step.
-    sc_vm_broker_up || true
-    # Same for the tailnet broker — self-skips when no `ts` block is linked.
-    sc_ts_broker_up || true
-    # Same for the pm2 broker — self-skips when no `pm2` block is linked.
-    sc_pm2_broker_up || true
-    # Same for the read-only DB broker — it was previously omitted from the
-    # sandbox lifecycle, so a restart could leave configured diagnostics down.
-    sc_db_broker_up || true
+    # The Mac sandbox needs its separately qualified broker transport.
+    if ! sc_darwin; then
+      sc_vm_broker_up || true
+      sc_ts_broker_up || true
+      sc_pm2_broker_up || true
+      sc_db_broker_up || true
+    fi
     # The engine-ops service runs the GUI's update / restart / harness update
     # on the host; it needs no linked block, so it always comes up.
     sc_engine_ops_up || true
@@ -2001,7 +2030,11 @@ case "$cmd" in
                   if sc_pg_configured; then sc_pg_down || down_rc=1; fi
                   exit "$down_rc"
                 fi
-                docker rm -f "$CNAME" >/dev/null 2>&1 && echo "→ sandbox stopped" || echo "→ not running"
+                if sc_darwin; then
+                  "$PY" "$S/darwin_docker_runtime.py" down || exit 1
+                else
+                  docker rm -f "$CNAME" >/dev/null 2>&1 && echo "→ sandbox stopped" || echo "→ not running"
+                fi
                 sc_vm_broker_down
                 sc_ts_broker_down
                 sc_pm2_broker_down

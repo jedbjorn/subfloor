@@ -14,8 +14,11 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / ".super-coder" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import darwin_docker_runtime
+import darwin_docker_state
 import darwin_state_control
 import instance_state
+import runtime
 import state_relocation as relocation
 import state_switch
 import state_transfer
@@ -128,7 +131,7 @@ class OwnerTransferTests(unittest.TestCase):
 
     def test_managed_mac_refuses_fallback_to_inactive_or_unknown_database(self):
         instance_state.update_bound_instance_config(
-            self.config, {instance_state.DARWIN_OWNER_MANAGED: True},
+            self.config, {instance_state.DARWIN_OWNER_MANAGED: True, "runtime": "host"},
         )
         with mock.patch.object(instance_state.sys, "platform", "darwin"), mock.patch.dict(
             os.environ, {"XDG_STATE_HOME": str(self.native_home)},
@@ -139,12 +142,15 @@ class OwnerTransferTests(unittest.TestCase):
                 record = self.begin()
                 with self.assertRaisesRegex(instance_state.MaintenanceCutoverRequired, "preparing"):
                     instance_state.maintenance_database_path(self.engine)
+                with self.assertRaisesRegex(instance_state.MaintenanceCutoverRequired, "preparing"):
+                    runtime.read_mode(self.config)
                 with relocation.exclusive_maintenance(self.native, command="switch"):
                     manifest = state_transfer.capture(self.native, self.control.archive(record))
                 record = self.control.advance(record, "staged", manifest=manifest)
                 record = self.control.advance(record, "publishing")
                 record = self.control.advance(record, "published")
                 self.control.advance(record, "ready")
+            self.assertEqual(runtime.read_mode(self.config), runtime.SANDBOX)
             for resolver in (
                 instance_state.active_database_path, instance_state.maintenance_database_path,
                 instance_state.maintenance_state,
@@ -223,6 +229,23 @@ class OwnerTransferTests(unittest.TestCase):
                 darwin_state_control.restore_missing_volume(self.engine, ready.transfer)
             self.assertEqual(self.control.read(), ready)
             docker.initialize_volume.assert_not_called()
+
+    def test_mac_launch_arguments_use_only_bound_volume_and_quoted_checkout_path(self):
+        checkout = self.engine.parent.parent / 'a checkout, with "quotes"'
+        self.engine.joinpath("scripts").mkdir()
+        owner = darwin_docker_state.DockerOwner(self.engine, self.native.instance_id, self.binding)
+        arguments = darwin_docker_runtime.docker_arguments(
+            ["--restart", "unless-stopped", "-e", "HOME=/Users/jed", "-w", str(checkout),
+             "-v", f"{checkout}:{checkout}", "sandbox-image"],
+            checkout, owner, image="sandbox-image", user="jed",
+        )
+        self.assertIn(owner.volume_mount, arguments)
+        self.assertIn('"source=' + str(checkout).replace('"', '""') + '"', arguments[-2])
+        self.assertIn("XDG_STATE_HOME=/var/lib/subfloor-state", arguments)
+        self.assertIn("HOME=/home/jed", arguments)
+        self.assertEqual(arguments[arguments.index("--restart") + 1], "no")
+        self.assertEqual(arguments[-1], self.binding.image)
+        self.assertNotIn(str(self.native.root), "\n".join(arguments))
 
     def test_stream_preserves_archive_and_refuses_non_state_entries(self):
         with self.control.fence(exclusive=True):

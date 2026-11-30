@@ -22,7 +22,6 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import instance_state
-import state_relocation
 
 KEEP_BACKUPS = 5
 
@@ -150,10 +149,7 @@ def main(argv: list[str]) -> int:
             else:
                 print(f"→ DB backed up -> {result}")
             return 0
-    except (
-        BackupDestinationError, instance_state.InstanceStateError,
-        state_relocation.MaintenanceBusy, OSError, sqlite3.Error,
-    ) as exc:
+    except (BackupDestinationError, instance_state.InstanceStateError, OSError, sqlite3.Error) as exc:
         print(f"backup: {exc}", file=sys.stderr)
         return 1
     print("db_backup.py: invalid arguments", file=sys.stderr)

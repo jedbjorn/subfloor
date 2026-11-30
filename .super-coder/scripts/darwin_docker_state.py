@@ -36,7 +36,7 @@ def _mount(kind: str, source: str | Path, target: Path, *flags: str) -> str:
 
 
 def _docker(
-    args: list[str], *, context: str | None = None, timeout: int = DOCKER_TIMEOUT,
+    args: list[str], *, context: str | None = None, timeout: int | None = DOCKER_TIMEOUT,
     source: BinaryIO | None = None, destination: BinaryIO | None = None,
 ) -> bytes:
     prefix = ["docker"]
@@ -143,6 +143,33 @@ class DockerOwner:
             raise relocation.MaintenanceBusy(
                 "a container still owns the engine volume; run ./sc down on the bound context"
             )
+
+    @property
+    def container(self) -> str:
+        return f"sc-{self.instance_id}"
+
+    def runtime_container(self) -> dict | None:
+        """Prove that the stable runtime name and volume still name this installation."""
+        self.validate_backend(require_image=False)
+        names = self._invoke("ps", "-a", "--format", "{{.Names}}").decode().splitlines()
+        if self.container not in names:
+            return None
+        details, = json.loads(self._invoke("container", "inspect", self.container))
+        mounted = [item for item in details.get("Mounts", ()) if item.get("Destination") == str(VOLUME_ROOT)]
+        labels = details["Config"].get("Labels") or {}
+        if (
+            details.get("Name") != "/" + self.container
+            or labels.get(LABEL) != self.instance_id
+            or len(mounted) != 1
+            or (mounted[0].get("Type"), mounted[0].get("Name")) != ("volume", self.binding.volume)
+        ):
+            raise relocation.RelocationError("refusing a foreign container at the bound sandbox name")
+        return details
+
+    def validate_runtime_image(self, image: str) -> None:
+        _, _, architecture = _daemon(self.binding.context)
+        if _image(self.binding.context, image, architecture) != self.binding.image:
+            raise relocation.RelocationError("the requested sandbox image differs from the bound engine image")
 
     @property
     def volume_mount(self) -> str:
