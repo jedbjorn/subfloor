@@ -265,17 +265,19 @@ with QEMU 11.1.3 and Docker 29.10.1 (`linux/arm64`).
 |---|---|---|---|
 | macOS host | [`859ecde99dd8`][native-candidate] | Codex CLI 0.172.0, `gpt-6.2-sol`, medium | Returned `MAC_CODEX_177_OK`. The Codex banner reported the exact model and medium. Exit `0`. |
 | macOS host, signed-in desktop login domain | [`859ecde99dd8`][native-candidate] | Claude Code 2.1.332, `claude-sonnet-5-5`, medium | Returned `MAC_CLAUDE_177_OK`. The Claude transcript reported the exact model and medium in both effort fields. Exit `0`. |
-| macOS Docker sandbox | [`bb7e0d09694b`][docker-candidate] | Codex CLI 0.172.0, `gpt-6.2-sol`, medium | **Pending post-deploy.** The installed turn displayed the exact model and medium, then received HTTP 401 while signed out. No expected reply. Exit `1`. |
-| macOS Docker sandbox | [`bb7e0d09694b`][docker-candidate] | Claude Code 2.1.332, `claude-sonnet-5-5`, medium | **Pending post-deploy.** The installed CLI received the requested model and effort and asked for login. No expected reply or authenticated model/effort evidence. Exit `1`. |
+| macOS Docker sandbox | [`bb7e0d09694b`][docker-candidate] | Codex CLI 0.172.0, `gpt-6.2-sol`, medium | **pending, post-deploy operator verification (#781)**. [Run #469][docker-turn-evidence] displayed the exact model and medium, received HTTP 401 while signed out, and exited `1`. No expected reply. |
+| macOS Docker sandbox | [`bb7e0d09694b`][docker-candidate] | Claude Code 2.1.332, `claude-sonnet-5-5`, medium | **pending, post-deploy operator verification (#781)**. [Run #469][docker-turn-evidence] reached the installed CLI, which requested login and exited `1`. No expected reply or authenticated model and effort evidence. |
 
 [native-candidate]: https://github.com/jedbjorn/subfloor/commit/859ecde99dd83bafe9f7e2302b0190ca29618bcb
 [docker-candidate]: https://github.com/jedbjorn/subfloor/commit/bb7e0d09694b3d7f6ad41fdcafe3bd7e83d0f38d
+[docker-turn-evidence]: https://github.com/jedbjorn/subfloor/pull/1881#developer-evidence
 
 The Claude turn ran in zsh under a temporary LaunchAgent in the signed-in
 user's GUI login domain. The same installed command from the brokered SSH
 session asked for Claude sign-in and exited `1`. Check authentication from the
 account session that will run the turn. In this test, the `doctor` summary
 reported a saved Claude login even though the SSH session could not use it.
+See the [native installed-turn receipts](https://github.com/jedbjorn/subfloor/pull/1868#developer-evidence).
 
 On the native candidate, a fresh install and repeated launch passed. A
 Codex terminal session ran the project's declared hook. A separate regression
