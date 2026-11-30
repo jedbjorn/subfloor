@@ -503,6 +503,43 @@ def _recover_publishing(
     return recovered
 
 
+_is_mount = os.path.ismount  # test seam: unit tests cannot create mounts
+
+
+def require_bound_sandbox_state(
+    engine: Path,
+    *,
+    state: instance_state.InstanceState | None = None,
+) -> None:
+    """Refuse legacy-state maintenance in a sandbox that cannot keep its result.
+
+    ``./sc launch`` binds the private state directory only once the DB is
+    already private. Before that, the directory resolves into the container's
+    writable layer, so a relocation there would publish the DB and its backup
+    into a layer the next launch discards, after deleting the legacy copy
+    (flag #793). Checked before anything resolves with ``create=True``.
+    """
+    if not os.environ.get("SC_SANDBOX"):
+        return
+    engine = Path(engine)
+    if not instance_state.legacy_database_path(engine).exists():
+        return
+    if state is None:
+        try:
+            state = instance_state.resolve(
+                instance_config=engine / "instance.json", create=False
+            )
+        except instance_state.InstanceStateError:
+            state = None
+    if state is not None and _is_mount(state.root):
+        return
+    raise RelocationError(
+        "the engine DB is still in the checkout and this sandbox has no bound "
+        "private state directory; moving it here would be lost at the next "
+        "launch. Run ./sc update on the host, then relaunch."
+    )
+
+
 def relocate_legacy_state(
     engine: Path,
     *,
@@ -514,6 +551,7 @@ def relocate_legacy_state(
 ) -> RelocationResult:
     """Relocate once, or deterministically recover/replay the same move."""
     engine = Path(engine)
+    require_bound_sandbox_state(engine, state=state)
     repo_root = engine.parent
     resolved = state or instance_state.resolve(instance_config=engine / "instance.json")
     legacy = instance_state.legacy_database_path(engine)
@@ -570,16 +608,6 @@ def relocate_legacy_state(
             ensure_database_generation(resolved)
             return RelocationResult(resolved.database, resolved, False, False)
 
-        if os.environ.get("SC_SANDBOX"):
-            # The sandbox binds a private state directory only once the DB is
-            # already private. Before that the directory resolves into the
-            # container's writable layer, which the next launch discards along
-            # with a DB published there (flag #793). Stay on the legacy DB and
-            # leave the move to the host.
-            print("state-relocation: deferred in the sandbox; the engine DB stays "
-                  "in the checkout until ./sc update runs on the host",
-                  file=sys.stderr)
-            return RelocationResult(legacy, resolved, False, False)
         refuse_live_database_owners(legacy, proc_root=proc_root)
         fingerprint = database_fingerprint(legacy)
         backup = _verified_backup(legacy, resolved, fingerprint)
