@@ -1723,7 +1723,9 @@ class LauncherGrammarParityTest(unittest.TestCase):
             'py_mount="-v $pyver_dir:$pyver_dir:ro"',
             'state_namespace_mounts="--tmpfs $HOME/.local/state:uid=0,gid=0,mode=0700 '
             '--tmpfs $HOME/.local/state/subfloor:uid=0,gid=0,mode=0700 '
-            '--tmpfs $HOME/.local/state/subfloor/instances:uid=0,gid=0,mode=0700"',
+            '--tmpfs $HOME/.local/state/subfloor/instances:$instances_options"',
+            'instances_options="ro,uid=0,gid=0,mode=0700"',
+            '[ -n "$state_mount" ] && instances_options="uid=0,gid=0,mode=0700"',
             'mistral_env="-e MISTRAL_API_KEY=${MISTRAL_API_KEY}"',
             'disabled_harnesses_env="-e SC_DISABLED_HARNESSES"',
             *(
@@ -1734,6 +1736,46 @@ class LauncherGrammarParityTest(unittest.TestCase):
             'pg_env="-e DATABASE_URL=',
         ):
             self.assertIn(formula, text)
+
+    def test_rootless_overlays_the_state_namespace_even_with_a_legacy_db(self):
+        """Flag #792: a rootless launch of an install whose instance ID is
+        bound but whose DB is still the legacy one got no overlay, so the
+        container (uid 0) refused the image's uid-owned namespace and
+        crash-looped. The dispatcher's own block runs here under sh."""
+        import subprocess
+
+        text = self.DISPATCH.read_text()
+        start = text.index('    state_mount=""\n    state_namespace_mounts=""')
+        end = text.index("    # Pinned-interpreter passthrough.", start)
+        block = text[start:end]
+        engine = "/repo/.super-coder"
+        cases = {
+            # (rootless, engine DB): (namespace overlay?, instance bind?)
+            ("--rootless", f"{engine}/shell_db.db"): (True, False),
+            ("--rootless", "/state/subfloor/instances/abc/shell_db.db"): (True, True),
+            ("", f"{engine}/shell_db.db"): (False, False),
+            ("", "/state/subfloor/instances/abc/shell_db.db"): (False, True),
+        }
+        collection = "/home/op/.local/state/subfloor/instances:"
+        for (rootless, database), (overlay, bind) in cases.items():
+            with self.subTest(rootless=rootless, database=database):
+                script = (
+                    "sc_darwin() { return 1; }\n"
+                    f"sc_engine_db() {{ echo '{database}'; }}\n"
+                    f"ENGINE='{engine}'; HOME=/home/op; github_auth_rootless='{rootless}'\n"
+                    + block
+                    + 'printf "%s\\n%s\\n" "$state_namespace_mounts" "$state_mount"\n'
+                )
+                out = subprocess.run(["sh", "-c", script], capture_output=True,
+                                     text=True, check=True).stdout.split("\n")
+                self.assertEqual(bool(out[0]), overlay, out)
+                self.assertEqual(bool(out[1]), bind, out)
+                if overlay:
+                    self.assertIn("/home/op/.local/state/subfloor:uid=0,gid=0,mode=0700", out[0])
+                    # Unbound: nothing may create private state in RAM.
+                    expected = ("uid=0,gid=0,mode=0700" if bind
+                                else "ro,uid=0,gid=0,mode=0700")
+                    self.assertIn(f"{collection}{expected}", out[0].split())
 
     def test_real_launch_arguments_pass_the_guard_and_reach_docker_unchanged(self):
         cases = {
