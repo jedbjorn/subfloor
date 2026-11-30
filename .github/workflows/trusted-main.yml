@@ -100,6 +100,15 @@ jobs:
           if sys.version_info[:2] != (3, 14):
               raise SystemExit(f"running engine uses unsupported Python {platform.python_version()}")
           PY
+      # `./sc down` removes the container, so a failed launch leaves nothing
+      # to inspect unless its state is printed first.
+      - name: Capture Docker failure evidence
+        if: failure()
+        run: |
+          set +e
+          docker ps -a --no-trunc
+          docker port "$SC_CI_CONTAINER"
+          docker logs --tail 300 "$SC_CI_CONTAINER"
       - name: Stop the managed sandbox
         if: always()
         run: ./sc down
