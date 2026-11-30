@@ -179,12 +179,19 @@ class UpgradeTest(unittest.TestCase):
             with self.subTest(statement=statement), self.assertRaises(sqlite3.IntegrityError):
                 self.con.execute(statement)
         self.con.rollback()
-        # The next registration still allocates above the carried high-water mark.
+        # Current RunStore uses the current schema. Finish the upgrade before
+        # exercising the next registration against the carried high-water mark.
+        for migration in migrate.pending(self.con):
+            migrate.apply(self.con, migration)
         store = runs.RunStore(self.con, Path(self.temp.name) / "engine")
         row = store.register(1, {"registration_key": "next", "argv": ["true"], "cwd": "/repo"})
         self.assertEqual(row["run_id"], 21)
         self.assertNotIn("agent", row)
-        self.assertEqual(store.get(3)["state"], "done")
+        existing = store.get(3)
+        self.assertEqual(existing["state"], "done")
+        self.assertEqual(existing["inbox_only"], 0)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "run identity is immutable"):
+            self.con.execute("UPDATE runs SET inbox_only=1 WHERE run_id=21")
 
     def test_rebuilt_table_equals_the_prior_one_apart_from_the_intended_changes(self):
         before = table_shape(self.con, "runs")
