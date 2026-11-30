@@ -120,6 +120,23 @@ class OwnerTransferTests(unittest.TestCase):
         self.assertEqual(cache.read_text(), "operator fixture")
         state_transfer.verify_archive(archive, self.native.instance_id, expected=record.manifest)
 
+    def test_live_backup_captures_committed_wal_without_switching_owners(self):
+        relocation.ensure_database_generation(self.native)
+        self.native.snapshot.write_text("an older snapshot")
+        archive = self.control.archive_path("a" * 32)
+        with relocation.shared_runtime(self.native, command="fixture-runtime"):
+            with closing(sqlite3.connect(self.native.database)) as writer:
+                writer.execute("INSERT INTO fixture VALUES (2)")
+                writer.commit()
+                writer.execute("INSERT INTO fixture VALUES (3)")
+                with relocation.shared_runtime(self.native, command="fixture-backup"):
+                    manifest = state_transfer.capture_running_backup(self.native, archive)
+                self.assertTrue(writer.in_transaction)
+        state_transfer.verify_archive(archive, self.native.instance_id, expected=manifest)
+        self.assertEqual(set(manifest["files"]), {state_transfer.DATABASE, state_transfer.GENERATION})
+        with closing(sqlite3.connect(archive / state_transfer.DATABASE)) as backup:
+            self.assertEqual(backup.execute("SELECT id FROM fixture ORDER BY id").fetchall(), [(1,), (2,)])
+
     def test_closed_transfer_excludes_host_artifacts_and_survives_partial_publication(self):
         self.native.snapshot.write_text("snapshot at native owner")
         (self.native.root / "web_search.json").write_text("fixture Tavily key")

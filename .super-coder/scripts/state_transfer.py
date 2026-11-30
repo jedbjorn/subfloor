@@ -125,6 +125,19 @@ def capture(state: instance_state.InstanceState, destination: Path) -> dict:
     relocation.refuse_live_database_owners(state.database)
     source = relocation.database_fingerprint(state.database)
     relocation.ensure_database_generation(state)
+    return _capture(state, destination, expected_db=source, metadata=_files(state.root))
+
+
+def capture_running_backup(state: instance_state.InstanceState, destination: Path) -> dict:
+    """Capture a point-in-time DB backup while holding the runtime's shared lease."""
+    instance_state._lstat_owned_regular(state.database, "live database", os.geteuid())
+    return _capture(state, destination, expected_db=None, metadata=(GENERATION,))
+
+
+def _capture(
+    state: instance_state.InstanceState, destination: Path, *, expected_db: dict | None,
+    metadata: tuple[str, ...],
+) -> dict:
     with _candidate(destination) as root:
         # SQLite's Backup API includes committed WAL pages. Convert the
         # detached copy to a standalone single-file database before transfer.
@@ -136,11 +149,11 @@ def capture(state: instance_state.InstanceState, destination: Path) -> dict:
         _closed_database(backup)
         with backup.open("rb") as handle:
             os.fsync(handle.fileno())
-        for name in _files(state.root):
+        for name in metadata:
             if name != DATABASE:
                 relocation._copy_file_verified(state.root / name, root / name)
         manifest = _manifest(root, state.instance_id)
-        if manifest["database"] != source:
+        if expected_db is not None and manifest["database"] != expected_db:
             raise relocation.RelocationError("transfer database differs from its source")
         relocation._atomic_write_json(root / MANIFEST, manifest)
         verify_archive(root, state.instance_id, expected=manifest)

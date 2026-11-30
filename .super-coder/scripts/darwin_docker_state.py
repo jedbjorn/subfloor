@@ -239,9 +239,26 @@ class DockerOwner:
         return details
 
     def validate_runtime_image(self, image: str) -> None:
-        _, _, architecture = _daemon(self.binding.context)
-        if _image(self.binding.context, image, architecture) != self.binding.image:
+        if self.runtime_image_id(image) != self.binding.image:
             raise relocation.RelocationError("the requested sandbox image differs from the bound engine image")
+
+    def runtime_image_id(self, image: str) -> str:
+        endpoint, daemon, architecture = _daemon(self.binding.context)
+        if (endpoint, daemon) != (self.binding.endpoint, self.binding.daemon):
+            raise relocation.RelocationError("the bound Docker context or daemon changed")
+        return _image(self.binding.context, image, architecture)
+
+    def export_running_backup(self, container: dict, destination: BinaryIO) -> None:
+        """Export committed WAL pages from the exact running owner."""
+        self.validate_backend()
+        self.verify_volume()
+        if container["Image"] != self.binding.image or not container["State"]["Running"]:
+            raise relocation.RelocationError("could not prove the running sandbox image and state")
+        self._invoke(
+            "exec", "--user", f"{os.getuid()}:{os.getgid()}", "--workdir", "/",
+            container["Id"], "python3", "-B", str(self.scripts / Path(__file__).name),
+            self.instance_id, "runtime-backup", timeout=TRANSFER_TIMEOUT, destination=destination,
+        )
 
     @property
     def volume_mount(self) -> str:
@@ -341,7 +358,7 @@ def _worker(instance_id: str, operation: str, arguments: list[str]) -> None:
     if operation == "prepare-mount":
         _prepare_mount(*(int(part) for part in arguments))
         return
-    if operation not in OPERATIONS:
+    if operation not in OPERATIONS and operation != "runtime-backup":
         raise relocation.RelocationError("unsupported state owner operation")
     with TemporaryDirectory() as temporary:
         scratch = Path(temporary)
@@ -350,6 +367,14 @@ def _worker(instance_id: str, operation: str, arguments: list[str]) -> None:
         state = instance_state.resolve(
             instance_config=instance_config, state_home=VOLUME_ROOT, create=operation == "initialize",
         )
+        if operation == "runtime-backup":
+            if arguments or not os.environ.get(instance_state.DARWIN_VOLUME_STATE_ENV):
+                raise relocation.RelocationError("live backup must run in the bound engine container")
+            with relocation.shared_runtime(state, command="owner-live-backup"):
+                archive = scratch / "archive"
+                state_transfer.capture_running_backup(state, archive)
+                state_transfer.write_stream(archive, instance_id, sys.stdout.buffer)
+            return
         with relocation.exclusive_maintenance(state, command=f"owner-{operation}"):
             relocation.refuse_live_database_owners(state.database)
             if operation == "export":

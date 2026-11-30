@@ -10,6 +10,7 @@ import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import instance_state
@@ -250,3 +251,17 @@ def clear_removed_native_state(engine: Path) -> Path:
             shutil.rmtree(stage)
         relocation._fsync_directory(native.root)
         return native.root
+
+
+def rebind_runtime_image(engine: Path, image: str) -> None:
+    """Verify a compatible replacement against the stopped, bound volume."""
+    with _stopped_installation(engine, command="state-image-cutover") as (engine_root, native, control):
+        record = control.read()
+        if record.active != "docker":
+            raise relocation.RelocationError("the Docker state owner changed before image cutover")
+        current = DockerOwner(engine_root, native.instance_id, record.binding)
+        image_id = current.runtime_image_id(image)
+        if image_id != current.binding.image:
+            candidate = DockerOwner(engine_root, native.instance_id, replace(record.binding, image=image_id))
+            candidate.run("check")
+            control.rebind_image(record, image_id)

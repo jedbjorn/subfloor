@@ -191,3 +191,9 @@ class SwitchControl:
             self.instance_id, transfer, active, active, phase, previous.binding, manifest,
             provision=operation == "restore", operation=operation,
         ))
+
+    def rebind_image(self, previous: SwitchReceipt, image: str) -> SwitchReceipt:
+        """Retain the exact owner identity while advancing the verified engine image."""
+        if self.read() != previous or previous.active != "docker":
+            raise relocation.RelocationError("cannot change a stale or inactive runtime image binding")
+        return self._write(replace(previous, binding=replace(previous.binding, image=image)))

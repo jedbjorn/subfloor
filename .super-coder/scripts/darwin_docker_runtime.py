@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import select
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -14,6 +16,7 @@ from pathlib import Path
 
 import instance_state
 import state_relocation as relocation
+import state_transfer
 from darwin_docker_state import LABEL, VOLUME_ROOT, DockerOwner, _mount
 from state_switch import SwitchControl
 
@@ -146,6 +149,7 @@ def _supervise_container(status_fd, descriptor, docker, checkout, engine, epoch,
 
 def launch(engine: Path, args: Sequence[str]) -> None:
     """Wait for startup while the detached Mac process retains the runtime fence."""
+    _prepare_runtime_image(engine, args)
     with bound_owner(engine) as (control, _), open_runtime_log(control) as log:
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd) as result, os.fdopen(write_fd, "w") as report:
@@ -167,6 +171,39 @@ def launch(engine: Path, args: Sequence[str]) -> None:
                 raise relocation.RelocationError(f"sandbox startup failed: {outcome['message']}; see {log.name}")
             if outcome["message"]:
                 print(outcome["message"])
+
+
+def _prepare_runtime_image(engine: Path, args: Sequence[str]) -> None:
+    import sandbox_devkit
+    from darwin_state_control import rebind_runtime_image
+
+    _, checkout, _, epoch, user, uid, gid, _ = sandbox_devkit._arguments(args)
+    plan = sandbox_devkit.image_plan(checkout, engine, epoch, user=user, uid=uid, gid=gid)
+    image = sandbox_devkit._selected_tag(plan)
+    with bound_owner(engine) as (_, docker):
+        if docker.runtime_container() is not None or docker.runtime_image_id(image) == docker.binding.image:
+            return
+    rebind_runtime_image(engine, image)
+
+
+def backup_runtime(control: SwitchControl, docker: DockerOwner) -> Path:
+    """Save a Mac-held archive before a bounce, with no inactive-owner DB access."""
+    archive = control.archive_path(secrets.token_hex(16))
+    with tempfile.TemporaryFile(dir=control.root) as stream:
+        container = docker.runtime_container()
+        if container and container["State"]["Running"]:
+            docker.export_running_backup(container, stream)
+        else:
+            descriptor = relocation._safe_lock_file(control.root / RUNTIME_LOCK)
+            with os.fdopen(descriptor, "rb"):
+                try:
+                    flock(descriptor, LOCK_EX | LOCK_NB)
+                except BlockingIOError as exc:
+                    raise relocation.MaintenanceBusy("sandbox lifecycle is busy; retry the backup") from exc
+                docker.run("export", destination=stream)
+        stream.seek(0)
+        state_transfer.read_stream(stream, archive, docker.instance_id)
+    return archive
 
 
 @contextmanager
@@ -203,13 +240,15 @@ def main(argv: list[str]) -> int:
         sys.exit("Mac sandbox lifecycle runs on the Mac host")
     if len(argv) == 2 and argv[0] == "supervise":
         return _supervise(int(argv[1]))
-    if len(argv) != 1 or argv[0] not in {"binding", "down"}:
-        sys.exit("Mac sandbox lifecycle expects binding or down")
+    if len(argv) != 1 or argv[0] not in {"binding", "down", "backup"}:
+        sys.exit("Mac sandbox lifecycle expects binding, down or backup")
     engine = Path(__file__).resolve().parents[1]
     try:
         with bound_owner(engine) as (control, docker):
             if argv[0] == "binding":
                 print(docker.binding.context, docker.instance_id)
+            elif argv[0] == "backup":
+                print(f"Verified Mac archive at {backup_runtime(control, docker)}")
             else:
                 _down(control, docker)
     except LIFECYCLE_ERRORS as exc:

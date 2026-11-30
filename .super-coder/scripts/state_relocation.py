@@ -343,7 +343,7 @@ def database_fingerprint(path: Path) -> dict:
 def _sqlite_backup(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     destination.unlink(missing_ok=True)
-    source_connection = sqlite3.connect(source)
+    source_connection = sqlite3.connect(f"{source.absolute().as_uri()}?mode=ro", uri=True)
     destination_connection = sqlite3.connect(destination)
     try:
         with destination_connection:

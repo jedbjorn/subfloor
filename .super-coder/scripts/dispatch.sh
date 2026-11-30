@@ -2119,8 +2119,12 @@ case "$cmd" in
       fi
       echo "→ sandbox resource policy needs recreation; continuing with the confirmed restart" >&2
     fi
-    backup_dir="$(sc_db_backup_preflight)"
-    sc_db_backup prerestart "$backup_dir"
+    if sc_darwin; then
+      "$PY" "$S/darwin_docker_runtime.py" backup || exit 1
+    else
+      backup_dir="$(sc_db_backup_preflight)"
+      sc_db_backup prerestart "$backup_dir"
+    fi
     if ! "$0" down; then
       echo "✗ restart stopped: teardown did not complete; no replacement services were launched." >&2
       exit 1
