@@ -229,6 +229,31 @@ class SandboxPathTests(_Store):
                 self.assertIn("absolute path", result["message"])
         self.assertEqual(self.saved(), {})
 
+    def test_a_path_through_a_link_inside_the_checkout_is_refused(self):
+        # Round-3 finding: only the final target was checked, so a link in
+        # the checkout pointing outside passed, and the sandbox could re-point
+        # it after the check (npm's node_modules/.bin layout looks normal).
+        host = Path(self._dir.name) / "host"
+        (host / "bin").mkdir(parents=True)
+        (host / "bin" / "pm2").write_text("#!/bin/sh\n")
+        (self.mounted / "node_modules" / ".bin").mkdir(parents=True)
+        (self.mounted / "node_modules" / ".bin" / "pm2").symlink_to(host / "bin" / "pm2")
+        (self.mounted / "tools").symlink_to(host / "bin")
+        for service, block in (
+            ("pm2", dict(PM2, pm2_bin=str(self.mounted / "node_modules/.bin/pm2"))),
+            ("pm2", dict(PM2, pm2_bin=str(self.mounted / "tools" / "pm2"))),
+            ("db", {"dsn_env_file": str(self.mounted / "tools" / "db.env")}),
+        ):
+            with self.subTest(block=block):
+                code, result = self.cli("set", service, json.dumps(block))
+                self.assertEqual(code, 1)
+                self.assertIn("passes through", result["message"])
+        self.assertEqual(self.saved(), {})
+
+    def test_an_empty_path_means_the_default(self):
+        block = {"dsn_env": "SC_RO_DSN", "dsn_env_file": "", "broker_python": ""}
+        self.assertEqual(self.cli("set", "db", json.dumps(block))[0], 0)
+
     def test_bare_names_and_paths_outside_are_accepted(self):
         for block in (dict(PM2, pm2_bin="pm2"),
                       dict(PM2, pm2_bin="/usr/bin/pm2")):
@@ -257,7 +282,8 @@ class UnitEnvironmentTests(unittest.TestCase):
         helper = text[start:text.index("\n}\n", start) + 3]
         for value, expected in (("", ""),
                                 ("/home/op/state", 'Environment="XDG_STATE_HOME=/home/op/state"'),
-                                ("/a b/%h", 'Environment="XDG_STATE_HOME=/a b/%%h"')):
+                                ("/a b/%h", 'Environment="XDG_STATE_HOME=/a b/%%h"'),
+                                ('/x/"q\\w', 'Environment="XDG_STATE_HOME=/x/\\"q\\\\w"')):
             with self.subTest(value=value):
                 out = subprocess.run(
                     ["sh", "-c", helper + "sc_unit_state_home"],

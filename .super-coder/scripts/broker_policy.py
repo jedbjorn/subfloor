@@ -132,8 +132,9 @@ def path_error(block: dict) -> str | None:
     named = {}
     for key in PATH_FIELDS:
         value = block.get(key)
-        if not isinstance(value, str) or (key in EXECUTABLE_FIELDS and "/" not in value):
-            continue
+        if not isinstance(value, str) or not value or (
+                key in EXECUTABLE_FIELDS and "/" not in value):
+            continue  # unset/empty = the default; a bare name = the broker's PATH
         if not os.path.isabs(value):
             # Checked here against one directory, run elsewhere against
             # another (a broker's cwd may be the checkout): refuse outright.
@@ -149,12 +150,20 @@ def path_error(block: dict) -> str | None:
     except ops.StateError as exc:
         raise PolicyUnavailable(f"cannot check policy paths: {exc}") from exc
     for key, value in named.items():
-        real = Path(os.path.realpath(value))
-        for root in roots:
-            if real == root or root in real.parents:
-                return (f"{key} {value!r} resolves to {real}, inside {root}, "
-                        "which is reachable from a sandbox of this install; "
-                        "name a file outside the checkout and the sandbox mounts")
+        # Every directory the path passes through as written, not only where
+        # it ends: a link inside a sandbox root that points outside today can
+        # be re-pointed by the sandbox after this check.
+        parts = Path(value).parts
+        prefix = Path(parts[0])
+        for part in parts[1:]:
+            prefix = prefix / part
+            real = Path(os.path.realpath(prefix))
+            for root in roots:
+                if real == root or root in real.parents:
+                    return (f"{key} {value!r} passes through {prefix} (-> {real}), "
+                            f"inside {root}, which is reachable from a sandbox "
+                            "of this install; name a file whose whole path lies "
+                            "outside the checkout and the sandbox mounts")
     return None
 
 

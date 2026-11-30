@@ -893,7 +893,7 @@ TS_BROKER_UNIT="sc-ts-broker-$(basename "$here").service"
 # % specifier escaped. Prints nothing for the default.
 sc_unit_state_home() {
   [ -n "${XDG_STATE_HOME:-}" ] || return 0
-  printf 'Environment="XDG_STATE_HOME=%s"\n' "$(printf '%s' "$XDG_STATE_HOME" | sed 's/%/%%/g')"
+  printf 'Environment="XDG_STATE_HOME=%s"\n' "$(printf '%s' "$XDG_STATE_HOME" | sed -e 's/[\\"]/\\&/g' -e 's/%/%%/g')"
 }
 sc_ts_broker_alive() {
   sock="$("$PY" "$S/ts.py" sock)"
