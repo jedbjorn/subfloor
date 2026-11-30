@@ -6,6 +6,8 @@ import dataclasses
 import io
 import json
 import os
+import pty
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -52,8 +54,8 @@ def wait_for(fn, timeout=20):
 
 
 class ApiFixture:
-    def start_api(self):
-        self.engine = self.root / "engine"
+    def start_api(self, *, engine=None):
+        self.engine = engine or self.root / "engine"
         self.patches = [
             mock.patch.object(server, "DB_PATH", str(self.db_path)),
             mock.patch.object(server, "ENGINE", self.engine),
@@ -73,6 +75,7 @@ class ApiFixture:
         patch.start()
         self.addCleanup(patch.stop)
         self.env = {**os.environ, "SC_API_TOKEN": TOKEN, "SC_API_BASE": base}
+        self.env.pop("SC_SEAT", None)
 
     def stop_api(self):
         self.httpd.shutdown()
@@ -128,6 +131,89 @@ class ApiFixture:
                 else None
             )
         )
+
+
+class TerminalJobReentryTest(ApiFixture, unittest.TestCase):
+    def test_job_finishes_after_exit_and_preserves_terminal_reentry(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        engine = self.root / ".super-coder"
+        engine.mkdir()
+        for name in ("adapters", "api", "assets", "render", "scripts", "templates"):
+            shutil.copytree(ENGINE / name, engine / name,
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(ENGINE / "schema.sql", engine / "schema.sql")
+        shutil.copy2(ENGINE.parent / "sc", self.root / "sc")
+        self.db_path = engine / "shell_db.db"
+        build_db(str(self.db_path))
+        con = sqlite3.connect(self.db_path)
+        self.addCleanup(con.close)
+        con.execute("UPDATE shells SET flavor='dev' WHERE shell_id=1")
+        con.commit()
+        self.start_api(engine=engine)
+        (engine / "instance.json").write_text(json.dumps({
+            "runtime": "host", "port": self.httpd.server_port,
+        }), encoding="utf-8")
+        home = self.root / "fixture-home"
+        bin_dir = home / "bin"
+        bin_dir.mkdir(parents=True)
+        harness = bin_dir / "codex"
+        harness.write_text("""#!/bin/sh
+set -eu
+test -t 0
+test "$SC_SEAT" = tui
+if [ ! -e "$RELEASE_TERMINAL_JOB" ]; then
+    exec sc job start --timeout 30 --label terminal-reentry -- /bin/sh -c '
+        while [ ! -e "$RELEASE_TERMINAL_JOB" ]; do sleep 0.1; done
+        printf "terminal-job-ok\\n"
+    '
+fi
+sc job status "$TERMINAL_JOB_ID"
+sc job tail "$TERMINAL_JOB_ID"
+sc mem message check
+""", encoding="utf-8")
+        harness.chmod(0o755)
+        release = self.root / "release-job"
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(("SC_", "CODEX_", "GIT_", "XDG_"))}
+        env.update(HOME=str(home), PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                   SC_PYTHON=sys.executable, SC_USER="T", SC_NO_AUTOPRUNE="1",
+                   RELEASE_TERMINAL_JOB=str(release))
+        for args in (
+            ["init", "-q", "-b", "main"],
+            ["add", "sc", ".super-coder/schema.sql", ".super-coder/scripts/run.py"],
+            ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+             "commit", "-qm", "Terminal job fixture"],
+        ):
+            subprocess.run(["git", *args], cwd=self.root, env=env, check=True)
+
+        def enter():
+            master, slave = pty.openpty()
+            try:
+                result = subprocess.run(
+                    ["./sc", "enter", "dev1", "--harness", "codex"],
+                    cwd=self.root, env=env, stdin=slave,
+                    capture_output=True, text=True, timeout=30,
+                )
+            finally:
+                os.close(slave)
+                os.close(master)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+
+        self.addCleanup(release.touch)
+        self.assertIn("completion goes to your inbox", enter())
+        (row,) = job._api("GET", "/_sc/runs")["runs"]
+        self.assertEqual(row["state"], "running")
+        release.touch()
+        row = self.finished(row)
+        self.assertEqual((row["state"], row["exit_code"]), ("done", 0))
+        self.assertIsNotNone(row["inbox_message_id"])
+        self.assertIsNone(SprintWakeDeliveryService(con).claim_next("worker"))
+        env["TERMINAL_JOB_ID"] = str(row["run_id"])
+        output = enter()
+        self.assertIn('"wake_state": "none"', output)
+        self.assertIn("terminal-job-ok", output)
+        self.assertIn(f"Run {row['run_id']} (job: terminal-reentry) done; exit=0", output)
 
 
 class RunLedgerTest(ApiFixture, unittest.TestCase):
@@ -543,6 +629,27 @@ class RunLedgerTest(ApiFixture, unittest.TestCase):
         lost = self.store.get(row["run_id"])
         self.assertEqual((lost["state"], lost["wake_state"]), ("lost", "blocked"))
         self.assertIn("owner unavailable", lost["last_error"])
+
+    def test_recovered_terminal_job_retains_its_inbox_delivery_choice(self):
+        row = self.register(inbox_only=True)
+        self.assertEqual(self.register(inbox_only=True)["run_id"], row["run_id"])
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.register(inbox_only=False)
+        self.assertEqual(error.exception.code, 400)
+        self.assertIn("registration key reused with different input", job._refused(error.exception))
+        path = Path(row["evidence_path"]).parent
+        path.mkdir(parents=True)
+        job.write_meta(path, {
+            "run_id": row["run_id"], "finished_at": "2026-10-04T10:00:00Z", "exit_code": 7,
+        })
+        self.store.reconcile()
+        self.store.reconcile()
+        result = self.store.get(row["run_id"])
+        self.assertEqual((result["state"], result["exit_code"]), ("failed", 7))
+        self.assertEqual((result["wake_state"], result["message_id"]), ("none", None))
+        (message,) = self.con.execute("SELECT * FROM shell_messages").fetchall()
+        self.assertEqual(message["message_id"], result["inbox_message_id"])
+        self.assertIn("failed; exit=7", message["body"])
 
     def test_populated_run_and_wake_survive_snapshot_rebuild(self):
         import snapshot

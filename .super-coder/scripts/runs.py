@@ -688,6 +688,9 @@ class RunStore:
         foreground = data.get("foreground", False)
         if type(foreground) is not bool or (foreground and kind != "devkit"):
             raise ValueError("foreground must be a boolean and requires a devkit run")
+        inbox_only = data.get("inbox_only", False)
+        if type(inbox_only) is not bool or (inbox_only and kind not in {"job", "probe"}):
+            raise ValueError("inbox_only must be a boolean and requires a job or probe run")
         key, cwd, label = (
             data.get("registration_key"),
             data.get("cwd"),
@@ -706,8 +709,12 @@ class RunStore:
             raise ValueError("label must be display text (maximum 256 characters)")
         identity = (
             kind, label, json.dumps(argv), cwd, data.get("commit"), int(foreground), timeout,
+            int(inbox_only),
         )
-        columns = ("kind", "label", "argv", "cwd", "commit", "foreground", "timeout_seconds")
+        columns = (
+            "kind", "label", "argv", "cwd", "commit", "foreground", "timeout_seconds",
+            "inbox_only",
+        )
         legacy = self.root.parent / "jobs"
         legacy_floor = (
             max(
@@ -772,7 +779,7 @@ class RunStore:
                 identity = (*identity[:3], cwd, agent["base_commit"], *identity[5:])
             self.con.execute(
                 'INSERT INTO runs(run_id,owner_shell_id,registration_key,kind,label,argv,cwd,"commit",'
-                "foreground,timeout_seconds,evidence_path) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "foreground,timeout_seconds,inbox_only,evidence_path) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (rid, owner, key, *identity, str(self.root / str(rid) / "log")),
             )
             if agent is not None:
@@ -978,13 +985,19 @@ class RunStore:
                     "VALUES(?,?,'result',?,?)",
                     (owner, owner, body, f"run-{run_id}-terminal"),
                 ).lastrowid
-                receipt = SprintMessageStore(self.con).send_to_shell_in_transaction(
-                    owner,
-                    message_kind="result",
-                    body=body,
-                    idempotency_key=f"run-{run_id}-terminal",
-                    declared_type="re-enter",
-                )
+                if not row["inbox_only"]:
+                    receipt = SprintMessageStore(self.con).send_to_shell_in_transaction(
+                        owner,
+                        message_kind="result",
+                        body=body,
+                        idempotency_key=f"run-{run_id}-terminal",
+                        declared_type="re-enter",
+                    )
+            wake_state = "blocked"
+            if receipt:
+                wake_state = "pending"
+            elif inbox_id is not None or row["foreground"]:
+                wake_state = "none"
             self.con.execute(
                 "UPDATE runs SET state=?,exit_code=?,finished_at=?,terminal_json=?,wake_state=?,"
                 "wake_id=?,message_id=?,inbox_message_id=?,last_error=? WHERE run_id=?",
@@ -993,13 +1006,12 @@ class RunStore:
                     code,
                     payload["finished_at"],
                     canonical,
-                    "none" if row["foreground"] else "pending" if receipt else "blocked",
+                    wake_state,
                     receipt.wake_id if receipt else None,
                     receipt.message_id if receipt else None,
                     inbox_id,
-                    None
-                    if receipt or row["foreground"]
-                    else "owner unavailable; operator recovery required",
+                    "owner unavailable; operator recovery required"
+                    if wake_state == "blocked" else None,
                     run_id,
                 ),
             )

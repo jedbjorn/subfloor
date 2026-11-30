@@ -748,11 +748,13 @@ def cmd_start(args) -> int:
     cwd = str(project_root.invocation_cwd())
     commit = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=cwd,
                             capture_output=True, text=True, check=False)
+    kind = 'probe' if until is not None else getattr(args, 'kind', 'job')
+    inbox_only = os.environ.get('SC_SEAT') == 'tui' and kind in {'job', 'probe'}
     try:
         registered = _api('POST', '/_sc/runs', {
-            'registration_key': uuid.uuid4().hex, 'kind': 'probe' if until is not None else getattr(args, 'kind', 'job'), 'label': args.label,
+            'registration_key': uuid.uuid4().hex, 'kind': kind, 'label': args.label,
             'argv': cmd, 'cwd': cwd, 'commit': commit.stdout.strip() or None,
-            'timeout_seconds': args.timeout})
+            'timeout_seconds': args.timeout, 'inbox_only': inbox_only})
     except (urllib.error.URLError, OSError, ValueError) as exc:
         if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
             die(f'refused ({_refused(exc)}); no command launched')
@@ -769,17 +771,18 @@ def cmd_start(args) -> int:
         'timeout': args.timeout, 'started_at': _now(), 'log': str(jobdir / 'log'),
     })
     sup = _detach_supervisor(jobdir)
+    delivery = ('completion goes to your inbox (sc mem message check)' if inbox_only
+                else 'end your turn; completion wakes you')
     # Only the supervisor writes meta after this point (no lost-update races);
     # wait for its first write so an immediate `status`/`wait` never reads a
     # pre-supervisor meta and mis-calls the job 'lost'.
     if not _await_supervisor(jobdir, job_id, sup, 'probe_ready' if until is not None else 'pid'):
         print(f"job: {job_id} registered; its supervisor (pid {sup.pid}) is running but "
-              f"had not reported its start after {START_WAIT}s. End your turn; completion "
-              f"wakes you. `sc job status {job_id}` before starting dependent work")
+              f"had not reported its start after {START_WAIT}s; {delivery}. "
+              f"`sc job status {job_id}` before starting dependent work")
         return 0
     print(f"job: {job_id} started (supervisor pid {sup.pid}) — "
-          f"end your turn; completion wakes you "
-          f"(TUI delivery waits for the CLI slot). `sc job status {job_id}`")
+          f"{delivery}. `sc job status {job_id}`")
     return 0
 
 
@@ -1388,7 +1391,9 @@ one shell.
 
 Service teardown/reboot may interrupt computation; recovery records lost when
 no exit evidence survives. Interrupted runs are never automatically restarted.
-TUI wakes wait out the CLI lock. Legacy job status/logs remain readable.
+Jobs and probes started with sc job start in an interactive terminal report
+completion in the shell inbox. Browser wakes wait out the CLI lock.
+Legacy job status/logs remain readable.
 """
 
 

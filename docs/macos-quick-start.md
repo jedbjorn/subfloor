@@ -72,11 +72,12 @@ sc job tail 4
 sc mem message check
 ```
 
-You can exit the harness and re-enter the same terminal shell to read the
-durable result and inbox message. A job
-started by `subfloor run` uses the headless seat's wake rules and can open a
-browser conversation for that shell. Use `subfloor enter` for a terminal-only
-job workflow.
+You can exit the harness while the job runs. Re-enter with `subfloor enter DEV1`
+and use the same run ID to read its status, log and inbox result. For jobs
+started with `sc job start` in an interactive shell, completion goes to the
+shell inbox. Jobs started by `subfloor run` can open a browser wake for that
+shell. If entry reports an open browser chat, close that chat in Interface
+before retrying.
 
 For a bounded connectivity check, run one turn from the checkout after launch.
 Use two idle shells to check the two harnesses independently.
@@ -130,9 +131,7 @@ account session that will run the turn. In this test, the `doctor` summary
 reported a saved Claude login even though the SSH session could not use it.
 
 On the integrated candidate, a fresh install and repeated launch passed. A
-Codex terminal session ran the project's declared hook and launched a detached
-job. On re-entry the job was `done` with exit `0`, the tail returned
-`MAC_TUI_JOB_177_OK`, and the shell inbox held its completion message.
+Codex terminal session ran the project's declared hook.
 
 One fork refused to launch when its loopback port was occupied. After the
 listener stopped, the retry passed. The second fork stayed healthy through
