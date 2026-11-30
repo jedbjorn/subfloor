@@ -84,7 +84,6 @@ import instance_state  # noqa: E402
 import migrate as migrate_mod  # noqa: E402
 import ports  # noqa: E402
 import seed_skills  # noqa: E402
-import shell_factory  # noqa: E402
 import skill_projection  # noqa: E402
 import state_relocation  # noqa: E402
 sys.path.insert(0, str(ENGINE / "render"))
@@ -1685,6 +1684,8 @@ def sync_skills() -> None:
 
 
 def regrant() -> int:
+    import shell_factory
+
     con = db_driver.connect(_database_path())
     try:
         # Newly-added COMMON skills join every standard flavor pack and every
@@ -1826,6 +1827,8 @@ def reconcile_under_cutover(
 
 def reconcile_database() -> None:
     """Reconcile the catalogue and projections where the DB lease is held."""
+    import shell_factory
+
     print("→ sync skills catalogue (id-stable)")
     sync_skills()
     print("→ re-grant catalogue skills to all shells")
