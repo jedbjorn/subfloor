@@ -89,13 +89,13 @@ engine memory and the application's own database.
 ### First installation
 
 Follow the [quick start](quick-start.md#install-from-your-host-terminal) from
-an existing Git repository. Use a host terminal for installation and account
-sign-in. The installer seeds ten shells after asking for your operator
+an existing Git repository. Use a host terminal for installation. The
+installer seeds ten shells after asking for your operator
 username. Commit the install before entering a shell worktree.
 
 Use Python 3.14.x with `sqlite3`, Git and curl on Arch Linux (including CachyOS),
 Ubuntu LTS or macOS. `SC_PYTHON` selects an absolute interpreter path. For Apple
-Silicon native CLI setup and tested combinations, see the [macOS quick start](macos-quick-start.md).
+Silicon native and Docker sandbox setup, see the [macOS quick start](macos-quick-start.md).
 On Windows, use a Linux VM and prefer guest-owned storage.
 
 The default **sandbox** runtime requires a reachable Docker daemon.
@@ -193,9 +193,11 @@ local visibility files; those files do not enter Git.
 > [!class2]
 > **UI** — host auth, no GUI · **Shells** any (the harness is a per-launch pick)
 
-The harnesses are just CLIs — `./sc install` (and `./sc update`, `./sc
-ensure-harness`) install the binaries, but you authenticate each **once, on the
-host**, with your own account/subscription:
+The harnesses are CLIs. `./sc install`, `./sc update` and `./sc ensure-harness`
+install the binaries. Authenticate with your own account or subscription. On
+a Linux host or on native macOS, start with the commands below. For Codex
+and Claude in the macOS Docker sandbox, follow the [installed Linux client
+sign-in procedure](macos-quick-start.md#sign-in-and-verify-the-installed-docker-turns).
 
 ```bash
 claude                      # Claude Code — prompts to sign in on first run
@@ -207,12 +209,11 @@ kimi login                  # Kimi Code — device-code OAuth against your Kimi 
 
 `./sc launch` bind-mounts each harness's credential dir into the sandbox
 (`~/.claude` + `~/.claude.json`, `~/.config/opencode` + `~/.local/share/opencode`,
-`~/.codex`, `~/.vibe`, `~/.kimi-code`), so host auth flows straight into the
-container — **you never sign in inside the sandbox.** Authenticate on the host,
-then `./sc enter`.
+`~/.codex`, `~/.vibe`, `~/.kimi-code`). A sign-in that saves to those paths
+is available to the installed Linux clients.
 
 > [!class4]
-> **Sign in on the host, not inside the sandbox.** OAuth logins spin up a localhost callback server (Codex uses `:1455`). Run the login on the **host** so your browser's callback reaches it — from *inside* the sandbox that port isn't published, so the browser gets `ERR_CONNECTION_REFUSED`.
+> For sign-ins that use a localhost callback, run the login on the host so the browser can reach it. The sandbox leaves these callback ports unpublished. Codex also offers device sign-in.
 
 > [!class2]
 > **Vibe creds.** `vibe --setup` stores your key under `~/.vibe`, which the sandbox now mounts — so Vibe works inside the container like the others. Prefer the env-var path? `export MISTRAL_API_KEY` on the host before `./sc launch` and it's forwarded in (only when set). Re-run `./sc launch` after first authenticating, so the mount picks up `~/.vibe`.
@@ -221,7 +222,7 @@ then `./sc enter`.
 > **Kimi creds.** `kimi login` (device-code OAuth) stores its state under `~/.kimi-code`, which the sandbox mounts — host auth flows in. Note kimi does **not** read keys from shell env vars (`export KIMI_API_KEY=…` does nothing); provider keys live in `~/.kimi-code/config.toml`. Re-run `./sc launch` after first authenticating, so the mount picks it up.
 
 > [!class2]
-> **OpenCode is the exception.** Its `opencode auth login` for **API-key** providers is a paste-the-key prompt, not an OAuth callback, so it works at **either level** — host or inside the container (`./sc enter`). Because `~/.config/opencode` + `~/.local/share/opencode` are bind-mounted read-write, a key entered on either side lands in the same `auth.json`. (OAuth-based OpenCode providers still follow the host rule above.)
+> OpenCode API-key sign-in through `opencode auth login` works from the host or the container. Both write to the same `auth.json` in the shared directories. Use the host for OpenCode providers that require a localhost callback.
 
 A note on Codex models: driven by a **ChatGPT account** (not an API key), Codex
 exposes the `gpt-5.6` line (`gpt-5.6-sol`, `gpt-5.6-terra`) and `gpt-5.5` — the
