@@ -17,6 +17,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR supersedes the run for the commit before it. Without this
+# every push queues another full gate behind results nobody will read.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   db-broker-postgres:
     name: DB broker PostgreSQL transactions
@@ -69,8 +75,18 @@ jobs:
           tests.test_worktree_sync
           tests.test_branch_guard
 
-  tests:
+  # The full engine suite, split across six runners by test file
+  # (tests/conftest.py --shard). Each shard runs its files serially in a fixed
+  # order: several test modules still lean on state an earlier module left
+  # behind, so a scheduler that reorders files per run would make this gate
+  # flaky. Every shard runs the same steps.
+  suite:
+    name: suite (${{ matrix.shard }}/6)
     runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -87,10 +103,20 @@ jobs:
       - name: Install and exercise the current browser MCP
         run: npm install --prefix .super-coder/browser --ignore-scripts --no-audit --no-fund --package-lock=false
       - name: Run the suite
-        run: ./sc test tests/ -q
+        run: ./sc test tests/ -q --durations=25 --shard ${{ matrix.shard }}/6
         env:
           SC_REQUIRE_OPENCODE_CANARY: '1'
           SC_REQUIRE_BROWSER_PACKAGE_CANARY: '1'
+
+  # The required `tests` check. It passes only when every suite shard passed,
+  # so branch protection keeps one stable name however the suite is split.
+  tests:
+    if: always()
+    needs: suite
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Require every suite shard to pass
+        run: test "${{ needs.suite.result }}" = success
 
   # The end-to-end proof `./sc verify` runs in a disposable candidate: rebuild
   # from committed text, flat-render, then a render-only boot without changing
