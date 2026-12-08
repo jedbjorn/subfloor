@@ -31,6 +31,7 @@ from pathlib import Path
 
 import artifact_policy
 import cli_credential
+import database_owners
 import db_driver
 import instance_state
 import map_db
@@ -737,6 +738,22 @@ def _snapshot_via_runtime_api() -> str | None:
     return str(payload.get("output") or "snapshot: runtime-owned serialization complete")
 
 
+def _refuse_live_database_owners() -> None:
+    """Run the current ownership gate, also beside an older updater.
+
+    The first update from an older engine imports this module fresh from the
+    new floor while that updater's own state_relocation stays loaded, so the
+    call below would run the old engine's Mac probe. That probe refused on any
+    lsof error and on its own process's descriptor lines without saying what
+    it found. A state_relocation that predates database_owners is that case:
+    go to the current probe directly.
+    """
+    if sys.platform == "darwin" and not hasattr(state_relocation, "database_owners"):
+        database_owners.refuse(_db_path())
+        return
+    state_relocation.refuse_live_database_owners(_db_path())
+
+
 def main(*, lease_held: bool = False, runtime_owned: bool = False) -> int:
     instance_state.active_database_path(ENGINE)
     if not lease_held:
@@ -753,10 +770,10 @@ def main(*, lease_held: bool = False, runtime_owned: bool = False) -> int:
             print(runtime_output)
             return 0
     if lease_held:
-        state_relocation.refuse_live_database_owners(_db_path())
+        _refuse_live_database_owners()
         return _main_under_lease()
     with state_relocation.native_maintenance(ENGINE, command="snapshot"):
-        state_relocation.refuse_live_database_owners(_db_path())
+        _refuse_live_database_owners()
         return _main_under_lease()
 
 
