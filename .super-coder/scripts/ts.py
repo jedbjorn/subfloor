@@ -228,9 +228,10 @@ def _ssh_argv(cfg: dict, host: str, remote: str) -> list[str]:
 # very login shell that ran the bare command before, so its options, functions
 # and variables are the same and an `exit` or `exec` in the command ends only
 # the subshell. fish has no subshell, so its branch runs the command in a
-# child of the same fish binary (`status fish-path`), which reads the same
-# config. Any other login shell fails to run the wrapper, prints no trailer,
-# and is reported as status unknown.
+# child of the same fish binary (`status fish-path`), a login shell when the
+# outer one is, which reads the same config. Any other login shell is not
+# expected to run the wrapper; it prints no trailer and is reported as status
+# unknown.
 
 EXIT_TRAILER = "sc-ts-exit"
 EXIT_STATUS_UNKNOWN = "exit_status_unknown"
@@ -275,7 +276,9 @@ def _with_status_trailer(command: str, nonce: str) -> str:
     ))
     fish = "\n".join((
         "set -g sc_ts_fish (status fish-path)",
-        f"$sc_ts_fish -c {_shell_word(command)}",
+        "set -g sc_ts_login",
+        "status is-login; and set sc_ts_login -l",
+        f"$sc_ts_fish $sc_ts_login -c {_shell_word(command)}",
         "set -g sc_ts_status $status",
         f"{report} $sc_ts_status",
         "exit $sc_ts_status",

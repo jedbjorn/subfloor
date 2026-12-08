@@ -514,6 +514,23 @@ class WrapperInRealShellTests(unittest.TestCase):
                 self.assertEqual(self.run_in(shell, probe)["stdout"],
                                  self.bare(shell, probe).stdout)
 
+    def test_fish_runs_the_command_in_a_child_with_the_same_login_state(self):
+        if not shutil.which("fish"):
+            self.skipTest("fish is not installed")
+        probe = "status is-login; echo $status"
+        for flags in (["-c"], ["-l", "-c"]):
+            with self.subTest(flags=flags):
+                bare = subprocess.run(
+                    ["fish", *flags, probe], capture_output=True, text=True,
+                    stdin=subprocess.DEVNULL, timeout=30)
+                wrapped = subprocess.run(
+                    ["fish", *flags, ts._with_status_trailer(probe, "ab" * 16)],
+                    capture_output=True, text=True,
+                    stdin=subprocess.DEVNULL, timeout=30)
+                status, stdout = ts._split_status_trailer(wrapped.stdout, "ab" * 16)
+                self.assertEqual(status, 0)
+                self.assertEqual(stdout, bare.stdout)
+
     def test_a_shell_that_cannot_run_the_wrapper_is_status_unknown(self):
         # Stands in for csh, nushell and the like: it prints an error and no
         # trailer. `false -c <wrapper>` ignores its arguments and exits 1.
