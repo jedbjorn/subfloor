@@ -2007,12 +2007,17 @@ def _mcp_port(cfg: dict) -> int | None:
     """The guest port the tunnel forwards to: the block's `mcp_port` (default
     8000) as a port number, or None when it is not one. It becomes part of
     the `-L` argument, so it is never passed through unchecked."""
-    port = cfg.get("mcp_port", 8000)
-    if isinstance(port, str) and port.isascii() and port.isdigit() and len(port) <= 5:
-        port = int(port)
-    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+    return port_number(cfg.get("mcp_port", 8000))
+
+
+def port_number(value: object) -> int | None:
+    """`value` as a port, 1 to 65535, or None. A whole number, or the same
+    written as ASCII digits."""
+    if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 5:
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
         return None
-    return port
+    return value
 
 
 def _tunnel_argv(cfg: dict, port: int) -> list[str]:

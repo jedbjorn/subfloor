@@ -297,8 +297,9 @@ class Adoption:
         self.address_source = "unknown"
         self.mac: str | None = None
         self.network: str | None = None
-        # The same reading every broker verb uses: a port number, else 22.
-        self.ssh_port = vm._ssh_port(self.saved)
+        # A port number, or one written as digits (adopt has always taken
+        # a saved "2222"); anything else is 22.
+        self.ssh_port = vm.port_number(self.saved.get("ssh_port")) or 22
         self.mcp_port = vm._mcp_port(self.saved) or winbox.DEFAULT_MCP_PORT
         self.key_path = _state_dir() / f"{_safe(self.domain)}.key"
         self.known_hosts = _state_dir() / f"{_safe(self.domain)}.known_hosts"
