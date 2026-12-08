@@ -38,7 +38,8 @@ DATABASE_SUFFIXES = ("", "-wal", "-shm", "-journal")
 SETTLE_SECONDS = 5.0
 PROBE_INTERVAL = 0.25
 PROBE_TIMEOUT = 10
-COMMAND_LIMIT = 160
+# A framework Python alone is over 120 characters; keep the script after it.
+COMMAND_LIMIT = 400
 
 
 @dataclass(frozen=True)
