@@ -27,16 +27,18 @@ def command(name: str) -> str | None:
     return None
 
 
-def login_status(name: str, executable: str) -> bool | None:
+def login_status(name: str, executable: str, *, timeout: float = 5) -> bool | None:
     """Ask the harness to check its own credentials, including the Keychain.
 
     Only a login verdict leaves this function. Raw output may contain account
     identifiers and is never written to the terminal, logs or the catalogue.
+    `None` means no verdict: the command was missing, timed out, or answered
+    in a form this function does not recognise.
     """
     try:
         result = subprocess.run(
             [executable, *_NATIVE_AUTH_COMMANDS[name]], stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, errors="replace", timeout=5, check=False,
+            capture_output=True, text=True, errors="replace", timeout=timeout, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

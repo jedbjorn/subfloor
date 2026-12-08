@@ -701,6 +701,89 @@ def report_logins() -> dict:
     return st
 
 
+# ── Harness sign-in on a host runtime ────────────────────────────────────────
+# On a host runtime the harness runs in the account session that runs `sc`, so
+# a saved credential file proves nothing: on macOS the sign-in may sit in a
+# Keychain that this session cannot open. Ask each harness instead, and say
+# unknown when it gives no verdict.
+
+HOST_LOGIN_TIMEOUT = 10  # seconds allowed for one harness status command
+HOST_LOGIN_COMMANDS = {
+    # harness: (status command it is asked, sign-in command to recommend)
+    "claude": ("claude auth status", "claude auth login"),
+    "codex": ("codex login status", "codex login"),
+}
+SIGNED_IN = "signed-in"
+SIGNED_OUT = "signed-out"
+SIGN_IN_UNKNOWN = "unknown"
+NOT_INSTALLED = "not-installed"
+
+
+def _harness_executable(name: str) -> str | None:
+    """The harness binary this session would run, or None when it has none."""
+    found = shutil.which(name)
+    if found:
+        return found
+    candidate = HARNESS_BIN.get(name)
+    if candidate is not None and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def host_login_status() -> dict:
+    """Sign-in state per harness for the account session running this command.
+
+    The verdict comes from the harness's own status command. A harness with
+    no such command, or one that does not answer in time, is `unknown`.
+    """
+    import harness_cli  # imported here because harness_cli imports this module
+
+    status = {}
+    for name in ("claude", "opencode", "codex"):
+        executable = _harness_executable(name)
+        if executable is None:
+            status[name] = NOT_INSTALLED
+        elif name not in HOST_LOGIN_COMMANDS:
+            status[name] = SIGN_IN_UNKNOWN
+        else:
+            verdict = harness_cli.login_status(name, executable, timeout=HOST_LOGIN_TIMEOUT)
+            status[name] = {True: SIGNED_IN, False: SIGNED_OUT}.get(verdict, SIGN_IN_UNKNOWN)
+    return status
+
+
+def _darwin_ssh_session() -> bool:
+    return platform.system() == "Darwin" and any(
+        os.environ.get(key) for key in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+    )
+
+
+def report_host_logins() -> dict:
+    """Print each harness's sign-in state for this account session."""
+    st = host_login_status()
+    for name, state in st.items():
+        label = f"  {name:9} "
+        if state == NOT_INSTALLED:
+            print(f"{label}– not installed — run ./sc ensure-harness")
+            continue
+        if name not in HOST_LOGIN_COMMANDS:
+            print(f"{label}? sign-in not checked — {name} has no sign-in status command;")
+            print(f"            run `{name} auth list` in this session to see its credentials.")
+            continue
+        check, login = HOST_LOGIN_COMMANDS[name]
+        if state == SIGNED_IN:
+            print(f"{label}✓ signed in for this account session (`{check}`)")
+        elif state == SIGNED_OUT:
+            print(f"{label}⚠ signed out in this account session — run `{login}` here")
+            if name == "claude" and _darwin_ssh_session():
+                print("            A desktop sign-in stored in the macOS Keychain is usable only")
+                print("            from the desktop login session, not from this SSH session.")
+        else:
+            print(f"{label}? sign-in unknown — `{check}` gave no verdict within "
+                  f"{HOST_LOGIN_TIMEOUT}s;")
+            print("            run it in this session to check.")
+    return st
+
+
 # Ignore lines a fork needs — the rebuilt/derived artifacts. The git checkout
 # that brings the engine in doesn't carry subfloor's .gitignore, so install and
 # update own one exact sentinel-bounded range in the mixed host file.
@@ -1106,7 +1189,8 @@ def main(argv: list[str]) -> int:
             if darwin:
                 check_darwin_runtime(RUNTIME_HOST)
             report_host_runtime_selected()
-            step("Harness login (host creds — the host IS the runtime)")
+            step("Harness sign-in (this account session — the host IS the runtime)")
+            report_host_logins()
         else:
             step("Sandbox runtime (docker)")
             if darwin:
@@ -1114,7 +1198,7 @@ def main(argv: list[str]) -> int:
             else:
                 report_docker()
             step("Harness login (host creds the sandbox mounts in)")
-        report_logins()
+            report_logins()
         return 0
 
     # Wrapper lifecycle is install-only. Keep the import below the standalone
@@ -1196,11 +1280,13 @@ def main(argv: list[str]) -> int:
 
     # 3.1 Harness login — the sandbox mounts host creds in, so a one-time host
     # login is what populates them. Detect + guide; the oauth flow isn't scriptable.
+    # A host runtime uses the installing session's own sign-in, so ask the harness.
     if selected_runtime == RUNTIME_HOST:
-        step("Harness login (one-time, on the host — the host IS the runtime)")
+        step("Harness sign-in (this account session — the host IS the runtime)")
+        report_host_logins()
     else:
         step("Harness login (one-time, on the host — the sandbox mounts these creds in)")
-    report_logins()
+        report_logins()
 
     # 3.5 Wire the host repo's .gitignore -------------------------------------
     step("Wiring .gitignore")
