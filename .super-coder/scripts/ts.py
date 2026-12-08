@@ -35,11 +35,13 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shlex
 import socket
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 
 import broker_policy
 import ports
@@ -201,6 +203,119 @@ def _ssh_argv(cfg: dict, host: str, remote: str) -> list[str]:
     return [_bin(cfg), "ssh", target, remote]
 
 
+# -- the remote exit status ---------------------------------------------------
+#
+# The return code of `tailscale ssh` is not the command's exit status on every
+# host. A macOS node's Tailscale SSH server starts the session as
+# `/usr/bin/login -f -pq -h <peer> <user> <shell> -c <command>`, and login(1)
+# exits 0 whatever its child returned, so every command on such a host came
+# back as exit 0 (flag #780). The status is therefore carried in-band: the
+# command is sent inside a small wrapper that runs it and then prints one
+# trailer line, `sc-ts-exit:<nonce>:<status>`, as the last thing on stdout.
+# The broker reads the status from that line and removes the line again.
+#
+# - The nonce is random per call, so output that merely looks like a trailer
+#   is left alone and cannot set the status. It guards against accident, not
+#   against the caller: whoever chooses the command already chooses its status.
+# - No trailer means no proof. The result is then a failure that says the
+#   status is unknown, whatever `tailscale ssh` itself returned.
+#
+# The wrapper is one string that sh, bash, zsh and fish all parse:
+#
+#     test -z "$FISH_VERSION" && eval '<sh part>' || eval '<fish part>'
+#
+# sh/bash/zsh take the first branch: `( eval '<command>' )`, a subshell of the
+# very login shell that ran the bare command before, so its options, functions
+# and variables are the same and an `exit` or `exec` in the command ends only
+# the subshell. fish has no subshell, so its branch runs the command in a
+# child of the same fish binary (`status fish-path`), which reads the same
+# config. Any other login shell fails to run the wrapper, prints no trailer,
+# and is reported as status unknown.
+
+EXIT_TRAILER = "sc-ts-exit"
+EXIT_STATUS_UNKNOWN = "exit_status_unknown"
+
+
+class RemoteResult(NamedTuple):
+    """One finished `tailscale ssh` call. `status` is the command's own exit
+    status as the remote side reported it, or None when it did not arrive;
+    `transport` is the return code of `tailscale ssh` itself."""
+    status: int | None
+    stdout: str
+    stderr: str
+    transport: int
+
+
+def _shell_word(text: str) -> str:
+    """`text` as one word that sh, bash, zsh and fish all read back unchanged.
+
+    Inside single quotes a backslash is literal to a POSIX shell but an
+    escape character to fish, so neither a backslash nor a single quote is
+    ever put inside quotes: each is written as a backslash escape between
+    quoted runs, which every one of these shells reads the same way.
+    """
+    parts = []
+    for run in re.split(r"(['\\])", text):
+        if run in ("'", "\\"):
+            parts.append("\\" + run)
+        elif run:
+            parts.append("'" + run + "'")
+    return "".join(parts) or "''"
+
+
+def _with_status_trailer(command: str, nonce: str) -> str:
+    """The string sent to the remote login shell in place of `command`: it
+    runs `command` and then prints the status trailer for `nonce`."""
+    report = f"printf '{EXIT_TRAILER}:{nonce}:%s\\n'"
+    posix = "\n".join((
+        f"( eval {_shell_word(command)} )",
+        "sc_ts_status=$?",
+        f'{report} "$sc_ts_status"',
+        'exit "$sc_ts_status"',
+    ))
+    fish = "\n".join((
+        "set -g sc_ts_fish (status fish-path)",
+        f"$sc_ts_fish -c {_shell_word(command)}",
+        "set -g sc_ts_status $status",
+        f"{report} $sc_ts_status",
+        "exit $sc_ts_status",
+    ))
+    return (f'test -z "$FISH_VERSION" && eval {_shell_word(posix)} '
+            f"|| eval {_shell_word(fish)}")
+
+
+def _split_status_trailer(stdout: str, nonce: str) -> tuple[int | None, str]:
+    """(status, stdout without the trailer). Status is None when no trailer
+    for this nonce is present; stdout is then returned untouched. The last
+    trailer wins: it is printed after the command has finished."""
+    pattern = re.escape(f"{EXIT_TRAILER}:{nonce}:") + r"([0-9]{1,3})\n"
+    found = None
+    for found in re.finditer(pattern, stdout):
+        pass
+    if found is None:
+        return None, stdout
+    return int(found.group(1)), stdout[:found.start()] + stdout[found.end():]
+
+
+def _remote(cfg: dict, host: str, command: str, timeout: int) -> RemoteResult:
+    """Run `command` on `host` and establish its exit status from the trailer.
+    FileNotFoundError and subprocess.TimeoutExpired are the caller's to map."""
+    nonce = secrets.token_hex(16)
+    p = subprocess.run(
+        _ssh_argv(cfg, host, _with_status_trailer(command, nonce)),
+        capture_output=True, text=True, timeout=timeout)
+    status, stdout = _split_status_trailer(p.stdout, nonce)
+    return RemoteResult(status, stdout, p.stderr, p.returncode)
+
+
+def _status_unknown_message(host: str, transport: int) -> str:
+    return (f"the exit status of the command on '{host}' is unknown: "
+            f"`tailscale ssh` returned {transport} and the status trailer did "
+            "not come back, so this is reported as a failure. The session may "
+            "not have started or may have been cut off, or the remote login "
+            "shell is not sh, bash, zsh or fish.")
+
+
 def _user_for(cfg: dict, host: str) -> str:
     """The remote user for one host: its `ssh_users` entry, else `ssh_user`.
 
@@ -340,6 +455,24 @@ def _check_peer(cfg: dict, hosts: list[str] | None = None) -> tuple[bool, str]:
     return True, f"all declared hosts resolve as tailnet peers: {declared}"
 
 
+def _probe(cfg: dict, host: str, timeout: int = 20) -> tuple[bool, str]:
+    """`echo ok` on one host. It passes only when the remote side reports
+    exit status 0: the return code of `tailscale ssh` alone is not proof
+    (see "the remote exit status" above), and a host whose status cannot be
+    read would fail every exec the same way."""
+    try:
+        result = _remote(cfg, host, "echo ok", timeout)
+    except FileNotFoundError as e:
+        return False, f"command not found: {e.filename} — is it installed on the host?"
+    except subprocess.TimeoutExpired:
+        return False, f"timed out (>{timeout}s)"
+    out = (result.stdout + result.stderr).strip()
+    if result.status is None:
+        return False, "\n".join(filter(None, (
+            out, _status_unknown_message(host, result.transport))))
+    return result.status == 0, out
+
+
 def _check_ssh(cfg: dict, hosts: list[str] | None = None) -> tuple[bool, str]:
     """Probe `tailscale ssh` as each host's own user.
 
@@ -353,7 +486,7 @@ def _check_ssh(cfg: dict, hosts: list[str] | None = None) -> tuple[bool, str]:
     targets = declared if hosts else declared[:1]
     passed, failed = [], []
     for host in targets:
-        ok, out = _run(_ssh_argv(cfg, host, "echo ok"), timeout=20)
+        ok, out = _probe(cfg, host)
         if ok:
             passed.append(f"tailscale ssh to '{host}' works: {out or 'ok'}")
         else:
@@ -424,7 +557,12 @@ def do_status() -> dict:
 
 def do_exec(host: str, command: str, timeout: int = 120) -> dict:
     """Run one command on a tailnet host over `tailscale ssh`. Scoped by
-    allowed_hosts (fail-closed). Returns {ok, exit, stdout, stderr}."""
+    allowed_hosts (fail-closed). Returns {ok, exit, stdout, stderr}.
+
+    `exit` is the command's own status as the remote side reported it (see
+    "the remote exit status" above), never the return code of `tailscale
+    ssh`. When it cannot be established the result is `ok: false`, `exit: -1`
+    with `error: exit_status_unknown`."""
     cfg = read()
     if not cfg:
         return {"ok": False, "exit": -1, "stdout": "",
@@ -447,15 +585,20 @@ def do_exec(host: str, command: str, timeout: int = 120) -> dict:
     ):
         return _readonly_refused(token)
     try:
-        p = subprocess.run(_ssh_argv(cfg, host, command), capture_output=True,
-                           text=True, timeout=timeout)
-        return {"ok": p.returncode == 0, "exit": p.returncode,
-                "stdout": p.stdout, "stderr": p.stderr}
+        result = _remote(cfg, host, command, timeout)
     except FileNotFoundError as e:
         return {"ok": False, "exit": 127, "stdout": "",
                 "stderr": f"command not found: {e.filename} — is tailscale installed on the host?"}
     except subprocess.TimeoutExpired:
         return {"ok": False, "exit": 124, "stdout": "", "stderr": f"timed out (>{timeout}s)"}
+    if result.status is None:
+        # Never success without proof, whatever `tailscale ssh` returned.
+        return {"ok": False, "exit": -1, "error": EXIT_STATUS_UNKNOWN,
+                "message": _status_unknown_message(host, result.transport),
+                "transport_exit": result.transport,
+                "stdout": result.stdout, "stderr": result.stderr}
+    return {"ok": result.status == 0, "exit": result.status,
+            "stdout": result.stdout, "stderr": result.stderr}
 
 
 # -- client: HTTP over the broker's unix socket ------------------------------

@@ -16,6 +16,9 @@ from __future__ import annotations
 
 import io
 import json
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -46,6 +49,32 @@ SAVED = {
 
 READONLY_SAVED = dict(SAVED, readonly_hosts=["production"])
 
+NONCE_IN_WRAPPER = re.compile(r"sc-ts-exit:([0-9a-f]{32}):")
+
+
+def remote_shell(status=0, stdout="", stderr="", transport=None, trailer=True):
+    """A fake `tailscale ssh` for `subprocess.run`.
+
+    It behaves like a remote login shell that ran the wrapped command: the
+    command printed `stdout`/`stderr` and exited `status`, so the status
+    trailer for this call's nonce follows on stdout. `transport` is the
+    return code of `tailscale ssh` itself (the same as `status` unless
+    given); `trailer=False` is a session that never printed one.
+    """
+    def run(argv, **_keywords):
+        found = NONCE_IN_WRAPPER.search(argv[-1])
+        out = stdout
+        if trailer and found:
+            out += f"sc-ts-exit:{found.group(1)}:{status}\n"
+        return mock.Mock(returncode=status if transport is None else transport,
+                         stdout=out, stderr=stderr)
+    return run
+
+
+def reached(result=None):
+    """What `ts._remote` returns for a probe that worked."""
+    return result or ts.RemoteResult(0, "ok\n", "", 0)
+
 # A minimal `tailscale status --json` payload.
 STATUS_JSON = json.dumps({
     "BackendState": "Running",
@@ -64,9 +93,9 @@ class VerbDispatchTests(unittest.TestCase):
     """The verbs operate on the SAVED block + a named host and shape results."""
 
     def test_exec_returns_exit_stdout_stderr_and_targets_tailscale_ssh(self):
-        fake = mock.Mock(returncode=0, stdout="hello\n", stderr="")
         with mock.patch.object(ts, "read", return_value=SAVED), \
-             mock.patch("subprocess.run", return_value=fake) as run:
+             mock.patch("subprocess.run",
+                        side_effect=remote_shell(stdout="hello\n")) as run:
             r = ts.do_exec("build-box", "echo hello")
         self.assertEqual(r, {"ok": True, "exit": 0, "stdout": "hello\n", "stderr": ""})
         argv = run.call_args[0][0]
@@ -91,9 +120,9 @@ class VerbDispatchTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_every_readonly_command_table_entry_passes(self):
-        fake = mock.Mock(returncode=0, stdout="ok\n", stderr="")
         with mock.patch.object(ts, "read", return_value=READONLY_SAVED), \
-             mock.patch("subprocess.run", return_value=fake) as run:
+             mock.patch("subprocess.run",
+                        side_effect=remote_shell(stdout="ok\n")) as run:
             for prefix in ts.READONLY_COMMANDS:
                 with self.subTest(prefix=prefix):
                     command = " ".join((*prefix, "target"))
@@ -114,15 +143,17 @@ class VerbDispatchTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_each_forbidden_character_remains_unrestricted_on_allowed_host(self):
-        fake = mock.Mock(returncode=0, stdout="", stderr="")
         with mock.patch.object(ts, "read", return_value=SAVED), \
-             mock.patch("subprocess.run", return_value=fake) as run:
+             mock.patch.object(ts.secrets, "token_hex", return_value="ab" * 16), \
+             mock.patch("subprocess.run", side_effect=remote_shell()) as run:
             for character in ts.READONLY_FORBIDDEN_CHARACTERS:
                 with self.subTest(character=character):
                     command = f"uptime {character} whoami"
                     r = ts.do_exec("build-box", command)
                     self.assertTrue(r["ok"])
-                    self.assertEqual(run.call_args[0][0][-1], command)
+                    self.assertEqual(
+                        run.call_args[0][0][-1],
+                        ts._with_status_trailer(command, "ab" * 16))
         self.assertEqual(run.call_count, len(ts.READONLY_FORBIDDEN_CHARACTERS))
 
     def test_sudo_and_off_table_verb_are_structurally_refused(self):
@@ -155,18 +186,16 @@ class VerbDispatchTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_allowed_hosts_only_entry_remains_unrestricted(self):
-        fake = mock.Mock(returncode=0, stdout="", stderr="")
         with mock.patch.object(ts, "read", return_value=SAVED), \
-             mock.patch("subprocess.run", return_value=fake) as run:
+             mock.patch("subprocess.run", side_effect=remote_shell()) as run:
             r = ts.do_exec("build-box", "sudo reboot; now")
         self.assertTrue(r["ok"])
         run.assert_called_once()
 
     def test_readonly_host_is_implicitly_allowed(self):
-        fake = mock.Mock(returncode=0, stdout="", stderr="")
         cfg = {"readonly_hosts": ["production"]}
         with mock.patch.object(ts, "read", return_value=cfg), \
-             mock.patch("subprocess.run", return_value=fake):
+             mock.patch("subprocess.run", side_effect=remote_shell()):
             r = ts.do_exec("production", "uptime")
         self.assertTrue(r["ok"])
 
@@ -223,7 +252,7 @@ class CheckTests(unittest.TestCase):
         with mock.patch.object(ts, "_run", return_value=(True, STATUS_JSON)):
             peer = ts.validate("peer", cfg)
         self.assertTrue(peer["ok"])
-        with mock.patch.object(ts, "_run", return_value=(True, "ok")) as run:
+        with mock.patch("subprocess.run", side_effect=remote_shell(stdout="ok\n")) as run:
             ssh = ts.validate("ssh", cfg)
         self.assertTrue(ssh["ok"])
         self.assertIn("tester@build-box", run.call_args[0][0])
@@ -243,15 +272,15 @@ class CheckTests(unittest.TestCase):
 
     def test_exec_uses_the_per_host_user(self):
         cfg = dict(SAVED, ssh_users={"deploy-target": "jedi"})
-        fake = mock.Mock(returncode=0, stdout="", stderr="")
         with mock.patch.object(ts, "read", return_value=cfg), \
-             mock.patch.object(ts.subprocess, "run", return_value=fake) as run:
+             mock.patch.object(ts.subprocess, "run",
+                               side_effect=remote_shell()) as run:
             ts.do_exec("deploy-target", "uptime")
         self.assertIn("jedi@deploy-target", run.call_args[0][0])
 
     def test_scoped_ssh_check_probes_every_named_host_as_its_own_user(self):
         cfg = dict(SAVED, ssh_users={"deploy-target": "jedi"})
-        with mock.patch.object(ts, "_run", return_value=(True, "ok")) as run:
+        with mock.patch("subprocess.run", side_effect=remote_shell(stdout="ok\n")) as run:
             result = ts.validate("ssh", cfg, ["build-box", "deploy-target"])
         self.assertTrue(result["ok"])
         self.assertEqual(
@@ -260,13 +289,248 @@ class CheckTests(unittest.TestCase):
         )
 
     def test_scoped_ssh_check_names_the_host_that_failed(self):
-        def fake(argv, timeout=30):
-            return ("build-box" in argv[2], "denied")
-        with mock.patch.object(ts, "_run", side_effect=fake):
+        def fake(cfg, host, command, timeout):
+            if host == "build-box":
+                return reached()
+            return ts.RemoteResult(None, "", "denied", 255)
+        with mock.patch.object(ts, "_remote", side_effect=fake):
             result = ts.validate("ssh", SAVED, ["build-box", "deploy-target"])
         self.assertFalse(result["ok"])
         self.assertIn("deploy-target", result["output"])
         self.assertNotIn("'build-box'", result["output"])
+
+
+class ExitStatusTests(unittest.TestCase):
+    """Flag #780: `exit` is the command's own status, carried by a trailer the
+    remote side prints, never the return code of `tailscale ssh`. A macOS
+    node returns 0 for every command, so that code proves nothing."""
+
+    def exec(self, transport, command="uptime", host="build-box", cfg=SAVED):
+        with mock.patch.object(ts, "read", return_value=cfg), \
+             mock.patch("subprocess.run", side_effect=transport) as run:
+            result = ts.do_exec(host, command)
+        return result, run
+
+    def test_status_zero_is_success(self):
+        result, _ = self.exec(remote_shell(0, "up 3 days\n"))
+        self.assertEqual(
+            result, {"ok": True, "exit": 0, "stdout": "up 3 days\n", "stderr": ""})
+
+    def test_non_zero_status_is_a_failure_with_that_status(self):
+        result, _ = self.exec(remote_shell(37, "out\n", "err\n"))
+        self.assertEqual(
+            result, {"ok": False, "exit": 37, "stdout": "out\n", "stderr": "err\n"})
+
+    def test_the_trailer_wins_when_the_transport_returns_zero(self):
+        # The Mac case: login(1) swallowed the status, `tailscale ssh` says 0.
+        result, _ = self.exec(remote_shell(37, "out\n", transport=0))
+        self.assertEqual(
+            result, {"ok": False, "exit": 37, "stdout": "out\n", "stderr": ""})
+
+    def test_the_trailer_wins_when_the_transport_returns_non_zero(self):
+        result, _ = self.exec(remote_shell(0, "done\n", transport=255))
+        self.assertEqual(
+            result, {"ok": True, "exit": 0, "stdout": "done\n", "stderr": ""})
+
+    def test_a_missing_trailer_is_never_success(self):
+        for transport in (0, 1, 255):
+            with self.subTest(transport=transport):
+                result, _ = self.exec(remote_shell(
+                    0, "partial", "boom\n", transport=transport, trailer=False))
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["exit"], -1)
+                self.assertEqual(result["error"], "exit_status_unknown")
+                self.assertEqual(result["transport_exit"], transport)
+                self.assertIn("unknown", result["message"])
+                self.assertIn("'build-box'", result["message"])
+                # What did arrive is passed on untouched.
+                self.assertEqual(result["stdout"], "partial")
+                self.assertEqual(result["stderr"], "boom\n")
+
+    def test_output_that_looks_like_a_trailer_cannot_set_the_status(self):
+        forged = ("sc-ts-exit:" + "0" * 32 + ":0\n"
+                  "sc-ts-exit::0\nsc-ts-exit:0\n")
+        result, _ = self.exec(remote_shell(5, forged))
+        self.assertEqual(result["exit"], 5)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["stdout"], forged)
+        # Without the real trailer the forgery is still not believed.
+        result, _ = self.exec(remote_shell(5, forged, transport=0, trailer=False))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "exit_status_unknown")
+        self.assertEqual(result["stdout"], forged)
+
+    def test_the_wrapper_text_echoed_back_is_not_a_trailer(self):
+        # `ps` on the remote side shows the wrapper itself, nonce included.
+        def transport(argv, **_keywords):
+            return mock.Mock(returncode=0, stdout=argv[-1] + "\n", stderr="")
+        result, run = self.exec(transport)
+        self.assertEqual(result["error"], "exit_status_unknown")
+        self.assertEqual(result["stdout"], run.call_args[0][0][-1] + "\n")
+
+    def test_each_call_uses_a_fresh_nonce(self):
+        nonces = set()
+        for _ in range(3):
+            _, run = self.exec(remote_shell())
+            nonces.add(NONCE_IN_WRAPPER.search(run.call_args[0][0][-1]).group(1))
+        self.assertEqual(len(nonces), 3)
+
+    def test_stdout_comes_back_exactly_as_the_command_wrote_it(self):
+        for stdout in ("", "no newline", "a\n\n", "  spaced  \n", "tab\tend\n\n\n"):
+            with self.subTest(stdout=stdout):
+                result, _ = self.exec(remote_shell(0, stdout, " warn \n"))
+                self.assertEqual(result["stdout"], stdout)
+                self.assertEqual(result["stderr"], " warn \n")
+
+    def test_timeout_keeps_exit_124(self):
+        result, _ = self.exec(subprocess.TimeoutExpired("tailscale", 120))
+        self.assertEqual(result, {"ok": False, "exit": 124, "stdout": "",
+                                  "stderr": "timed out (>120s)"})
+
+    def test_missing_binary_keeps_exit_127(self):
+        result, _ = self.exec(FileNotFoundError(2, "No such file", "tailscale"))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["exit"], 127)
+        self.assertIn("command not found: tailscale", result["stderr"])
+
+    def test_readonly_refusal_judges_the_callers_command_not_the_wrapper(self):
+        # The wrapper is full of characters a read-only host refuses; the
+        # table must be applied to what the caller asked for.
+        wrapper = ts._with_status_trailer("uptime", "ab" * 16)
+        self.assertIsNotNone(ts.readonly_refusal(wrapper))
+        result, run = self.exec(
+            remote_shell(0, "up\n"), "uptime", "production", READONLY_SAVED)
+        self.assertEqual(
+            result, {"ok": True, "exit": 0, "stdout": "up\n", "stderr": ""})
+        run.assert_called_once()
+        result, run = self.exec(
+            remote_shell(), "uptime; reboot", "production", READONLY_SAVED)
+        self.assertEqual(result["error"], "readonly_refused")
+        self.assertEqual(result["token"], ";")
+        run.assert_not_called()
+
+    def test_an_undeclared_host_is_still_refused_before_any_transport(self):
+        result, run = self.exec(remote_shell(), "uptime", "rogue-host")
+        self.assertFalse(result["ok"])
+        self.assertIn("not in allowed_hosts", result["stderr"])
+        run.assert_not_called()
+
+    def test_the_link_probe_needs_the_remote_status_too(self):
+        cases = (
+            (remote_shell(0, "ok\n", transport=0), True),
+            # A Mac whose command failed still returns 0 from the transport.
+            (remote_shell(1, "", "zsh: bad profile\n", transport=0), False),
+            # No trailer: exec could not read a status there either.
+            (remote_shell(0, "ok\n", transport=0, trailer=False), False),
+        )
+        for transport, passes in cases:
+            with self.subTest(passes=passes), \
+                 mock.patch("subprocess.run", side_effect=transport):
+                result = ts.validate("ssh", SAVED, ["build-box"])
+                self.assertEqual(result["ok"], passes, result)
+        self.assertIn("unknown", result["output"])
+
+    def test_the_link_probe_reports_timeout_and_missing_binary(self):
+        for error, text in (
+            (subprocess.TimeoutExpired("tailscale", 20), "timed out (>20s)"),
+            (FileNotFoundError(2, "No such file", "tailscale"),
+             "command not found: tailscale"),
+        ):
+            with self.subTest(text=text), \
+                 mock.patch("subprocess.run", side_effect=error):
+                result = ts.validate("ssh", SAVED, ["build-box"])
+                self.assertFalse(result["ok"])
+                self.assertIn(text, result["output"])
+
+
+class WrapperInRealShellTests(unittest.TestCase):
+    """The wrapped command, run by each login shell the hosts use. The fake
+    transport hands the string to a local shell exactly as the remote side
+    does (`<shell> -c <string>`) and then returns 0 whatever happened, the
+    way a macOS node does."""
+
+    SHELLS = ("sh", "bash", "zsh", "fish", "dash")
+    # (command, exit status). None: a syntax error, some non-zero status.
+    # stdout is compared with what the same shell prints for the bare command.
+    CASES = (
+        ("true", 0),
+        ("false", 1),
+        ("exit 37", 37),
+        ('sh -c "exit 37"', 37),
+        ("echo out; echo err 1>&2; exit 3", 3),
+        ("printf 'no newline'", 0),
+        # Quotes and backslashes; fish and sh read 'a\\b' differently, and
+        # each must read it as it does for the bare command.
+        ("printf '%s\\n' \"it's\" 'a\\\\b' c\\\\d 'two  spaces'", 0),
+        ("printf 'line one\\n'\nprintf 'line two\\n'\nexit 4", 4),
+        ("exec sh -c 'exit 9'", 9),
+        ("sh -c 'kill -9 $$'", 137),
+        ("printf 'sc-ts-exit:" + "0" * 32 + ":0\\n'; exit 5", 5),
+        ("printf '%s' unterminated '", None),
+        ("# only a comment", 0),
+        ("cat", 0),
+    )
+
+    @staticmethod
+    def bare(shell, command):
+        return subprocess.run([shell, "-c", command], capture_output=True,
+                              text=True, stdin=subprocess.DEVNULL, timeout=30)
+
+    def run_in(self, shell, command):
+        real_run = subprocess.run
+
+        def transport(argv, **_keywords):
+            done = real_run([shell, "-c", argv[-1]], capture_output=True,
+                            text=True, stdin=subprocess.DEVNULL, timeout=30)
+            return mock.Mock(returncode=0, stdout=done.stdout, stderr=done.stderr)
+        with mock.patch.object(ts, "read", return_value=SAVED), \
+             mock.patch("subprocess.run", side_effect=transport):
+            return ts.do_exec("build-box", command)
+
+    def test_every_case_in_every_available_shell(self):
+        available = [name for name in self.SHELLS if shutil.which(name)]
+        self.assertIn("sh", available)
+        for shell in available:
+            for command, status in self.CASES:
+                with self.subTest(shell=shell, command=command):
+                    result = self.run_in(shell, command)
+                    self.assertNotIn("error", result, result)
+                    if status is None:
+                        self.assertNotEqual(result["exit"], 0)
+                    else:
+                        self.assertEqual(result["exit"], status, result)
+                    self.assertEqual(result["ok"], status == 0)
+                    self.assertEqual(
+                        result["stdout"], self.bare(shell, command).stdout)
+
+    def test_the_command_sees_the_shell_state_the_bare_command_saw(self):
+        # sh/bash/zsh run the command in a subshell of the same shell: status,
+        # positional parameters, shell name and nesting depth are unchanged.
+        probe = 'echo "$? $# $0 ${SHLVL:-unset}"'
+        for shell in ("sh", "bash", "zsh", "dash"):
+            if not shutil.which(shell):
+                continue
+            with self.subTest(shell=shell):
+                self.assertEqual(self.run_in(shell, probe)["stdout"],
+                                 self.bare(shell, probe).stdout)
+
+    def test_a_shell_that_cannot_run_the_wrapper_is_status_unknown(self):
+        # Stands in for csh, nushell and the like: it prints an error and no
+        # trailer. `false -c <wrapper>` ignores its arguments and exits 1.
+        result = self.run_in("false", "true")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "exit_status_unknown")
+
+    def test_shell_word_round_trips_through_every_available_shell(self):
+        text = "a 'b' \"c\" \\ \\\\ \\' $HOME `x` ;|&<>(){}[]*?!~#\n\ttail\\"
+        for shell in self.SHELLS:
+            if not shutil.which(shell):
+                continue
+            with self.subTest(shell=shell):
+                done = subprocess.run(
+                    [shell, "-c", "printf %s " + ts._shell_word(text)],
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(done.stdout, text)
 
 
 class SocketTransportTests(unittest.TestCase):
@@ -338,13 +602,14 @@ class SocketTransportTests(unittest.TestCase):
         self.assertIn("./sc broker-policy adopt ts", status_reply["output"])
 
     def test_exec_round_trips_over_the_socket(self):
-        fake = mock.Mock(returncode=2, stdout="out", stderr="err")
         with mock.patch.object(ts, "read", return_value=SAVED), \
-             mock.patch("subprocess.run", return_value=fake):
+             mock.patch("subprocess.run",
+                        side_effect=remote_shell(2, "out", "err")):
             r = ts.broker_call("POST", "/exec",
                                {"host": "build-box", "command": "exit 2"})
         self.assertEqual(r["exit"], 2)
         self.assertEqual(r["stdout"], "out")
+        self.assertEqual(r["stderr"], "err")
 
     def test_readonly_refusal_round_trips_over_the_socket(self):
         with mock.patch.object(ts, "read", return_value=READONLY_SAVED), \
@@ -381,7 +646,7 @@ class SocketTransportTests(unittest.TestCase):
 
     def test_validate_passes_the_host_scope_through(self):
         with mock.patch.object(ts, "read", return_value=SAVED), \
-             mock.patch.object(ts, "_run", return_value=(True, "ok")) as run:
+             mock.patch("subprocess.run", side_effect=remote_shell(stdout="ok\n")) as run:
             r = ts.broker_call(
                 "POST", "/validate/ssh", {"hosts": ["deploy-target"]},
             )
@@ -399,7 +664,7 @@ class ClientTests(unittest.TestCase):
     def setUp(self):
         # No client test may start a real broker or run the real tailscale
         # CLI: both seams fail loudly unless a test replaces them.
-        for name in ("_dispatch_broker_up", "_run"):
+        for name in ("_dispatch_broker_up", "_run", "_remote"):
             patcher = mock.patch.object(
                 ts, name, side_effect=AssertionError(f"unexpected real {name}")
             )
