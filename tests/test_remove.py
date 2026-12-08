@@ -399,6 +399,7 @@ class DockerDaemonUnreachableTest(RemoveFixture):
 
     def record_sandbox_launch(self) -> None:
         """What `./sc launch` on the sandbox runtime leaves in the checkout."""
+        (self.repo / ".sc-state/local/runtime-flags").mkdir(parents=True)
         root = self.repo / ".sc-state/local/dev-kit/0123456789abcdef0123"
         root.mkdir(parents=True)
         (root / "status.json").write_text('{"selected_tag": "super-coder-base:fixture"}\n')
@@ -501,15 +502,15 @@ class DockerDaemonUnreachableTest(RemoveFixture):
         self.assertEqual(code, 1)
         self.assertIn("  docker     : removal will be refused: the Docker daemon is not reachable", out)
         self.assertIn("remove: the Docker daemon is not reachable", err)
+        self.assertIn("a sandbox image step has run (.sc-state/local/runtime-flags)", err)
         self.assertIn("sandbox image or provisioning records exist (.sc-state/local/dev-kit)", err)
         self.assertIn("Start Docker, then retry.", err)
         self.assertNotIn("NOT performed", out)
         self.assert_untouched()
 
     def test_each_kind_of_docker_evidence_refuses_removal(self) -> None:
-        def leases() -> None:
-            (self.engine / "run/enter-leases").mkdir(parents=True)
-            (self.engine / "run/enter-leases/a1b2c3.lease").touch()
+        def records() -> None:
+            (self.repo / ".sc-state/local/dev-kit/0123456789abcdef0123").mkdir(parents=True)
 
         cases = {
             "the sandbox runtime is selected": lambda: self.configure(runtime="sandbox"),
@@ -519,8 +520,12 @@ class DockerDaemonUnreachableTest(RemoveFixture):
                 runtime="host", sandbox_resources={"memory": "8g"}),
             "a Docker state owner is bound": lambda: self.configure(
                 runtime="host", darwin_owner_managed=True),
-            "sandbox image or provisioning records exist": self.record_sandbox_launch,
-            "sandbox shell entry leases exist": leases,
+            # What a --no-build launch of an undeclared fork leaves: one empty directory.
+            "a sandbox image step has run": lambda: (
+                self.repo / ".sc-state/local/runtime-flags").mkdir(parents=True),
+            "sandbox image or provisioning records exist": records,
+            "a shell has entered the sandbox": lambda: (
+                self.engine / "run/enter-leases").mkdir(parents=True),
         }
         for expected, arrange in cases.items():
             with self.subTest(evidence=expected.strip()):
@@ -533,9 +538,13 @@ class DockerDaemonUnreachableTest(RemoveFixture):
                 self.assertIn(expected.strip(), err)
                 self.assert_untouched()
 
-    def test_an_empty_record_directory_is_not_evidence(self) -> None:
-        (self.repo / ".sc-state/local/dev-kit").mkdir(parents=True)
-        (self.engine / "run/enter-leases").mkdir(parents=True)
+    def test_what_a_host_runtime_install_keeps_is_not_evidence(self) -> None:
+        # The host runtime writes these too; none of them shows Docker use.
+        local = self.repo / ".sc-state/local"
+        (local / "devkit-logs/test").mkdir(parents=True)
+        (local / "runtime-flags.token").write_text("fixture\n")
+        (self.engine / "run").mkdir(exist_ok=True)
+        (self.engine / "run/server.log").write_text("fixture\n")
         self.assertEqual(remove_mod.docker_use_evidence(self.repo), [])
 
     def test_doubt_counts_as_evidence(self) -> None:
@@ -547,7 +556,7 @@ class DockerDaemonUnreachableTest(RemoveFixture):
         self.configure(runtime="host")
         records = self.repo / ".sc-state/local/dev-kit"
         records.parent.mkdir(parents=True)
-        records.symlink_to(Path(self.tmp.name) / "elsewhere")
+        records.symlink_to(Path(self.tmp.name) / "elsewhere")  # dangling
         self.assertEqual(len(remove_mod.docker_use_evidence(self.repo)), 1)
 
     def test_sandbox_runtime_is_refused_before_anything_is_stopped(self) -> None:
@@ -574,7 +583,7 @@ class DockerDaemonUnreachableTest(RemoveFixture):
         code, refused_plan, err = self.remove("--dry-run", daemon=self.REASON)
         self.assertEqual((code, err), (0, ""))
         self.assertIn("  docker     : removal will be refused: the Docker daemon is not reachable", refused_plan)
-        self.assertIn("sandbox image or provisioning records exist", refused_plan)
+        self.assertIn("a sandbox image step has run", refused_plan)
         self.assertIn("Start Docker, then retry.", refused_plan)
         self.assertNotIn("NOT performed", refused_plan)
 

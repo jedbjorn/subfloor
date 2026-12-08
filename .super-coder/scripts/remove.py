@@ -625,19 +625,19 @@ def docker_use_evidence(repo_root: Path) -> list[str]:
         evidence.append("a sandbox memory limit is configured (sandbox_resources in instance.json)")
     if config.get(instance_state.DARWIN_OWNER_MANAGED):
         evidence.append("a Docker state owner is bound (darwin_owner_managed in instance.json)")
-    # Written by every sandbox image build and container launch: image status,
-    # image generations, the provisioning receipt and the package proof.
+    # Directories only the sandbox lifecycle creates. The first is made by
+    # every image build and every --no-build preflight, so it is there after
+    # any sandbox launch; the second holds the image status, the provisioning
+    # receipt and the package proof; the third is made by a sandbox `enter`.
+    # Their existence is the evidence, empty or not.
+    local = repo_root / ".sc-state" / "local"
     for path, label in (
-        (repo_root / ".sc-state" / "local" / "dev-kit",
-         "sandbox image or provisioning records exist (.sc-state/local/dev-kit)"),
+        (local / "runtime-flags", "a sandbox image step has run (.sc-state/local/runtime-flags)"),
+        (local / "dev-kit", "sandbox image or provisioning records exist (.sc-state/local/dev-kit)"),
         (engine / "run" / "enter-leases",
-         "sandbox shell entry leases exist (.super-coder/run/enter-leases)"),
+         "a shell has entered the sandbox (.super-coder/run/enter-leases)"),
     ):
-        try:
-            present = path.is_symlink() or (path.exists() and (not path.is_dir() or any(path.iterdir())))
-        except OSError:
-            present = True
-        if present:
+        if path.is_symlink() or path.exists():
             evidence.append(label)
     return evidence
 
