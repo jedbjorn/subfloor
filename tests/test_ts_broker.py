@@ -14,6 +14,7 @@ Run:
 """
 from __future__ import annotations
 
+import errno
 import io
 import json
 import re
@@ -343,6 +344,11 @@ class ExitStatusTests(unittest.TestCase):
                 self.assertEqual(result["transport_exit"], transport)
                 self.assertIn("unknown", result["message"])
                 self.assertIn("'build-box'", result["message"])
+                # The likely cause differs: a session that ran points at the
+                # login shell, one that failed points at stderr.
+                self.assertEqual(
+                    "sh, bash, zsh or fish" in result["message"], transport == 0)
+                self.assertEqual("stderr" in result["message"], transport != 0)
                 # What did arrive is passed on untouched.
                 self.assertEqual(result["stdout"], "partial")
                 self.assertEqual(result["stderr"], "boom\n")
@@ -393,6 +399,34 @@ class ExitStatusTests(unittest.TestCase):
         self.assertEqual(result["exit"], 127)
         self.assertIn("command not found: tailscale", result["stderr"])
 
+    def test_a_command_too_long_to_send_is_a_normal_failure(self):
+        too_long = OSError(errno.E2BIG, "Argument list too long")
+        result, _ = self.exec(too_long)
+        self.assertEqual(result["exit"], -1)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "command_too_long")
+        self.assertIn("too long", result["stderr"])
+        self.assertEqual(result["stdout"], "")
+
+    def test_the_real_argument_limit_is_reported_not_raised(self):
+        # `true` stands in for tailscale; the kernel refuses the argv itself.
+        cfg = dict(SAVED, tailscale_bin="true")
+        with mock.patch.object(ts, "read", return_value=cfg):
+            result = ts.do_exec("build-box", "echo " + "x" * 3_000_000)
+        self.assertEqual(result["error"], "command_too_long")
+        self.assertEqual(result["exit"], -1)
+
+    def test_a_transport_that_cannot_start_is_a_normal_failure(self):
+        result, _ = self.exec(PermissionError(errno.EACCES, "Permission denied"))
+        self.assertEqual(result, {
+            "ok": False, "exit": -1, "stdout": "",
+            "stderr": "exec: could not run tailscale: Permission denied"})
+        with mock.patch("subprocess.run",
+                        side_effect=OSError(errno.E2BIG, "Argument list too long")):
+            probe = ts.validate("ssh", SAVED, ["build-box"])
+        self.assertFalse(probe["ok"])
+        self.assertIn("too long", probe["output"])
+
     def test_readonly_refusal_judges_the_callers_command_not_the_wrapper(self):
         # The wrapper is full of characters a read-only host refuses; the
         # table must be applied to what the caller asked for.
@@ -428,7 +462,45 @@ class ExitStatusTests(unittest.TestCase):
                  mock.patch("subprocess.run", side_effect=transport):
                 result = ts.validate("ssh", SAVED, ["build-box"])
                 self.assertEqual(result["ok"], passes, result)
-        self.assertIn("unknown", result["output"])
+        # The session ran and no status came back: a login shell problem.
+        self.assertEqual(result["error"], "exit_status_unknown")
+        self.assertIn("login shell", result["output"])
+        self.assertNotIn("SSH ACLs", result["output"])
+
+    def test_a_refused_session_is_still_an_access_problem_for_the_link_probe(self):
+        refused = remote_shell(0, "", "tailscale: access denied\n",
+                               transport=255, trailer=False)
+        with mock.patch("subprocess.run", side_effect=refused):
+            result = ts.validate("ssh", SAVED, ["build-box"])
+        self.assertFalse(result["ok"])
+        self.assertNotIn("error", result)
+        self.assertIn("SSH ACLs", result["output"])
+        self.assertIn("access denied", result["output"])
+
+    def test_the_link_report_names_the_login_shell_within_its_output_limit(self):
+        # verify_link keeps 400 characters of a check's output; the cause and
+        # the supported shells must survive that, with their own next step.
+        banner = remote_shell(0, "Welcome to tcsh\n" * 60, transport=0,
+                              trailer=False)
+        with mock.patch.object(ts, "_run", return_value=(True, STATUS_JSON)), \
+             mock.patch("subprocess.run", side_effect=banner):
+            report = ts.verify_link(SAVED, ["build-box"])
+        self.assertFalse(report["passed"])
+        ssh = {item["check"]: item for item in report["checks"]}["ssh"]
+        self.assertEqual(ssh["error"], "exit_status_unknown")
+        self.assertLessEqual(len(ssh["output"]), 400)
+        for text in ("login shell", "sh, bash, zsh or fish"):
+            self.assertIn(text, ssh["output"])
+            self.assertIn(text, ssh["next"])
+        self.assertNotIn("tailnet policy", ssh["next"])
+        # An access failure keeps the access advice.
+        refused = remote_shell(0, "", "denied\n", transport=255, trailer=False)
+        with mock.patch.object(ts, "_run", return_value=(True, STATUS_JSON)), \
+             mock.patch("subprocess.run", side_effect=refused):
+            report = ts.verify_link(SAVED, ["build-box"])
+        ssh = {item["check"]: item for item in report["checks"]}["ssh"]
+        self.assertNotIn("error", ssh)
+        self.assertIn("tailnet policy", ssh["next"])
 
     def test_the_link_probe_reports_timeout_and_missing_binary(self):
         for error, text in (

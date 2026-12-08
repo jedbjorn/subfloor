@@ -32,6 +32,7 @@ verbs over the broker's unix socket. The broker
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -276,6 +277,7 @@ def _ssh_argv(cfg: dict, host: str, remote: str) -> list[str]:
 
 EXIT_TRAILER = "sc-ts-exit"
 EXIT_STATUS_UNKNOWN = "exit_status_unknown"
+COMMAND_TOO_LONG = "command_too_long"
 
 
 class RemoteResult(NamedTuple):
@@ -343,8 +345,8 @@ def _split_status_trailer(stdout: str, nonce: str) -> tuple[int | None, str]:
 
 def _remote(cfg: dict, host: str, command: str, timeout: int) -> RemoteResult:
     """Run `command` on `host` and establish its exit status from the trailer.
-    ArgvRefused, FileNotFoundError and subprocess.TimeoutExpired are the
-    caller's to map."""
+    ArgvRefused, OSError (FileNotFoundError among them) and
+    subprocess.TimeoutExpired are the caller's to map."""
     nonce = secrets.token_hex(16)
     remote = _with_status_trailer(command, nonce)
     # The exec verb deliberately accepts an arbitrary remote command, as it
@@ -357,12 +359,32 @@ def _remote(cfg: dict, host: str, command: str, timeout: int) -> RemoteResult:
     return RemoteResult(status, stdout, p.stderr, p.returncode)
 
 
+SUPPORTED_SHELLS = "sh, bash, zsh or fish"
+
+
 def _status_unknown_message(host: str, transport: int) -> str:
-    return (f"the exit status of the command on '{host}' is unknown: "
-            f"`tailscale ssh` returned {transport} and the status trailer did "
-            "not come back, so this is reported as a failure. The session may "
-            "not have started or may have been cut off, or the remote login "
-            "shell is not sh, bash, zsh or fish.")
+    """Cause first: callers may show only the start of this."""
+    if transport == 0:
+        cause = ("the session ran, so the login shell on that host is "
+                 f"probably not {SUPPORTED_SHELLS}, or it was killed before "
+                 "it finished")
+    else:
+        cause = "the session failed or was cut off; stderr has the reason"
+    return (f"exit status unknown on '{host}': `tailscale ssh` returned "
+            f"{transport} without the status trailer, so this is a failure; "
+            f"{cause}.")
+
+
+def _not_started(cfg: dict, error: OSError) -> tuple[str | None, str]:
+    """(error code, message) for a `tailscale ssh` that could not be started
+    for a reason other than a missing binary."""
+    if error.errno == errno.E2BIG:
+        return COMMAND_TOO_LONG, (
+            "exec: the command is too long to send. With its status wrapper "
+            "it must fit in one argument of `tailscale ssh` (131072 bytes on "
+            "Linux), and the wrapper holds the command twice. Put the long "
+            "part in a file on the host and run that.")
+    return None, f"exec: could not run {_bin(cfg)}: {error.strerror or error}"
 
 
 def _user_for(cfg: dict, host: str) -> str:
@@ -504,27 +526,30 @@ def _check_peer(cfg: dict, hosts: list[str] | None = None) -> tuple[bool, str]:
     return True, f"all declared hosts resolve as tailnet peers: {declared}"
 
 
-def _probe(cfg: dict, host: str, timeout: int = 20) -> tuple[bool, str]:
-    """`echo ok` on one host. It passes only when the remote side reports
-    exit status 0: the return code of `tailscale ssh` alone is not proof
-    (see "the remote exit status" above), and a host whose status cannot be
-    read would fail every exec the same way."""
+def _probe(cfg: dict, host: str, timeout: int = 20) -> tuple[bool, str, str | None]:
+    """`echo ok` on one host: (passed, output, error code or None). It passes
+    only when the remote side reports exit status 0: the return code of
+    `tailscale ssh` alone is not proof (see "the remote exit status" above),
+    and a host whose status cannot be read would fail every exec the same
+    way. The code is EXIT_STATUS_UNKNOWN when the session ran but no status
+    came back, which is a login shell problem, not an access problem."""
     try:
         result = _remote(cfg, host, "echo ok", timeout)
     except ArgvRefused as e:
-        return False, str(e)
+        return False, str(e), None
     except FileNotFoundError as e:
-        return False, f"command not found: {e.filename} — is it installed on the host?"
+        return False, f"command not found: {e.filename} — is it installed on the host?", None
     except subprocess.TimeoutExpired:
-        return False, f"timed out (>{timeout}s)"
+        return False, f"timed out (>{timeout}s)", None
+    except OSError as e:
+        return False, _not_started(cfg, e)[1], None
     out = (result.stdout + result.stderr).strip()
-    if result.status is None:
-        return False, "\n".join(filter(None, (
-            out, _status_unknown_message(host, result.transport))))
-    return result.status == 0, out
+    if result.status is None and result.transport == 0:
+        return False, out, EXIT_STATUS_UNKNOWN
+    return result.status == 0, out, None
 
 
-def _check_ssh(cfg: dict, hosts: list[str] | None = None) -> tuple[bool, str]:
+def _check_ssh(cfg: dict, hosts: list[str] | None = None) -> tuple[bool, str, str | None]:
     """Probe `tailscale ssh` as each host's own user.
 
     With no `hosts` the first declared host is probed (the wizard's quick
@@ -535,20 +560,29 @@ def _check_ssh(cfg: dict, hosts: list[str] | None = None) -> tuple[bool, str]:
     if not declared:
         return False, "no allowed_hosts or readonly_hosts configured — nothing to probe."
     targets = declared if hosts else declared[:1]
-    passed, failed = [], []
+    passed, failed, codes = [], [], set()
     for host in targets:
-        ok, out = _probe(cfg, host)
+        ok, out, code = _probe(cfg, host)
+        user = _user_for(cfg, host) or "(default user)"
         if ok:
             passed.append(f"tailscale ssh to '{host}' works: {out or 'ok'}")
+        elif code == EXIT_STATUS_UNKNOWN:
+            failed.append(
+                f"tailscale ssh to '{host}' as {user} connected, but the "
+                "login shell there did not report an exit status: sc ts exec "
+                f"needs {SUPPORTED_SHELLS} as that user's login shell."
+                + (f"\n{out}" if out else ""))
         else:
-            user = _user_for(cfg, host) or "(default user)"
             failed.append(
                 f"tailscale ssh to '{host}' as {user} failed — check the "
                 "tailnet SSH ACLs, the ssh_user, and that Tailscale SSH is "
                 f"enabled.\n{out}")
+        codes.add(code)
     if failed:
-        return False, "\n".join(failed)
-    return True, "\n".join(passed)
+        # One cause, one code: a mixed failure keeps the general advice.
+        code = EXIT_STATUS_UNKNOWN if codes == {EXIT_STATUS_UNKNOWN} else None
+        return False, "\n".join(failed), code
+    return True, "\n".join(passed), None
 
 
 _CHECKS = {
@@ -563,15 +597,20 @@ def validate(check: str, cfg: dict, hosts: list[str] | None = None) -> dict | No
     """Run one live check against the CANDIDATE config in `cfg` (the in-progress
     form, not necessarily what is saved). Returns {ok, output, check} or None for
     an unknown check name (→ 404 at the API layer). `hosts` narrows the
-    per-host checks (peer, ssh) to the named declared hosts."""
+    per-host checks (peer, ssh) to the named declared hosts. A failed check
+    that knows its cause more precisely than its name adds `error`, a code
+    LINK_NEXT has its own advice for."""
     fn = _CHECKS.get(check)
     if fn is None:
         return None
     if check in ("peer", "ssh") and hosts:
-        ok, out = fn(cfg or {}, [str(host) for host in hosts])
+        ok, out, *code = fn(cfg or {}, [str(host) for host in hosts])
     else:
-        ok, out = fn(cfg or {})
-    return {"ok": ok, "output": out or "(no output)", "check": check}
+        ok, out, *code = fn(cfg or {})
+    result = {"ok": ok, "output": out or "(no output)", "check": check}
+    if code and code[0]:
+        result["error"] = code[0]
+    return result
 
 
 # -- the loop verbs (host-side; the broker exposes these over the socket) -----
@@ -642,6 +681,11 @@ def do_exec(host: str, command: str, timeout: int = 120) -> dict:
                 "stderr": f"command not found: {e.filename} — is tailscale installed on the host?"}
     except subprocess.TimeoutExpired:
         return {"ok": False, "exit": 124, "stdout": "", "stderr": f"timed out (>{timeout}s)"}
+    except OSError as e:
+        # Most often E2BIG: the wrapped command did not fit in one argument.
+        code, message = _not_started(cfg, e)
+        failure = {"ok": False, "exit": -1, "stdout": "", "stderr": message}
+        return {**failure, "error": code} if code else failure
     if result.status is None:
         # Never success without proof, whatever `tailscale ssh` returned.
         return {"ok": False, "exit": -1, "error": EXIT_STATUS_UNKNOWN,
@@ -712,6 +756,12 @@ LINK_NEXT = {
     "ssh": (
         "allow this node to SSH as that user in the tailnet policy, or set "
         "the host's own user with ./sc ts add-host <user>@<host>"
+    ),
+    # Not a check: the cause a failed `ssh` check may name in `error`.
+    EXIT_STATUS_UNKNOWN: (
+        f"make {SUPPORTED_SHELLS} the login shell of that user on the host "
+        "(for example `chsh -s /bin/bash` there), or declare a user that "
+        "has one with ./sc ts add-host <user>@<host>; then re-run this command"
     ),
 }
 
@@ -839,9 +889,12 @@ def verify_link(cfg: dict, hosts: list[str]) -> dict:
                      "next": "./sc ts-broker-up on the host, then re-run this command"}
         else:
             ok = bool(result["ok"])
+            advice = LINK_NEXT.get(str(result.get("error"))) or LINK_NEXT[check]
             entry = {"check": check, "ok": ok, "skipped": False,
                      "output": str(result.get("output") or "")[:400],
-                     "next": None if ok else LINK_NEXT[check]}
+                     "next": None if ok else advice}
+            if not ok and result.get("error"):
+                entry["error"] = result["error"]
         blocked = not entry["ok"]
         checks.append(entry)
     return {"passed": all(item["ok"] for item in checks), "checks": checks,
