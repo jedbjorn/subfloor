@@ -357,5 +357,34 @@ SQLite row and database integrity. A sandbox–host–sandbox switch preserved t
 same state. Teardown verified that the disposable resources were gone and the
 prepared checkout and enrolled provider were available.
 
+Later checks on the same test VM used engines newer than the table's
+candidates.
+
+- **Signed-out Docker turns** at
+  [`67cdbb689e56`](https://github.com/jedbjorn/subfloor/commit/67cdbb689e5639aa4a215a05fc4974287e38c40a).
+  A fresh default install, launch and health check passed. The installed
+  image carried Codex CLI 0.174.0 and Claude Code 2.1.339. Each turn reached
+  its CLI with the requested model and medium, stopped at authentication and
+  exited `1`. The two signed-in Docker rows above are still pending.
+- **Native update** at
+  [`60c94ced8416`](https://github.com/jedbjorn/subfloor/commit/60c94ced84162bf5cbf35b0922f9bd26e0423321).
+  Five consecutive first-run updates from `859ecde99dd8` passed. While a
+  helper process held the engine database open, or kept reopening it, the
+  update stopped with exit `1` and named that process. After the helper
+  stopped, the same `./sc update --ref` advanced the pin. A helper that
+  opened the database and then exited did not stop the update.
+- **First install and removal** at
+  [`d5548f54575c`](https://github.com/jedbjorn/subfloor/commit/d5548f54575c39572f680a29a0063aabd2072e88).
+  On a state home that had never held Subfloor, provider enrollment, the
+  default install, launch and health check passed with no manual step. With
+  the provider stopped, `./sc remove --dry-run` said removal would be refused
+  and `./sc remove` stopped before changing anything. After the provider
+  started, removal completed. A native install that had never used Docker was
+  removed while the Docker daemon was unreachable. Its plan and its removal
+  both reported the container check and the Docker cleanup as not performed.
+
+A cold sandbox image build under the one-hour limit was not repeated on the
+test VM, because the image was already cached there.
+
 Intel Macs, other macOS versions, Docker Desktop, SSH-agent forwarding and
 browser operation are outside this test record. Release review is pending.
