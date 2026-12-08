@@ -600,8 +600,11 @@ VIRSH_FLAGS = frozenset({
 # (ts.USER_NAME): the guest is a Windows machine and a remote can be any
 # account, so a space inside the name and letters outside ASCII are ordinary
 # ("Test User", "tést"). Admitted: Unicode letters and digits, `_ . - +`, and
-# single spaces between them; 1 to 128 characters; no leading `-`. ssh reads
-# such a name as exactly one user (checked with `ssh -G`).
+# single spaces between them; 1 to 128 characters; no `-` at the start of the
+# name or of any word in it ("a -b": OpenSSH itself rejects that name, so it
+# is refused here with the rule's own message). ssh reads an admitted name as
+# exactly one user (checked with `ssh -G`). A combining mark is not a letter,
+# so a name that needs one is refused.
 #
 # `@` stays refused. ssh splits `user@host` at the LAST `@` (seen with
 # `ssh -G`), but how scp splits a spec that holds two has not been shown on
@@ -609,11 +612,12 @@ VIRSH_FLAGS = frozenset({
 # `:` and `/` would move where an scp spec's path starts; everything else
 # left out (quotes, `$ % # ; & | \`, control characters, tabs, non-breaking
 # and other Unicode spaces) has no place in an account name.
-SEAT_USER = re.compile(r"(?!-)[\w.+-]+(?: [\w.+-]+)*\Z")
+SEAT_USER = re.compile(r"(?!-)[\w.+-]+(?: (?!-)[\w.+-]+)*\Z")
 SEAT_USER_MAX = 128
 SEAT_USER_RULE = (
     "letters, digits and _ . - +, with single spaces allowed inside; 1 to "
-    f"{SEAT_USER_MAX} characters; no leading '-'"
+    f"{SEAT_USER_MAX} characters; no '-' at the start of the name or of a "
+    "word in it"
 )
 HOST_RULE = (
     "a host name, FQDN or IPv4 address: letters, digits and . _ -, starting "
