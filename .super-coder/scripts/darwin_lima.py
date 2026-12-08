@@ -24,7 +24,7 @@ SSH = "/usr/bin/ssh"
 
 
 def _private_dir() -> Path:
-    return instance_state._state_home(os.environ) / "subfloor" / "darwin-provider"
+    return instance_state._state_home(os.environ) / instance_state.STATE_VENDOR / "darwin-provider"
 
 
 def _same_or_nested(left: Path, right: Path) -> bool:
@@ -127,8 +127,10 @@ def main(argv: list[str]) -> int:
         binding.check_ssh_config()
         root = _private_dir()
         binding.guard_mounts([str(Path.cwd())])
-        root.parent.mkdir(parents=True, exist_ok=True)
         uid = os.geteuid()
+        # Enrollment is often the first engine command on a Mac, so it may be
+        # the one that creates the vendor directory the installer then checks.
+        instance_state._ensure_private_namespace(root.parent, uid, create=True)
         instance_state._ensure_owned_directory(root, "Lima enrollment directory", uid, create=True)
         if broker_ref:
             from darwin_broker_code import install

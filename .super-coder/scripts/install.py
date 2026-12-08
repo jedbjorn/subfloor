@@ -1264,10 +1264,15 @@ def main(argv: list[str]) -> int:
     # other per-instance artifact. Retries and --force validate and retain the
     # same identity instead of deriving a second private root.
     step("Establishing installation identity")
-    installation_state = instance_state.resolve(
-        instance_config=ports_mod.CONFIG,
-        id_factory=(lambda: candidate) if candidate is not None else None,
-    )
+    try:
+        installation_state = instance_state.resolve(
+            instance_config=ports_mod.CONFIG,
+            id_factory=(lambda: candidate) if candidate is not None else None,
+        )
+    except instance_state.InstanceStateError as exc:
+        # A refused private state directory is an operator fix, not a crash:
+        # the message names the directory and the command.
+        sys.exit(f"install: {exc}")
     if candidate is not None and installation_state.instance_id != candidate:
         sys.exit("install: installation identity changed during the bridge challenge; retry")
     print(f"  instance : {installation_state.instance_id}")

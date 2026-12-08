@@ -1,4 +1,6 @@
 """Verify the Darwin guard uses the real bridge and fails before publication."""
+import os
+import stat
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".super-coder" / "s
 import darwin_bridge
 import darwin_lima
 import install
+import instance_state
 from state_relocation import RelocationError
 
 
@@ -98,3 +101,94 @@ def test_enrollment_refuses_mount_of_provider_or_private_record(tmp_path, monkey
     for source in (tmp_path, private / "binding.json", provider / "test"):
         with pytest.raises(RelocationError, match="sandbox mount overlaps"):
             binding.guard_mounts([str(source)])
+
+
+def _enroll(tmp_path, monkeypatch):
+    """Run enrollment on a faked Mac with the provider checks stubbed out."""
+    state_home = tmp_path / "state-home"
+    state_home.mkdir(exist_ok=True)
+    monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+    monkeypatch.delenv("SC_SANDBOX", raising=False)
+    monkeypatch.setattr(darwin_lima.sys, "platform", "darwin")
+    monkeypatch.chdir(tmp_path)
+    provider = tmp_path / "lima"
+    binding = darwin_lima.Lima(
+        str(provider), "test", str(provider / "test/ssh.config"),
+        "unix:///fixture.sock", "fixture", "daemon", os.geteuid(),
+    )
+    with (
+        patch.object(darwin_lima, "selected_context", return_value="fixture"),
+        patch.object(darwin_lima.Lima, "_derive", return_value=binding),
+        patch.object(darwin_lima.Lima, "check_ssh_config"),
+        patch.object(darwin_lima.Lima, "guard_mounts"),
+    ):
+        darwin_lima.main(["enroll", str(provider), "test"])
+    return state_home
+
+
+def _mode(path):
+    return stat.S_IMODE(path.lstat().st_mode)
+
+
+def test_enrollment_on_a_fresh_state_home_leaves_directories_install_accepts(tmp_path, monkeypatch):
+    # Flag #804: enroll is the first engine command on a new Mac. The default
+    # umask must not decide the mode of the vendor directory it creates.
+    previous = os.umask(0o022)
+    try:
+        state_home = _enroll(tmp_path, monkeypatch)
+    finally:
+        os.umask(previous)
+    vendor = state_home / "subfloor"
+    assert _mode(vendor) == 0o700
+    assert _mode(vendor / "darwin-provider") == 0o700
+    assert _mode(vendor / "darwin-provider/binding.json") == 0o600
+    # The installer's own resolver, next in the documented order, accepts it.
+    config = tmp_path / "checkout/.super-coder/instance.json"
+    config.parent.mkdir(parents=True)
+    state = instance_state.resolve(instance_config=config, state_home=state_home)
+    assert state.root.parent.parent == vendor
+
+
+def test_enrollment_refuses_a_vendor_directory_someone_else_left_readable(tmp_path, monkeypatch, capsys):
+    vendor = tmp_path / "state-home/subfloor"
+    vendor.mkdir(parents=True)
+    vendor.chmod(0o755)
+    with pytest.raises(SystemExit) as refusal:
+        _enroll(tmp_path, monkeypatch)
+    message = str(refusal.value)
+    assert message.startswith("Darwin provider enrollment: refusing non-private private state namespace")
+    assert f"chmod 700 {vendor}" in message and "\n" not in message
+    assert _mode(vendor) == 0o755, "the engine reports the mode; it does not repair it"
+    assert not (vendor / "darwin-provider").exists()
+
+
+def test_install_reports_a_refused_state_directory_without_a_traceback(tmp_path, monkeypatch):
+    vendor = tmp_path / "state-home/subfloor"
+    vendor.mkdir(parents=True)
+    vendor.chmod(0o755)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state-home"))
+    config = tmp_path / "checkout/.super-coder/instance.json"
+    config.parent.mkdir(parents=True)
+    import sc_wrapper
+
+    with (
+        patch.object(install.platform, "system", return_value="Darwin"),
+        patch.object(install, "require_supported_host"),
+        patch.object(install, "report_host_runtime"),
+        patch.object(install, "is_source_repo", return_value=False),
+        patch.object(install, "already_installed", return_value=False),
+        patch.object(sc_wrapper, "check_install"),
+        patch.object(install, "validate_gitignore"),
+        patch.object(install, "install_provenance", return_value=(None, None)),
+        patch.object(install, "check_darwin_runtime", return_value="0123456789abcdef0123456789abcdef"),
+        patch.object(install.ports_mod, "CONFIG", config),
+        patch.object(install, "ensure_harnesses") as harnesses,
+        pytest.raises(SystemExit) as refusal,
+    ):
+        install.main(["--skip-harness-install"])
+    message = str(refusal.value)
+    assert message.startswith("install: refusing non-private private state namespace")
+    assert str(vendor) in message and f"chmod 700 {vendor}" in message and "\n" not in message
+    assert _mode(vendor) == 0o755
+    assert not (vendor / "instances").exists()
+    harnesses.assert_not_called()
