@@ -344,14 +344,19 @@ class ExitStatusTests(unittest.TestCase):
                 self.assertEqual(result["transport_exit"], transport)
                 self.assertIn("unknown", result["message"])
                 self.assertIn("'build-box'", result["message"])
-                # The likely cause differs. 255 is ssh's own failure code:
-                # the session failed, so stderr has the reason. Any other
-                # code came from the far side, so the session ran and the
-                # login shell is the likely cause - on a Mac that code is 0,
-                # elsewhere it is whatever the shell returned.
-                self.assertEqual(
-                    "sh, bash, zsh or fish" in result["message"], transport != 255)
-                self.assertEqual("stderr" in result["message"], transport == 255)
+                # 255 is ssh's own failure code: the session failed, and
+                # stderr has the reason. Any other code cannot say which of
+                # two things happened, so the message names both: the login
+                # shell on that host is not a supported one, or `tailscale`
+                # itself failed before a session started.
+                both = ("either the login shell on that host is not sh, bash, "
+                        "zsh or fish, or `tailscale` itself failed before a "
+                        "session started; read stderr")
+                failed = "the session failed or was cut off; stderr has the reason"
+                self.assertEqual(both in result["message"], transport != 255)
+                self.assertEqual(failed in result["message"], transport == 255)
+                # Neither wording claims to know that a session ran.
+                self.assertNotIn("the session ran", result["message"])
                 # What did arrive is passed on untouched.
                 self.assertEqual(result["stdout"], "partial")
                 self.assertEqual(result["stderr"], "boom\n")
@@ -477,32 +482,61 @@ class ExitStatusTests(unittest.TestCase):
                  mock.patch("subprocess.run", side_effect=transport):
                 result = ts.validate("ssh", SAVED, ["build-box"])
                 self.assertEqual(result["ok"], passes, result)
-        # The session ran and no status came back: a login shell problem.
+        # No status came back and the transport did not return 255: the
+        # login shell or `tailscale` itself, not an access problem.
         self.assertEqual(result["error"], "exit_status_unknown")
         self.assertIn("login shell", result["output"])
+        self.assertIn("`tailscale` itself failed", result["output"])
         self.assertNotIn("SSH ACLs", result["output"])
 
-    def test_an_unsupported_login_shell_is_named_whatever_status_it_passes_on(self):
-        # Off a Mac the transport passes the login shell's own status
-        # through. A shell that cannot run the wrapper (csh, nu) ends with 1
-        # or 2 there, not 0, and the operator still needs to hear "login
-        # shell", not ACL advice.
+    def test_a_result_without_a_status_names_both_causes_unless_it_is_255(self):
+        # 0 is what a Mac returns for every session. Off a Mac the transport
+        # passes the login shell's own status through, so a shell that
+        # cannot run the wrapper ends with 1 or 2 - and `tailscale` itself
+        # also exits non-zero when it fails before any session (tailscaled
+        # not running, no ssh client). The code cannot tell those apart, so
+        # exec and the link check say both, in the same words, and point at
+        # stderr. Only 255, ssh's own failure code, means the session failed.
+        both = ("either the login shell on that host is not sh, bash, zsh or "
+                "fish, or `tailscale` itself failed before a session started; "
+                "read stderr")
         for transport in (0, 1, 2, 127):
-            unsupported = remote_shell(0, "", "Unknown operator.\n",
-                                       transport=transport, trailer=False)
+            no_status = remote_shell(0, "", "Unknown operator.\n",
+                                     transport=transport, trailer=False)
             with self.subTest(transport=transport), \
-                 mock.patch("subprocess.run", side_effect=unsupported):
+                 mock.patch("subprocess.run", side_effect=no_status):
+                executed, _ = self.exec(no_status)
+                self.assertIn(both, executed["message"])
                 result = ts.validate("ssh", SAVED, ["build-box"])
                 self.assertFalse(result["ok"])
                 self.assertEqual(result.get("error"), "exit_status_unknown")
-                self.assertIn("login shell", result["output"])
-                self.assertIn("sh, bash, zsh or fish", result["output"])
+                self.assertIn(both, result["output"])
+                self.assertNotIn("connected", result["output"])
                 self.assertNotIn("SSH ACLs", result["output"])
                 with mock.patch.object(ts, "_run", return_value=(True, STATUS_JSON)):
                     report = ts.verify_link(SAVED, ["build-box"])
                 ssh = {item["check"]: item for item in report["checks"]}["ssh"]
-                self.assertIn("login shell", ssh["next"])
+                self.assertEqual(ssh["error"], "exit_status_unknown")
+                for text in ("`tailscale` itself failed before a session",
+                             "login shell", "sh, bash, zsh or fish"):
+                    self.assertIn(text, ssh["next"])
                 self.assertNotIn("tailnet policy", ssh["next"])
+        failed = remote_shell(0, "", "denied\n", transport=255, trailer=False)
+        with mock.patch("subprocess.run", side_effect=failed):
+            executed, _ = self.exec(failed)
+            self.assertIn("the session failed or was cut off; stderr has the "
+                          "reason", executed["message"])
+            self.assertNotIn("login shell", executed["message"])
+            result = ts.validate("ssh", SAVED, ["build-box"])
+            self.assertNotIn("error", result)
+            self.assertIn("SSH ACLs", result["output"])
+            self.assertNotIn("login shell", result["output"])
+            with mock.patch.object(ts, "_run", return_value=(True, STATUS_JSON)):
+                report = ts.verify_link(SAVED, ["build-box"])
+            ssh = {item["check"]: item for item in report["checks"]}["ssh"]
+            self.assertNotIn("error", ssh)
+            self.assertIn("tailnet policy", ssh["next"])
+            self.assertNotIn("login shell", ssh["next"])
 
     def test_the_ssh_check_always_returns_three_values(self):
         # (passed, output, error code): `validate` unpacks all three, and the
@@ -543,7 +577,8 @@ class ExitStatusTests(unittest.TestCase):
         ssh = {item["check"]: item for item in report["checks"]}["ssh"]
         self.assertEqual(ssh["error"], "exit_status_unknown")
         self.assertLessEqual(len(ssh["output"]), 400)
-        for text in ("login shell", "sh, bash, zsh or fish"):
+        for text in ("login shell", "sh, bash, zsh or fish",
+                     "`tailscale` itself failed before a session"):
             self.assertIn(text, ssh["output"])
             self.assertIn(text, ssh["next"])
         self.assertNotIn("tailnet policy", ssh["next"])
