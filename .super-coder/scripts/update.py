@@ -1913,6 +1913,9 @@ def main(argv: list[str]) -> int:
     if os.environ.get(instance_state.DARWIN_VOLUME_STATE_ENV):
         sys.exit("update: run this command from the Mac host's main checkout")
     try:
+        # Before any engine copy or state creation: a sandbox without a bound
+        # private state directory cannot keep a relocated DB (flag #793).
+        state_relocation.require_bound_sandbox_state(ENGINE)
         if instance_state.darwin_owner_managed(ENGINE):
             from darwin_release import docker_release
 
