@@ -472,8 +472,15 @@ RESOURCE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
 # -- config (instance.json `vm` block) ---------------------------------------
 
 def read() -> dict | None:
-    """The persisted vm block, or None if the fork has not configured one."""
-    return ports.resolve(persist=False).get("vm")
+    """The persisted vm block, or None if the fork has not configured one.
+
+    A `vm` key that holds anything but an object (a string, a list) is read
+    as an empty block: every verb then reports the fields it is missing,
+    instead of failing on a value it cannot look a field up in."""
+    block = ports.resolve(persist=False).get("vm")
+    if block is None or isinstance(block, dict):
+        return block
+    return {}
 
 
 RETIRED_VM_FIELDS = ("transfer_dir",)  # retired-compat (spec #232)
@@ -1042,8 +1049,29 @@ def validate(check: str, cfg: dict) -> dict | None:
 # config. (validate() above is the exception: it tests a CANDIDATE block the
 # wizard passes in, before it is saved.)
 
-def do_exec(command: str, timeout: int = 120) -> dict:
+def _exec_timeout(value: object) -> int | None:
+    """An exec timeout as whole seconds, or None when it is not a number.
+    The broker passes on what the request body held."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        return int(value)
+    except (ValueError, OverflowError):
+        return None
+
+
+def do_exec(command: str, timeout: object = 120) -> dict:
     """Run one command in the guest over SSH. Returns {ok, ran, exit, stdout, stderr}."""
+    seconds = _exec_timeout(timeout)
+    if seconds is None:
+        return {
+            "ok": False,
+            "error": "exec_validation_failed",
+            "exit": -1,
+            "stdout": "",
+            "stderr": "exec: timeout must be a number of seconds",
+        }
+    timeout = seconds
     cfg = read() or {}
     if m := _missing(cfg, "ssh_host", "ssh_user", "ssh_key_path"):
         return {

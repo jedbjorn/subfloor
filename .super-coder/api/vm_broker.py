@@ -204,7 +204,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/exec":
             b = self._body()
             return self._mutate(
-                lambda: vm.do_exec(b.get("command", ""), int(b.get("timeout", 120)))
+                lambda: vm.do_exec(b.get("command", ""), b.get("timeout", 120))
             )
         if self.path == "/start":
             return self._mutate(vm.do_start)
