@@ -45,6 +45,7 @@ from pathlib import Path
 
 import ports
 import project_root
+import ts
 import winbox
 
 CHECKS = ("domain", "ssh", "snapshot", "toolchain")
@@ -554,17 +555,203 @@ def _run(argv: list[str], timeout: int = 30) -> tuple[bool, str]:
         return False, f"timed out (>{timeout}s)"
 
 
+# -- argv shapes (flag #806) -------------------------------------------------
+#
+# The `vm` and `remotes` blocks live in instance.json, which a sandboxed shell
+# can write, and `/validate` takes a candidate block from the request body. A
+# value from either becomes all or part of an argv element of a HOST command
+# (`ssh`, `scp`, `virsh`, `ssh-keyscan`). An element that begins with `-` is
+# read by that command as one of its own options, and a libvirt URI can name
+# a program for virsh to run. So every such value is held to a shape here, and
+# the builders below (`_ssh_argv`, `_scp_argv`, `_guest_spec`, `_tunnel_argv`,
+# `_virsh`) refuse with ArgvRefused before any argv exists. `_missing` reports
+# the same problem as each verb's ordinary failure, so a caller sees a result,
+# never a traceback.
+
+# One exception class for every seat: `./sc ts` raises it for the same reason.
+ArgvRefused = ts.ArgvRefused
+
+# A libvirt domain name. libvirt's own documentation asks for alphanumeric
+# names; virt-install and virt-manager also write `_ . + : -`. No `/` (the
+# name is also a file-name component) and never a leading `-`.
+DOMAIN_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+:-]{0,127}\Z")
+# A LOCAL hypervisor only: `qemu:///system`, `qemu:///session`, `xen:///`.
+# A remote URI (`driver+transport://host/...?param=`) is refused whole: its
+# `ext` transport and its `command` parameter name a program that virsh runs
+# on this host, and the broker's verbs are for the guest on this machine.
+LIBVIRT_URI = re.compile(r"[a-z][a-z0-9]{0,15}:///[a-z]{0,16}\Z")
+# Engine text that may begin a virsh argv element. Everything else in a virsh
+# argv is a name or a value and may not begin with `-`.
+VIRSH_FLAGS = frozenset({
+    "--config", "--description", "--force", "--live", "--name", "--running",
+    "--snapshotname", "--source",
+})
+
+
+def _shown(value: object) -> str:
+    """A refused value, bounded, for a message."""
+    return repr(value)[:80]
+
+
+def _has_control(value: str) -> bool:
+    """NUL, a newline, a tab, an escape: nothing a name or a path holds, and
+    a NUL makes the child process fail to start."""
+    return any(ord(char) < 32 or ord(char) == 127 for char in value)
+
+
+def path_problem(field: str, value: object) -> str | None:
+    """Why a configured file path must not become an argv element, or None.
+
+    Paths are compared after `~` expansion, as they are used. A path may hold
+    spaces and non-ASCII text; it may not be empty, hold a control character
+    or begin with `-`."""
+    if not isinstance(value, str):
+        return f"{field} must be a file path: {_shown(value)}"
+    expanded = os.path.expanduser(value)
+    if not expanded.strip() or _has_control(expanded) or expanded.startswith("-"):
+        return (f"{field} is not a usable file path (empty, a control "
+                f"character, or a leading '-'): {_shown(value)}")
+    return None
+
+
+def user_problem(user: object, field: str = "ssh_user") -> str | None:
+    """Why this account name must not become part of an argv element, or
+    None. ts.USER_NAME: a plain account name."""
+    if not ts.valid_user(user):
+        return f"{field} is not a valid user name: {_shown(user)}"
+    return None
+
+
+def host_problem(host: object, field: str = "ssh_host") -> str | None:
+    """Why this host must not become part of an argv element, or None.
+    ts.HOST_NAME: a host name, FQDN or IPv4 address."""
+    if not ts.valid_host(host):
+        return (f"{field} is not a valid host name or IPv4 address: "
+                f"{_shown(host)}")
+    return None
+
+
+def destination_problem(user: object, host: object,
+                        user_field: str = "ssh_user",
+                        host_field: str = "ssh_host") -> str | None:
+    """Why `user@host` must not become an argv element, or None.
+
+    The same shapes `./sc ts` holds its names to (ts.USER_NAME, ts.HOST_NAME).
+    Neither can begin with `-` or hold whitespace, `@`, `:` or a control
+    character, so the destination is always exactly one user and one host. An
+    IPv6 literal is not admitted: ssh needs it bare and scp needs it in
+    brackets, so no single saved value ever worked for every verb of a seat.
+    """
+    return user_problem(user, user_field) or host_problem(host, host_field)
+
+
+def ssh_destination(user: object, host: object) -> str:
+    """`user@host` as ONE argv element of ssh or scp. ArgvRefused otherwise.
+
+    Every ssh and scp destination in the vm, remote and adopt code comes from
+    here, so a name that could be read as an option never reaches an argv.
+    """
+    if problem := destination_problem(user, host):
+        raise ArgvRefused(problem)
+    return f"{user}@{host}"
+
+
+def host_argument(host: object) -> str:
+    """A bare host name as ONE argv element (ssh-keyscan). ArgvRefused otherwise."""
+    if problem := host_problem(host):
+        raise ArgvRefused(problem)
+    return str(host)
+
+
+def _ssh_options_problem(cfg: dict) -> str | None:
+    """Why the block's key and known-hosts paths must not be used, or None."""
+    if problem := path_problem("ssh_key_path", cfg.get("ssh_key_path")):
+        return problem
+    known_hosts = cfg.get("known_hosts_path")
+    if known_hosts is None or (isinstance(known_hosts, str) and not known_hosts.strip()):
+        return None  # no pin: `_ssh_base_opts` falls back to accept-new
+    return path_problem("known_hosts_path", known_hosts)
+
+
+def _ssh_problem(cfg: dict) -> str | None:
+    """Why the block's ssh fields must not become an ssh or scp argv, or None."""
+    return (destination_problem(cfg.get("ssh_user"), cfg.get("ssh_host"))
+            or _ssh_options_problem(cfg))
+
+
+def _domain_problem(cfg: dict) -> str | None:
+    """Why the block's domain and connection must not reach virsh, or None."""
+    domain = cfg.get("domain")
+    if not isinstance(domain, str) or not DOMAIN_NAME.fullmatch(domain):
+        return ("domain is not a valid libvirt domain name (letters, digits "
+                f"and _ . + : -): {_shown(domain)}")
+    return libvirt_uri_problem(cfg.get("libvirt_uri"))
+
+
+def libvirt_uri_problem(uri: object) -> str | None:
+    """Why this `libvirt_uri` must not be handed to virsh, or None. Blank
+    means "virsh's own default", and surrounding blanks are ignored, as
+    `_virsh` drops them."""
+    if uri is None or (isinstance(uri, str) and not uri.strip()):
+        return None
+    if not isinstance(uri, str) or not LIBVIRT_URI.fullmatch(uri.strip()):
+        return ("libvirt_uri must name a local hypervisor such as "
+                f"qemu:///system or qemu:///session: {_shown(uri)}")
+    return None
+
+
+SSH_FIELDS = frozenset({"ssh_host", "ssh_user", "ssh_key_path"})
+
+
 def _missing(cfg: dict, *fields: str) -> str | None:
+    """Why `cfg` cannot serve a verb that needs `fields`, or None.
+
+    Every verb asks this before it builds an argv, so it is where a missing
+    field AND a field of the wrong shape become that verb's ordinary failure
+    result. A verb that names `domain` is about to call virsh, so the domain
+    and `libvirt_uri` are checked; one that names an ssh field is about to
+    call ssh or scp, so the destination and the two paths are.
+    """
     absent = [f for f in fields if not str(cfg.get(f, "")).strip()]
-    return ("missing required field(s): " + ", ".join(absent)) if absent else None
+    if absent:
+        return "missing required field(s): " + ", ".join(absent)
+    if "domain" in fields and (problem := _domain_problem(cfg)):
+        return problem
+    if SSH_FIELDS.intersection(fields) and (problem := _ssh_problem(cfg)):
+        return problem
+    return None
+
+
+def _domain(cfg: dict) -> str:
+    """The configured domain as ONE virsh argv element. ArgvRefused otherwise."""
+    if problem := _domain_problem(cfg):
+        raise ArgvRefused(problem)
+    return str(cfg["domain"])
 
 
 def _virsh(cfg: dict, *args: str) -> list[str]:
     """A virsh argv against the configured connection. `libvirt_uri` in the vm
     block selects the hypervisor — set it to `qemu:///system` for a system-scope
     domain, which the default `qemu:///session` cannot see. Absent, virsh uses
-    its own default (the `LIBVIRT_DEFAULT_URI` env var, else `qemu:///session`)."""
-    uri = str(cfg.get("libvirt_uri", "")).strip()
+    its own default (the `LIBVIRT_DEFAULT_URI` env var, else `qemu:///session`).
+
+    The one place a virsh argv is built, so the rules live here (flag #806):
+    the URI names a local hypervisor, no element holds a control character,
+    and an element may begin with `-` only when it is one of the engine's own
+    flags (VIRSH_FLAGS). A domain, snapshot or network name that begins with
+    `-` would be read by virsh as an option. ArgvRefused otherwise.
+    """
+    if problem := libvirt_uri_problem(cfg.get("libvirt_uri")):
+        raise ArgvRefused(problem)
+    uri = str(cfg.get("libvirt_uri") or "").strip()
+    for arg in args:
+        if not isinstance(arg, str) or not arg or _has_control(arg):
+            raise ArgvRefused(
+                f"virsh: an argument is empty or holds a control character: "
+                f"{_shown(arg)}")
+        if arg.startswith("-") and arg not in VIRSH_FLAGS:
+            raise ArgvRefused(
+                f"virsh: an argument would be read as an option: {_shown(arg)}")
     return ["virsh", *(["--connect", uri] if uri else []), *args]
 
 
@@ -589,7 +776,14 @@ def _ssh_base_opts(cfg: dict) -> list[str]:
     the broker). A pinned `known_hosts_path` (written by `adopt` after first
     contact) upgrades host-key checking to strict; without one we keep
     accept-new so a hand-linked guest still works on first use.
+
+    Both paths come from the vm block. Neither may hold a control character,
+    and the key path, an argv element of its own, may not begin with `-`
+    (ArgvRefused). ssh reads the value of `-o` as one configuration line: a
+    newline there cannot start a second option, it only cuts the value short.
     """
+    if problem := _ssh_options_problem(cfg):
+        raise ArgvRefused(problem)
     key = os.path.expanduser(str(cfg.get("ssh_key_path", "")))
     known_hosts = str(cfg.get("known_hosts_path", "") or "").strip()
     options = [
@@ -616,11 +810,19 @@ def _ssh_argv(cfg: dict, remote: str) -> list[str]:
     of the HOST's ssh client instead of being sent to the guest (flag #806).
     The client consumes the `--`; the guest receives `remote` unchanged, so
     nothing about how its shell reads the command is different.
+
+    `--` cannot protect the destination itself, which comes before it:
+    `ssh_destination` holds the user and host to a name shape, so that
+    element is never an option either. A NUL in `remote` is refused here
+    because no process can be started with one. ArgvRefused in both cases.
     """
+    destination = ssh_destination(cfg.get("ssh_user"), cfg.get("ssh_host"))
+    if "\0" in str(remote):
+        raise ArgvRefused("the remote command holds a NUL byte")
     return [
         "ssh", *_ssh_base_opts(cfg),
         "-p", str(_ssh_port(cfg)),
-        f"{cfg.get('ssh_user')}@{cfg.get('ssh_host')}", "--", remote,
+        destination, "--", remote,
     ]
 
 
@@ -650,8 +852,11 @@ def _scp_argv(cfg: dict, *args: str) -> list[str]:
     names. Under SFTP no shell runs, so the remote spec is
     `user@host:<path>` with the path passed VERBATIM (unquoted): backslashes,
     spaces and non-ASCII survive byte-exact. `--` ends option parsing so a path
-    beginning with `-` can never become a flag.
+    beginning with `-` can never become a flag. A NUL in a path is refused
+    (ArgvRefused): no process can be started with one.
     """
+    if any("\0" in str(arg) for arg in args):
+        raise ArgvRefused("a transfer path holds a NUL byte")
     return [
         "scp", *_ssh_base_opts(cfg),
         "-s",
@@ -687,7 +892,7 @@ def _workspace(cfg: dict) -> str:
 def _check_domain(cfg: dict) -> tuple[bool, str]:
     if m := _missing(cfg, "domain"):
         return False, m
-    return _run(_virsh(cfg, "dominfo", str(cfg["domain"])), timeout=15)
+    return _run(_virsh(cfg, "dominfo", _domain(cfg)), timeout=15)
 
 
 def _check_ssh(cfg: dict) -> tuple[bool, str]:
@@ -699,9 +904,11 @@ def _check_ssh(cfg: dict) -> tuple[bool, str]:
 def _check_snapshot(cfg: dict) -> tuple[bool, str]:
     if m := _missing(cfg, "domain", "snapshot"):
         return False, m
+    if not _valid_resource_name(cfg["snapshot"]):
+        return False, _snapshot_name_error(cfg["snapshot"])["output"]
     ok, out = _run(
-        _virsh(cfg, "snapshot-info", str(cfg["domain"]),
-               "--snapshotname", str(cfg["snapshot"])), timeout=15)
+        _virsh(cfg, "snapshot-info", _domain(cfg),
+               "--snapshotname", cfg["snapshot"]), timeout=15)
     if not ok and "Domain snapshot not found" in out:
         return False, (f"snapshot '{cfg['snapshot']}' not found on domain "
                        f"'{cfg['domain']}' — create the clean snapshot first.\n{out}")
@@ -753,7 +960,10 @@ def validate(check: str, cfg: dict) -> dict | None:
     fn = _CHECKS.get(check)
     if fn is None:
         return None
-    ok, out = fn(cfg or {})
+    try:
+        ok, out = fn(cfg if isinstance(cfg, dict) else {})
+    except ArgvRefused as refused:  # a candidate value of the wrong shape
+        ok, out = False, str(refused)
     return {"ok": ok, "output": out or "(no output)", "check": check}
 
 
@@ -781,6 +991,14 @@ def do_exec(command: str, timeout: int = 120) -> dict:
             "exit": -1,
             "stdout": "",
             "stderr": "exec: empty command",
+        }
+    if "\0" in str(command):
+        return {
+            "ok": False,
+            "error": "exec_validation_failed",
+            "exit": -1,
+            "stdout": "",
+            "stderr": "exec: the command holds a NUL byte",
         }
     try:
         # errors="replace": guest output is routinely non-UTF-8 (UTF-16 files,
@@ -819,13 +1037,15 @@ def _domain_state(cfg: dict) -> tuple[bool, str]:
     """Return a stable state from virsh stdout; stderr diagnostics are not state."""
     try:
         process = subprocess.run(
-            _virsh(cfg, "domstate", str(cfg["domain"])),
+            _virsh(cfg, "domstate", _domain(cfg)),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=DOMAIN_STATE_TIMEOUT,
         )
+    except ArgvRefused as refused:
+        return False, str(refused)
     except FileNotFoundError as exc:
         return (
             False,
@@ -844,7 +1064,11 @@ def _domain_state(cfg: dict) -> tuple[bool, str]:
 
 
 def _ssh_ready(cfg: dict, timeout: int = 10) -> tuple[bool, str | None]:
-    ok, output = _run(_ssh_argv(cfg, "echo ok"), timeout=timeout)
+    try:
+        argv = _ssh_argv(cfg, "echo ok")
+    except ArgvRefused as refused:
+        return False, str(refused)
+    ok, output = _run(argv, timeout=timeout)
     return ok, None if ok else (output or "SSH readiness probe failed")
 
 
@@ -906,7 +1130,7 @@ def _start_domain(cfg: dict) -> tuple[bool, str, bool, str]:
         return False, "unknown", False, state
     if state == "powered_off":
         ok, output = _run(
-            _virsh(cfg, "start", str(cfg["domain"])), timeout=DOMAIN_START_TIMEOUT
+            _virsh(cfg, "start", _domain(cfg)), timeout=DOMAIN_START_TIMEOUT
         )
         if not ok:
             return False, state, False, output or "failed to start the VM"
@@ -963,7 +1187,7 @@ def do_stop(force: bool = False, wait: int = DOMAIN_STOP_TIMEOUT) -> dict:
     state_ok, state = _domain_state(cfg)
     if not state_ok:
         return {"ok": False, "output": state, "domain_state": "unknown"}
-    domain = str(cfg["domain"])
+    domain = _domain(cfg)
     if state == "powered_off":
         return {
             "ok": True,
@@ -1045,7 +1269,7 @@ def do_snapshot_list() -> dict:
     cfg = read() or {}
     if m := _missing(cfg, "domain"):
         return {"ok": False, "output": m}
-    domain = str(cfg["domain"])
+    domain = _domain(cfg)
     ok, output = _run(
         _virsh(cfg, "snapshot-list", domain, "--name"),
         timeout=DOMAIN_STATE_TIMEOUT,
@@ -1060,10 +1284,16 @@ def do_snapshot_list() -> dict:
     current = current_output.strip() if current_ok else None
     snapshots = []
     for name in names:
-        info_ok, info = _run(
-            _virsh(cfg, "snapshot-info", domain, "--snapshotname", name),
-            timeout=DOMAIN_STATE_TIMEOUT,
-        )
+        try:
+            argv = _virsh(cfg, "snapshot-info", domain, "--snapshotname", name)
+        except ArgvRefused:
+            # A snapshot made outside the engine whose name virsh would read
+            # as an option: list it, never hand it back to virsh.
+            snapshots.append({
+                "name": name, "creation_time": None, "current": name == current,
+            })
+            continue
+        info_ok, info = _run(argv, timeout=DOMAIN_STATE_TIMEOUT)
         if not info_ok:
             return {
                 "ok": False,
@@ -1094,7 +1324,7 @@ def do_snapshot_create(name: str) -> dict:
     state_ok, state = _domain_state(cfg)
     if not state_ok:
         return {"ok": False, "output": state, "domain_state": "unknown"}
-    domain = str(cfg["domain"])
+    domain = _domain(cfg)
     live = state == "running"
     ok, output = _run(
         _virsh(cfg, "snapshot-create-as", domain, name),
@@ -1135,7 +1365,7 @@ def do_snapshot_delete(name: str) -> dict:
             "output": f"refusing to delete configured snapshot '{name}'",
             "snapshot": name,
         }
-    domain = str(cfg["domain"])
+    domain = _domain(cfg)
     ok, output = _run(
         _virsh(cfg, "snapshot-delete", domain, "--snapshotname", name),
         timeout=SNAPSHOT_COMMAND_TIMEOUT,
@@ -1167,7 +1397,7 @@ def do_reset(running: bool = True, snapshot: str | None = None) -> dict:
     selected = snapshot or str(cfg["snapshot"])
     if not _valid_resource_name(selected):
         return _snapshot_name_error(selected)
-    argv = _virsh(cfg, "snapshot-revert", str(cfg["domain"]),
+    argv = _virsh(cfg, "snapshot-revert", _domain(cfg),
                   "--snapshotname", selected)
     if running:
         argv.append("--running")
@@ -1268,7 +1498,11 @@ def do_bake(name: str | None = None, shutdown_timeout: int = BAKE_SHUTDOWN_TIMEO
         return {"ok": False, "output": m}
     if name is not None and not _valid_resource_name(name):
         return _snapshot_name_error(name)
-    dom = str(cfg["domain"])
+    # The configured baseline becomes a virsh argument too, so it is held to
+    # the same shape as a name the caller sends.
+    if name is None and not _valid_resource_name(cfg["snapshot"]):
+        return _snapshot_name_error(cfg["snapshot"])
+    dom = _domain(cfg)
     snap = str(name or cfg["snapshot"])
     steps = []
 
@@ -1394,6 +1628,12 @@ def _local_path(
     aimed at one is caught too, because the check runs on the RESOLVED path.
     """
     root = roots[0]
+    if "\0" in str(value):  # no file has one, and resolving it would raise
+        return None, {
+            "ok": False,
+            "error": "remote_path_not_allowed",
+            "output": "path holds a NUL byte",
+        }
     path = Path(os.path.expanduser(str(value)))
     if not path.is_absolute():
         path = root / path
@@ -1457,8 +1697,13 @@ def _guest_spec(cfg: dict, path: str) -> str:
     never reaches the guest's cmd.exe, so spaces and non-ASCII characters
     arrive byte-exact. Quoting here would put literal quote characters into
     the guest file name.
+
+    The destination comes from `ssh_destination`, so the spec always begins
+    with a valid user name: it cannot be read as an scp option, and a host or
+    user holding `:` or `@` cannot move where the path starts.
     """
-    return f"{cfg.get('ssh_user')}@{cfg.get('ssh_host')}:{_guest_path(path)}"
+    destination = ssh_destination(cfg.get("ssh_user"), cfg.get("ssh_host"))
+    return f"{destination}:{_guest_path(path)}"
 
 
 def do_push(src: str, dest: str | None = None) -> dict:
@@ -1481,6 +1726,8 @@ def do_push(src: str, dest: str | None = None) -> dict:
     target = str(dest).strip() if dest and str(dest).strip() else None
     if target is None:
         target = f"{_workspace(cfg)}\\{source.name}"
+    if "\0" in target:
+        return {"ok": False, "output": "push: destination holds a NUL byte"}
     size = source.stat().st_size  # codeql[py/path-injection]
     ok, output = _run(
         _scp_argv(cfg, str(source), _guest_spec(cfg, target)),
@@ -1518,6 +1765,8 @@ def do_pull(src: str, dest: str) -> dict:
         return {"ok": False, "output": "pull: guest source is empty"}
     if not str(dest or "").strip():
         return {"ok": False, "output": "pull: destination is empty"}
+    if "\0" in str(src):
+        return {"ok": False, "output": "pull: guest source holds a NUL byte"}
     destination, error = transfer_path(str(dest), "pull")
     if error:
         return error
@@ -1570,8 +1819,8 @@ def do_capture(command: str | None = None) -> dict:
         result["ok"] = False
         result["screenshot_error"] = m
         return result
-    shot = Path(tempfile.gettempdir()) / f"sc_vm_{cfg['domain']}.ppm"
-    ok, out = _run(_virsh(cfg, "screenshot", str(cfg["domain"]), str(shot)), timeout=30)
+    shot = Path(tempfile.gettempdir()) / f"sc_vm_{_domain(cfg)}.ppm"
+    ok, out = _run(_virsh(cfg, "screenshot", _domain(cfg), str(shot)), timeout=30)
     if ok and shot.exists():
         data = shot.read_bytes()
         result["screenshot_b64"] = base64.b64encode(data).decode()
@@ -1648,6 +1897,44 @@ def mcp_status() -> dict:
             "unverified": listening and not owns_listener}
 
 
+def _mcp_port(cfg: dict) -> int | None:
+    """The guest port the tunnel forwards to: the block's `mcp_port` (default
+    8000) as a port number, or None when it is not one. It becomes part of
+    the `-L` argument, so it is never passed through unchecked."""
+    port = cfg.get("mcp_port", 8000)
+    if isinstance(port, str) and port.isascii() and port.isdigit() and len(port) <= 5:
+        port = int(port)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        return None
+    return port
+
+
+def _tunnel_argv(cfg: dict, port: int) -> list[str]:
+    """The `ssh -N -L` that forwards MCP_SOCKET to the guest's `port`.
+
+    `_ssh_base_opts`, never a hand-rolled option list: it carries the key AND
+    the pinned `known_hosts_path`. A tunnel that fell back to the operator's
+    own ~/.ssh/known_hosts refused to open on a guest that had been reimaged
+    since ("REMOTE HOST IDENTIFICATION HAS CHANGED"), while every other verb
+    worked - they were reading the pin and this one was not.
+
+    The destination is the last element and comes from `ssh_destination`, so
+    it is a valid user and host and never an option (ArgvRefused otherwise).
+    No command follows it.
+    """
+    destination = ssh_destination(cfg.get("ssh_user"), cfg.get("ssh_host"))
+    return [
+        "ssh", *_ssh_base_opts(cfg),
+        "-p", str(_ssh_port(cfg)),
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveInterval=30",
+        "-o", "StreamLocalBindUnlink=yes",
+        "-o", "StreamLocalBindMask=0177",
+        "-N", "-L", f"{MCP_SOCKET}:127.0.0.1:{int(port)}",
+        destination,
+    ]
+
+
 def do_mcp_up(wait: float = 15) -> dict:
     """Open the MCP tunnel. Idempotent — an already-live tunnel is reported, not
     doubled. The forward target is the SAVED block's `mcp_port` (default 8000,
@@ -1656,6 +1943,9 @@ def do_mcp_up(wait: float = 15) -> dict:
     cfg = read() or {}
     if m := _missing(cfg, "ssh_host", "ssh_user", "ssh_key_path"):
         return {"ok": False, "output": m}
+    port = _mcp_port(cfg)
+    if port is None:
+        return {"ok": False, "output": "mcp_port must be 1..65535"}
     with _process_state_lock(MCP_LOCKFILE):
         state = _tunnel_process()
         ready = _tunnel_ready()
@@ -1673,7 +1963,7 @@ def do_mcp_up(wait: float = 15) -> dict:
                     "output": f"tunnel already up (pid {state['pid']})",
                     "socket": str(MCP_SOCKET),
                     "pid": state["pid"],
-                    "port": int(state.get("port", cfg.get("mcp_port", 8000))),
+                    "port": int(state.get("port", port)),
                 }
             return {
                 "ok": False,
@@ -1699,23 +1989,7 @@ def do_mcp_up(wait: float = 15) -> dict:
         MCP_PIDFILE.unlink(missing_ok=True)
         MCP_SOCKET.unlink(missing_ok=True)
 
-        port = int(cfg.get("mcp_port", 8000))
-        # `_ssh_base_opts`, never a hand-rolled option list: it carries the
-        # key AND the pinned `known_hosts_path`. A tunnel that fell back to
-        # the operator's own ~/.ssh/known_hosts refused to open on a guest
-        # that had been reimaged since ("REMOTE HOST IDENTIFICATION HAS
-        # CHANGED"), while every other verb worked - they were reading the
-        # pin and this one was not.
-        argv = [
-            "ssh", *_ssh_base_opts(cfg),
-            "-p", str(_ssh_port(cfg)),
-            "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=30",
-            "-o", "StreamLocalBindUnlink=yes",
-            "-o", "StreamLocalBindMask=0177",
-            "-N", "-L", f"{MCP_SOCKET}:127.0.0.1:{port}",
-            f"{cfg.get('ssh_user')}@{cfg.get('ssh_host')}",
-        ]
+        argv = _tunnel_argv(cfg, port)
         RUN_DIR.mkdir(parents=True, exist_ok=True)
         try:
             with open(MCP_LOG, "wb") as log:
