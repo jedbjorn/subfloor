@@ -138,7 +138,39 @@ class SshAndScpArgvTests(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking=yes", argv)
         self.assertNotIn("StrictHostKeyChecking=accept-new", argv)
         self.assertEqual(argv[argv.index("-p") + 1], "2222")
-        self.assertEqual(argv[-2:], ["tester@192.168.122.100", "echo ok"])
+        self.assertEqual(argv[-3:], ["tester@192.168.122.100", "--", "echo ok"])
+
+    def test_a_command_can_never_be_read_as_an_ssh_option(self):
+        # Flag #806: ssh keeps reading options after the destination. `--`
+        # ends that, and the client consumes it, so the guest receives the
+        # command text unchanged - a Windows shell reads it as before.
+        hostile = ("-V", "-oProxyCommand=x", "-F/tmp/x", "--", " -V",
+                   'dir "C:\\Program Files" /b & echo %PATH%')
+        for command in hostile:
+            with self.subTest(command=command):
+                argv = vm._ssh_argv(SAVED, command)
+                destination = argv.index("tester@192.168.122.100")
+                self.assertEqual(argv[destination + 1:], ["--", command])
+                # Nothing before the destination came from the command.
+                self.assertEqual(argv[:destination], vm._ssh_argv(SAVED, "x")[:destination])
+
+    def test_exec_and_the_declared_checks_go_through_the_terminator(self):
+        done = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(vm, "read", return_value=SAVED), \
+             mock.patch("subprocess.run", return_value=done) as run:
+            vm.do_exec("-V")
+        self.assertEqual(run.call_args[0][0][-3:],
+                         ["tester@192.168.122.100", "--", "-V"])
+        profile = {"checks": ["-oProxyCommand=x"]}
+        with mock.patch.object(vm.winbox, "load", return_value=profile), \
+             mock.patch.object(vm, "_run", return_value=(True, "")) as run:
+            vm._check_toolchain(SAVED)
+        self.assertEqual(run.call_args[0][0][-3:],
+                         ["tester@192.168.122.100", "--", "-oProxyCommand=x"])
+
+    def test_scp_ends_option_parsing_before_its_paths(self):
+        argv = vm._scp_argv(SAVED, "-oProxyCommand=x", "tester@host:-F")
+        self.assertEqual(argv[-3:], ["--", "-oProxyCommand=x", "tester@host:-F"])
 
     def test_without_a_pin_the_first_contact_still_works(self):
         argv = vm._ssh_argv({k: v for k, v in SAVED.items()

@@ -608,11 +608,19 @@ def _ssh_base_opts(cfg: dict) -> list[str]:
 
 
 def _ssh_argv(cfg: dict, remote: str) -> list[str]:
-    """An ssh invocation against the configured guest."""
+    """An ssh invocation against the configured guest.
+
+    `--` after the destination ends option parsing. ssh keeps reading options
+    after the destination, so without it a `remote` that begins with `-`
+    (an exec command, a declared toolchain check) would be taken as an option
+    of the HOST's ssh client instead of being sent to the guest (flag #806).
+    The client consumes the `--`; the guest receives `remote` unchanged, so
+    nothing about how its shell reads the command is different.
+    """
     return [
         "ssh", *_ssh_base_opts(cfg),
         "-p", str(_ssh_port(cfg)),
-        f"{cfg.get('ssh_user')}@{cfg.get('ssh_host')}", remote,
+        f"{cfg.get('ssh_user')}@{cfg.get('ssh_host')}", "--", remote,
     ]
 
 
