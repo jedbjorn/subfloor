@@ -8,7 +8,7 @@ import secrets
 import shutil
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -17,7 +17,9 @@ import instance_state
 import launchd_services
 import state_relocation as relocation
 import state_transfer
-from darwin_docker_state import DockerOwner, bound_subprocess, check_checkout, selected_context
+from darwin_docker_state import (
+    DockerCommandTimeout, DockerOwner, bound_subprocess, check_checkout, selected_context,
+)
 from darwin_sidecar import SandboxSidecar
 from state_switch import OWNERS, SwitchControl, SwitchReceipt
 
@@ -108,19 +110,58 @@ def _resume(
     return _advance(native, docker, control, record)
 
 
+# Bounds for the image step of the first sandbox selection. Every Docker
+# command but the build answers in seconds, so ten minutes means a wedged
+# daemon. A cold build installs the harness CLIs and can pass ten minutes on
+# an emulated provider (flag #804), so it gets an hour: long enough for a slow
+# build that is still working, short enough that a stuck one does not hold the
+# installer for ever. Linux does not bound this build at all.
+IMAGE_STEP_SECONDS = 600
+IMAGE_BUILD_SECONDS = 3600
+IMAGE_BUILD_SECONDS_ENV = "SC_SANDBOX_IMAGE_BUILD_SECONDS"
+IMAGE_RECOVERY = "./sc runtime sandbox"
+
+
+def _image_build_seconds(environ: Mapping[str, str] | None = None) -> int:
+    raw = (os.environ if environ is None else environ).get(IMAGE_BUILD_SECONDS_ENV, "").strip()
+    if not raw:
+        return IMAGE_BUILD_SECONDS
+    if not (raw.isascii() and raw.isdigit()) or int(raw) == 0:
+        raise relocation.RelocationError(
+            f"{IMAGE_BUILD_SECONDS_ENV} must be a positive whole number of seconds, not {raw!r}"
+        )
+    return int(raw)
+
+
 def _sandbox_image(engine: Path, context: str) -> str:
     import install
     import sandbox_devkit
 
-    docker_runner = bound_subprocess(context, timeout=600)
+    docker_runner = bound_subprocess(
+        context, timeout=IMAGE_STEP_SECONDS, build_timeout=_image_build_seconds(),
+    )
     plan = sandbox_devkit.image_plan(
         engine.parent, engine, install.harness_epoch(), user=pwd.getpwuid(os.getuid()).pw_name,
         uid=str(os.getuid()), gid=str(os.getgid()),
     )
     try:
-        return sandbox_devkit.preflight_image(plan, runner=docker_runner)
-    except sandbox_devkit.SandboxImageError:
-        return sandbox_devkit.build_images(plan, runner=docker_runner)
+        try:
+            return sandbox_devkit.preflight_image(plan, runner=docker_runner)
+        except sandbox_devkit.SandboxImageError:
+            return sandbox_devkit.build_images(plan, runner=docker_runner)
+    except DockerCommandTimeout as exc:
+        if exc.verb == "build":
+            raise relocation.RelocationError(
+                f"the sandbox image build was still running after {exc.timeout:g} seconds and was "
+                f"stopped. Docker keeps the build steps that finished, so {IMAGE_RECOVERY} "
+                "continues from them. If this machine needs longer, allow it with "
+                f"{IMAGE_BUILD_SECONDS_ENV}=<seconds> {IMAGE_RECOVERY}"
+            ) from exc
+        raise relocation.RelocationError(
+            f"Docker did not finish `docker {exc.verb}` within {exc.timeout:g} seconds while "
+            f"preparing the sandbox image. Check the provider with `docker --context {context} "
+            f"info`, then run {IMAGE_RECOVERY}"
+        ) from exc
 
 
 def select_runtime(engine: Path, mode: str) -> None:

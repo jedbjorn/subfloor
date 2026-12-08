@@ -56,6 +56,7 @@ the next launch and need no restart of anything else.
 | `SC_REAPER_KILL_GRACE_SECONDS` | `15` | Grace between `TERM` and `KILL`. Zero allowed; negative refused. | `conversation_reaper.py:24,83-88` |
 | `SC_REAPER_YOUNG_GRACE_SECONDS` | `30` | Age below which a fresh run is left alone. Zero allowed; negative refused. | `conversation_reaper.py:25,89-94` |
 | `SC_SPRINT_FORCE_NEW_QUIET_SECONDS` | `10` | Quiet gate a `force-new` wake waits out before closing the old chat. Must be a non-negative number. | `sprint_message_delivery.py:985-998` |
+| `SC_SANDBOX_IMAGE_BUILD_SECONDS` | `3600` | macOS only. How long the sandbox image build may run during `./sc install` and the first `./sc runtime sandbox` before it is stopped. A cold build on an emulated provider can pass ten minutes. A stopped build is continued with `./sc runtime sandbox`. A value that is not a positive whole number is refused. | `darwin_state_control.py` |
 | `SC_NET` | `sc-net` | Docker network the sandbox and the Postgres sidecar share. Set it to isolate one fork onto its own network. | `dispatch.sh:367-368,417,1505` |
 | `SC_PG_SHM` | `1g` | `--shm-size` for the Postgres sidecar. Changing it needs `pg-down` then `pg-up`. | `dispatch.sh:378-379,923,2021` |
 | `SC_DATABASE_URL` | `postgresql://sc:sc@<pg container>:5432/sc` | Overrides the `DATABASE_URL` forwarded into the sandbox for the fork's **app**. The engine memory DB is never affected. | `dispatch.sh:1417-1424,2017` |

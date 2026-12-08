@@ -160,6 +160,13 @@ git add -A && git commit --no-verify -m "chore: install subfloor"
 ./sc health
 ```
 
+The first install builds the Linux sandbox image, which can take more than ten
+minutes on an emulated provider. The installer stops a build that is still
+running after one hour and says so. Run `./sc runtime sandbox` to continue
+from the steps Docker finished, or set
+[`SC_SANDBOX_IMAGE_BUILD_SECONDS`](environment.md#operator-knobs) to allow
+longer.
+
 For Tailscale, PM2 or database broker access, add `--broker-ref` and the full
 trusted Subfloor release commit to the enrollment command, then configure the
 policies from the Mac. See the [enrolled broker setup](../.super-coder/docs/engine-ops.md#tailscale-pm2-and-database-brokers-on-the-enrolled-mac-sandbox).

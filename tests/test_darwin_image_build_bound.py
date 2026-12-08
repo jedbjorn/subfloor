@@ -1,0 +1,119 @@
+"""The Mac sandbox image step: a long bound for the build, a clear stop (flag #804)."""
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".super-coder" / "scripts"))
+import darwin_docker_state
+import darwin_state_control
+import install
+import sandbox_devkit
+from state_relocation import RelocationError
+
+ENV = darwin_state_control.IMAGE_BUILD_SECONDS_ENV
+
+
+class FakeDocker:
+    """Stands in for subprocess.run under the context runner."""
+
+    def __init__(self, *, expire=()):
+        self.calls = []
+        self.expire = set(expire)
+
+    def __call__(self, argv, *, timeout, **kwargs):
+        verb = argv[3]
+        self.calls.append((verb, timeout))
+        if verb in self.expire:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+
+def run_image_step(docker, monkeypatch, *, seconds=None):
+    """Drive _sandbox_image through a cold build using the real context runner."""
+    if seconds is None:
+        monkeypatch.delenv(ENV, raising=False)
+    else:
+        monkeypatch.setenv(ENV, seconds)
+
+    def cold_build(plan, *, runner):
+        runner(("docker", "pull", "parent"), check=False, text=True, capture_output=True)
+        runner(("docker", "build", "-t", "base", "."), check=False, text=True)
+        runner(("docker", "image", "inspect", "base"), check=False, text=True, capture_output=True)
+        return "base"
+
+    with (
+        patch.object(darwin_docker_state.subprocess, "run", docker),
+        patch.object(install, "harness_epoch", return_value="1"),
+        patch.object(sandbox_devkit, "image_plan", return_value=SimpleNamespace()),
+        patch.object(sandbox_devkit, "preflight_image", side_effect=sandbox_devkit.SandboxImageError("absent")),
+        patch.object(sandbox_devkit, "build_images", side_effect=cold_build),
+    ):
+        return darwin_state_control._sandbox_image(Path("/checkout/.super-coder"), "fixture")
+
+
+def test_a_cold_build_is_allowed_an_hour_and_other_steps_ten_minutes(monkeypatch):
+    docker = FakeDocker()
+    assert run_image_step(docker, monkeypatch) == "base"
+    assert docker.calls == [("pull", 600), ("build", 3600), ("image", 600)]
+
+
+def test_the_build_bound_can_be_raised_from_the_environment(monkeypatch):
+    docker = FakeDocker()
+    run_image_step(docker, monkeypatch, seconds="7200")
+    assert docker.calls == [("pull", 600), ("build", 7200), ("image", 600)]
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "ten", "1.5", "600s"])
+def test_an_unusable_build_bound_is_refused_before_docker_runs(monkeypatch, value):
+    docker = FakeDocker()
+    with pytest.raises(RelocationError, match=f"{ENV} must be a positive whole number of seconds"):
+        run_image_step(docker, monkeypatch, seconds=value)
+    assert docker.calls == []
+
+
+def test_a_build_that_hits_the_bound_says_so_and_names_the_recovery(monkeypatch):
+    docker = FakeDocker(expire={"build"})
+    with pytest.raises(RelocationError) as stopped:
+        run_image_step(docker, monkeypatch)
+    message = str(stopped.value)
+    assert "sandbox image build was still running after 3600 seconds and was stopped" in message
+    assert "./sc runtime sandbox" in message
+    assert f"{ENV}=<seconds>" in message
+    assert "\n" not in message and "--build-arg" not in message
+    assert docker.calls[-1] == ("build", 3600), "nothing runs after the stopped build"
+
+
+def test_a_wedged_daemon_is_reported_as_such_not_as_a_slow_build(monkeypatch):
+    docker = FakeDocker(expire={"pull"})
+    with pytest.raises(RelocationError) as stopped:
+        run_image_step(docker, monkeypatch)
+    message = str(stopped.value)
+    assert "did not finish `docker pull` within 600 seconds" in message
+    assert "docker --context fixture info" in message and "./sc runtime sandbox" in message
+    assert ENV not in message
+
+
+def test_the_installer_and_runtime_command_print_the_stop_as_one_line(monkeypatch, capsys):
+    # Both callers of the image step turn the refusal into `<command>: <message>`.
+    import runtime
+
+    stop = RelocationError("the sandbox image build was still running after 3600 seconds and was stopped")
+    with (
+        patch.object(darwin_state_control, "select_runtime", side_effect=stop),
+        pytest.raises(SystemExit) as refusal,
+    ):
+        runtime._mac_command("sandbox", [])
+    assert str(refusal.value) == f"runtime: {stop}"
+
+
+def test_other_bounded_callers_keep_one_bound_for_every_command():
+    docker = FakeDocker()
+    with patch.object(darwin_docker_state.subprocess, "run", docker):
+        runner = darwin_docker_state.bound_subprocess("fixture", timeout=60)
+        runner(("docker", "build", "."), check=False)
+        runner(("docker", "volume", "ls"), check=False)
+    assert docker.calls == [("build", 60), ("volume", 60)]

@@ -49,15 +49,33 @@ def _mount(kind: str, source: str | Path, target: Path, *flags: str) -> str:
     return encoded.getvalue().removesuffix("\n")
 
 
-def bound_subprocess(context: str, *, timeout: int):
-    """Adapt the shared Docker tools to one context and bounded invocation."""
+class DockerCommandTimeout(subprocess.TimeoutExpired):
+    """A bounded Docker command ran out of time; `verb` is its subcommand."""
+
+    def __init__(self, verb: str, cmd, timeout: float) -> None:
+        super().__init__(cmd, timeout)
+        self.verb = verb
+
+
+def bound_subprocess(context: str, *, timeout: int, build_timeout: int | None = None):
+    """Adapt the shared Docker tools to one context and bounded invocation.
+
+    `docker build` is the one command whose healthy run is minutes to tens of
+    minutes, so a caller that builds images gives it its own, longer bound.
+    """
     def run(command, **kwargs):
         if command[0] != "docker":
             raise relocation.RelocationError("the Docker context runner requires a Docker command")
         env = os.environ.copy()
         env.pop("DOCKER_HOST", None)
         env.pop("DOCKER_CONTEXT", None)
-        return subprocess.run(["docker", "--context", context, *command[1:]], env=env, timeout=timeout, **kwargs)
+        verb = command[1] if len(command) > 1 else ""
+        limit = build_timeout if build_timeout is not None and verb == "build" else timeout
+        argv = ["docker", "--context", context, *command[1:]]
+        try:
+            return subprocess.run(argv, env=env, timeout=limit, **kwargs)
+        except subprocess.TimeoutExpired as exc:
+            raise DockerCommandTimeout(verb, argv, limit) from exc
 
     return run
 
