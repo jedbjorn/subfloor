@@ -48,6 +48,11 @@ with (
 
 class UpdateServiceCutoverTest(unittest.TestCase):
     def setUp(self):
+        # The suite often runs inside a sandbox; these tests model the host.
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop("SC_SANDBOX", None)
         self.intent_temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.intent_temp.cleanup)
         self.intent_path = Path(self.intent_temp.name) / "update-runtime-intent.json"
@@ -547,6 +552,24 @@ class UpdateServiceCutoverTest(unittest.TestCase):
                 "reconcile", "lease-exit", "pm2-start", "docker-start", "health",
             ],
         )
+
+    def test_unbound_sandbox_refuses_before_the_engine_is_touched(self):
+        refusal = update.state_relocation.RelocationError("Run ./sc update on the host")
+        with mock.patch.object(
+            update.state_relocation, "require_bound_sandbox_state",
+            side_effect=refusal,
+        ) as gate, mock.patch.object(
+            update.instance_state, "darwin_owner_managed"
+        ) as owner, mock.patch.object(
+            update.instance_state, "native_owner_fence"
+        ) as fence, mock.patch.object(
+            update, "_main", side_effect=AssertionError("update ran past the gate")
+        ), self.assertRaises(SystemExit) as exit_:
+            update.main(["--no-fetch"])
+        gate.assert_called_once_with(update.ENGINE)
+        owner.assert_not_called()
+        fence.assert_not_called()
+        self.assertIn("Run ./sc update on the host", str(exit_.exception.code))
 
     def test_post_stop_failure_keeps_both_runtimes_down(self):
         with mock.patch.object(

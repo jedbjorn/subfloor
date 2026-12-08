@@ -36,6 +36,11 @@ def _hold_open(path: str, ready, release) -> None:
 
 class RelocationFixture(unittest.TestCase):
     def setUp(self) -> None:
+        # The suite often runs inside a sandbox; these tests model the host.
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop("SC_SANDBOX", None)
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.base = Path(self.temporary.name)
@@ -118,6 +123,45 @@ class StateRelocationTests(RelocationFixture):
             )
         finally:
             connection.close()
+
+    def test_unbound_sandbox_refuses_before_any_write(self):
+        # Flag #793: before the DB is private the sandbox has no bound state
+        # directory, so a move there would publish into the container layer.
+        self.create_database()
+        with mock.patch.dict(os.environ, {"SC_SANDBOX": "1"}), \
+                self.assertRaisesRegex(
+                    state_relocation.RelocationError, "Run ./sc update on the host"
+                ):
+            self.relocate()
+
+        self.assertTrue(self.legacy.exists())
+        self.assertFalse(self.state.database.exists())
+        self.assertFalse(self.state.relocation_receipt.exists())
+        self.assertFalse(self.state.backups.exists())
+        self.assertFalse(self.state.database_generation.exists())
+
+    def test_unbound_sandbox_check_creates_no_private_state(self):
+        self.create_database()
+        missing = self.base / "other-state"
+        with mock.patch.dict(
+            os.environ, {"SC_SANDBOX": "1", "XDG_STATE_HOME": str(missing)}
+        ), self.assertRaises(state_relocation.RelocationError):
+            state_relocation.require_bound_sandbox_state(self.engine)
+        self.assertFalse(missing.exists())
+
+    def test_bound_sandbox_state_relocates_normally(self):
+        self.create_database()
+        with mock.patch.dict(os.environ, {"SC_SANDBOX": "1"}), \
+                mock.patch.object(state_relocation, "_is_mount", return_value=True):
+            result = self.relocate()
+
+        self.assertTrue(result.relocated)
+        self.assertFalse(self.legacy.exists())
+        self.assertTrue(self.state.database.exists())
+
+    def test_sandbox_without_legacy_database_is_not_refused(self):
+        with mock.patch.dict(os.environ, {"SC_SANDBOX": "1"}):
+            state_relocation.require_bound_sandbox_state(self.engine)
 
     def test_retry_is_idempotent_after_private_publication(self):
         self.create_database()
