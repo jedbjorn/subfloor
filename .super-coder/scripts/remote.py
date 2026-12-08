@@ -125,6 +125,7 @@ def _connection(name: object) -> tuple[dict | None, dict | None]:
                 f"{problem} - this checkout's path cannot hold it; set "
                 "known_hosts_path for the remote to an absolute path "
                 "without those characters",
+                known_hosts="managed",
             )
         REMOTE_STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(REMOTE_STATE_ROOT, 0o700)
@@ -426,6 +427,15 @@ LINK_NEXT = {
 }
 
 
+# `remote_known_hosts_invalid` for the file the broker manages itself: it
+# cannot be named to ssh from this checkout, so "omit it" is not a way out.
+MANAGED_KNOWN_HOSTS_NEXT = (
+    "re-run ./sc remote add with an absolute --known-hosts-path that holds "
+    "no whitespace and none of # % $ \" ' \\ - the file the broker would "
+    "manage under this checkout's path cannot be used"
+)
+
+
 def verify_remote(name: str) -> dict:
     """Test the SAVED remote once over SSH; pass/fail and the next step.
 
@@ -447,11 +457,15 @@ def verify_remote(name: str) -> dict:
         response = do_status(name)
     ok = response.get("ok") is True
     code = str(response.get("error") or "remote_unreachable")
+    managed = (code == "remote_known_hosts_invalid"
+               and response.get("known_hosts") == "managed")
     check = {
         "check": "ssh", "ok": ok,
         "skipped": not ok and code == "broker_unreachable",
         "output": str(response.get("output") or "")[:300],
-        "next": None if ok else LINK_NEXT.get(code, LINK_NEXT["remote_unreachable"]),
+        "next": None if ok else (
+            MANAGED_KNOWN_HOSTS_NEXT if managed
+            else LINK_NEXT.get(code, LINK_NEXT["remote_unreachable"])),
     }
     return {"passed": ok, "checks": [check]}
 
