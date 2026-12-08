@@ -111,6 +111,12 @@ engine and DB together after a completed update turns out bad. See the
 worktrees named in the plan, then run `./sc remove` and confirm. It preserves a
 verified database backup. See the [removal guide](README.md#host-admin-and-safe-removal).
 
+If a Docker CLI is installed and no daemon is running, removal of an install
+that never used Docker still completes. The plan and the result list the
+container check and the volume and image cleanup it did not perform, with the
+commands to run once Docker is up. An install that has used Docker, for
+example one with a Postgres sidecar, is refused until the daemon answers.
+
 ## Install and launch the Docker sandbox
 
 Use the Mac terminal and the same Git, curl and Python 3.14 prerequisites as
@@ -147,6 +153,10 @@ export DOCKER_CONTEXT=subfloor-docker
 docker info --format '{{.OSType}}/{{.Architecture}}'
 ```
 
+On Apple Silicon the last command prints `linux/aarch64`. Docker reports the
+VM kernel's name for the architecture. Images on the same daemon are labelled
+`linux/arm64`. Subfloor treats the two names as the same architecture.
+
 In the primary checkout, fetch the engine as shown in the native bootstrap
 above or use a [release bootstrap](https://github.com/jedbjorn/subfloor/releases)
 that includes macOS sandbox support. With `./sc` in the checkout, enroll the
@@ -159,6 +169,13 @@ git add -A && git commit --no-verify -m "chore: install subfloor"
 ./sc launch
 ./sc health
 ```
+
+The first install builds the Linux sandbox image, which can take more than ten
+minutes on an emulated provider. The installer stops a build that is still
+running after one hour and says so. Run `./sc runtime sandbox` to continue
+from the steps Docker finished, or set
+[`SC_SANDBOX_IMAGE_BUILD_SECONDS`](environment.md#operator-knobs) to allow
+longer.
 
 For Tailscale, PM2 or database broker access, add `--broker-ref` and the full
 trusted Subfloor release commit to the enrollment command, then configure the
@@ -261,14 +278,18 @@ commands in order.
 
 To uninstall, use `./sc down`, review the plan with
 `./sc remove --dry-run`, then confirm `./sc remove`. Keep the verified backup
-location printed by removal.
+location printed by removal. The enrolled provider must be running, also after
+a switch to native mode, because removal archives and removes the Docker state
+volume. With the provider stopped, the plan says removal will be refused and
+`./sc remove` stops before it changes anything.
 
 ## Tested combinations
 
 Developer checks used disposable Git forks on an Apple Silicon Mac test VM
 running macOS 26.6.2 build `25G83` (`arm64`) and Python 3.14.10. Native checks
 used launchd and preinstalled harnesses. The Docker provider ran Lima 2.3.0
-with QEMU 11.1.3 and Docker 29.10.1 (`linux/arm64`).
+with QEMU 11.1.3 and Docker 29.10.1. `docker info` reported `linux/aarch64` and
+the images were `linux/arm64`.
 
 | Runtime | Engine candidate | Harness and route | Observed result |
 |---|---|---|---|

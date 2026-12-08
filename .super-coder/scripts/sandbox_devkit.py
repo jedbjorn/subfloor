@@ -3162,11 +3162,30 @@ def readiness(
         os.close(lock_descriptor)
 
 
+def _fork_identity(engine: Path) -> str:
+    """The `sc.fork_identity` label value of the install at `engine`."""
+    return _sha256_text(str(engine.resolve(strict=True).parent.resolve(strict=True)))
+
+
+def owned_resource_queries(engine: Path) -> tuple[str, ...]:
+    """Commands that list what `cleanup_owned_resources` would remove.
+
+    For an operator to run by hand when the cleanup could not: the same
+    ownership label, so they show the install's volumes and fork images and
+    nothing shared.
+    """
+    label = f"label=sc.fork_identity={_fork_identity(engine)}"
+    return (
+        f"docker volume ls --filter {label}",
+        f"docker image ls --filter {label}",
+    )
+
+
 def cleanup_owned_resources(
     engine: Path, *, runner: Runner = subprocess.run
 ) -> list[str]:
     engine = engine.resolve(strict=True)
-    identity = _sha256_text(str(engine.parent.resolve(strict=True)))
+    identity = _fork_identity(engine)
     removed = []
     volume_list = _run(
         (

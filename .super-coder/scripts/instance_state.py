@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import shlex
 import stat
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping
@@ -483,9 +484,33 @@ def _ensure_owned_directory(
         raise InstanceStateError(f"refusing non-directory {label}")
     if info.st_uid != owner_uid:
         raise InstanceStateError(f"refusing foreign-owned {label}")
-    if stat.S_IMODE(info.st_mode) != PRIVATE_DIRECTORY_MODE:
-        raise InstanceStateError(f"refusing non-private {label}; mode must be 0700")
+    mode = stat.S_IMODE(info.st_mode)
+    if mode != PRIVATE_DIRECTORY_MODE:
+        # Never repaired here: the engine cannot tell who widened the mode or
+        # what was read or placed while it was wide. The owner decides.
+        raise InstanceStateError(
+            f"refusing non-private {label} {path}: its mode is {mode:04o} and "
+            "must be 0700. If you trust everything in that directory, run: "
+            f"chmod 700 {shlex.quote(str(path))}"
+        )
     return existed
+
+
+def _ensure_private_namespace(vendor: Path, owner_uid: int, *, create: bool) -> None:
+    """Create or validate the owner-only vendor directory in the state home.
+
+    Every engine path that may be the first to make this directory goes
+    through here, so the mode one of them creates is the mode the others
+    require. Missing parents (the state home itself) keep the default mode.
+    """
+    if create:
+        try:
+            vendor.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIRECTORY_MODE)
+        except OSError as exc:
+            raise InstanceStateError(
+                f"cannot create private state namespace: {exc}"
+            ) from exc
+    _ensure_owned_directory(vendor, "private state namespace", owner_uid, create=create)
 
 
 def _namespace_host_uid(
@@ -519,14 +544,7 @@ def _ensure_private_root(
 ) -> None:
     vendor = root.parent.parent
     collection = root.parent
-    if create:
-        try:
-            vendor.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIRECTORY_MODE)
-        except OSError as exc:
-            raise InstanceStateError(
-                f"cannot create private state namespace: {exc}"
-            ) from exc
-    _ensure_owned_directory(vendor, "private state namespace", owner_uid, create=create)
+    _ensure_private_namespace(vendor, owner_uid, create=create)
     _ensure_owned_directory(
         collection, "private state collection", owner_uid, create=create
     )
