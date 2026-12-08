@@ -147,6 +147,10 @@ export DOCKER_CONTEXT=subfloor-docker
 docker info --format '{{.OSType}}/{{.Architecture}}'
 ```
 
+On Apple Silicon the last command prints `linux/aarch64`. Docker reports the
+VM kernel's name for the architecture. Images on the same daemon are labelled
+`linux/arm64`. Subfloor treats the two names as the same architecture.
+
 In the primary checkout, fetch the engine as shown in the native bootstrap
 above or use a [release bootstrap](https://github.com/jedbjorn/subfloor/releases)
 that includes macOS sandbox support. With `./sc` in the checkout, enroll the
@@ -275,7 +279,8 @@ location printed by removal.
 Developer checks used disposable Git forks on an Apple Silicon Mac test VM
 running macOS 26.6.2 build `25G83` (`arm64`) and Python 3.14.10. Native checks
 used launchd and preinstalled harnesses. The Docker provider ran Lima 2.3.0
-with QEMU 11.1.3 and Docker 29.10.1 (`linux/arm64`).
+with QEMU 11.1.3 and Docker 29.10.1. `docker info` reported `linux/aarch64` and
+the images were `linux/arm64`.
 
 | Runtime | Engine candidate | Harness and route | Observed result |
 |---|---|---|---|

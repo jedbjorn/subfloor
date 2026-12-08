@@ -192,3 +192,22 @@ def test_install_reports_a_refused_state_directory_without_a_traceback(tmp_path,
     assert _mode(vendor) == 0o755
     assert not (vendor / "instances").exists()
     harnesses.assert_not_called()
+
+
+@pytest.mark.parametrize("reported", ["aarch64", "arm64"])
+def test_daemon_architecture_is_accepted_under_either_name(reported):
+    # `docker info` on the tested Lima provider prints linux/aarch64 while its
+    # images say linux/arm64 (flag #804). The engine must not care which.
+    import json
+
+    import darwin_docker_state
+
+    replies = [
+        b"unix:///fixture.sock\n",
+        json.dumps({"OSType": "linux", "Architecture": reported, "ID": "daemon"}).encode(),
+    ]
+    with (
+        patch.object(darwin_docker_state, "_docker", side_effect=replies),
+        patch.object(darwin_docker_state.platform, "machine", return_value="arm64"),
+    ):
+        assert darwin_docker_state._daemon("fixture") == ("unix:///fixture.sock", "daemon", "arm64")
