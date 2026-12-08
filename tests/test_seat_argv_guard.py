@@ -75,6 +75,10 @@ BAD_USERS = {
     "leading blank": " tester",
     "trailing blank": "tester ",
     "two blanks together": "Test  User",
+    # A word that begins with a dash: OpenSSH itself rejects such a name
+    # ("remote username contains invalid characters", seen with `ssh -G`).
+    "dash-leading word": "a -b",
+    "dash-leading last word": "Test User -x",
     "tab": "te\tster",
     "non-breaking space": "Test\u00a0User",
     "em space": "Test\u2003User",
@@ -134,6 +138,7 @@ GOOD_USERS = ("tester", "Administrator", "sc_test", "dev.user", "u-1", "_svc",
               # A Windows guest or any remote account: a space inside the
               # name, a letter outside ASCII, a plus sign.
               "Test User", "tést", "tester+x", "Ünï Çödé 9", "a b c",
+              "a-b", "a b-c", "a- b",
               ".dot", "+plus", "x" * 128, "u")
 
 
@@ -202,8 +207,12 @@ class ShapeTests(unittest.TestCase):
         user = vm.user_problem("te@ster", "remote user")
         self.assertTrue(user.startswith("remote user is not a valid account name"))
         for text in ("letters, digits", "_ . - +", "single spaces", "1 to 128",
-                     "no leading '-'", "'te@ster'"):
+                     "no '-' at the start of the name or of a word in it",
+                     "'te@ster'"):
             self.assertIn(text, user)
+        # A dash-leading word is refused with that same message.
+        self.assertEqual(vm.user_problem("a -b", "remote user"),
+                         user.replace("'te@ster'", "'a -b'"))
         for value in ("fe80::1", "guest.example.com."):
             host = vm.host_problem(value, "remote host")
             self.assertTrue(host.startswith("remote host is not a host name"))
@@ -653,20 +662,34 @@ class VmVerbTests(NothingRuns):
             self.assertEqual(vm.read(), SAVED)
 
     def test_a_timeout_that_is_not_a_number_is_an_ordinary_failure(self):
+        refused = {
+            "ok": False, "error": "exec_validation_failed", "exit": -1, "stdout": "",
+            "stderr": "exec: timeout must be a number of seconds from 1 to 86400"}
         for timeout in ("soon", "", None, [5], {"s": 5}, True, float("inf"),
                         float("nan"), "1e3x"):
             with self.subTest(timeout=timeout), self._saved(SAVED):
                 result = vm.do_exec("echo ok", timeout)
-            self.assertEqual(result, {
-                "ok": False, "error": "exec_validation_failed", "exit": -1,
-                "stdout": "", "stderr": "exec: timeout must be a number of seconds"})
+            self.assertEqual(result, refused)
         # What `int()` took before is still taken, and reaches subprocess.
         done = mock.Mock(returncode=0, stdout="ok\n", stderr="")
-        for timeout, seconds in ((120, 120), ("45", 45), (2.9, 2)):
+        for timeout, seconds in ((120, 120), ("45", 45), (2.9, 2), (1, 1),
+                                 (86400, 86400)):
             with self.subTest(timeout=timeout), self._saved(SAVED), \
                     mock.patch("subprocess.run", return_value=done) as run:
                 self.assertTrue(vm.do_exec("echo ok", timeout)["ok"])
             self.assertEqual(run.call_args.kwargs["timeout"], seconds)
+
+    def test_a_timeout_outside_one_second_to_one_day_is_refused(self):
+        # Zero and negative values used to reach subprocess and time out at
+        # once; a huge one would never time out. Both are refused before
+        # anything is started.
+        refused = "exec: timeout must be a number of seconds from 1 to 86400"
+        for timeout in (0, -1, 2**31, 1e308, 86401, 0.5, "0", "-5", "99999999"):
+            with self.subTest(timeout=timeout), self._saved(SAVED):
+                result = vm.do_exec("echo ok", timeout)
+            self.assertEqual(result["error"], "exec_validation_failed")
+            self.assertEqual(result["stderr"], refused)
+            self.assertNotIn("ran", result)
 
     def test_init_refuses_the_shape_before_it_saves(self):
         good = {"--domain": "win-test", "--snapshot": "clean",
@@ -1015,6 +1038,31 @@ class RemoteTests(NothingRuns):
         self.assertEqual(result["error"], "remote_known_hosts_invalid")
         self.assertIn("known_hosts_path", result["output"])
         self.assertFalse(state.exists())
+        # The link check's next step for THIS case cannot be "or omit it":
+        # omitting the path is what led here.
+        with mock.patch.object(remote, "REMOTE_STATE_ROOT", state), \
+                mock.patch.object(remote, "read_all", return_value={"devbox": entry}), \
+                mock.patch.dict(remote.os.environ, clear=False) as env:
+            env.pop("SC_SANDBOX", None)
+            managed = remote.verify_remote("devbox")["checks"][0]
+        self.assertEqual(managed["ok"], False)
+        self.assertNotIn("omit", managed["next"])
+        for text in ("--known-hosts-path", "no whitespace", "# % $"):
+            self.assertIn(text, managed["next"])
+        # The same hint when a sandboxed caller asks the broker.
+        with mock.patch.object(vm, "broker_call", return_value=result), \
+                mock.patch.dict(remote.os.environ, {"SC_SANDBOX": "1"}):
+            self.assertEqual(remote.verify_remote("devbox")["checks"][0]["next"],
+                             managed["next"])
+        # A configured path that is not absolute keeps the general hint.
+        relative = dict(self.entry, known_hosts_path="relative/kh")
+        with mock.patch.object(remote, "read_all", return_value={"devbox": relative}), \
+                mock.patch.dict(remote.os.environ, clear=False) as env:
+            env.pop("SC_SANDBOX", None)
+            configured = remote.verify_remote("devbox")["checks"][0]
+        self.assertEqual(configured["next"],
+                         remote.LINK_NEXT["remote_known_hosts_invalid"])
+        self.assertIn("omit", configured["next"])
         # An ordinary checkout path is managed as before.
         state = Path(self.temp.name).resolve() / "checkout" / "remotes"
         with mock.patch.object(remote, "REMOTE_STATE_ROOT", state), \
@@ -1158,6 +1206,42 @@ class AdoptBuilderTests(NothingRuns):
             self.assertEqual(value["error"]["code"], "adopt_config_invalid")
             self.assertEqual(value["phases"], [])
 
+    def test_a_checkout_path_ssh_cannot_name_is_refused_before_any_phase(self):
+        # The guest's pinned host key lives under the checkout and is named
+        # to ssh inside `-o UserKnownHostsFile=...`. Refused at the start:
+        # not after a key has been installed in the guest.
+        for folder in ("my checkout", "check#out", "100%", "a$b", "it's"):
+            state = Path(tempfile.mkdtemp(prefix="sc_argv_adopt_")) / folder / "vm"
+            ran = []
+            with self.subTest(folder=folder), \
+                    mock.patch.object(vm_adopt, "_state_dir", return_value=state), \
+                    mock.patch.object(vm, "read", return_value=None), \
+                    mock.patch.object(vm_adopt.Adoption, "run",
+                                      side_effect=lambda: ran.append(1)), \
+                    mock.patch.dict(vm_adopt.os.environ, clear=False) as env:
+                env.pop("SC_SANDBOX", None)
+                value = vm_adopt.run_adopt(
+                    domain="win-test", ssh_user="sctest",
+                    password_file="/nonexistent")
+                self.assertEqual(value["ok"], False)
+                self.assertEqual(value["error"]["code"], "adopt_config_invalid")
+                self.assertIn("adoption known-hosts path", value["error"]["message"])
+                self.assertEqual(value["phases"], [])
+                self.assertEqual(ran, [])
+                self.assertFalse(state.exists())
+        # An ordinary checkout path goes on to the phases.
+        state = Path(tempfile.mkdtemp(prefix="sc_argv_adopt_")) / "checkout" / "vm"
+        with mock.patch.object(vm_adopt, "_state_dir", return_value=state), \
+                mock.patch.object(vm, "read", return_value=None), \
+                mock.patch.object(vm_adopt.Adoption, "run",
+                                  return_value={"ok": True}) as run, \
+                mock.patch.dict(vm_adopt.os.environ, clear=False) as env:
+            env.pop("SC_SANDBOX", None)
+            self.assertEqual(vm_adopt.run_adopt(
+                domain="win-test", ssh_user="sctest",
+                password_file="/nonexistent"), {"ok": True})
+        run.assert_called_once_with()
+
     def test_a_saved_host_of_the_wrong_shape_is_never_probed(self):
         adoption = self.adoption(saved={"ssh_host": OPTION})
         adoption.ssh_host = None
@@ -1202,8 +1286,38 @@ KNOWN_BUILDERS = {
     ("scripts/ts.py", "_ssh_argv"),
     # `ssh -T git@github.com` with pinned options: a fixed destination.
     ("scripts/github_auth.py", "_probe_ssh_transport"),
+    # The Mac's Lima provider. None takes a vm or remotes value. In all four
+    # the destination is `lima-<instance>`: fixed text, then a name that
+    # `Lima._derive` holds to `[a-zA-Z0-9][a-zA-Z0-9_.-]*`, read from the
+    # host-private, owner-only enrollment record. The config path after
+    # `-F` is derived from that record too, and every option is engine text.
+    # `ssh -G` only: it reads the resolved configuration, connects nowhere.
+    ("scripts/darwin_lima.py", "check_ssh_config"),
+    # The shared options above; no destination of its own.
+    ("scripts/darwin_broker_endpoint.py", "ssh_arguments"),
+    # The remote argv after the destination is a fixed program, a fixed
+    # verb, the uid and tokens checked against LEASE_ID / VM_NAME.
+    ("scripts/darwin_broker_endpoint.py", "endpoint"),
+    # The `-R` forwards; each spec is the value of its own `-R`.
+    ("scripts/darwin_broker_forward.py", "_run_worker"),
 }
 PROGRAMS = {"ssh", "scp", "sftp", "virsh", "ssh-keyscan"}
+# Words that run the command that follows them.
+WRAPPERS = {"timeout", "env", "sudo", "nice"}
+
+
+def _program_word(text: str | None) -> str | None:
+    """`ssh` for "ssh" and for "/usr/bin/ssh": the program a word names."""
+    name = (text or "").rsplit("/", 1)[-1]
+    return name if name in PROGRAMS else None
+
+
+def _wrapped_program(words: list[str | None]) -> str | None:
+    """The program in `timeout 5 ssh ...`: a wrapper word first, a program
+    somewhere after it."""
+    if not words or words[0] not in WRAPPERS:
+        return None
+    return next(filter(None, map(_program_word, words[1:])), None)
 # Words that are check names or transports, not commands.
 NOT_COMMANDS = {"domain", "ssh", "snapshot", "toolchain", "daemon", "auth",
                 "peer", "https"}
@@ -1224,15 +1338,27 @@ def _text(node: ast.AST) -> str | None:
 class Programs:
     """What a name or a call stands for, where that is one of PROGRAMS.
 
-    `names` are simple assignments (`SSH = "ssh"`, `exe = shutil.which("scp")`)
-    and `helpers` are functions that only ever return a program
-    (`_ssh_executable`). Both are read from the source itself, so the detector
-    follows a program name through one level of naming.
+    `names` are simple assignments (`SSH = "/usr/bin/ssh"`,
+    `exe = shutil.which("scp")`), `helpers` are functions that only ever
+    return a program (`_ssh_executable`) and `argv_helpers` are functions
+    that return an argv of one (`ssh_arguments`). All three are read from
+    the source itself, and a `from module import NAME` is followed into
+    `modules`, so the detector follows a program through one level of
+    naming.
     """
 
-    def __init__(self, tree: ast.AST, helpers: dict[str, str] | None = None):
+    def __init__(self, tree: ast.AST, helpers: dict[str, str] | None = None,
+                 modules: dict[str, "Programs"] | None = None,
+                 argv_helpers: set[str] | None = None):
         self.names: dict[str, str] = {}
         self.helpers: dict[str, str] = dict(helpers or {})
+        self.argv_helpers: set[str] = set(argv_helpers or ())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module in (modules or {}):
+                exported = modules[node.module]
+                for alias in node.names:
+                    if alias.name in exported.names:
+                        self.names[alias.asname or alias.name] = exported.names[alias.name]
         for _ in range(2):  # a helper may be named through a variable
             for node in ast.walk(tree):
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1241,6 +1367,8 @@ class Programs:
                     found = {self.of(value) for value in returns}
                     if returns and len(found) == 1 and None not in found:
                         self.helpers[node.name] = found.pop()
+                    if any(_is_argv(value, self) for value in returns):
+                        self.argv_helpers.add(node.name)
                 elif isinstance(node, ast.Assign) and len(node.targets) == 1 \
                         and isinstance(node.targets[0], ast.Name):
                     if program := self.of(node.value):
@@ -1254,7 +1382,7 @@ class Programs:
         """The program `node` evaluates to, or None."""
         text = _text(node)
         if text is not None:
-            return text if text in PROGRAMS else None
+            return _program_word(text)
         if isinstance(node, ast.Name):
             return self.names.get(node.id)
         if isinstance(node, ast.BoolOp):  # shutil.which("ssh") or "ssh"
@@ -1265,6 +1393,12 @@ class Programs:
                 return self.of(node.args[0])
             return self.helpers.get(callee.rsplit(".", 1)[-1])
         return None
+
+    def starts_with_an_argv(self, node: ast.AST) -> bool:
+        """`*ssh_arguments(provider)`: the argv another function built."""
+        return (isinstance(node, ast.Starred) and isinstance(node.value, ast.Call)
+                and ast.unparse(node.value.func).rsplit(".", 1)[-1]
+                in self.argv_helpers)
 
 
 def _is_argv(node: ast.AST, programs: Programs) -> bool:
@@ -1278,7 +1412,9 @@ def _is_argv(node: ast.AST, programs: Programs) -> bool:
     if len(words) > 1 and all(
             word in NOT_COMMANDS or word in PROGRAMS for word in words):
         return False  # ("peer", "ssh"), ("ssh", "scp"): names, not an argv
-    if programs.of(node.elts[0]):
+    if programs.of(node.elts[0]) or programs.starts_with_an_argv(node.elts[0]):
+        return True
+    if _wrapped_program(words):  # ["timeout", "5", "ssh", ...]
         return True
     # [<the tailscale binary>, "ssh", target, ...]
     return len(words) > 2 and words[1] == "ssh" and (
@@ -1301,15 +1437,17 @@ def _is_spawned_command(node: ast.AST, programs: Programs) -> bool:
         return True
     if isinstance(first, ast.JoinedStr) and first.values:
         first = first.values[0]
-    text = _text(first)
-    return bool(text) and text.split(" ", 1)[0] in PROGRAMS
+    words = (_text(first) or "").split()
+    return bool(words) and bool(
+        _program_word(words[0]) or _wrapped_program(words))
 
 
-def argv_sites(source: str, helpers: dict[str, str] | None = None
-               ) -> list[tuple[str, int]]:
+def argv_sites(source: str, helpers: dict[str, str] | None = None,
+               modules: dict[str, Programs] | None = None,
+               argv_helpers: set[str] | None = None) -> list[tuple[str, int]]:
     """(enclosing function, line) of every host command argv in `source`."""
     tree = ast.parse(source)
-    programs = Programs(tree, helpers)
+    programs = Programs(tree, helpers, modules, argv_helpers)
     sites: list[tuple[str, int]] = []
 
     def walk(node: ast.AST, function: str) -> None:
@@ -1433,6 +1571,29 @@ class SourceTests(unittest.TestCase):
             'SSH = "ssh"\ndef f(a):\n    subprocess.Popen(SSH)\n': 1,
             'async def f():\n    await asyncio.create_subprocess_exec("git", "x")\n': 0,
             'def f(a):\n    os.execvp("git", a)\n': 0,
+            # The program written as a path.
+            'def f(d):\n    return ["/usr/bin/ssh", "-G", d]\n': 1,
+            'SSH = "/usr/bin/ssh"\ndef f(d):\n    return [SSH, "-F", c, d]\n': 1,
+            'def f(h):\n    subprocess.run(f"/usr/bin/scp a {h}:b", shell=True)\n': 1,
+            'def f(d):\n    return ["/usr/bin/git", "status"]\n': 0,
+            'def f(d):\n    return ["/etc/ssh/ssh_config", d]\n': 0,
+            'GIT = "/usr/bin/git"\ndef f(d):\n    return [GIT, d]\n': 0,
+            # An argv another function built, extended.
+            ('def opts(p):\n    return ["/usr/bin/ssh", "-F", p]\n'
+             'def f(p, d):\n    return [*opts(p), "-N", d]\n'): 2,
+            ('def opts(p):\n    return ["git", "-C", p]\n'
+             'def f(p, d):\n    return [*opts(p), "status"]\n'): 0,
+            'def f(o, d):\n    return [*o, d]\n': 0,
+            # The program after a wrapper word.
+            'def f(h):\n    return ["timeout", "5", "ssh", h, "true"]\n': 1,
+            'def f(h):\n    return ["env", "LC_ALL=C", "/usr/bin/scp", a, h]\n': 1,
+            'def f(d):\n    return ["sudo", "-n", "virsh", "list"]\n': 1,
+            'def f(h):\n    return ["nice", "ssh", h]\n': 1,
+            'def f(h):\n    os.system("timeout 5 ssh host true")\n': 1,
+            'def f(h):\n    return ["timeout", "5", "git", "fetch"]\n': 0,
+            'def f(h):\n    return ["env", "GIT_SSH=ssh", "git", "fetch"]\n': 0,
+            'def f(h):\n    os.system("sudo systemctl restart nginx")\n': 0,
+            'def f(h):\n    return ["git", "timeout", "ssh"]\n': 0,
             # Not commands.
             'CHECKS = ("domain", "ssh", "snapshot", "toolchain")\n': 0,
             'def f(c):\n    return c in ("ssh", "toolchain")\n': 0,
@@ -1450,21 +1611,48 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(len(argv_sites(source)), 0)
         self.assertEqual(len(argv_sites(source, {"_ssh_executable": "ssh"})), 1)
 
+    def test_a_program_or_an_argv_from_another_module_is_followed(self):
+        lima = Programs(ast.parse('SSH = "/usr/bin/ssh"\nGIT = "/usr/bin/git"\n'))
+        for imported, expected in (("SSH", 1), ("SSH as S", 1), ("GIT", 0)):
+            name = imported.rsplit(" ", 1)[-1]
+            source = (f"from darwin_lima import {imported}\n"
+                      f"def f(c, d):\n    return [{name}, '-F', c, d]\n")
+            with self.subTest(imported=imported):
+                self.assertEqual(len(argv_sites(source)), 0)
+                self.assertEqual(
+                    len(argv_sites(source, modules={"darwin_lima": lima})), expected)
+        source = 'def f(p, d):\n    return [*ssh_arguments(p), "-N", d]\n'
+        self.assertEqual(len(argv_sites(source)), 0)
+        self.assertEqual(
+            len(argv_sites(source, argv_helpers={"ssh_arguments"})), 1)
+
     def test_no_host_command_argv_is_written_outside_the_known_builders(self):
         sources = {
             path.relative_to(ENGINE).as_posix(): path.read_text(encoding="utf-8")
             for path in sorted(ENGINE.rglob("*.py"))
             if "/node_modules/" not in path.as_posix()
         }
+        # What each module names, so an import of it can be followed: read
+        # once on their own, then again with each other's names in hand.
+        trees = {relative.rsplit("/", 1)[-1][:-3]: ast.parse(source)
+                 for relative, source in sources.items()}
+        modules = {name: Programs(tree) for name, tree in trees.items()}
+        modules = {name: Programs(tree, modules=modules)
+                   for name, tree in trees.items()}
         helpers: dict[str, str] = {}
-        for source in sources.values():
-            helpers.update(Programs(ast.parse(source)).helpers)
-        # The engine's own "which ssh" helper is one of them.
+        argv_helpers: set[str] = set()
+        for programs in modules.values():
+            helpers.update(programs.helpers)
+            argv_helpers.update(programs.argv_helpers)
+        # The engine's own "which ssh" helper, its absolute-path ssh and the
+        # function that hands its options on are among them.
         self.assertEqual(helpers.get("_ssh_executable"), "ssh")
+        self.assertEqual(modules["darwin_lima"].names.get("SSH"), "ssh")
+        self.assertIn("ssh_arguments", argv_helpers)
         found = {
             (relative, function, line)
             for relative, source in sources.items()
-            for function, line in argv_sites(source, helpers)
+            for function, line in argv_sites(source, helpers, modules, argv_helpers)
         }
         unknown = sorted(
             f"{relative}:{line} in {function}()"
