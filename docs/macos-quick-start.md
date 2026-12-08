@@ -398,10 +398,10 @@ candidates.
   with the model and medium effort named in the rows above. For each, the CLI
   process ran inside the sandbox container with that model and effort on its
   command line, and the prompt reached it. Codex was refused by its provider
-  with HTTP 401. Claude reported that it was not logged in; its own record
-  shows no request was sent to its provider. Each turn exited `1` with no
-  reply, and that exit status reached the caller. The two signed-in Docker
-  rows above are still pending.
+  with HTTP 401. Claude reported that it was not logged in; whether it
+  contacted its provider was not shown. Each turn exited `1` with no reply,
+  and that exit status reached the caller. The two signed-in Docker rows
+  above are still pending.
 
 The checks at `d5548f54575c` and `38897f1d3ba9` reused cached image layers,
 so no cold image build has run on the test VM under the one-hour limit.
