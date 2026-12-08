@@ -259,9 +259,23 @@ Differences from the bare command on `sh`/`bash`/`zsh` that a caller can see:
 
 The `ssh` link check uses the same wrapper, so `./sc ts add-host` fails for a
 host whose status cannot be read instead of leaving that for the first
-`exec`. When the session ran but no status came back, the check says the
-login shell is the cause, carries `error: "exit_status_unknown"`, and its
-`next` names the supported login shells instead of the tailnet policy.
+`exec`.
+
+When no status comes back, the return code of `tailscale ssh` decides what
+`exec` and the link check say, and they say the same thing:
+
+- **255** is what ssh itself exits with when the session could not be set up
+  or was cut off (refused, unreachable, denied by the tailnet policy). The
+  message says the session failed, and the link check keeps its advice about
+  the tailnet policy.
+- **Anything else** (0, 1, 2, 127, ...) has two possible causes that the code
+  cannot tell apart, so the message names both and says to read stderr:
+  either the login shell on that host is not sh, bash, zsh or fish, or
+  `tailscale` itself failed before a session started (tailscaled not running,
+  no ssh client on the host, a usage error). A macOS node returns 0 for every
+  session; any other host passes its login shell's own status through, so a
+  shell that cannot run the wrapper shows up as 1 or 2. The link check
+  carries `error: "exit_status_unknown"` and its `next` names both fixes.
 
 ## Routes
 
@@ -331,7 +345,7 @@ The `error` field of a failed result. Act on the code.
 | `host_invalid` | a `[USER@]HOST` argument or `--ssh-user` is not a valid name (see the rules above); nothing changed | fix the argument |
 | `ts_block_invalid` | a block being written carries an invalid host or user name; nothing was saved. Also how a client verb reports an invalid entry already in the file | fix the name; a bad saved entry is dropped with `./sc ts remove-host -- <entry>` |
 | `readonly_refused` | `exec` on a `readonly_hosts` entry used input outside the diagnostic table; `token` names what was refused | a refusal is a stop, not something to rephrase around |
-| `exit_status_unknown` | `exec` reached `tailscale ssh` but the command's exit status did not come back (`exit: -1`); `transport_exit` is the return code of `tailscale ssh` and `message` says so in words. The command may or may not have run. Also the `error` of a failed `ssh` link check whose session ran without reporting a status | read `stderr` for the transport's own error; do not treat the command as having succeeded. With `transport_exit: 0` the login shell on that host is the likely cause. See [Exit status](#exit-status) |
+| `exit_status_unknown` | `exec` reached `tailscale ssh` but the command's exit status did not come back (`exit: -1`); `transport_exit` is the return code of `tailscale ssh` and `message` says so in words. The command may or may not have run. Also the `error` of a failed `ssh` link check when no status came back and `tailscale ssh` did not return 255: either the login shell on that host is not sh, bash, zsh or fish, or `tailscale` itself failed before a session started | read `stderr` for the transport's own error; do not treat the command as having succeeded. With `transport_exit: 255` the session failed and `stderr` has the reason; with any other value either the login shell on that host is not supported or `tailscale` itself failed before a session, and `stderr` says which. See [Exit status](#exit-status) |
 | `command_too_long` | `exec` could not start `tailscale ssh` because the wrapped command does not fit in one argument (`exit: -1`); nothing ran | send a shorter command: put the long part in a file on the host. See [Exit status](#exit-status) |
 
 A refused `exec` for an undeclared host answers `{ok: false, exit: -1,

@@ -568,6 +568,10 @@ class PasswordContainmentTest(AdoptTestBase):
         self.assertIn("PreferredAuthentications=password", argv)
         self.assertIn("NumberOfPasswordPrompts=1", argv)
         self.assertIn("BatchMode=no", argv)
+        # Flag #806: `--` after the destination, so the command that follows
+        # is sent to the guest and never read as an option of this ssh.
+        self.assertEqual(argv[-3:-1], [f"sctest@{ARP_IP}", "--"])
+        self.assertIn("administrators_authorized_keys", argv[-1])
 
     def test_askpass_temp_dir_is_removed_even_when_the_phase_fails(self):
         harness = Harness(self.root, key_auth=False)

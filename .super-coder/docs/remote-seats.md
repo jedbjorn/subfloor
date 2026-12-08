@@ -83,7 +83,7 @@ preserves keys it does not own, and neither block holds key material.
 |---|---|
 | `domain` | the one libvirt domain this broker controls |
 | `snapshot` | the protected baseline; `reset` defaults to it and `snapshot delete` refuses it |
-| `libvirt_uri` | optional `virsh -c` target |
+| `libvirt_uri` | optional `virsh -c` target; a local hypervisor only, such as `qemu:///system` or `qemu:///session` (see [Value shapes](#value-shapes)) |
 | `ssh_host`, `ssh_user`, `ssh_key_path`, `ssh_port` | guest SSH for `exec`, `push`, `pull`, readiness waits and the MCP tunnel |
 | `known_hosts_path` | host-owned known-hosts file the guest's key is pinned into during adoption; every later `ssh`/`scp` uses it |
 | `workspace` | guest-side working directory; `push` defaults its destination to `<workspace>\<basename>` (default `C:\SubfloorTest`) |
@@ -112,6 +112,35 @@ the guest share it named is retired in favour of `scp` over the guest's SSH.
 | `host`, `user`, `port` | SSH target; `port` defaults to 22 |
 | `key_path` | absolute, host-owned, regular file with mode 0600, or every verb is refused with `remote_key_invalid` |
 | `known_hosts_path` | optional absolute path; absent means the broker pins the host key on first contact (`accept-new`) into `.sc-state/local/remotes/<name>.known_hosts` (directory mode 0700) |
+
+### Value shapes
+
+Both blocks are in a file a sandboxed shell can write, and the broker also
+takes a candidate `vm` block on `/validate`. Their values become arguments of
+`ssh`, `scp`, `virsh` and `ssh-keyscan` on the host, where an argument that
+begins with `-` is read as an option of that command. So the broker holds
+every such value to a shape at the place it builds the command, and refuses
+before anything is started. A refused value is that verb's ordinary failure
+(`exec_validation_failed`, `remote_config_invalid`, `init_config_invalid`,
+`adopt_config_invalid`, or `ok: false` with the reason in `output`), never an
+HTTP 500. `./sc vm init`, `./sc vm adopt` and `./sc remote add` apply the same
+rules before they save.
+
+| Value | Shape |
+|---|---|
+| `ssh_user`, remote `user` | an account name: letters and digits (of any script), `_`, `.`, `-`, `+`, and single spaces inside the name; 1 to 128 characters; no `-` at the start of the name or of a word in it (`a -b` is refused, `a-b` and `a b-c` are not: OpenSSH rejects the first itself), no space at either end. A combining mark is not a letter, so a name that needs one (some scripts have no composed form) is refused. `@`, `:`, `/`, `\`, quotes, `$ % # ; & \|`, tabs and other whitespace are refused. So `Test User` and `tést` are accepted. `ssh` takes such a name whole; `scp`, which `pull` uses, has its own narrower check on the source user, so a name with a space or a non-ASCII letter may be refused by `scp` itself on `pull` |
+| `ssh_host`, remote `host` | a host name, FQDN or IPv4 address: letters, digits, `.`, `_`, `-`, starting and ending with a letter or digit. A trailing dot is not supported. An IPv6 address is not supported: `ssh` needs it bare and `scp` needs it in brackets, so no one saved value worked for every verb |
+| `ssh_key_path`, remote `key_path` | a file path with no control character (newline, tab, NUL) that does not begin with `-`. It may hold spaces: `ssh` takes the value of `-i` whole |
+| `known_hosts_path` (vm and remote) | the same, and also no whitespace and none of `#`, `%`, `$`, `"`, `'`, `\`. The path is passed inside `-o UserKnownHostsFile=...`, which `ssh` reads as a configuration line: a space splits it into two files, `#` after a space cuts it short, `%h` and `${VAR}` are expanded, a backslash is an escape and a lone quote makes `ssh` exit. The file the broker manages for a remote lives under the checkout, so a checkout whose path holds one of these characters needs an explicit `known_hosts_path` (`remote_known_hosts_invalid`) |
+| `ssh_port`, remote `port`, `mcp_port` | a port number, 1 to 65535. A `vm` block's unusable `ssh_port` falls back to 22, as before; an unusable `mcp_port` fails `mcp up` |
+| `domain` | a libvirt domain name: letters, digits, `_`, `.`, `+`, `:`, `-`, up to 128 characters, starting with a letter, digit or `_` |
+| `snapshot` | the snapshot name shape, `[a-z0-9][a-z0-9-]{0,31}` |
+| `libvirt_uri` | `driver:///path` for a local hypervisor (`qemu:///system`, `qemu:///session`). A URI with a transport, a host or a `?parameter` is refused: libvirt's `ext` transport and its `command` parameter name a program that `virsh` starts on the host |
+| a command, a guest path | sent as given after `--`, so it is never an option; a NUL byte is refused |
+
+The host rule is the one `./sc ts` applies to its names. The user rule is the seats' own: a tailnet user (`./sc ts`) is still a plain ASCII account name.
+
+`./sc vm snapshot list` leaves out a snapshot whose name begins with `-` (one made outside the engine) and reports it as skipped: such a name is never handed back to `virsh`, and no engine verb can create, delete or restore one.
 
 ## Onboarding a Windows guest — two commands
 
@@ -299,10 +328,11 @@ Act on the code.
 | `init_verify_failed`, `remote_verify_failed` | the block **is saved** but a link check failed; `error.details.checks[]` carries `check`, `ok`, `skipped`, `output` and `next` (the command to run), and `details.broker` the broker state. Re-run the link command once fixed, or pass `--no-verify` to save without testing |
 | `init_write_failed`, `remote_write_failed` | the block could not be saved; nothing changed |
 | `remote_not_found`, `remote_name_invalid` | the named remote is undeclared or malformed. `./sc remote` answers `remote_not_found`, not `broker_unreachable`, when the broker is down **and** the remote was never added |
-| `remote_key_invalid`, `remote_config_invalid` | key path, mode, or block fields are wrong on the host |
+| `remote_key_invalid`, `remote_config_invalid` | key path, mode, or block fields are wrong on the host; `remote_config_invalid` is also a user, host or path outside its [value shape](#value-shapes) |
+| `argv_refused` | a broker verb reached a command builder with a value outside its [value shape](#value-shapes) without reporting it first. Nothing was run. Every verb reports the shape itself, so this code means an engine defect: fix the value, and report it |
 | `remote_path_not_allowed` | a push source or a pull destination resolved outside the repo and `.sc-state/local/`, or inside one of the carved-out sub-trees above — for `./sc vm` and `./sc remote` alike |
 | `remote_unreachable`, `remote_exec_failed` | SSH failed, or the command exited non-zero |
-| `exec_failed`, `exec_validation_failed`, `exec_unavailable` | posture 1 `exec`: the guest command exited non-zero; the `vm` block is missing `ssh_host`/`ssh_user`/`ssh_key_path` or the command was empty; `ssh` itself is not installed on the host |
+| `exec_failed`, `exec_validation_failed`, `exec_unavailable` | posture 1 `exec`: the guest command exited non-zero; the `vm` block is missing `ssh_host`/`ssh_user`/`ssh_key_path`, one of them is outside its [value shape](#value-shapes), or the command was empty; `ssh` itself is not installed on the host |
 | `vm_busy` | another guest-mutating call holds the broker's single mutation lock; the reply names the wait budget and nothing was attempted |
 | `snapshot_protected`, `snapshot_name_invalid` | a lifecycle guard tripped; the baseline is redefined with `bake`, not deleted |
 | `snapshot_live_unsupported` | libvirt refused a live internal snapshot (UEFI pflash, non-migratable CPU flags); the normal case on many hosts. Checkpoint offline: `mcp down` if up, `stop`, `snapshot create <name>`, `start`; `reset <name> --running` restores it booted |

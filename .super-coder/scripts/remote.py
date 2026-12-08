@@ -81,6 +81,12 @@ def _connection(name: object) -> tuple[dict | None, dict | None]:
     port = entry.get("port", 22)
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         return None, _error("remote_config_invalid", "remote port must be 1..65535")
+    # The remotes block is in instance.json, which a sandboxed shell can
+    # write, and these values become argv elements of ssh and scp on the
+    # host. Refuse a shape the client could read as an option before any
+    # argv is built (flag #806); the builders below hold the same rule.
+    if problem := _shape_problem(entry):
+        return None, _error("remote_config_invalid", problem)
 
     raw_key = str(entry["key_path"])
     key_path = Path(raw_key)
@@ -108,9 +114,21 @@ def _connection(name: object) -> tuple[dict | None, dict | None]:
                 "known_hosts_path must be an absolute host path",
             )
     else:
+        known_hosts = REMOTE_STATE_ROOT / f"{name}.known_hosts"
+        # The managed file lives under the checkout. ssh would not read a
+        # path with a space (or # % $ quote backslash) in it as one file,
+        # so say that here instead of pinning the host key somewhere else.
+        if problem := vm.known_hosts_problem(
+                "the managed known-hosts path", str(known_hosts)):
+            return None, _error(
+                "remote_known_hosts_invalid",
+                f"{problem} - this checkout's path cannot hold it; set "
+                "known_hosts_path for the remote to an absolute path "
+                "without those characters",
+                known_hosts="managed",
+            )
         REMOTE_STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(REMOTE_STATE_ROOT, 0o700)
-        known_hosts = REMOTE_STATE_ROOT / f"{name}.known_hosts"
 
     return {
         **entry,
@@ -120,7 +138,32 @@ def _connection(name: object) -> tuple[dict | None, dict | None]:
     }, None
 
 
+def _shape_problem(entry: dict) -> str | None:
+    """Why this entry's user, host or file paths must not become argv
+    elements, or None. The same shapes the vm seat and `./sc ts` use."""
+    problem = vm.destination_problem(
+        entry.get("user"), entry.get("host"), "remote user", "remote host"
+    ) or vm.path_problem("remote key_path", entry.get("key_path"))
+    if problem:
+        return problem
+    known_hosts = entry.get("known_hosts_path")
+    if known_hosts:  # absent or empty: the broker manages the file itself
+        return vm.known_hosts_problem("remote known_hosts_path", known_hosts)
+    return None
+
+
 def _ssh_options(entry: dict) -> list[str]:
+    """The options every ssh and scp call to a remote shares. Both paths come
+    from the remotes block: neither may hold a control character and the key
+    path, an argv element of its own, may not begin with `-`. The known-hosts
+    path sits inside `-o UserKnownHostsFile=...`, which ssh reads as a
+    configuration line, so it is held to `vm.known_hosts_problem` too.
+    vm.ArgvRefused otherwise."""
+    problem = vm.path_problem("remote key_path", entry.get("key_path")) or (
+        vm.known_hosts_problem(
+            "remote known_hosts_path", entry.get("known_hosts_path")))
+    if problem:
+        raise vm.ArgvRefused(problem)
     return [
         "-i", entry["key_path"],
         "-o", "BatchMode=yes",
@@ -135,22 +178,51 @@ def _ssh_argv(entry: dict, command: str) -> list[str]:
     options there, so a command that begins with `-` would otherwise be taken
     as an option of the HOST's ssh client instead of being sent to the remote
     (flag #806). The client consumes the `--`; the remote receives `command`
-    unchanged."""
+    unchanged.
+
+    `--` cannot protect the destination, which comes before it, so that
+    element is built by `vm.ssh_destination`: a valid user and host, never an
+    option. vm.ArgvRefused otherwise, and for a command holding a NUL byte,
+    which no process can be started with."""
+    destination = vm.ssh_destination(entry.get("user"), entry.get("host"))
+    if "\0" in command:
+        raise vm.ArgvRefused("the remote command holds a NUL byte")
     return [
         "ssh",
         *_ssh_options(entry),
-        "-p", str(entry["port"]),
-        f"{entry['user']}@{entry['host']}",
+        "-p", str(_port(entry)),
+        destination,
         "--",
         command,
     ]
 
 
+def _port(entry: dict) -> int:
+    """The entry's port as a port number (vm.ArgvRefused otherwise)."""
+    port = entry.get("port", 22)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise vm.ArgvRefused("remote port must be 1..65535")
+    return port
+
+
+def _remote_spec(entry: dict, path: str) -> str:
+    """`user@host:<path>` for scp. The destination comes from
+    `vm.ssh_destination`, so the spec always begins with a valid user name:
+    it cannot be read as an scp option, and a user or host holding `:` or
+    `@` cannot move where the path starts. vm.ArgvRefused otherwise."""
+    return f"{vm.ssh_destination(entry.get('user'), entry.get('host'))}:{path}"
+
+
 def _scp_argv(entry: dict, source: str, destination: str) -> list[str]:
+    """`--` ends option parsing, so neither path can become an scp option. A
+    NUL in a path is refused (vm.ArgvRefused): no process can be started
+    with one."""
+    if "\0" in source or "\0" in destination:
+        raise vm.ArgvRefused("a transfer path holds a NUL byte")
     return [
         "scp",
         *_ssh_options(entry),
-        "-P", str(entry["port"]),
+        "-P", str(_port(entry)),
         "--",
         source,
         destination,
@@ -197,6 +269,8 @@ def do_exec(name: object, command: object, timeout: int = SSH_TIMEOUT) -> dict:
         return error
     if not isinstance(command, str) or not command.strip():
         return _error("remote_exec_invalid", "remote exec command is empty")
+    if "\0" in command:
+        return _error("remote_exec_invalid", "remote exec command holds a NUL byte")
     assert entry is not None and isinstance(name, str)
     exit_code, stdout, stderr = _run(_ssh_argv(entry, command), timeout=timeout)
     return {
@@ -215,6 +289,8 @@ def do_push(name: object, src: object, dest: object) -> dict:
         return error
     if not isinstance(src, str) or not isinstance(dest, str) or not dest:
         return _error("remote_push_invalid", "push requires source and destination")
+    if "\0" in dest:
+        return _error("remote_push_invalid", "push destination holds a NUL byte")
     # One helper for both seats: the same roots and the same carved-out
     # sub-trees `./sc vm push` applies (vm.transfer_path).
     source, path_error = vm.transfer_path(src, "push")
@@ -224,7 +300,7 @@ def do_push(name: object, src: object, dest: object) -> dict:
     if not source.is_file():
         return _error("remote_push_invalid", "push source is not a file")
     assert entry is not None and isinstance(name, str)
-    target = f"{entry['user']}@{entry['host']}:{dest}"
+    target = _remote_spec(entry, dest)
     exit_code, stdout, stderr = _run(
         _scp_argv(entry, str(source), target), timeout=TRANSFER_TIMEOUT
     )
@@ -248,6 +324,8 @@ def do_pull(name: object, src: object, dest: object) -> dict:
         return _error("remote_pull_invalid", "pull requires source and destination")
     if not dest:
         return _error("remote_pull_invalid", "pull requires source and destination")
+    if "\0" in src:
+        return _error("remote_pull_invalid", "pull source holds a NUL byte")
     destination, path_error = vm.transfer_path(dest, "pull")
     if path_error:
         return path_error
@@ -257,7 +335,7 @@ def do_pull(name: object, src: object, dest: object) -> dict:
     except OSError as exc:
         return _error("remote_pull_invalid", f"pull destination unusable: {exc}")
     assert entry is not None and isinstance(name, str)
-    source = f"{entry['user']}@{entry['host']}:{src}"
+    source = _remote_spec(entry, src)
     exit_code, stdout, stderr = _run(
         _scp_argv(entry, source, str(destination)), timeout=TRANSFER_TIMEOUT
     )
@@ -312,6 +390,10 @@ def add_remote(name: object, entry: dict) -> dict:
         return vm.operation_error(
             "add", "remote_config_invalid", "remote port must be 1..65535"
         )
+    # Say so now, not at the first exec: `_connection` refuses these shapes
+    # every time the entry is used, whoever wrote it.
+    if problem := _shape_problem(entry):
+        return vm.operation_error("add", "remote_config_invalid", problem)
     assert isinstance(name, str)
     remotes = read_all()
     remotes[name] = entry
@@ -345,6 +427,15 @@ LINK_NEXT = {
 }
 
 
+# `remote_known_hosts_invalid` for the file the broker manages itself: it
+# cannot be named to ssh from this checkout, so "omit it" is not a way out.
+MANAGED_KNOWN_HOSTS_NEXT = (
+    "re-run ./sc remote add with an absolute --known-hosts-path that holds "
+    "no whitespace and none of # % $ \" ' \\ - the file the broker would "
+    "manage under this checkout's path cannot be used"
+)
+
+
 def verify_remote(name: str) -> dict:
     """Test the SAVED remote once over SSH; pass/fail and the next step.
 
@@ -366,11 +457,15 @@ def verify_remote(name: str) -> dict:
         response = do_status(name)
     ok = response.get("ok") is True
     code = str(response.get("error") or "remote_unreachable")
+    managed = (code == "remote_known_hosts_invalid"
+               and response.get("known_hosts") == "managed")
     check = {
         "check": "ssh", "ok": ok,
         "skipped": not ok and code == "broker_unreachable",
         "output": str(response.get("output") or "")[:300],
-        "next": None if ok else LINK_NEXT.get(code, LINK_NEXT["remote_unreachable"]),
+        "next": None if ok else (
+            MANAGED_KNOWN_HOSTS_NEXT if managed
+            else LINK_NEXT.get(code, LINK_NEXT["remote_unreachable"])),
     }
     return {"passed": ok, "checks": [check]}
 

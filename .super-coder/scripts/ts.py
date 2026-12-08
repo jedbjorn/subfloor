@@ -362,14 +362,36 @@ def _remote(cfg: dict, host: str, command: str, timeout: int) -> RemoteResult:
 SUPPORTED_SHELLS = "sh, bash, zsh or fish"
 
 
+# What ssh itself exits with when the session could not be set up or was cut
+# off (refused, unreachable, denied by the ACL): the one trailer-less return
+# code with a single meaning. Any other one has two possible causes, and the
+# code cannot tell them apart:
+#   - the session ran and its login shell ended without printing the
+#     trailer. A macOS node returns 0 there (see above); every other host
+#     passes the shell's own status through, so a login shell that cannot
+#     run the wrapper (csh, nu) shows up as 1 or 2, not as 0;
+#   - `tailscale` itself failed before any session (tailscaled not running,
+#     no ssh client on the host, a usage error), which is also a small
+#     non-zero code.
+# So the message names both and points at stderr, which says which.
+SSH_SESSION_FAILED = 255
+NO_STATUS_CAUSES = (
+    f"either the login shell on that host is not {SUPPORTED_SHELLS}, or "
+    "`tailscale` itself failed before a session started; read stderr"
+)
+
+
+def _session_failed(transport: int) -> bool:
+    """Whether a trailer-less result is ssh's own "the session failed"."""
+    return transport == SSH_SESSION_FAILED
+
+
 def _status_unknown_message(host: str, transport: int) -> str:
     """Cause first: callers may show only the start of this."""
-    if transport == 0:
-        cause = ("the session ran, so the login shell on that host is "
-                 f"probably not {SUPPORTED_SHELLS}, or it was killed before "
-                 "it finished")
-    else:
+    if _session_failed(transport):
         cause = "the session failed or was cut off; stderr has the reason"
+    else:
+        cause = NO_STATUS_CAUSES
     return (f"exit status unknown on '{host}': `tailscale ssh` returned "
             f"{transport} without the status trailer, so this is a failure; "
             f"{cause}.")
@@ -531,8 +553,9 @@ def _probe(cfg: dict, host: str, timeout: int = 20) -> tuple[bool, str, str | No
     only when the remote side reports exit status 0: the return code of
     `tailscale ssh` alone is not proof (see "the remote exit status" above),
     and a host whose status cannot be read would fail every exec the same
-    way. The code is EXIT_STATUS_UNKNOWN when the session ran but no status
-    came back, which is a login shell problem, not an access problem."""
+    way. The code is EXIT_STATUS_UNKNOWN when no status came back and the
+    transport did not return ssh's own failure code (255): the login shell
+    or `tailscale` itself, not an access problem (see NO_STATUS_CAUSES)."""
     try:
         result = _remote(cfg, host, "echo ok", timeout)
     except ArgvRefused as e:
@@ -544,7 +567,7 @@ def _probe(cfg: dict, host: str, timeout: int = 20) -> tuple[bool, str, str | No
     except OSError as e:
         return False, _not_started(cfg, e)[1], None
     out = (result.stdout + result.stderr).strip()
-    if result.status is None and result.transport == 0:
+    if result.status is None and not _session_failed(result.transport):
         return False, out, EXIT_STATUS_UNKNOWN
     return result.status == 0, out, None
 
@@ -558,7 +581,9 @@ def _check_ssh(cfg: dict, hosts: list[str] | None = None) -> tuple[bool, str, st
     """
     declared = _scope(cfg, hosts)
     if not declared:
-        return False, "no allowed_hosts or readonly_hosts configured — nothing to probe."
+        return (False,
+                "no allowed_hosts or readonly_hosts configured — nothing to probe.",
+                None)
     targets = declared if hosts else declared[:1]
     passed, failed, codes = [], [], set()
     for host in targets:
@@ -568,9 +593,9 @@ def _check_ssh(cfg: dict, hosts: list[str] | None = None) -> tuple[bool, str, st
             passed.append(f"tailscale ssh to '{host}' works: {out or 'ok'}")
         elif code == EXIT_STATUS_UNKNOWN:
             failed.append(
-                f"tailscale ssh to '{host}' as {user} connected, but the "
-                "login shell there did not report an exit status: sc ts exec "
-                f"needs {SUPPORTED_SHELLS} as that user's login shell."
+                f"tailscale ssh to '{host}' as {user} did not report an "
+                f"exit status: {NO_STATUS_CAUSES}. sc ts exec needs one of "
+                "those as that user's login shell."
                 + (f"\n{out}" if out else ""))
         else:
             failed.append(
@@ -759,9 +784,11 @@ LINK_NEXT = {
     ),
     # Not a check: the cause a failed `ssh` check may name in `error`.
     EXIT_STATUS_UNKNOWN: (
-        f"make {SUPPORTED_SHELLS} the login shell of that user on the host "
-        "(for example `chsh -s /bin/bash` there), or declare a user that "
-        "has one with ./sc ts add-host <user>@<host>; then re-run this command"
+        "read the output: if `tailscale` itself failed before a session "
+        "started, fix that on this host (./sc ts status). Otherwise make "
+        f"{SUPPORTED_SHELLS} the login shell of that user on the host (for "
+        "example `chsh -s /bin/bash` there), or declare a user that has "
+        "one with ./sc ts add-host <user>@<host>; then re-run this command"
     ),
 }
 
