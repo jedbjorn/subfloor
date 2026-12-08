@@ -420,7 +420,12 @@ class Adoption:
                 if not match:
                     continue
                 self.mac = match.group(1).lower()
-                if len(fields) >= 3 and fields[1].lower() == "network":
+                # The name comes from virsh and goes back to it as an
+                # argument. One that begins with `-` would be read as an
+                # option, so adoption carries on without a network (no
+                # lease lookup, no reservation).
+                if (len(fields) >= 3 and fields[1].lower() == "network"
+                        and not fields[2].startswith("-")):
                     self.network = fields[2]
                 break
         if self.mac:

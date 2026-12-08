@@ -799,6 +799,14 @@ def _virsh(cfg: dict, *args: str) -> list[str]:
     and an element may begin with `-` only when it is one of the engine's own
     flags (VIRSH_FLAGS). A domain, snapshot or network name that begins with
     `-` would be read by virsh as an option. ArgvRefused otherwise.
+
+    That allowance is by VALUE: this function cannot tell a flag the engine
+    wrote from a name that is spelled exactly like one. The block's domain
+    and snapshot, and a snapshot name from a request, are held to shapes that
+    cannot begin with `-`. A name that comes back from virsh itself (a
+    snapshot or network made outside the engine) is not, so the caller must
+    drop one that begins with `-` before it gets here, as `do_snapshot_list`
+    does.
     """
     if problem := libvirt_uri_problem(cfg.get("libvirt_uri")):
         raise ArgvRefused(problem)
@@ -1344,17 +1352,19 @@ def do_snapshot_list() -> dict:
     )
     current = current_output.strip() if current_ok else None
     snapshots = []
+    # A snapshot made outside the engine can be named anything, including
+    # exactly like one of the engine's own virsh flags, which `_virsh` could
+    # not tell apart. A name that begins with `-` is therefore never handed
+    # back to virsh: it is reported as skipped. No engine verb can create,
+    # delete or revert to such a name either (the snapshot name rule).
+    skipped = [name for name in names if name.startswith("-")]
     for name in names:
-        try:
-            argv = _virsh(cfg, "snapshot-info", domain, "--snapshotname", name)
-        except ArgvRefused:
-            # A snapshot made outside the engine whose name virsh would read
-            # as an option: list it, never hand it back to virsh.
-            snapshots.append({
-                "name": name, "creation_time": None, "current": name == current,
-            })
+        if name in skipped:
             continue
-        info_ok, info = _run(argv, timeout=DOMAIN_STATE_TIMEOUT)
+        info_ok, info = _run(
+            _virsh(cfg, "snapshot-info", domain, "--snapshotname", name),
+            timeout=DOMAIN_STATE_TIMEOUT,
+        )
         if not info_ok:
             return {
                 "ok": False,
@@ -1365,7 +1375,14 @@ def do_snapshot_list() -> dict:
             "creation_time": _snapshot_creation_time(info),
             "current": name == current,
         })
-    return {"ok": True, "domain": domain, "snapshots": snapshots}
+    result = {"ok": True, "domain": domain, "snapshots": snapshots}
+    if skipped:
+        result["skipped"] = skipped
+        result["output"] = (
+            f"skipped {len(skipped)} snapshot name(s) that begin with '-', "
+            "which virsh would read as options: " + ", ".join(skipped)
+        )
+    return result
 
 
 def do_snapshot_create(name: str) -> dict:
@@ -3149,9 +3166,13 @@ def run_operation(operation: str, *, command: str | None = None,
             snapshots = response["snapshots"]
             if not isinstance(snapshots, list):
                 raise TypeError
+            skipped = response.get("skipped") or []
+            if not isinstance(skipped, list):
+                raise TypeError
             return operation_success(operation, {
                 "domain": response["domain"],
                 "snapshots": snapshots,
+                **({"skipped": skipped} if skipped else {}),
             })
         if operation in {"snapshot_create", "snapshot_delete"}:
             return operation_success(operation, {
@@ -3568,13 +3589,17 @@ def _human_result(value: dict) -> str:
     if operation == "restart":
         return f"VM restarted · SSH ready after {result['ssh']['attempts']} attempt(s)"
     if operation == "snapshot_list":
-        if not result["snapshots"]:
-            return "No VM snapshots"
-        return "\n".join(
+        lines = [
             f"{'*' if item['current'] else ' '} {item['name']}"
             f" · {item.get('creation_time') or 'creation time unavailable'}"
             for item in result["snapshots"]
-        )
+        ] or ["No VM snapshots"]
+        if result.get("skipped"):
+            lines.append(
+                "skipped (name begins with '-'): "
+                + ", ".join(str(name) for name in result["skipped"])
+            )
+        return "\n".join(lines)
     if operation == "snapshot_create":
         return f"Created VM snapshot '{result['snapshot']}'"
     if operation == "snapshot_delete":
