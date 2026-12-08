@@ -194,10 +194,42 @@ def _ts(cfg: dict, *args: str) -> list[str]:
     return [_bin(cfg), *args]
 
 
+class ArgvRefused(ValueError):
+    """`_ssh_argv` was asked for an argv with an element the host's ssh
+    client could read as one of its own options. Nothing is run."""
+
+
+def _name_problem(cfg: dict, host: str) -> str | None:
+    """Why `[user@]host` must not become an argv element, or None. A
+    hand-edited block is not validated on the way in."""
+    user = _user_for(cfg, host)
+    if not valid_host(host) or (user and not valid_user(user)):
+        return (f"exec: the saved host or user name for '{host}' is "
+                "not a valid name; fix the ts block")
+    return None
+
+
 def _ssh_argv(cfg: dict, host: str, remote: str) -> list[str]:
     """A `tailscale ssh [user@]host <command>` invocation. Auth is the host
     node's tailnet identity governed by the tailnet's SSH ACLs — no key, no
-    password prompt, so it stays non-interactive without BatchMode."""
+    password prompt, so it stays non-interactive without BatchMode.
+
+    This is the one place the argv is built, so the rule lives here: no
+    element after `ssh` may begin with `-`. The ssh client that `tailscale
+    ssh` runs keeps reading options after the destination, so a remote string
+    that begins with a dash would be taken as an option of the HOST's ssh
+    client instead of being sent to the remote side (flag #806). The target
+    is held to HOST_NAME / USER_NAME, and a remote string whose first
+    non-blank character is a dash is refused with ArgvRefused. Every caller
+    sends the status wrapper below, which begins with fixed text, so a
+    caller's command is never the start of the element whatever it is.
+    """
+    if problem := _name_problem(cfg, host):
+        raise ArgvRefused(problem)
+    if remote.lstrip()[:1] == "-":
+        raise ArgvRefused(
+            "exec: the remote command would begin with '-' and be read as "
+            "an ssh option on the host; nothing was run")
     user = _user_for(cfg, host)
     target = f"{user}@{host}" if user else host
     return [_bin(cfg), "ssh", target, remote]
@@ -311,12 +343,14 @@ def _split_status_trailer(stdout: str, nonce: str) -> tuple[int | None, str]:
 
 def _remote(cfg: dict, host: str, command: str, timeout: int) -> RemoteResult:
     """Run `command` on `host` and establish its exit status from the trailer.
-    FileNotFoundError and subprocess.TimeoutExpired are the caller's to map."""
+    ArgvRefused, FileNotFoundError and subprocess.TimeoutExpired are the
+    caller's to map."""
     nonce = secrets.token_hex(16)
     remote = _with_status_trailer(command, nonce)
     # The exec verb deliberately accepts an arbitrary remote command, as it
-    # did before the wrapper. _ssh_argv builds a fixed host-side argv and
-    # never invokes a host shell; do_exec has checked the host and user names.
+    # did before the wrapper. _ssh_argv builds a fixed host-side argv, never
+    # invokes a host shell, and refuses (ArgvRefused) a host or user name that
+    # is not a valid name and a remote string that begins with a dash.
     p = subprocess.run(_ssh_argv(cfg, host, remote),  # codeql[py/command-line-injection]
                        capture_output=True, text=True, timeout=timeout)
     status, stdout = _split_status_trailer(p.stdout, nonce)
@@ -477,6 +511,8 @@ def _probe(cfg: dict, host: str, timeout: int = 20) -> tuple[bool, str]:
     read would fail every exec the same way."""
     try:
         result = _remote(cfg, host, "echo ok", timeout)
+    except ArgvRefused as e:
+        return False, str(e)
     except FileNotFoundError as e:
         return False, f"command not found: {e.filename} — is it installed on the host?"
     except subprocess.TimeoutExpired:
@@ -589,18 +625,18 @@ def do_exec(host: str, command: str, timeout: int = 120) -> dict:
     if denied := _denied(cfg, host):
         return {"ok": False, "exit": -1, "stdout": "", "stderr": denied}
     # A hand-edited block is not validated on the way in; never build an argv
-    # element that could be read as an option.
-    user = _user_for(cfg, host)
-    if not valid_host(host) or (user and not valid_user(user)):
-        return {"ok": False, "exit": -1, "stdout": "",
-                "stderr": f"exec: the saved host or user name for '{host}' is "
-                          "not a valid name; fix the ts block"}
+    # element that could be read as an option. _ssh_argv refuses the same
+    # names for every caller; this answers before the read-only table does.
+    if problem := _name_problem(cfg, host):
+        return {"ok": False, "exit": -1, "stdout": "", "stderr": problem}
     if host in (cfg.get("readonly_hosts") or []) and (
         token := readonly_refusal(command)
     ):
         return _readonly_refused(token)
     try:
         result = _remote(cfg, host, command, timeout)
+    except ArgvRefused as e:
+        return {"ok": False, "exit": -1, "stdout": "", "stderr": str(e)}
     except FileNotFoundError as e:
         return {"ok": False, "exit": 127, "stdout": "",
                 "stderr": f"command not found: {e.filename} — is tailscale installed on the host?"}

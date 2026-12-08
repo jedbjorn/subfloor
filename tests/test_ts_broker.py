@@ -443,6 +443,80 @@ class ExitStatusTests(unittest.TestCase):
                 self.assertIn(text, result["output"])
 
 
+class OptionShapedCommandTests(unittest.TestCase):
+    """Flag #806: the ssh client that `tailscale ssh` runs keeps reading
+    options after the destination, so a command that begins with a dash was
+    taken as an option of the HOST's ssh client. No element after `ssh` may
+    begin with a dash, whatever the caller sends."""
+
+    COMMANDS = ("-V", "-oProxyCommand=x", "-F/tmp/x", "--", "-", " -V",
+                "\t-oProxyCommand=x", "\n-V", "-- -V", "-V; true")
+
+    def assert_no_option(self, argv):
+        self.assertEqual(argv[:3], ["tailscale", "ssh", "tester@build-box"])
+        self.assertEqual(len(argv), 4)
+        for element in argv[2:]:
+            self.assertNotEqual(element.lstrip()[:1], "-", argv)
+
+    def test_exec_never_puts_the_command_at_the_start_of_an_argv_element(self):
+        for command in self.COMMANDS:
+            with self.subTest(command=command), \
+                 mock.patch.object(ts, "read", return_value=SAVED), \
+                 mock.patch.object(ts.secrets, "token_hex", return_value="ab" * 16), \
+                 mock.patch("subprocess.run", side_effect=remote_shell(127)) as run:
+                result = ts.do_exec("build-box", command)
+                run.assert_called_once()
+                argv = run.call_args[0][0]
+                self.assert_no_option(argv)
+                # The command still goes to the remote side, unchanged.
+                self.assertEqual(
+                    argv[3], ts._with_status_trailer(command, "ab" * 16))
+                self.assertEqual(result["exit"], 127)
+
+    def test_the_wrapper_starts_with_fixed_text_for_any_command(self):
+        for command in (*self.COMMANDS, "", "'", "\\", "\x00"):
+            with self.subTest(command=command):
+                wrapped = ts._with_status_trailer(command, "ab" * 16)
+                self.assertTrue(wrapped.startswith('test -z "$FISH_VERSION" && eval '))
+
+    def test_the_argv_builder_refuses_a_remote_string_that_begins_with_a_dash(self):
+        # The rule is held where the argv is built, for a caller that does
+        # not go through the wrapper.
+        for remote in self.COMMANDS:
+            with self.subTest(remote=remote):
+                with self.assertRaises(ts.ArgvRefused):
+                    ts._ssh_argv(SAVED, "build-box", remote)
+        self.assert_no_option(ts._ssh_argv(SAVED, "build-box", "echo -V"))
+
+    def test_the_argv_builder_refuses_an_option_shaped_host_or_user(self):
+        for cfg, host in (
+            ({"allowed_hosts": ["-oFoo"]}, "-oFoo"),
+            ({"allowed_hosts": ["h"], "ssh_user": "-oFoo"}, "h"),
+            ({"allowed_hosts": ["h"], "ssh_users": {"h": "-oProxyCommand=x"}}, "h"),
+        ):
+            with self.subTest(cfg=cfg):
+                with self.assertRaises(ts.ArgvRefused):
+                    ts._ssh_argv(cfg, host, "echo ok")
+
+    def test_the_link_probe_gets_the_same_refusal(self):
+        cfg = {"allowed_hosts": ["h"], "ssh_users": {"h": "-oProxyCommand=x"}}
+        with mock.patch("subprocess.run") as run:
+            result = ts.validate("ssh", cfg, ["h"])
+        self.assertFalse(result["ok"])
+        self.assertIn("not a valid name", result["output"])
+        run.assert_not_called()
+
+    def test_a_refusal_from_the_argv_builder_is_a_normal_exec_failure(self):
+        with mock.patch.object(ts, "read", return_value=SAVED), \
+             mock.patch.object(ts, "_with_status_trailer", return_value="-V"), \
+             mock.patch("subprocess.run") as run:
+            result = ts.do_exec("build-box", "uptime")
+        self.assertEqual(result["exit"], -1)
+        self.assertFalse(result["ok"])
+        self.assertIn("ssh option", result["stderr"])
+        run.assert_not_called()
+
+
 class WrapperInRealShellTests(unittest.TestCase):
     """The wrapped command, run by each login shell the hosts use. The fake
     transport hands the string to a local shell exactly as the remote side
