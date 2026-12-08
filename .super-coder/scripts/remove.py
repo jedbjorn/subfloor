@@ -10,7 +10,9 @@ quiesced repo runtime, and a verified WAL-safe database backup.  Machine-wide
 harnesses, credentials, shared engine-base images, project files, branches, and
 unrelated Git configuration are outside this command's ownership boundary.
 Install-labeled fork-extension images and dependency volumes are removed only
-after the verified backup gate.
+after the verified backup gate.  A host-runtime install does not need Docker:
+when a Docker CLI is present but its daemon does not answer, that cleanup is
+skipped and reported, never claimed.
 Managed Mac installs retain the verified owner archive outside the checkout.
 
 Usage:
@@ -53,6 +55,8 @@ BACKUP_IGNORE_COMMENT = "# subfloor removal backup — preserved after make dos-
 MANAGED_WORKTREES = ".sc-worktrees"
 VISUAL_QA_WORKFLOW = Path(".github/workflows/subfloor-visual-qa.yml")
 VISUAL_QA_MARKER = "# managed-by: subfloor — visual-qa shim "
+
+DOCKER_PROBE_SECONDS = 20
 
 _ACTIVE_MANIFEST: Path | None = None
 _ACTIVE_DATA: dict | None = None
@@ -178,6 +182,7 @@ def show_plan(
     added: list[str],
     *,
     mac_archive: Path | None = None,
+    docker_note: list[str] | None = None,
 ) -> None:
     print("subfloor remove — teardown plan")
     print(f"  repository : {repo_root}")
@@ -196,6 +201,10 @@ def show_plan(
             print(f"    added    {path}")
     print("  remove     : repo runtime, engine, generated state, shell worktrees,")
     print("               install-owned extension images/volumes and integration")
+    if docker_note:
+        print(f"  docker     : {docker_note[0]}")
+        for line in docker_note[1:]:
+            print(f"               {line}")
     print("  scaffolds  : remove only unchanged installer-owned placeholders")
     print("  preserve   : project files, branches, unrelated Git config, shared")
     print("               machine tools, harness profiles,")
@@ -290,6 +299,7 @@ def removal_manifest(repo_root: Path, destination: Path) -> dict:
         "engine_ref": engine_ref or None,
         "status": "preparing",
         "removed": [],
+        "skipped": [],
         "preserved": [str(destination)],
         "errors": [],
     }
@@ -569,6 +579,62 @@ def remove_installation(repo_root: Path) -> tuple[list[str], list[str]]:
     return removed, preserved
 
 
+def host_runtime_selected(repo_root: Path) -> bool:
+    """Whether this install's lifecycle runs on the host, with no Docker in it."""
+    import runtime
+
+    return runtime.read_mode(repo_root / ".super-coder" / "instance.json") == runtime.HOST
+
+
+def docker_daemon_problem(repo_root: Path) -> str | None:
+    """Why the Docker daemon cannot be asked anything, in one line.
+
+    None when there is no Docker CLI (nothing to ask with) or the daemon
+    answers. Uses the caller's own Docker selection, the one the dev-kit
+    cleanup would use.
+    """
+    docker = shutil.which("docker")
+    if docker is None:
+        return None
+    try:
+        result = subprocess.run(
+            [docker, "version", "--format", "{{.Server.Version}}"], cwd=repo_root,
+            capture_output=True, text=True, check=False, timeout=DOCKER_PROBE_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return f"the daemon did not answer within {DOCKER_PROBE_SECONDS} seconds"
+    except OSError as exc:
+        return f"cannot run docker: {exc}"
+    if result.returncode == 0 and result.stdout.strip():
+        return None
+    lines = [line.strip() for line in (result.stderr or result.stdout).splitlines() if line.strip()]
+    return lines[0] if lines else f"docker version exited {result.returncode}"
+
+
+def skipped_devkit_cleanup(repo_root: Path, problem: str) -> list[str]:
+    """The lines that say the Docker dev-kit cleanup is not done, and why."""
+    return [
+        f"dev-kit cleanup NOT performed: the Docker daemon is not reachable ({problem}).",
+        "This host-runtime install does not need Docker, so removal continues. Docker volumes",
+        "and images it created while on the sandbox runtime, if any, are still there.",
+        "With Docker running, check for them with:",
+        *(f"  {command}" for command in sandbox_devkit.owned_resource_queries(repo_root / ".super-coder")),
+    ]
+
+
+def docker_plan_note(repo_root: Path, *, host_runtime: bool) -> list[str] | None:
+    """What the plan must say about Docker before anything is touched."""
+    problem = docker_daemon_problem(repo_root)
+    if problem is None:
+        return None
+    if host_runtime:
+        return skipped_devkit_cleanup(repo_root, problem)
+    return [
+        f"the Docker daemon is not reachable ({problem}).",
+        "This sandbox-runtime install cannot be removed until it is: start Docker, then retry.",
+    ]
+
+
 def cleanup_devkit_resources(repo_root: Path, *, docker_binding=None) -> list[str]:
     if shutil.which("docker") is None:
         return []
@@ -701,7 +767,17 @@ def main(argv: list[str]) -> int:
             install.validate_gitignore(repo_root)
         except install.GitignoreError as exc:
             raise RemoveError(str(exc)) from exc
-        show_plan(repo_root, show_database, worktrees, edits, added, mac_archive=mac_archive)
+        # A managed Mac install removes its bound Docker state volume, so it
+        # always needs its daemon; only an install with no Docker binding can
+        # be removed without one.
+        host_runtime = managed_mac is None and host_runtime_selected(repo_root)
+        docker_note = (
+            docker_plan_note(repo_root, host_runtime=host_runtime) if managed_mac is None else None
+        )
+        show_plan(
+            repo_root, show_database, worktrees, edits, added,
+            mac_archive=mac_archive, docker_note=docker_note,
+        )
         if args.dry_run:
             print("dry-run: no services stopped and no files changed")
             return 0
@@ -737,7 +813,15 @@ def main(argv: list[str]) -> int:
             )
 
         if managed_mac is None:
-            data["removed"].extend(cleanup_devkit_resources(repo_root))
+            # Asked again here: the daemon may have started or stopped since
+            # the plan was shown, and the report must match what was done.
+            problem = docker_daemon_problem(repo_root) if host_runtime else None
+            if problem is None:
+                data["removed"].extend(cleanup_devkit_resources(repo_root))
+            else:
+                skipped = skipped_devkit_cleanup(repo_root, problem)
+                data["skipped"].append("docker " + " ".join(line.strip() for line in skipped))
+                print("→ docker " + "\n  ".join(skipped))
         else:
             from darwin_state_control import clear_removed_native_state
 

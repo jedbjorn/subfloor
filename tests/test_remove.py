@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -362,6 +362,187 @@ class RemoveSafetyGateTest(RemoveFixture):
         self.assertTrue(remove_mod._remove_path(link, self.repo))
         self.assertFalse(link.exists())
         self.assertEqual((outside / "keep").read_text(), "safe\n")
+
+
+class DockerDaemonUnreachableTest(RemoveFixture):
+    """Flag #801: a Docker CLI with no daemon behind it, per runtime."""
+
+    REASON = "Cannot connect to the Docker daemon at unix:///nonexistent.sock. Is the docker daemon running?"
+
+    def setUp(self) -> None:
+        super().setUp()
+        real_which = remove_mod.shutil.which
+        self.docker_present = True
+        which = mock.patch.object(
+            remove_mod.shutil, "which",
+            side_effect=lambda name, *a, **k: (
+                ("/fixture/bin/docker" if self.docker_present else None)
+                if name == "docker" else real_which(name, *a, **k)
+            ),
+        )
+        self.cleanup = mock.patch.object(
+            remove_mod.sandbox_devkit, "cleanup_owned_resources",
+            return_value=["docker volume fixture-volume"],
+        )
+        self.owned = self.cleanup.start()
+        which.start()
+        self.patchers += [self.cleanup, which]
+
+    @property
+    def queries(self) -> tuple[str, ...]:
+        return remove_mod.sandbox_devkit.owned_resource_queries(self.engine)
+
+    def select(self, runtime: str) -> None:
+        (self.engine / "instance.json").write_text(
+            json.dumps({"installed_at": "2026-07-31", "runtime": runtime}) + "\n"
+        )
+
+    def remove(self, *argv: str, daemon) -> tuple[int, str, str]:
+        """Run remove with the daemon probe answering `daemon` (a reason or None)."""
+        answers = daemon if isinstance(daemon, list) else None
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(
+                remove_mod, "docker_daemon_problem",
+                **({"side_effect": answers} if answers else {"return_value": daemon}),
+            ) as probe,
+            redirect_stdout(out), redirect_stderr(err),
+        ):
+            code = remove_mod.main(list(argv))
+        self.probe = probe
+        return code, out.getvalue(), err.getvalue()
+
+    def manifest(self) -> dict:
+        return json.loads((self.removal_dir() / "manifest.json").read_text())
+
+    def test_host_runtime_is_removed_and_reports_the_cleanup_it_skipped(self) -> None:
+        self.select("host")
+        queries = self.queries  # named from the checkout, which removal deletes
+        code, out, err = self.remove("--yes", daemon=self.REASON)
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("dev-kit cleanup NOT performed: the Docker daemon is not reachable", out)
+        self.assertIn(self.REASON, out)
+        for command in queries:
+            self.assertIn(command, out)
+        self.owned.assert_not_called()
+        manifest = self.manifest()
+        self.assertEqual(manifest["status"], "removed")
+        self.assertEqual(len(manifest["skipped"]), 1)
+        self.assertIn(self.REASON, manifest["skipped"][0])
+        self.assertIn(queries[0], manifest["skipped"][0])
+        self.assertFalse([item for item in manifest["removed"] if item.startswith("docker ")])
+        self.assertEqual(manifest["database"]["integrity_check"], "ok")
+        self.assertFalse(self.engine.exists())
+        self.assertFalse((self.repo / "sc").exists())
+
+    def test_host_runtime_with_a_reachable_daemon_cleans_up_as_before(self) -> None:
+        self.select("host")
+        code, out, _err = self.remove("--yes", daemon=None)
+
+        self.assertEqual(code, 0)
+        self.owned.assert_called_once_with(self.engine, runner=subprocess.run)
+        self.assertNotIn("NOT performed", out)
+        self.assertNotIn("  docker     :", out)
+        manifest = self.manifest()
+        self.assertIn("docker volume fixture-volume", manifest["removed"])
+        self.assertEqual(manifest["skipped"], [])
+
+    def test_sandbox_runtime_is_still_refused_without_its_daemon(self) -> None:
+        self.select("sandbox")
+        self.owned.side_effect = remove_mod.sandbox_devkit.SandboxImageError(
+            f"command failed (1): docker volume ls: {self.REASON}"
+        )
+        code, out, err = self.remove("--yes", daemon=self.REASON)
+
+        self.assertEqual(code, 1)
+        self.assertIn("could not remove owned dev-kit resources", err)
+        self.assertIn("cannot be removed until it is", out)
+        self.assertNotIn("NOT performed", out)
+        self.assertTrue(self.engine.exists())
+        self.assertTrue((self.repo / "sc").exists())
+        manifest = self.manifest()
+        self.assertEqual((manifest["status"], manifest["skipped"]), ("partial", []))
+
+    def test_absent_key_is_the_sandbox_runtime(self) -> None:
+        self.assertFalse(remove_mod.host_runtime_selected(self.repo))
+        self.select("host")
+        self.assertTrue(remove_mod.host_runtime_selected(self.repo))
+
+    def test_no_docker_cli_is_unchanged(self) -> None:
+        self.select("host")
+        self.docker_present = False
+        out = io.StringIO()
+        with (
+            mock.patch.object(remove_mod.subprocess, "run", wraps=subprocess.run) as run,
+            redirect_stdout(out),
+        ):
+            self.assertEqual(remove_mod.main(["--yes"]), 0)
+
+        self.assertFalse([call for call in run.call_args_list if "docker" in str(call.args[0][0])])
+        self.owned.assert_not_called()
+        self.assertNotIn("docker", out.getvalue().replace("install-owned", ""))
+        manifest = self.manifest()
+        self.assertEqual((manifest["status"], manifest["skipped"]), ("removed", []))
+
+    def test_dry_run_says_what_the_real_run_will_do(self) -> None:
+        self.select("host")
+        _code, real_plan, _err = self.remove("--dry-run", daemon=self.REASON)
+        self.assertIn("dry-run: no services stopped and no files changed", real_plan)
+        self.assertIn("  docker     : dev-kit cleanup NOT performed", real_plan)
+        self.assertIn(self.REASON, real_plan)
+        for command in self.queries:
+            self.assertIn(command, real_plan)
+        self.assertTrue(self.engine.exists())
+        self.assertFalse((self.repo / ".sc-state/db_backups/removal").exists())
+        self.owned.assert_not_called()
+
+        self.select("sandbox")
+        _code, refused_plan, _err = self.remove("--dry-run", daemon=self.REASON)
+        self.assertIn("  docker     : the Docker daemon is not reachable", refused_plan)
+        self.assertIn("cannot be removed until it is", refused_plan)
+
+        _code, quiet_plan, _err = self.remove("--dry-run", daemon=None)
+        self.assertNotIn("  docker     :", quiet_plan)
+
+    def test_report_follows_the_daemon_as_it_is_when_the_cleanup_runs(self) -> None:
+        # Unreachable when the plan is shown, back by the time cleanup runs:
+        # the cleanup happens and nothing is reported as skipped.
+        self.select("host")
+        code, out, _err = self.remove("--yes", daemon=[self.REASON, None])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.probe.call_count, 2)
+        self.owned.assert_called_once()
+        self.assertNotIn("→ docker dev-kit cleanup NOT performed", out)
+        self.assertEqual(self.manifest()["skipped"], [])
+
+    def test_probe_reads_one_line_from_the_docker_cli(self) -> None:
+        def docker(returncode, stdout="", stderr=""):
+            return mock.patch.object(
+                remove_mod.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], returncode, stdout, stderr),
+            )
+
+        with docker(0, "29.10.1\n") as run:
+            self.assertIsNone(remove_mod.docker_daemon_problem(self.repo))
+        self.assertEqual(
+            run.call_args.args[0],
+            ["/fixture/bin/docker", "version", "--format", "{{.Server.Version}}"],
+        )
+        self.assertEqual(run.call_args.kwargs["timeout"], remove_mod.DOCKER_PROBE_SECONDS)
+        with docker(1, "", f"{self.REASON}\nmore detail\n"):
+            self.assertEqual(remove_mod.docker_daemon_problem(self.repo), self.REASON)
+        with docker(1):
+            self.assertEqual(remove_mod.docker_daemon_problem(self.repo), "docker version exited 1")
+        with mock.patch.object(
+            remove_mod.subprocess, "run", side_effect=subprocess.TimeoutExpired("docker", 20),
+        ):
+            self.assertIn("did not answer within 20 seconds", remove_mod.docker_daemon_problem(self.repo))
+        self.docker_present = False
+        with docker(1) as run:
+            self.assertIsNone(remove_mod.docker_daemon_problem(self.repo))
+        run.assert_not_called()
 
 
 class TargetValidationTest(unittest.TestCase):
