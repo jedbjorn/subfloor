@@ -545,6 +545,122 @@ class DockerDaemonUnreachableTest(RemoveFixture):
         run.assert_not_called()
 
 
+class ManagedMacProviderDownTest(RemoveFixture):
+    """A Mac install that owns a Docker state volume needs its provider to be removed."""
+
+    DOWN = "Docker context failed: context \"fixture\": cannot connect to the provider socket"
+
+    def setUp(self) -> None:
+        super().setUp()
+        import state_switch
+
+        binding = state_switch.DockerBinding(
+            context="fixture", endpoint="unix:///fixture/docker.sock", daemon="daemon-id",
+            volume="subfloor-state-" + "c" * 32, image="sha256:" + "d" * 64,
+        )
+        # Selected the sandbox once, switched back to the host runtime since:
+        # the volume and its binding are still this install's.
+        self.record = state_switch.SwitchReceipt(
+            instance_id="c" * 32, transfer="t" * 32, source="docker", destination="native",
+            phase="ready", binding=binding, manifest=None,
+        )
+        control = mock.Mock(root=Path(self.tmp.name) / "state-switch")
+        (self.engine / "instance.json").write_text(
+            json.dumps({"installed_at": "2026-07-31", "runtime": "host", "instance_id": "c" * 32}) + "\n"
+        )
+        managed = mock.patch.object(
+            remove_mod, "inspect_mac_removal", return_value=(control, self.record)
+        )
+        self.owner = mock.patch.object(
+            remove_mod, "backup_and_remove_mac_owner",
+            side_effect=remove_mod.RemoveError("fixture stops after the provider gate"),
+        )
+        self.skip_probe = mock.patch.object(remove_mod, "docker_daemon_problem")
+        native = mock.patch.object(
+            remove_mod.instance_state, "_bound_private_state",
+            return_value=mock.Mock(
+                instance_id="c" * 32, database=Path(self.tmp.name) / "private" / "shell_db.db",
+            ),
+        )
+        native.start()
+        self.patchers.append(native)
+        managed.start()
+        self.archive_and_remove = self.owner.start()
+        self.unbound_probe = self.skip_probe.start()
+        self.patchers += [managed, self.owner, self.skip_probe]
+
+    def remove(self, *argv: str, provider) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(remove_mod, "mac_provider_problem", return_value=provider) as probe,
+            mock.patch.object(remove_mod, "new_backup_dir", return_value=Path(self.tmp.name) / "backup"),
+            redirect_stdout(out), redirect_stderr(err),
+        ):
+            code = remove_mod.main(list(argv))
+        probe.assert_called_once_with(self.engine, self.record)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_real_run_refuses_before_anything_is_stopped(self) -> None:
+        code, out, err = self.remove("--yes", provider=self.DOWN)
+
+        self.assertEqual(code, 1)
+        self.assertIn("  docker     : removal will be refused: the Docker provider bound to this install", out)
+        self.assertIn("remove: the Docker provider bound to this install is not reachable", err)
+        self.assertIn("docker --context fixture info", err)
+        self.assertIn(self.record.binding.volume, err)
+        remove_mod.quiesce_runtime.assert_not_called()
+        self.archive_and_remove.assert_not_called()
+        self.assertTrue(self.engine.exists())
+        self.assertFalse((self.repo / ".sc-state/db_backups").exists())
+
+    def test_host_runtime_selection_does_not_make_the_volume_skippable(self) -> None:
+        # The install is on the host runtime, and the unbound-install skip is
+        # never consulted: its Docker state volume is data, not a cache.
+        code, out, _err = self.remove("--yes", provider=self.DOWN)
+
+        self.assertEqual(code, 1)
+        self.assertNotIn("NOT performed", out)
+        self.unbound_probe.assert_not_called()
+
+    def test_dry_run_says_removal_will_be_refused(self) -> None:
+        code, out, err = self.remove("--dry-run", provider=self.DOWN)
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("  docker     : removal will be refused: the Docker provider bound to this install", out)
+        self.assertIn("Start that provider, check `docker --context fixture info`, then retry.", out)
+        self.assertIn("dry-run: no services stopped and no files changed", out)
+        remove_mod.quiesce_runtime.assert_not_called()
+
+    def test_a_reachable_provider_goes_on_to_the_archive_and_volume_removal(self) -> None:
+        code, out, err = self.remove("--yes", provider=None)
+
+        self.assertEqual(code, 1)  # the fixture's own stop, after the gate
+        self.assertIn("fixture stops after the provider gate", err)
+        self.assertNotIn("  docker     :", out)
+        remove_mod.quiesce_runtime.assert_called_once_with(self.repo, mac_phase="ready")
+        self.archive_and_remove.assert_called_once()
+
+    def test_probe_asks_the_bound_daemon_and_reports_one_line(self) -> None:
+        import darwin_docker_state
+
+        failure = remove_mod.state_relocation.RelocationError("Docker info failed: cannot connect\nsecond line")
+        with mock.patch.object(
+            darwin_docker_state.DockerOwner, "validate_backend", side_effect=failure,
+        ) as validate:
+            self.assertEqual(
+                remove_mod.mac_provider_problem(self.engine, self.record),
+                "Docker info failed: cannot connect",
+            )
+        validate.assert_called_once_with(require_image=False)
+        with mock.patch.object(
+            darwin_docker_state.DockerOwner, "validate_backend",
+            side_effect=subprocess.TimeoutExpired("docker", 20),
+        ):
+            self.assertIn("timed out", remove_mod.mac_provider_problem(self.engine, self.record))
+        with mock.patch.object(darwin_docker_state.DockerOwner, "validate_backend"):
+            self.assertIsNone(remove_mod.mac_provider_problem(self.engine, self.record))
+
+
 class TargetValidationTest(unittest.TestCase):
     def test_source_repo_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

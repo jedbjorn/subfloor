@@ -635,6 +635,33 @@ def docker_plan_note(repo_root: Path, *, host_runtime: bool) -> list[str] | None
     ]
 
 
+def mac_provider_problem(engine: Path, record) -> str | None:
+    """Why a managed Mac install's bound Docker provider cannot be used, in one line.
+
+    Removal archives and removes the install's Docker state volume through
+    that provider, whichever runtime is selected now, so it is asked before
+    anything is stopped. None when it answers as the daemon that was bound.
+    """
+    from darwin_docker_state import DockerOwner
+
+    try:
+        DockerOwner(engine, record.instance_id, record.binding).validate_backend(require_image=False)
+    except (state_relocation.RelocationError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
+        return lines[0] if lines else type(exc).__name__
+    return None
+
+
+def mac_provider_refusal(record, problem: str) -> list[str]:
+    """The lines that say a managed Mac install cannot be removed yet."""
+    context = record.binding.context
+    return [
+        f"removal will be refused: the Docker provider bound to this install is not reachable ({problem}).",
+        f"Its state volume {record.binding.volume} is archived and removed through Docker context",
+        f"'{context}'. Start that provider, check `docker --context {context} info`, then retry.",
+    ]
+
+
 def cleanup_devkit_resources(repo_root: Path, *, docker_binding=None) -> list[str]:
     if shutil.which("docker") is None:
         return []
@@ -771,9 +798,12 @@ def main(argv: list[str]) -> int:
         # always needs its daemon; only an install with no Docker binding can
         # be removed without one.
         host_runtime = managed_mac is None and host_runtime_selected(repo_root)
-        docker_note = (
-            docker_plan_note(repo_root, host_runtime=host_runtime) if managed_mac is None else None
-        )
+        refusal = None
+        if managed_mac is None:
+            docker_note = docker_plan_note(repo_root, host_runtime=host_runtime)
+        else:
+            problem = mac_provider_problem(engine, record)
+            docker_note = refusal = None if problem is None else mac_provider_refusal(record, problem)
         show_plan(
             repo_root, show_database, worktrees, edits, added,
             mac_archive=mac_archive, docker_note=docker_note,
@@ -781,6 +811,10 @@ def main(argv: list[str]) -> int:
         if args.dry_run:
             print("dry-run: no services stopped and no files changed")
             return 0
+        if refusal is not None:
+            # Known before anything is stopped: refuse here, with every
+            # service still running and nothing uninstalled.
+            raise RemoveError(" ".join(refusal).removeprefix("removal will be refused: "))
         if not args.yes:
             confirm(repo_root)
 
