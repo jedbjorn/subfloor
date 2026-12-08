@@ -304,9 +304,12 @@ def _remote(cfg: dict, host: str, command: str, timeout: int) -> RemoteResult:
     """Run `command` on `host` and establish its exit status from the trailer.
     FileNotFoundError and subprocess.TimeoutExpired are the caller's to map."""
     nonce = secrets.token_hex(16)
-    p = subprocess.run(
-        _ssh_argv(cfg, host, _with_status_trailer(command, nonce)),
-        capture_output=True, text=True, timeout=timeout)
+    remote = _with_status_trailer(command, nonce)
+    # The exec verb deliberately accepts an arbitrary remote command, as it
+    # did before the wrapper. _ssh_argv builds a fixed host-side argv and
+    # never invokes a host shell; do_exec has checked the host and user names.
+    p = subprocess.run(_ssh_argv(cfg, host, remote),  # codeql[py/command-line-injection]
+                       capture_output=True, text=True, timeout=timeout)
     status, stdout = _split_status_trailer(p.stdout, nonce)
     return RemoteResult(status, stdout, p.stderr, p.returncode)
 
