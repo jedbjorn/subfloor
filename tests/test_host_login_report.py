@@ -252,3 +252,46 @@ def test_sandbox_doctor_keeps_the_mounted_credential_file_report(host, capsys):
     out = capsys.readouterr().out
     assert "  claude    ✓ logged in" in out
     assert "  codex     ✓ logged in" in out
+
+
+class StopAfterSignInStep(Exception):
+    """Raised by the step that follows 3.1 so the installer goes no further."""
+
+
+def run_install_to_the_sign_in_step(tmp_path, argv):
+    """Drive the installer's `main` from its guards through step 3.1."""
+    import sc_wrapper
+
+    with mock.patch.object(install_mod, "REPO_ROOT", tmp_path), \
+            mock.patch.object(install_mod, "is_source_repo", return_value=False), \
+            mock.patch.object(install_mod, "already_installed", return_value=False), \
+            mock.patch.object(sc_wrapper, "check_install"), \
+            mock.patch.object(install_mod, "validate_gitignore"), \
+            mock.patch.object(install_mod, "install_provenance", return_value=(None, None)), \
+            mock.patch.object(install_mod.instance_state, "resolve",
+                              return_value=mock.Mock(instance_id="fixture-instance")), \
+            mock.patch.object(install_mod, "report_host_runtime"), \
+            mock.patch.object(install_mod, "report_docker"), \
+            mock.patch.object(install_mod.global_pointer, "reconcile"), \
+            mock.patch.object(install_mod, "ensure_gitignore", side_effect=StopAfterSignInStep), \
+            mock.patch.object(install_mod, "report_logins") as saved_files, \
+            mock.patch.object(install_mod, "report_host_logins") as session, \
+            pytest.raises(StopAfterSignInStep):
+        install_mod.main([*argv, "--skip-harness-install"])
+    return saved_files, session
+
+
+def test_host_install_step_reports_the_session_sign_in_not_the_saved_file(host, tmp_path, capsys):
+    saved_files, session = run_install_to_the_sign_in_step(tmp_path, ["--runtime", "host"])
+
+    session.assert_called_once_with()
+    saved_files.assert_not_called()
+    assert "Harness sign-in (this account session" in capsys.readouterr().out
+
+
+def test_sandbox_install_step_keeps_the_mounted_credential_file_report(host, tmp_path, capsys):
+    saved_files, session = run_install_to_the_sign_in_step(tmp_path, [])
+
+    saved_files.assert_called_once_with()
+    session.assert_not_called()
+    assert "the sandbox mounts these creds in" in capsys.readouterr().out
