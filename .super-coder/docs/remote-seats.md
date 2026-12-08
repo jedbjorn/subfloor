@@ -128,16 +128,19 @@ rules before they save.
 
 | Value | Shape |
 |---|---|
-| `ssh_user`, remote `user` | an account name: letters, digits, `_`, `.`, `-`, up to 64 characters, not starting with `.` or `-` |
-| `ssh_host`, remote `host` | a host name, FQDN or IPv4 address: letters, digits, `.`, `_`, `-`, starting and ending with a letter or digit. An IPv6 literal is not accepted: `ssh` needs it bare and `scp` needs it in brackets, so no one saved value worked for every verb |
-| `ssh_key_path`, `known_hosts_path`, remote `key_path`, `known_hosts_path` | a file path with no control character (newline, tab, NUL) that does not begin with `-` |
+| `ssh_user`, remote `user` | an account name: letters and digits (of any script), `_`, `.`, `-`, `+`, and single spaces inside the name; 1 to 128 characters; not starting with `-`, no space at either end. `@`, `:`, `/`, `\`, quotes, `$ % # ; & \|`, tabs and other whitespace are refused. So `Test User` and `tést` are accepted. `ssh` takes such a name whole; `scp`, which `pull` uses, has its own narrower check on the source user, so a name with a space or a non-ASCII letter may be refused by `scp` itself on `pull` |
+| `ssh_host`, remote `host` | a host name, FQDN or IPv4 address: letters, digits, `.`, `_`, `-`, starting and ending with a letter or digit. A trailing dot is not supported. An IPv6 address is not supported: `ssh` needs it bare and `scp` needs it in brackets, so no one saved value worked for every verb |
+| `ssh_key_path`, remote `key_path` | a file path with no control character (newline, tab, NUL) that does not begin with `-`. It may hold spaces: `ssh` takes the value of `-i` whole |
+| `known_hosts_path` (vm and remote) | the same, and also no whitespace and none of `#`, `%`, `$`, `"`, `'`, `\`. The path is passed inside `-o UserKnownHostsFile=...`, which `ssh` reads as a configuration line: a space splits it into two files, `#` after a space cuts it short, `%h` and `${VAR}` are expanded, a backslash is an escape and a lone quote makes `ssh` exit. The file the broker manages for a remote lives under the checkout, so a checkout whose path holds one of these characters needs an explicit `known_hosts_path` (`remote_known_hosts_invalid`) |
 | `ssh_port`, remote `port`, `mcp_port` | a port number, 1 to 65535. A `vm` block's unusable `ssh_port` falls back to 22, as before; an unusable `mcp_port` fails `mcp up` |
 | `domain` | a libvirt domain name: letters, digits, `_`, `.`, `+`, `:`, `-`, up to 128 characters, starting with a letter, digit or `_` |
 | `snapshot` | the snapshot name shape, `[a-z0-9][a-z0-9-]{0,31}` |
 | `libvirt_uri` | `driver:///path` for a local hypervisor (`qemu:///system`, `qemu:///session`). A URI with a transport, a host or a `?parameter` is refused: libvirt's `ext` transport and its `command` parameter name a program that `virsh` starts on the host |
 | a command, a guest path | sent as given after `--`, so it is never an option; a NUL byte is refused |
 
-The user and host rules are the ones `./sc ts` already applies to its names.
+The host rule is the one `./sc ts` applies to its names. The user rule is the seats' own: a tailnet user (`./sc ts`) is still a plain ASCII account name.
+
+`./sc vm snapshot list` leaves out a snapshot whose name begins with `-` (one made outside the engine) and reports it as skipped: such a name is never handed back to `virsh`, and no engine verb can create, delete or restore one.
 
 ## Onboarding a Windows guest — two commands
 
