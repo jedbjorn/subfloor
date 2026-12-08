@@ -658,6 +658,12 @@ def check_darwin_runtime(selected_runtime: str, *, bootstrap_checkout: Path | No
 # host login is what makes those cred files exist. We detect + guide; the login
 # itself is an interactive oauth flow we can't script.
 
+def _opencode_credentials_saved() -> bool:
+    """Whether opencode's own credential store, auth.json, holds anything."""
+    oc = Path.home() / ".local" / "share" / "opencode" / "auth.json"
+    return oc.exists() and oc.stat().st_size > 2
+
+
 def harness_login_status() -> dict:
     """Heuristic 'logged in?' per harness, from the host cred files the sandbox
     mounts. claude stores an oauthAccount in ~/.claude.json; opencode writes
@@ -669,8 +675,7 @@ def harness_login_status() -> dict:
             claude = "oauthAccount" in json.loads(cj.read_text())
         except (json.JSONDecodeError, OSError):
             claude = False
-    oc = Path.home() / ".local" / "share" / "opencode" / "auth.json"
-    opencode = oc.exists() and oc.stat().st_size > 2
+    opencode = _opencode_credentials_saved()
     # codex writes ~/.codex/auth.json on ChatGPT/API login (unless using the
     # system keyring, which we can't probe — false negative is safe: it only
     # downgrades the ✓ to a ⚠ reminder).
@@ -698,6 +703,109 @@ def report_logins() -> dict:
     else:
         print("  codex     ⚠ not logged in — run `codex` then sign in with ChatGPT once on the host")
         print("            (creates ~/.codex/auth.json, which the sandbox mounts in).")
+    return st
+
+
+# ── Harness sign-in on a host runtime ────────────────────────────────────────
+# On a host runtime the harness runs in the account session that runs `sc`, so
+# a saved Claude or Codex file proves nothing: on macOS the sign-in may sit in
+# a Keychain that this session cannot open. Ask each of those harnesses, and
+# say unknown when it gives no verdict. opencode has no status command, and
+# auth.json is the store it reads, so it is reported as that file and no more.
+
+HOST_LOGIN_TIMEOUT = 10  # seconds allowed for one harness status command
+HOST_LOGIN_COMMANDS = {
+    # harness: (status command it is asked, sign-in command to recommend)
+    "claude": ("claude auth status", "claude auth login"),
+    "codex": ("codex login status", "codex login"),
+}
+OPENCODE_AUTH_DISPLAY = "~/.local/share/opencode/auth.json"
+SIGNED_IN = "signed-in"
+SIGNED_OUT = "signed-out"
+SIGN_IN_UNKNOWN = "unknown"
+SIGN_IN_TIMED_OUT = "timed-out"
+CREDENTIAL_FILE = "credential-file"
+NO_CREDENTIAL_FILE = "no-credential-file"
+NOT_INSTALLED = "not-installed"
+
+
+def _harness_executable(name: str) -> str | None:
+    """The harness binary this session would run, or None when it has none."""
+    found = shutil.which(name)
+    if found:
+        return found
+    candidate = HARNESS_BIN.get(name)
+    if candidate is not None and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def host_login_status() -> dict:
+    """Sign-in state per harness for the account session running this command.
+
+    Claude and Codex answer through their own status commands; one that gives
+    no verdict is `unknown`, or `timed-out` when it ran out of time. opencode
+    is reported by whether its credential file exists.
+    """
+    import harness_cli  # imported here because harness_cli imports this module
+
+    status = {}
+    for name in ("claude", "opencode", "codex"):
+        executable = _harness_executable(name)
+        if executable is None:
+            status[name] = NOT_INSTALLED
+        elif name == "opencode":
+            status[name] = CREDENTIAL_FILE if _opencode_credentials_saved() else NO_CREDENTIAL_FILE
+        else:
+            verdict, timed_out = harness_cli.login_check(
+                name, executable, timeout=HOST_LOGIN_TIMEOUT)
+            if timed_out:
+                status[name] = SIGN_IN_TIMED_OUT
+            else:
+                status[name] = {True: SIGNED_IN, False: SIGNED_OUT}.get(verdict, SIGN_IN_UNKNOWN)
+    return status
+
+
+def _darwin_ssh_session() -> bool:
+    return platform.system() == "Darwin" and any(
+        os.environ.get(key) for key in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+    )
+
+
+def report_host_logins() -> dict:
+    """Print each harness's sign-in state for this account session."""
+    st = host_login_status()
+    for name, state in st.items():
+        label = f"  {name:9} "
+        if state == NOT_INSTALLED:
+            print(f"{label}– not installed — run ./sc ensure-harness")
+        elif state == CREDENTIAL_FILE:
+            print(f"{label}✓ credential file present — {OPENCODE_AUTH_DISPLAY}, the store")
+            print("            opencode reads. It has no sign-in status command, so this is")
+            print("            not a verified sign-in.")
+        elif state == NO_CREDENTIAL_FILE:
+            print(f"{label}⚠ no credential file — {OPENCODE_AUTH_DISPLAY}, the store")
+            print("            opencode reads, is missing or empty. Run `opencode auth login` here.")
+        elif state == SIGNED_IN:
+            print(f"{label}✓ signed in for this account session (`{HOST_LOGIN_COMMANDS[name][0]}`)")
+        elif state == SIGNED_OUT:
+            if name == "claude" and _darwin_ssh_session():
+                print(f"{label}⚠ signed out in this account session")
+                print("            A desktop sign-in stored in the macOS Keychain is usable only")
+                print("            from the desktop login session, not from this SSH session.")
+                print("            Run the turn from the desktop login session where Claude is")
+                print("            signed in, or sign in from the session that will run the turn.")
+            else:
+                print(f"{label}⚠ signed out in this account session — "
+                      f"run `{HOST_LOGIN_COMMANDS[name][1]}` here")
+        else:
+            check = HOST_LOGIN_COMMANDS[name][0]
+            if state == SIGN_IN_TIMED_OUT:
+                print(f"{label}? sign-in unknown — `{check}` did not answer within "
+                      f"{HOST_LOGIN_TIMEOUT}s;")
+            else:
+                print(f"{label}? sign-in unknown — `{check}` gave no verdict;")
+            print("            run it in this session to check.")
     return st
 
 
@@ -1106,7 +1214,8 @@ def main(argv: list[str]) -> int:
             if darwin:
                 check_darwin_runtime(RUNTIME_HOST)
             report_host_runtime_selected()
-            step("Harness login (host creds — the host IS the runtime)")
+            step("Harness sign-in (this account session — the host IS the runtime)")
+            report_host_logins()
         else:
             step("Sandbox runtime (docker)")
             if darwin:
@@ -1114,7 +1223,7 @@ def main(argv: list[str]) -> int:
             else:
                 report_docker()
             step("Harness login (host creds the sandbox mounts in)")
-        report_logins()
+            report_logins()
         return 0
 
     # Wrapper lifecycle is install-only. Keep the import below the standalone
@@ -1196,11 +1305,13 @@ def main(argv: list[str]) -> int:
 
     # 3.1 Harness login — the sandbox mounts host creds in, so a one-time host
     # login is what populates them. Detect + guide; the oauth flow isn't scriptable.
+    # A host runtime uses the installing session's own sign-in, so ask the harness.
     if selected_runtime == RUNTIME_HOST:
-        step("Harness login (one-time, on the host — the host IS the runtime)")
+        step("Harness sign-in (this account session — the host IS the runtime)")
+        report_host_logins()
     else:
         step("Harness login (one-time, on the host — the sandbox mounts these creds in)")
-    report_logins()
+        report_logins()
 
     # 3.5 Wire the host repo's .gitignore -------------------------------------
     step("Wiring .gitignore")
