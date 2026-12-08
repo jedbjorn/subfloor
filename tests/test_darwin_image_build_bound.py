@@ -117,3 +117,31 @@ def test_other_bounded_callers_keep_one_bound_for_every_command():
         runner(("docker", "build", "."), check=False)
         runner(("docker", "volume", "ls"), check=False)
     assert docker.calls == [("build", 60), ("volume", 60)]
+
+
+def test_a_shared_tool_that_sets_its_own_timeout_runs_under_the_bound_runner():
+    # The native-package proof passes timeout=60 to whatever runner it is
+    # given. Under the Mac context runner that used to be a second `timeout`
+    # keyword and a TypeError, on the first sandbox selection of any fork that
+    # declares native packages.
+    docker = FakeDocker()
+
+    def dpkg(argv, *, timeout, **kwargs):
+        docker(argv, timeout=timeout, **kwargs)
+        return subprocess.CompletedProcess(argv, 0, "git\tarm64\t1:2.47\tinstall ok installed\n", "")
+
+    package = sandbox_devkit.AptPackage("git", None)
+    with patch.object(darwin_docker_state.subprocess, "run", dpkg):
+        runner = darwin_docker_state.bound_subprocess("fixture", timeout=600, build_timeout=3600)
+        observed, _digest, _argv = sandbox_devkit._prove_packages("sha256:image", (package,), runner=runner)
+    assert [row["name"] for row in observed] == ["git"]
+    assert docker.calls == [("run", 60)], "the tool's shorter timeout is the one that applies"
+
+
+def test_a_tool_cannot_lengthen_the_runner_bound():
+    docker = FakeDocker()
+    with patch.object(darwin_docker_state.subprocess, "run", docker):
+        runner = darwin_docker_state.bound_subprocess("fixture", timeout=60)
+        runner(("docker", "run", "image"), check=False, timeout=900)
+        runner(("docker", "run", "image"), check=False, timeout=None)
+    assert docker.calls == [("run", 60), ("run", 60)]

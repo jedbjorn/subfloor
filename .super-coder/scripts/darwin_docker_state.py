@@ -62,6 +62,8 @@ def bound_subprocess(context: str, *, timeout: int, build_timeout: int | None = 
 
     `docker build` is the one command whose healthy run is minutes to tens of
     minutes, so a caller that builds images gives it its own, longer bound.
+    The shared Docker tools may pass a shorter `timeout` of their own for one
+    command; it is honoured, and never lengthens the bound set here.
     """
     def run(command, **kwargs):
         if command[0] != "docker":
@@ -71,6 +73,9 @@ def bound_subprocess(context: str, *, timeout: int, build_timeout: int | None = 
         env.pop("DOCKER_CONTEXT", None)
         verb = command[1] if len(command) > 1 else ""
         limit = build_timeout if build_timeout is not None and verb == "build" else timeout
+        requested = kwargs.pop("timeout", None)
+        if requested is not None:
+            limit = min(limit, requested)
         argv = ["docker", "--context", context, *command[1:]]
         try:
             return subprocess.run(argv, env=env, timeout=limit, **kwargs)
