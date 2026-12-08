@@ -188,6 +188,50 @@ stop, and that instruction — not a mechanism — is what keeps a bare-metal
 shell on the broker path. Device-side enforcement on the target is deferred,
 not rejected.
 
+## Exit status
+
+`exit` is the exit status of the command itself, as the remote side reports
+it. It is not the return code of `tailscale ssh`, which cannot be trusted on
+every host: a macOS node's Tailscale SSH server runs the command under
+`login(1)`, and `login` exits 0 whatever the command returned, so every
+command on such a host used to come back as `exit: 0`.
+
+The broker therefore sends the command inside a small wrapper. The wrapper
+runs the command and then prints one trailer line as the last thing on stdout,
+`sc-ts-exit:<nonce>:<status>`. The broker reads the status from that line and
+removes the line, so `stdout` and `stderr` are what the command wrote.
+
+- The nonce is random per call. Output that only looks like a trailer is left
+  in `stdout` and cannot set the status. This guards against accident, not
+  against the caller, who chooses the command and so its status anyway.
+- With no trailer there is no proof, and the result is a failure:
+  `{ok: false, exit: -1, error: "exit_status_unknown", message,
+  transport_exit, stdout, stderr}`. `transport_exit` is what `tailscale ssh`
+  returned; `stdout` and `stderr` hold whatever arrived. This is what a
+  refused or dropped session looks like, and also a host whose login shell
+  cannot run the wrapper.
+- A command killed by a signal reports `128 + signal` (137 for `SIGKILL`).
+- The timeout (`exit: 124`) and a missing `tailscale` binary (`exit: 127`) are
+  reported by the broker itself, as before.
+- The read-only table is applied to the command the caller sent, never to the
+  wrapper.
+
+The remote login shell still interprets the command. The wrapper is one
+string that `sh`, `bash`, `zsh` and `fish` all parse:
+
+| Login shell | How the command runs |
+|---|---|
+| `sh`, `bash`, `zsh`, `dash` | in a subshell of that same login shell (`( eval '<command>' )`): the same options, functions, variables, `$0`, `$?` and `$PPID` as the bare command had; an `exit` or `exec` in the command ends only the subshell |
+| `fish` | in a child of the same `fish` binary (`fish -c '<command>'`, with `-l` when the outer shell is a login shell), which reads the same `config.fish`. `fish` has no subshell, so the command is one process deeper (`$fish_pid` differs) and the config has been read twice |
+| anything else (`csh`, `nu`, …) | not supported and not tested: the wrapper is not expected to run there, and with no trailer every `exec` reports `exit_status_unknown` |
+
+Two visible differences from the bare command on `sh`/`bash`/`zsh`: a syntax
+error is reported by `eval` instead of `-c` in the shell's message, and
+`bash` prints its usual `Killed` line when the command dies by a signal.
+
+The `ssh` link check uses the same wrapper, so `./sc ts add-host` fails for a
+host whose status cannot be read instead of leaving that for the first `exec`.
+
 ## Routes
 
 All JSON `{ok, ...}`. Every route acts on the operator's **saved** `ts` policy
@@ -200,7 +244,7 @@ the users. With no policy saved, every verb refuses and runs nothing.
 | `GET` | `/ts` | read the saved `ts` policy |
 | `PUT` | `/ts` | refused: `403 {error: policy_host_only}`; nothing is written |
 | `GET` | `/status` | `tailscale status --json` → self + peers summary |
-| `POST` | `/exec` `{host, command, timeout?}` | `tailscale ssh` → `{ok, exit, stdout, stderr}`; on a `readonly_hosts` entry, off-table input → `{error: readonly_refused, token}` |
+| `POST` | `/exec` `{host, command, timeout?}` | `tailscale ssh` → `{ok, exit, stdout, stderr}`, where `exit` is the command's own status ([Exit status](#exit-status)); on a `readonly_hosts` entry, off-table input → `{error: readonly_refused, token}`; status not established → `{error: exit_status_unknown}` |
 | `POST` | `/validate/{check}` `{hosts?}` | one live setup check of the saved policy: `daemon` · `auth` · `peer` · `ssh`; `hosts` narrows `peer`/`ssh` to the named declared hosts (without it `ssh` probes the first declared host). A body carrying a candidate `ts` block is refused, `403 policy_host_only` |
 
 ## Running it (on the HOST — never in the sandbox)
@@ -256,6 +300,7 @@ The `error` field of a failed result. Act on the code.
 | `host_invalid` | a `[USER@]HOST` argument or `--ssh-user` is not a valid name (see the rules above); nothing changed | fix the argument |
 | `ts_block_invalid` | a block being written carries an invalid host or user name; nothing was saved. Also how a client verb reports an invalid entry already in the file | fix the name; a bad saved entry is dropped with `./sc ts remove-host -- <entry>` |
 | `readonly_refused` | `exec` on a `readonly_hosts` entry used input outside the diagnostic table; `token` names what was refused | a refusal is a stop, not something to rephrase around |
+| `exit_status_unknown` | `exec` reached `tailscale ssh` but the command's exit status did not come back (`exit: -1`); `transport_exit` is the return code of `tailscale ssh` and `message` says so in words. The command may or may not have run | read `stderr` for the transport's own error; do not treat the command as having succeeded. See [Exit status](#exit-status) |
 
 A refused `exec` for an undeclared host answers `{ok: false, exit: -1,
 stderr: "host '<h>' is not in allowed_hosts or readonly_hosts"}` with no
