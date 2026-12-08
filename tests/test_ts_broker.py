@@ -334,7 +334,7 @@ class ExitStatusTests(unittest.TestCase):
             result, {"ok": True, "exit": 0, "stdout": "done\n", "stderr": ""})
 
     def test_a_missing_trailer_is_never_success(self):
-        for transport in (0, 1, 255):
+        for transport in (0, 1, 2, 127, 255):
             with self.subTest(transport=transport):
                 result, _ = self.exec(remote_shell(
                     0, "partial", "boom\n", transport=transport, trailer=False))
@@ -344,11 +344,14 @@ class ExitStatusTests(unittest.TestCase):
                 self.assertEqual(result["transport_exit"], transport)
                 self.assertIn("unknown", result["message"])
                 self.assertIn("'build-box'", result["message"])
-                # The likely cause differs: a session that ran points at the
-                # login shell, one that failed points at stderr.
+                # The likely cause differs. 255 is ssh's own failure code:
+                # the session failed, so stderr has the reason. Any other
+                # code came from the far side, so the session ran and the
+                # login shell is the likely cause - on a Mac that code is 0,
+                # elsewhere it is whatever the shell returned.
                 self.assertEqual(
-                    "sh, bash, zsh or fish" in result["message"], transport == 0)
-                self.assertEqual("stderr" in result["message"], transport != 0)
+                    "sh, bash, zsh or fish" in result["message"], transport != 255)
+                self.assertEqual("stderr" in result["message"], transport == 255)
                 # What did arrive is passed on untouched.
                 self.assertEqual(result["stdout"], "partial")
                 self.assertEqual(result["stderr"], "boom\n")
@@ -478,6 +481,45 @@ class ExitStatusTests(unittest.TestCase):
         self.assertEqual(result["error"], "exit_status_unknown")
         self.assertIn("login shell", result["output"])
         self.assertNotIn("SSH ACLs", result["output"])
+
+    def test_an_unsupported_login_shell_is_named_whatever_status_it_passes_on(self):
+        # Off a Mac the transport passes the login shell's own status
+        # through. A shell that cannot run the wrapper (csh, nu) ends with 1
+        # or 2 there, not 0, and the operator still needs to hear "login
+        # shell", not ACL advice.
+        for transport in (0, 1, 2, 127):
+            unsupported = remote_shell(0, "", "Unknown operator.\n",
+                                       transport=transport, trailer=False)
+            with self.subTest(transport=transport), \
+                 mock.patch("subprocess.run", side_effect=unsupported):
+                result = ts.validate("ssh", SAVED, ["build-box"])
+                self.assertFalse(result["ok"])
+                self.assertEqual(result.get("error"), "exit_status_unknown")
+                self.assertIn("login shell", result["output"])
+                self.assertIn("sh, bash, zsh or fish", result["output"])
+                self.assertNotIn("SSH ACLs", result["output"])
+                with mock.patch.object(ts, "_run", return_value=(True, STATUS_JSON)):
+                    report = ts.verify_link(SAVED, ["build-box"])
+                ssh = {item["check"]: item for item in report["checks"]}["ssh"]
+                self.assertIn("login shell", ssh["next"])
+                self.assertNotIn("tailnet policy", ssh["next"])
+
+    def test_the_ssh_check_always_returns_three_values(self):
+        # (passed, output, error code): `validate` unpacks all three, and the
+        # annotation says so. With no host declared it used to return two.
+        nothing = ts._check_ssh({})
+        self.assertEqual(len(nothing), 3)
+        self.assertEqual(nothing[0], False)
+        self.assertIsNone(nothing[2])
+        self.assertIn("nothing to probe", nothing[1])
+        self.assertEqual(
+            ts.validate("ssh", {}),
+            {"ok": False, "output": nothing[1], "check": "ssh"})
+        with mock.patch.object(ts, "_remote", return_value=reached()):
+            self.assertEqual(len(ts._check_ssh(SAVED)), 3)
+        refused = remote_shell(0, "", "denied\n", transport=255, trailer=False)
+        with mock.patch("subprocess.run", side_effect=refused):
+            self.assertEqual(len(ts._check_ssh(SAVED, ["build-box"])), 3)
 
     def test_a_refused_session_is_still_an_access_problem_for_the_link_probe(self):
         refused = remote_shell(0, "", "tailscale: access denied\n",

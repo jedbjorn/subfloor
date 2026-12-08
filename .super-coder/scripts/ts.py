@@ -362,9 +362,24 @@ def _remote(cfg: dict, host: str, command: str, timeout: int) -> RemoteResult:
 SUPPORTED_SHELLS = "sh, bash, zsh or fish"
 
 
+# What ssh itself exits with when the session could not be set up or was cut
+# off (refused, unreachable, denied by the ACL). Every other trailer-less
+# return code came from the far side: the session ran and its login shell
+# ended without printing the trailer. On a macOS node that code is always 0
+# (see above); on every other host it is whatever the shell returned, so a
+# login shell that cannot run the wrapper (csh, nu) shows up as 1 or 2 there,
+# not as 0.
+SSH_SESSION_FAILED = 255
+
+
+def _session_ran(transport: int) -> bool:
+    """Whether a trailer-less result came from a session that did run."""
+    return transport != SSH_SESSION_FAILED
+
+
 def _status_unknown_message(host: str, transport: int) -> str:
     """Cause first: callers may show only the start of this."""
-    if transport == 0:
+    if _session_ran(transport):
         cause = ("the session ran, so the login shell on that host is "
                  f"probably not {SUPPORTED_SHELLS}, or it was killed before "
                  "it finished")
@@ -544,7 +559,7 @@ def _probe(cfg: dict, host: str, timeout: int = 20) -> tuple[bool, str, str | No
     except OSError as e:
         return False, _not_started(cfg, e)[1], None
     out = (result.stdout + result.stderr).strip()
-    if result.status is None and result.transport == 0:
+    if result.status is None and _session_ran(result.transport):
         return False, out, EXIT_STATUS_UNKNOWN
     return result.status == 0, out, None
 
@@ -558,7 +573,9 @@ def _check_ssh(cfg: dict, hosts: list[str] | None = None) -> tuple[bool, str, st
     """
     declared = _scope(cfg, hosts)
     if not declared:
-        return False, "no allowed_hosts or readonly_hosts configured — nothing to probe."
+        return (False,
+                "no allowed_hosts or readonly_hosts configured — nothing to probe.",
+                None)
     targets = declared if hosts else declared[:1]
     passed, failed, codes = [], [], set()
     for host in targets:

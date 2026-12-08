@@ -263,6 +263,13 @@ host whose status cannot be read instead of leaving that for the first
 login shell is the cause, carries `error: "exit_status_unknown"`, and its
 `next` names the supported login shells instead of the tailnet policy.
 
+"The session ran" means `tailscale ssh` returned anything but 255. 255 is
+what ssh itself exits with when the session could not be set up or was cut
+off (refused, unreachable, denied by the tailnet policy); every other code
+came from the far side. A macOS node always returns 0 there. Any other host
+passes its login shell's own status through, so a shell that cannot run the
+wrapper shows up as 1 or 2, and is still reported as a login shell problem.
+
 ## Routes
 
 All JSON `{ok, ...}`. Every route acts on the operator's **saved** `ts` policy
@@ -331,7 +338,7 @@ The `error` field of a failed result. Act on the code.
 | `host_invalid` | a `[USER@]HOST` argument or `--ssh-user` is not a valid name (see the rules above); nothing changed | fix the argument |
 | `ts_block_invalid` | a block being written carries an invalid host or user name; nothing was saved. Also how a client verb reports an invalid entry already in the file | fix the name; a bad saved entry is dropped with `./sc ts remove-host -- <entry>` |
 | `readonly_refused` | `exec` on a `readonly_hosts` entry used input outside the diagnostic table; `token` names what was refused | a refusal is a stop, not something to rephrase around |
-| `exit_status_unknown` | `exec` reached `tailscale ssh` but the command's exit status did not come back (`exit: -1`); `transport_exit` is the return code of `tailscale ssh` and `message` says so in words. The command may or may not have run. Also the `error` of a failed `ssh` link check whose session ran without reporting a status | read `stderr` for the transport's own error; do not treat the command as having succeeded. With `transport_exit: 0` the login shell on that host is the likely cause. See [Exit status](#exit-status) |
+| `exit_status_unknown` | `exec` reached `tailscale ssh` but the command's exit status did not come back (`exit: -1`); `transport_exit` is the return code of `tailscale ssh` and `message` says so in words. The command may or may not have run. Also the `error` of a failed `ssh` link check whose session ran without reporting a status | read `stderr` for the transport's own error; do not treat the command as having succeeded. With a `transport_exit` other than 255 the session ran, so the login shell on that host is the likely cause; 255 is ssh's own failure and `stderr` has the reason. See [Exit status](#exit-status) |
 | `command_too_long` | `exec` could not start `tailscale ssh` because the wrapped command does not fit in one argument (`exit: -1`); nothing ran | send a shorter command: put the long part in a file on the host. See [Exit status](#exit-status) |
 
 A refused `exec` for an undeclared host answers `{ok: false, exit: -1,
