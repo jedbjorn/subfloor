@@ -357,5 +357,41 @@ SQLite row and database integrity. A sandbox–host–sandbox switch preserved t
 same state. Teardown verified that the disposable resources were gone and the
 prepared checkout and enrolled provider were available.
 
+Later checks on the same test VM used engines newer than the table's
+candidates.
+
+- **Signed-out Docker turns** at
+  [`67cdbb689e56`](https://github.com/jedbjorn/subfloor/commit/67cdbb689e5639aa4a215a05fc4974287e38c40a).
+  A fresh default install needed two manual steps on that engine: `chmod 700`
+  on the private state directory that enrollment had created, and
+  `./sc runtime sandbox` after the cold image build ran past that engine's
+  ten-minute limit. Launch and the health check then passed. The installed
+  image carried Codex CLI 0.174.0 and Claude Code 2.1.339. Each turn was
+  started with the model and medium effort named in the rows above and
+  reached its installed CLI. Codex received HTTP 401, Claude reported that it
+  was not logged in, and each exited `1` with no reply. The two signed-in
+  Docker rows above are still pending.
+- **Native update** at
+  [`60c94ced8416`](https://github.com/jedbjorn/subfloor/commit/60c94ced84162bf5cbf35b0922f9bd26e0423321).
+  Five consecutive updates, each the first update of a fresh install at
+  `859ecde99dd8`, passed. While a helper process held the engine database
+  open, or kept reopening it, the update stopped with exit `1` and named that
+  process. After the helper stopped, the same `./sc update --ref` advanced
+  the pin. A helper that opened the database and then exited did not stop the
+  update.
+- **First install and removal** at
+  [`d5548f54575c`](https://github.com/jedbjorn/subfloor/commit/d5548f54575c39572f680a29a0063aabd2072e88).
+  On a state directory that did not exist beforehand, provider enrollment,
+  the default install, launch and health check passed without the `chmod`.
+  With the provider stopped, `./sc remove --dry-run` said removal would be
+  refused and `./sc remove --yes` stopped before changing anything. After the
+  provider started, `./sc down` and then removal completed. A native install
+  that had never used Docker was removed with the Docker CLI pointed at a
+  socket where no daemon answered. Its plan and its removal both reported the
+  container check and the Docker cleanup as not performed.
+
+The check at `d5548f54575c` reused cached image layers, so no cold image
+build has run on the test VM under the one-hour limit.
+
 Intel Macs, other macOS versions, Docker Desktop, SSH-agent forwarding and
 browser operation are outside this test record. Release review is pending.
