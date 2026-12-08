@@ -1152,6 +1152,18 @@ def record_installation(changes: dict, instance_id: str) -> dict:
     return stored
 
 
+def prepare_darwin_docker_owner(selected_runtime: str) -> None:
+    """The last step of a Mac sandbox install: build the image, bind the volume."""
+    from darwin_state_control import select_runtime
+
+    step("Preparing the Linux-local Docker state owner")
+    try:
+        select_runtime(ENGINE, selected_runtime)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        sys.exit(f"install: Docker state setup failed: {exc}. "
+                 "After resolving it, run ./sc runtime sandbox to finish setup.")
+
+
 def step(msg: str) -> None:
     print(f"\n\033[1m→ {msg}\033[0m")
 
@@ -1478,14 +1490,7 @@ def main(argv: list[str]) -> int:
     stored = record_installation(installer_changes, installation_state.instance_id)
 
     if darwin and selected_runtime == RUNTIME_SANDBOX:
-        from darwin_state_control import select_runtime
-
-        step("Preparing the Linux-local Docker state owner")
-        try:
-            select_runtime(ENGINE, selected_runtime)
-        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-            sys.exit(f"install: Docker state setup failed: {exc}. "
-                     "After resolving it, run ./sc runtime sandbox to finish setup.")
+        prepare_darwin_docker_owner(selected_runtime)
 
     # 9. Done -----------------------------------------------------------------
     step("Installed ✓")

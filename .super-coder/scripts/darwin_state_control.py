@@ -118,6 +118,7 @@ def _resume(
 # installer for ever. Linux does not bound this build at all.
 IMAGE_STEP_SECONDS = 600
 IMAGE_BUILD_SECONDS = 3600
+IMAGE_BUILD_SECONDS_MAX = 7 * 24 * 3600  # a week: more is a typo, not a build
 IMAGE_BUILD_SECONDS_ENV = "SC_SANDBOX_IMAGE_BUILD_SECONDS"
 IMAGE_RECOVERY = "./sc runtime sandbox"
 
@@ -126,9 +127,14 @@ def _image_build_seconds(environ: Mapping[str, str] | None = None) -> int:
     raw = (os.environ if environ is None else environ).get(IMAGE_BUILD_SECONDS_ENV, "").strip()
     if not raw:
         return IMAGE_BUILD_SECONDS
-    if not (raw.isascii() and raw.isdigit()) or int(raw) == 0:
+    # Length first: int() refuses a very long digit string with its own error,
+    # and a huge number overflows the timeout it is handed to.
+    usable = raw.isascii() and raw.isdigit() and len(raw) <= len(str(IMAGE_BUILD_SECONDS_MAX))
+    if not usable or not 1 <= int(raw) <= IMAGE_BUILD_SECONDS_MAX:
+        shown = raw if len(raw) <= 24 else raw[:24] + "…"
         raise relocation.RelocationError(
-            f"{IMAGE_BUILD_SECONDS_ENV} must be a positive whole number of seconds, not {raw!r}"
+            f"{IMAGE_BUILD_SECONDS_ENV} must be a whole number of seconds from 1 to "
+            f"{IMAGE_BUILD_SECONDS_MAX} (one week), not {shown!r}"
         )
     return int(raw)
 
@@ -152,13 +158,13 @@ def _sandbox_image(engine: Path, context: str) -> str:
     except DockerCommandTimeout as exc:
         if exc.verb == "build":
             raise relocation.RelocationError(
-                f"the sandbox image build was still running after {exc.timeout:g} seconds and was "
+                f"the sandbox image build was still running after {exc.timeout:.0f} seconds and was "
                 f"stopped. Docker keeps the build steps that finished, so {IMAGE_RECOVERY} "
                 "continues from them. If this machine needs longer, allow it with "
                 f"{IMAGE_BUILD_SECONDS_ENV}=<seconds> {IMAGE_RECOVERY}"
             ) from exc
         raise relocation.RelocationError(
-            f"Docker did not finish `docker {exc.verb}` within {exc.timeout:g} seconds while "
+            f"Docker did not finish `docker {exc.verb}` within {exc.timeout:.0f} seconds while "
             f"preparing the sandbox image. Check the provider with `docker --context {context} "
             f"info`, then run {IMAGE_RECOVERY}"
         ) from exc

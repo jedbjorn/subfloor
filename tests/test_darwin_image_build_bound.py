@@ -67,12 +67,26 @@ def test_the_build_bound_can_be_raised_from_the_environment(monkeypatch):
     assert docker.calls == [("pull", 600), ("build", 7200), ("image", 600)]
 
 
-@pytest.mark.parametrize("value", ["0", "-5", "ten", "1.5", "600s"])
-def test_an_unusable_build_bound_is_refused_before_docker_runs(monkeypatch, value):
+@pytest.mark.parametrize("value", ["0", "-5", "ten", "1.5", "600s", "604801", "1000000", "9" * 5000])
+def test_an_unusable_build_bound_is_refused_before_the_image_step_runs_docker(monkeypatch, value):
+    # Refused when the image step starts. Earlier steps of the same command,
+    # such as the checkout probe, have already used Docker by then.
     docker = FakeDocker()
-    with pytest.raises(RelocationError, match=f"{ENV} must be a positive whole number of seconds"):
+    with pytest.raises(RelocationError) as refused:
         run_image_step(docker, monkeypatch, seconds=value)
+    message = str(refused.value)
+    assert f"{ENV} must be a whole number of seconds from 1 to 604800 (one week)" in message
+    assert len(message) < 200, "a very long value is not echoed back whole"
     assert docker.calls == []
+
+
+def test_the_largest_build_bound_is_a_week_and_is_printed_in_whole_seconds(monkeypatch):
+    docker = FakeDocker(expire={"build"})
+    with pytest.raises(RelocationError) as stopped:
+        run_image_step(docker, monkeypatch, seconds="604800")
+    assert docker.calls[-1] == ("build", 604800)
+    assert "still running after 604800 seconds" in str(stopped.value)
+    assert "e+" not in str(stopped.value)
 
 
 def test_a_build_that_hits_the_bound_says_so_and_names_the_recovery(monkeypatch):
@@ -97,17 +111,40 @@ def test_a_wedged_daemon_is_reported_as_such_not_as_a_slow_build(monkeypatch):
     assert ENV not in message
 
 
-def test_the_installer_and_runtime_command_print_the_stop_as_one_line(monkeypatch, capsys):
-    # Both callers of the image step turn the refusal into `<command>: <message>`.
+STOPPED = (
+    "the sandbox image build was still running after 3600 seconds and was stopped. Docker keeps "
+    "the build steps that finished, so ./sc runtime sandbox continues from them. If this machine "
+    f"needs longer, allow it with {ENV}=<seconds> ./sc runtime sandbox"
+)
+
+
+def stopped_build(monkeypatch):
+    """Stands in for the owner switch around the real image step, build timing out."""
+    return lambda _engine, _mode: run_image_step(FakeDocker(expire={"build"}), monkeypatch)
+
+
+def test_the_installer_prints_a_stopped_build_as_one_line(monkeypatch, capsys):
+    with (
+        patch.object(darwin_state_control, "select_runtime", side_effect=stopped_build(monkeypatch)),
+        pytest.raises(SystemExit) as refusal,
+    ):
+        install.prepare_darwin_docker_owner("sandbox")
+    assert str(refusal.value) == (
+        f"install: Docker state setup failed: {STOPPED}. "
+        "After resolving it, run ./sc runtime sandbox to finish setup."
+    )
+    assert "Preparing the Linux-local Docker state owner" in capsys.readouterr().out
+
+
+def test_the_runtime_command_prints_a_stopped_build_as_one_line(monkeypatch):
     import runtime
 
-    stop = RelocationError("the sandbox image build was still running after 3600 seconds and was stopped")
     with (
-        patch.object(darwin_state_control, "select_runtime", side_effect=stop),
+        patch.object(darwin_state_control, "select_runtime", side_effect=stopped_build(monkeypatch)),
         pytest.raises(SystemExit) as refusal,
     ):
         runtime._mac_command("sandbox", [])
-    assert str(refusal.value) == f"runtime: {stop}"
+    assert str(refusal.value) == f"runtime: {STOPPED}"
 
 
 def test_other_bounded_callers_keep_one_bound_for_every_command():
