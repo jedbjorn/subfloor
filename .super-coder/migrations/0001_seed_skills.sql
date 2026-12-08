@@ -1574,9 +1574,11 @@ reset, or snapshot instead of improvising one.
 
 ## Set up once per fork
 
-The FnB links the targets; each command writes only its own block of the
-gitignored `instance.json` and reports whether the broker is up plus the
-command that starts it (`./sc vm-broker-up`).
+The FnB links the targets. The `vm` and `remote` commands each write only
+their own block of the gitignored `instance.json`; `./sc ts init` writes the
+host-private `ts` policy instead. Each reports whether its broker is up plus
+the command that starts it (`./sc vm-broker-up`, or `./sc ts-broker-up` for
+`ts`).
 
 ```bash
 ./sc vm adopt --domain <libvirt-domain> --ssh-user <guest-account>
@@ -3218,11 +3220,12 @@ owner''s call (decision #434; `remote_seats` holds the seat rules).
 
 The ts-broker runs on the host with the host''s Tailscale identity and serves
 two verbs over a unix socket; `./sc ts` is the client. Keeping that identity
-host-side is hygiene, not a mechanism that confines you. The fork''s `ts` block
-names `readonly_hosts` (machines in real use: diagnostic verbs only) and
-`allowed_hosts` (unrestricted exec as the configured `ssh_user`; a test seat
-belongs here). A host in `readonly_hosts` is implicitly allowed; a host in
-neither list is refused.
+host-side is hygiene, not a mechanism that confines you. Its policy is
+host-private: only the host operator sets it, and nothing in the checkout or
+the sandbox can change it. The policy names `readonly_hosts` (machines in
+real use: diagnostic verbs only) and `allowed_hosts` (unrestricted exec as
+the configured `ssh_user`; a test seat belongs here). A host in
+`readonly_hosts` is implicitly allowed; a host in neither list is refused.
 
 ```bash
 ./sc ts status                        # tailnet backend, self, peers
@@ -3230,9 +3233,13 @@ neither list is refused.
 ./sc ts init --ssh-user <user> [--allowed-host H]... [--readonly-host H]... [--tailscale-bin <path>]
 ```
 
-`init` writes only the `ts` block and prints whether the broker is ready and
-the command that starts it (`./sc ts-broker-up`). Every result is one JSON
-object: `{ok, exit, stdout, stderr}` for `exec`.
+`init` is a host command: it writes the host-private `ts` policy and prints
+whether the broker is ready and the command that starts it
+(`./sc ts-broker-up`). Inside the sandbox it is refused. A `ts` block in
+`instance.json` is not used until the operator reviews it with
+`./sc broker-policy adopt ts` and confirms with the `--yes <digest>` that
+command prints. Every result is one JSON object: `{ok, exit, stdout, stderr}`
+for `exec`.
 
 ## Read-only doctrine
 
@@ -3278,10 +3285,15 @@ real use stays read-only unless your mandate or an explicit FnB assignment
 covers the change.
 
 Other refusals: `not in allowed_hosts or readonly_hosts` means the fork has
-not declared the host — ask the FnB; `ts_not_linked` means no `ts` block
-exists, so `./sc ts-broker-up` starts nothing — ask the FnB to run
-`./sc ts init`; `broker_unreachable` means a tailnet is linked but the
-ts-broker is down — report the printed start command.',
+not declared the host — ask the FnB. `ts_not_linked` (returned on the host
+only) and a result whose `output` or `stderr` reads
+`no host ts broker policy is set` both mean no host `ts` policy is set, so
+`./sc ts-broker-up` starts nothing — ask the FnB to run `./sc ts init`, or
+`./sc broker-policy adopt ts` when that text names an unconfirmed
+`instance.json` block.
+`broker_unreachable` on the host means a tailnet is linked but the ts-broker
+is down; from the sandbox it cannot tell a missing policy from a stopped
+broker — report the message and the printed start command either way.',
   0
 )
 ON CONFLICT(name) DO UPDATE SET
