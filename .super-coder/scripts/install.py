@@ -1134,6 +1134,24 @@ def write_engine_ref(sha: str) -> None:
     os.replace(pending, state / "engine.ref")
 
 
+def record_installation(changes: dict, instance_id: str) -> dict:
+    """Write the installer's own fields to the bound instance.json.
+
+    A refusal here is an operator fix like the one at the identity step, so it
+    leaves as one `install:` line and a non-zero exit, never a traceback.
+    """
+    try:
+        stored = instance_state.update_bound_instance_config(ports_mod.CONFIG, changes)
+    except instance_state.InstanceStateError as exc:
+        sys.exit(f"install: {exc}")
+    if stored.get(instance_state.INSTANCE_ID_KEY) != instance_id:
+        sys.exit(
+            "install: the installation identity in .super-coder/instance.json changed while "
+            "the installer was running; check that file, then retry ./sc install"
+        )
+    return stored
+
+
 def step(msg: str) -> None:
     print(f"\n\033[1m→ {msg}\033[0m")
 
@@ -1457,14 +1475,7 @@ def main(argv: list[str]) -> int:
         for key in (*ports_mod.PORT_KEYS, "harness", "installed_at", RUNTIME_KEY)
         if key in cfg
     }
-    stored = instance_state.update_bound_instance_config(
-        ports_mod.CONFIG,
-        installer_changes,
-    )
-    if stored["instance_id"] != installation_state.instance_id:
-        raise instance_state.InstanceStateError(
-            "installer configuration update changed the installation identity"
-        )
+    stored = record_installation(installer_changes, installation_state.instance_id)
 
     if darwin and selected_runtime == RUNTIME_SANDBOX:
         from darwin_state_control import select_runtime

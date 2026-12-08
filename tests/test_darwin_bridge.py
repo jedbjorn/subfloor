@@ -211,3 +211,48 @@ def test_daemon_architecture_is_accepted_under_either_name(reported):
         patch.object(darwin_docker_state.platform, "machine", return_value="arm64"),
     ):
         assert darwin_docker_state._daemon("fixture") == ("unix:///fixture.sock", "daemon", "arm64")
+
+
+def test_install_reports_a_refused_configuration_write_without_a_traceback(tmp_path):
+    # The last instance.json write of an install sat outside any handler, so
+    # a refusal there (a foreign-owned file, a lost identity) was a traceback.
+    config = tmp_path / "instance.json"
+    refusal = instance_state.InstanceStateError("refusing foreign-owned instance configuration")
+    with (
+        patch.object(install.ports_mod, "CONFIG", config),
+        patch.object(install.instance_state, "update_bound_instance_config", side_effect=refusal) as update,
+        pytest.raises(SystemExit) as stopped,
+    ):
+        install.record_installation({"harness": "claude"}, "0" * 32)
+    assert str(stopped.value) == "install: refusing foreign-owned instance configuration"
+    update.assert_called_once_with(config, {"harness": "claude"})
+
+
+def test_install_reports_a_changed_identity_without_a_traceback(tmp_path):
+    config = tmp_path / "instance.json"
+    config.write_text('{"instance_id": "' + "1" * 32 + '"}\n')
+    config.chmod(0o600)
+    with patch.object(install.ports_mod, "CONFIG", config):
+        stored = install.record_installation({"harness": "claude"}, "1" * 32)
+        assert stored["harness"] == "claude" and stored["instance_id"] == "1" * 32
+        with pytest.raises(SystemExit) as stopped:
+            install.record_installation({"harness": "codex"}, "2" * 32)
+    message = str(stopped.value)
+    assert message.startswith("install: the installation identity in .super-coder/instance.json changed")
+    assert "./sc install" in message and "\n" not in message
+
+
+def test_install_main_has_no_bare_state_error_left():
+    # Every InstanceStateError the installer's main can meet is turned into an
+    # exit line where it is raised; none is thrown from main itself.
+    import ast
+
+    main = next(
+        node for node in ast.parse(Path(install.__file__).read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name == "main"
+    )
+    raised = [
+        ast.unparse(node.exc) for node in ast.walk(main)
+        if isinstance(node, ast.Raise) and node.exc is not None
+    ]
+    assert not [text for text in raised if "InstanceStateError" in text], raised
