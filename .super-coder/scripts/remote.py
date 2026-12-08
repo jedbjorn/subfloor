@@ -114,9 +114,20 @@ def _connection(name: object) -> tuple[dict | None, dict | None]:
                 "known_hosts_path must be an absolute host path",
             )
     else:
+        known_hosts = REMOTE_STATE_ROOT / f"{name}.known_hosts"
+        # The managed file lives under the checkout. ssh would not read a
+        # path with a space (or # % $ quote backslash) in it as one file,
+        # so say that here instead of pinning the host key somewhere else.
+        if problem := vm.known_hosts_problem(
+                "the managed known-hosts path", str(known_hosts)):
+            return None, _error(
+                "remote_known_hosts_invalid",
+                f"{problem} - this checkout's path cannot hold it; set "
+                "known_hosts_path for the remote to an absolute path "
+                "without those characters",
+            )
         REMOTE_STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(REMOTE_STATE_ROOT, 0o700)
-        known_hosts = REMOTE_STATE_ROOT / f"{name}.known_hosts"
 
     return {
         **entry,
@@ -136,18 +147,22 @@ def _shape_problem(entry: dict) -> str | None:
         return problem
     known_hosts = entry.get("known_hosts_path")
     if known_hosts:  # absent or empty: the broker manages the file itself
-        return vm.path_problem("remote known_hosts_path", known_hosts)
+        return vm.known_hosts_problem("remote known_hosts_path", known_hosts)
     return None
 
 
 def _ssh_options(entry: dict) -> list[str]:
     """The options every ssh and scp call to a remote shares. Both paths come
     from the remotes block: neither may hold a control character and the key
-    path, an argv element of its own, may not begin with `-`
-    (vm.ArgvRefused)."""
-    for field in ("key_path", "known_hosts_path"):
-        if problem := vm.path_problem(f"remote {field}", entry.get(field)):
-            raise vm.ArgvRefused(problem)
+    path, an argv element of its own, may not begin with `-`. The known-hosts
+    path sits inside `-o UserKnownHostsFile=...`, which ssh reads as a
+    configuration line, so it is held to `vm.known_hosts_problem` too.
+    vm.ArgvRefused otherwise."""
+    problem = vm.path_problem("remote key_path", entry.get("key_path")) or (
+        vm.known_hosts_problem(
+            "remote known_hosts_path", entry.get("known_hosts_path")))
+    if problem:
+        raise vm.ArgvRefused(problem)
     return [
         "-i", entry["key_path"],
         "-o", "BatchMode=yes",

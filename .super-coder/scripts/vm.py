@@ -581,11 +581,50 @@ DOMAIN_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+:-]{0,127}\Z")
 # on this host, and the broker's verbs are for the guest on this machine.
 LIBVIRT_URI = re.compile(r"[a-z][a-z0-9]{0,15}:///[a-z]{0,16}\Z")
 # Engine text that may begin a virsh argv element. Everything else in a virsh
-# argv is a name or a value and may not begin with `-`.
+# argv is a name or a value and may not begin with `-`. See `_virsh` for what
+# this check cannot see.
 VIRSH_FLAGS = frozenset({
     "--config", "--description", "--force", "--live", "--name", "--running",
     "--snapshotname", "--source",
 })
+
+
+# The account on a vm guest or a remote seat. This is NOT the tailnet rule
+# (ts.USER_NAME): the guest is a Windows machine and a remote can be any
+# account, so a space inside the name and letters outside ASCII are ordinary
+# ("Test User", "tést"). Admitted: Unicode letters and digits, `_ . - +`, and
+# single spaces between them; 1 to 128 characters; no leading `-`. ssh reads
+# such a name as exactly one user (checked with `ssh -G`).
+#
+# `@` stays refused. ssh splits `user@host` at the LAST `@` (seen with
+# `ssh -G`), but how scp splits a spec that holds two has not been shown on
+# a running client, and it must not be assumed.
+# `:` and `/` would move where an scp spec's path starts; everything else
+# left out (quotes, `$ % # ; & | \`, control characters, tabs, non-breaking
+# and other Unicode spaces) has no place in an account name.
+SEAT_USER = re.compile(r"(?!-)[\w.+-]+(?: [\w.+-]+)*\Z")
+SEAT_USER_MAX = 128
+SEAT_USER_RULE = (
+    "letters, digits and _ . - +, with single spaces allowed inside; 1 to "
+    f"{SEAT_USER_MAX} characters; no leading '-'"
+)
+HOST_RULE = (
+    "a host name, FQDN or IPv4 address: letters, digits and . _ -, starting "
+    "and ending with a letter or digit; an IPv6 address and a trailing dot "
+    "are not supported"
+)
+# Characters ssh does not read as part of ONE file name inside
+# `-o UserKnownHostsFile=...` (each checked with `ssh -G`): whitespace
+# splits the value into several files, `#` after a blank cuts it short,
+# `%h` and `${VAR}` are expanded, a backslash is an escape, and a quote
+# without its pair makes ssh exit 255. The key path, the value of `-i`, is
+# taken whole and is not held to this.
+KNOWN_HOSTS_REFUSED = "#%$\"'\\"
+
+
+def valid_seat_user(value: object) -> bool:
+    return (isinstance(value, str) and 1 <= len(value) <= SEAT_USER_MAX
+            and bool(SEAT_USER.fullmatch(value)))
 
 
 def _shown(value: object) -> str:
@@ -603,8 +642,9 @@ def path_problem(field: str, value: object) -> str | None:
     """Why a configured file path must not become an argv element, or None.
 
     Paths are compared after `~` expansion, as they are used. A path may hold
-    spaces and non-ASCII text; it may not be empty, hold a control character
-    or begin with `-`."""
+    non-ASCII text, and a KEY path may hold spaces (ssh takes the value of
+    `-i` whole); it may not be empty, hold a control character or begin with
+    `-`. A known-hosts path has a narrower rule: `known_hosts_problem`."""
     if not isinstance(value, str):
         return f"{field} must be a file path: {_shown(value)}"
     expanded = os.path.expanduser(value)
@@ -614,11 +654,29 @@ def path_problem(field: str, value: object) -> str | None:
     return None
 
 
+def known_hosts_problem(field: str, value: object) -> str | None:
+    """Why a known-hosts path must not be handed to ssh, or None.
+
+    It travels inside `-o UserKnownHostsFile=<path>`, which ssh reads as a
+    configuration line, not as one value: see KNOWN_HOSTS_REFUSED. So on top
+    of the path rule it may hold no whitespace and none of those characters,
+    judged after `~` expansion, as it is used."""
+    if problem := path_problem(field, value):
+        return problem
+    expanded = os.path.expanduser(str(value).strip())
+    if any(char.isspace() or char in KNOWN_HOSTS_REFUSED for char in expanded):
+        return (f"{field} holds a character ssh does not read as part of one "
+                "known-hosts file name (a space or other whitespace, or one "
+                f"of # % $ \" ' \\): {_shown(value)}")
+    return None
+
+
 def user_problem(user: object, field: str = "ssh_user") -> str | None:
     """Why this account name must not become part of an argv element, or
-    None. ts.USER_NAME: a plain account name."""
-    if not ts.valid_user(user):
-        return f"{field} is not a valid user name: {_shown(user)}"
+    None. The seats' own rule, SEAT_USER."""
+    if not valid_seat_user(user):
+        return (f"{field} is not a valid account name ({SEAT_USER_RULE}): "
+                f"{_shown(user)}")
     return None
 
 
@@ -626,8 +684,7 @@ def host_problem(host: object, field: str = "ssh_host") -> str | None:
     """Why this host must not become part of an argv element, or None.
     ts.HOST_NAME: a host name, FQDN or IPv4 address."""
     if not ts.valid_host(host):
-        return (f"{field} is not a valid host name or IPv4 address: "
-                f"{_shown(host)}")
+        return f"{field} is not {HOST_RULE}: {_shown(host)}"
     return None
 
 
@@ -636,11 +693,13 @@ def destination_problem(user: object, host: object,
                         host_field: str = "ssh_host") -> str | None:
     """Why `user@host` must not become an argv element, or None.
 
-    The same shapes `./sc ts` holds its names to (ts.USER_NAME, ts.HOST_NAME).
-    Neither can begin with `-` or hold whitespace, `@`, `:` or a control
-    character, so the destination is always exactly one user and one host. An
-    IPv6 literal is not admitted: ssh needs it bare and scp needs it in
-    brackets, so no single saved value ever worked for every verb of a seat.
+    The user is held to the seats' own account rule (SEAT_USER) and the host
+    to the one `./sc ts` uses (ts.HOST_NAME). Neither can begin with `-` or
+    hold `@`, `:`, a control character or, a single space inside a user name
+    apart, whitespace, so the destination is always exactly one user and one
+    host. An IPv6 literal is not admitted: ssh needs it bare and scp needs it
+    in brackets, so no single saved value ever worked for every verb of a
+    seat.
     """
     return user_problem(user, user_field) or host_problem(host, host_field)
 
@@ -670,7 +729,7 @@ def _ssh_options_problem(cfg: dict) -> str | None:
     known_hosts = cfg.get("known_hosts_path")
     if known_hosts is None or (isinstance(known_hosts, str) and not known_hosts.strip()):
         return None  # no pin: `_ssh_base_opts` falls back to accept-new
-    return path_problem("known_hosts_path", known_hosts)
+    return known_hosts_problem("known_hosts_path", known_hosts)
 
 
 def _ssh_problem(cfg: dict) -> str | None:
@@ -781,6 +840,8 @@ def _ssh_base_opts(cfg: dict) -> list[str]:
     and the key path, an argv element of its own, may not begin with `-`
     (ArgvRefused). ssh reads the value of `-o` as one configuration line: a
     newline there cannot start a second option, it only cuts the value short.
+    But a line is not one value, so the known-hosts path is also held to
+    `known_hosts_problem`.
     """
     if problem := _ssh_options_problem(cfg):
         raise ArgvRefused(problem)
