@@ -374,6 +374,18 @@ class ExitStatusTests(unittest.TestCase):
         self.assertEqual(result["error"], "exit_status_unknown")
         self.assertEqual(result["stdout"], run.call_args[0][0][-1] + "\n")
 
+    def test_output_after_the_trailer_is_kept_in_order(self):
+        # An EXIT trap from the login shell's startup files prints after the
+        # wrapper has printed the trailer.
+        def transport(argv, **_keywords):
+            nonce = NONCE_IN_WRAPPER.search(argv[-1]).group(1)
+            return mock.Mock(
+                returncode=0, stderr="",
+                stdout=f"body\nsc-ts-exit:{nonce}:3\nlogout hook\n")
+        result, _ = self.exec(transport)
+        self.assertEqual(result["exit"], 3)
+        self.assertEqual(result["stdout"], "body\nlogout hook\n")
+
     def test_each_call_uses_a_fresh_nonce(self):
         nonces = set()
         for _ in range(3):
