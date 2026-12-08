@@ -41,9 +41,10 @@ the configured `ssh_user`; a test seat belongs here). A host in
 `init` is a host command: it writes the host-private `ts` policy and prints
 whether the broker is ready and the command that starts it
 (`./sc ts-broker-up`). Inside the sandbox it is refused. A `ts` block in
-`instance.json` is not used until the operator confirms it with
-`./sc broker-policy adopt ts`. Every result is one JSON
-object: `{ok, exit, stdout, stderr}` for `exec`.
+`instance.json` is not used until the operator reviews it with
+`./sc broker-policy adopt ts` and confirms with the `--yes <digest>` that
+command prints. Every result is one JSON object: `{ok, exit, stdout, stderr}`
+for `exec`.
 
 ## Read-only doctrine
 
@@ -89,8 +90,12 @@ real use stays read-only unless your mandate or an explicit FnB assignment
 covers the change.
 
 Other refusals: `not in allowed_hosts or readonly_hosts` means the fork has
-not declared the host — ask the FnB; `ts_not_linked` means no host `ts`
-policy is set, so `./sc ts-broker-up` starts nothing — ask the FnB to run
-`./sc ts init`, or `./sc broker-policy adopt ts` when the message names an
-unconfirmed `instance.json` block; `broker_unreachable` means a tailnet is
-linked but the ts-broker is down — report the printed start command.
+not declared the host — ask the FnB. `ts_not_linked` (returned on the host
+only) and a result whose `output` or `stderr` reads
+`no host ts broker policy is set` both mean no host `ts` policy is set, so
+`./sc ts-broker-up` starts nothing — ask the FnB to run `./sc ts init`, or
+`./sc broker-policy adopt ts` when that text names an unconfirmed
+`instance.json` block.
+`broker_unreachable` on the host means a tailnet is linked but the ts-broker
+is down; from the sandbox it cannot tell a missing policy from a stopped
+broker — report the message and the printed start command either way.
