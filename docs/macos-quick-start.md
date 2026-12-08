@@ -111,6 +111,12 @@ engine and DB together after a completed update turns out bad. See the
 worktrees named in the plan, then run `./sc remove` and confirm. It preserves a
 verified database backup. See the [removal guide](README.md#host-admin-and-safe-removal).
 
+If a Docker CLI is installed and no daemon is running, removal of an install
+that never used Docker still completes. The plan and the result list the
+container check and the volume and image cleanup it did not perform, with the
+commands to run once Docker is up. An install that has used Docker, for
+example one with a Postgres sidecar, is refused until the daemon answers.
+
 ## Install and launch the Docker sandbox
 
 Use the Mac terminal and the same Git, curl and Python 3.14 prerequisites as
@@ -272,7 +278,10 @@ commands in order.
 
 To uninstall, use `./sc down`, review the plan with
 `./sc remove --dry-run`, then confirm `./sc remove`. Keep the verified backup
-location printed by removal.
+location printed by removal. The enrolled provider must be running, also after
+a switch to native mode, because removal archives and removes the Docker state
+volume. With the provider stopped, the plan says removal will be refused and
+`./sc remove` stops before it changes anything.
 
 ## Tested combinations
 
