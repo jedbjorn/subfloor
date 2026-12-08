@@ -1,12 +1,14 @@
 """The macOS database-ownership gate: reliable, fail-closed and diagnosable."""
 from __future__ import annotations
 
-import multiprocessing
+import contextlib
+import io
 import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -18,25 +20,45 @@ import database_owners  # noqa: E402
 import snapshot  # noqa: E402
 import state_relocation  # noqa: E402
 
-GONE = (
-    "lsof: status error on {path}-wal: No such file or directory\n"
+HOME = "/Users/operator"
+GONE = "lsof: status error on {path}-wal: No such file or directory\n"
+
+
+_OPEN = (
+    "import sqlite3, sys, time\n"
+    "def opened():\n"
+    "    connection = sqlite3.connect(sys.argv[1])\n"
+    "    connection.execute('SELECT count(*) FROM sqlite_master').fetchone()\n"
+    "    return connection\n"
+    "connection = opened()\n"
+    "print('open', flush=True)\n"
+)
+HOLD = _OPEN + "time.sleep(60)\n"
+BRIEF = _OPEN + "time.sleep(1.0)\n"
+REOPEN = _OPEN + (
+    "while True:\n"
+    "    time.sleep(0.45)\n"
+    "    connection.close()\n"
+    "    time.sleep(0.05)\n"
+    "    connection = opened()\n"
 )
 
 
-def _hold_open(path, ready, release):
-    connection = sqlite3.connect(path)
-    connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
-    ready.set()
-    release.wait(30)
-    connection.close()
-
-
 class FakeHost:
-    """Scripted lsof and ps answers, plus a clock the gate cannot outrun."""
+    """Scripted lsof, ps and liveness answers, plus a clock the gate cannot outrun.
 
-    def __init__(self, *answers, command="/usr/bin/python3 api/server.py --port 8831"):
+    Each lsof answer is (exit, stdout, stderr), optionally followed by the set
+    of other pids still running from that probe on. The last answer repeats.
+    """
+
+    def __init__(self, *answers, command=None, alive=(4242,), protected=()):
         self.answers = list(answers)
-        self.command = command
+        self.command = (
+            f"/usr/bin/python3 {HOME}/fork/api/server.py --port 8831 --token s3cret"
+            if command is None else command
+        )
+        self.alive = set(alive)
+        self.protected = set(protected)
         self.probes = []
         self.now = 0.0
 
@@ -47,8 +69,17 @@ class FakeHost:
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         if isinstance(answer, BaseException):
             raise answer
-        code, stdout, stderr = answer
+        if len(answer) == 4:
+            self.alive = set(answer[3])
+        code, stdout, stderr = answer[:3]
         return subprocess.CompletedProcess(argv, code, stdout, stderr)
+
+    def kill(self, pid, signal):
+        assert signal == 0, "the gate must never signal another process"
+        if pid in self.protected:
+            raise PermissionError(1, "Operation not permitted")
+        if pid not in self.alive:
+            raise ProcessLookupError(3, "No such process")
 
     def sleep(self, seconds):
         self.now += seconds
@@ -65,9 +96,25 @@ class DarwinOwnershipGateTest(unittest.TestCase):
         self.database.write_bytes(b"")
         Path(str(self.database) + "-wal").write_bytes(b"")
 
-    def refuse(self, host: FakeHost) -> None:
-        with mock.patch.object(database_owners.subprocess, "run", host.run):
-            database_owners.refuse(self.database, sleep=host.sleep, clock=host.clock)
+    def refuse(self, host: FakeHost) -> str:
+        """Run the gate against `host`; return what it printed to stderr."""
+        stderr = io.StringIO()
+        with mock.patch.object(database_owners.subprocess, "run", host.run), \
+             mock.patch.object(database_owners.os, "kill", host.kill), \
+             mock.patch.dict(os.environ, {"HOME": HOME}), \
+             contextlib.redirect_stderr(stderr):
+            try:
+                database_owners.refuse(self.database, sleep=host.sleep, clock=host.clock)
+            finally:
+                self.stderr = stderr.getvalue()
+        return self.stderr
+
+    def refused(self, host: FakeHost) -> str:
+        with self.assertRaises(state_relocation.MaintenanceBusy) as refused:
+            self.refuse(host)
+        self.assertLessEqual(host.now, database_owners.SETTLE_SECONDS + 1)
+        self.assertGreater(len(host.probes), 1)
+        return str(refused.exception)
 
     def test_no_database_file_passes_without_probing(self):
         host = FakeHost((2, "", "must not run"))
@@ -79,7 +126,7 @@ class DarwinOwnershipGateTest(unittest.TestCase):
 
     def test_probe_names_only_the_files_that_exist(self):
         host = FakeHost((1, "", ""))
-        self.refuse(host)
+        self.assertEqual(self.refuse(host), "")
         self.assertEqual(
             host.probes,
             [[
@@ -92,97 +139,140 @@ class DarwinOwnershipGateTest(unittest.TestCase):
         # lsof prints the caller's descriptor lines beside its pid. Reading
         # them as owners refused an updater for its own connection.
         host = FakeHost((0, f"p{os.getpid()}\nftxt\nf3\nf4\n", ""))
-        self.refuse(host)
+        self.assertEqual(self.refuse(host), "")
         self.assertEqual(len(host.probes), 1)
 
-    def test_sidecar_removed_during_the_probe_is_probed_again(self):
-        host = FakeHost(
-            (1, "", GONE.format(path=self.database)),
-            (1, "", ""),
+    def test_sidecar_removed_during_the_probe_is_probed_again_and_reported(self):
+        host = FakeHost((1, "", GONE.format(path=f"{HOME}/state/shell_db.db")), (1, "", ""))
+        self.assertEqual(
+            self.refuse(host),
+            "database ownership: proven after waiting 0.2s; a probe reported "
+            "lsof exit 1: lsof: status error on ~/state/shell_db.db-wal: "
+            "No such file or directory\n",
         )
-        self.refuse(host)
         self.assertEqual(len(host.probes), 2)
 
-    def test_owner_that_lets_go_within_the_wait_passes(self):
-        host = FakeHost((0, "p4242\nf3\n", ""), (0, "p4242\nf3\n", ""), (1, "", ""))
-        self.refuse(host)
+    def test_owner_that_exits_within_the_wait_passes_and_is_reported(self):
+        host = FakeHost(
+            (0, "p4242\nf3\n", ""),
+            (0, "p4242\nf3\n", ""),
+            (1, "", "", set()),
+        )
+        self.assertEqual(
+            self.refuse(host),
+            "database ownership: proven after waiting 0.5s; pid 4242 "
+            "(/usr/bin/python3 ~/fork/api/server.py) held it and has exited\n",
+        )
         self.assertEqual(len(host.probes), 3)
+
+    def test_owner_that_let_go_but_still_runs_is_refused(self):
+        # A process that reopens the database every few hundred milliseconds
+        # shows a clear probe between two opens. It is still a live owner.
+        host = FakeHost((0, "p4242\nf3\n", ""), (1, "", ""))
+        self.assertEqual(
+            self.refused(host),
+            "runtime_active: a live process still owns the canonical database "
+            "(pid 4242: /usr/bin/python3 ~/fork/api/server.py, not holding it "
+            "at the last probe but still running); "
+            "stop the repo runtime with ./sc down and retry",
+        )
+        self.assertEqual(self.stderr, "")
+
+    def test_owner_that_exits_after_letting_go_passes(self):
+        host = FakeHost(
+            (0, "p4242\nf3\n", ""),
+            (1, "", ""),
+            (1, "", ""),
+            (1, "", "", set()),
+        )
+        self.assertIn("pid 4242 (", self.refuse(host))
+        self.assertEqual(len(host.probes), 4)
+
+    def test_owner_this_user_may_not_signal_counts_as_running(self):
+        host = FakeHost((0, "p4242\nf3\n", ""), (1, "", "", set()), protected={4242})
+        self.assertIn("pid 4242: ", self.refused(host))
+
+    def test_one_exited_owner_does_not_excuse_another(self):
+        host = FakeHost(
+            (0, "p4242\nf3\np4343\nf3\n", "", {4242, 4343}),
+            (1, "", "", {4343}),
+        )
+        message = self.refused(host)
+        self.assertIn("pid 4343: ", message)
+        self.assertNotIn("pid 4242", message)
 
     def test_live_owner_is_refused_by_pid_and_command_after_a_bounded_wait(self):
         host = FakeHost((0, f"p{os.getpid()}\nf3\np4242\nf3\nf4\n", ""))
-        with self.assertRaises(state_relocation.MaintenanceBusy) as refused:
-            self.refuse(host)
         self.assertEqual(
-            str(refused.exception),
+            self.refused(host),
             "runtime_active: a live process still owns the canonical database "
-            "(pid 4242: /usr/bin/python3 api/server.py --port 8831); "
-            "stop the repo runtime with ./sc down and retry",
+            "(pid 4242: /usr/bin/python3 ~/fork/api/server.py, holding it open "
+            "at the last probe); stop the repo runtime with ./sc down and retry",
         )
-        self.assertLessEqual(host.now, database_owners.SETTLE_SECONDS + 1)
-        self.assertGreater(len(host.probes), 1)
 
     def test_owner_on_one_file_is_refused_when_lsof_exits_one(self):
         # Exit 1 only says some named file is open nowhere.
         host = FakeHost((1, "p4242\nf3\n", ""))
-        with self.assertRaisesRegex(state_relocation.MaintenanceBusy, r"pid 4242: "):
-            self.refuse(host)
+        self.assertIn("pid 4242: ", self.refused(host))
 
-    def test_long_owner_command_is_shortened(self):
-        host = FakeHost((0, "p4242\nf3\n", ""), command="x" * 500)
-        with self.assertRaises(state_relocation.MaintenanceBusy) as refused:
-            self.refuse(host)
-        self.assertIn("pid 4242: " + "x" * database_owners.COMMAND_LIMIT + "…", str(refused.exception))
-        self.assertNotIn("x" * (database_owners.COMMAND_LIMIT + 1), str(refused.exception))
+    def test_only_the_executable_and_first_argument_are_printed(self):
+        for command, shown in (
+            ("/usr/bin/python3", "/usr/bin/python3"),
+            (f"{HOME}/bin/tool {HOME}/data", "~/bin/tool ~/data"),
+            (f"/bin/sh {HOME}/run.sh {HOME}/secret-dir s3cret", "/bin/sh ~/run.sh"),
+            ("", "command unavailable"),
+        ):
+            with self.subTest(command=command):
+                host = FakeHost((0, "p4242\nf3\n", ""), command=command)
+                message = self.refused(host)
+                self.assertIn(f"(pid 4242: {shown}, holding", message)
+                self.assertNotIn(HOME, message)
+                self.assertNotIn("secret-dir", message)
 
     def test_lasting_probe_error_is_refused_with_its_status_and_text(self):
-        host = FakeHost((1, "", "lsof: unexpected\n  failure\n"))
-        with self.assertRaises(state_relocation.MaintenanceBusy) as refused:
-            self.refuse(host)
+        host = FakeHost((1, "", f"lsof: unexpected\n  failure in {HOME}/state\n"))
         self.assertEqual(
-            str(refused.exception),
+            self.refused(host),
             "runtime_active: could not prove exclusive database ownership "
-            "(lsof exit 1: lsof: unexpected failure); "
+            "(lsof exit 1: lsof: unexpected failure in ~/state); "
             "stop the repo runtime with ./sc down and retry",
         )
-        self.assertGreater(len(host.probes), 1)
 
     def test_unknown_exit_status_is_never_read_as_no_owner(self):
         host = FakeHost((2, "", ""))
-        with self.assertRaisesRegex(
-            state_relocation.MaintenanceBusy,
-            r"runtime_active: could not prove .*\(lsof exit 2: no error text\)",
-        ):
-            self.refuse(host)
+        self.assertRegex(
+            self.refused(host),
+            r"^runtime_active: could not prove .*\(lsof exit 2: no error text\)",
+        )
 
     def test_exit_zero_that_names_no_process_is_refused(self):
         host = FakeHost((0, "", ""))
-        with self.assertRaisesRegex(
-            state_relocation.MaintenanceBusy, r"lsof exit 0 named no process"
-        ):
-            self.refuse(host)
+        self.assertIn("lsof exit 0 named no process", self.refused(host))
 
     def test_unreadable_listing_is_refused(self):
         host = FakeHost((0, "garbage\n", ""))
-        with self.assertRaisesRegex(
-            state_relocation.MaintenanceBusy, r"unreadable line 'garbage'"
-        ):
-            self.refuse(host)
+        self.assertIn("unreadable line 'garbage'", self.refused(host))
 
     def test_lsof_that_cannot_run_is_refused(self):
         host = FakeHost(FileNotFoundError(2, "No such file", "/usr/sbin/lsof"))
-        with self.assertRaisesRegex(
-            state_relocation.MaintenanceBusy,
-            r"runtime_active: could not prove .*\(lsof could not run: ",
-        ):
-            self.refuse(host)
+        self.assertRegex(
+            self.refused(host),
+            r"^runtime_active: could not prove .*\(lsof could not run: ",
+        )
+
+    def test_lsof_that_hangs_is_refused(self):
+        host = FakeHost(subprocess.TimeoutExpired(["/usr/sbin/lsof"], 10))
+        self.assertRegex(
+            self.refused(host),
+            r"^runtime_active: could not prove .*\(lsof could not run: .*timed out",
+        )
 
     def test_owner_and_probe_error_are_both_named(self):
         host = FakeHost((1, "p4242\nf3\n", "lsof: partial listing\n"))
-        with self.assertRaisesRegex(
-            state_relocation.MaintenanceBusy,
-            r"pid 4242: .*\(the probe also reported lsof exit 1: lsof: partial listing\)",
-        ):
-            self.refuse(host)
+        self.assertRegex(
+            self.refused(host),
+            r"pid 4242: .*\(the last probe also reported lsof exit 1: lsof: partial listing\)",
+        )
 
 
 class GateRoutingTest(unittest.TestCase):
@@ -272,27 +362,53 @@ class RealLsofTest(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_other_process_is_named_then_passes_once_it_lets_go(self):
-        context = multiprocessing.get_context("spawn")
-        ready, release = context.Event(), context.Event()
-        holder = context.Process(
-            target=_hold_open, args=(str(self.database), ready, release)
+    def spawn(self, code: str) -> subprocess.Popen:
+        process = subprocess.Popen(
+            [sys.executable, "-c", code, str(self.database)],
+            stdout=subprocess.PIPE, text=True,
         )
-        holder.start()
-        self.addCleanup(lambda: holder.kill() if holder.is_alive() else None)
-        self.assertTrue(ready.wait(timeout=20))
-        try:
-            with mock.patch.object(database_owners, "SETTLE_SECONDS", 1.0), \
-                 self.assertRaisesRegex(
-                     state_relocation.MaintenanceBusy,
-                     rf"^runtime_active: a live process still owns the canonical "
-                     rf"database \(pid {holder.pid}: \S+",
-                 ):
-                state_relocation.refuse_live_database_owners(self.database)
-        finally:
-            release.set()
-            holder.join(timeout=20)
-        state_relocation.refuse_live_database_owners(self.database)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.assertEqual(process.stdout.readline().strip(), "open")
+        return process
+
+    def test_other_process_holding_the_database_is_named(self):
+        holder = self.spawn(HOLD)
+        with mock.patch.object(database_owners, "SETTLE_SECONDS", 1.0), \
+             self.assertRaisesRegex(
+                 state_relocation.MaintenanceBusy,
+                 rf"^runtime_active: a live process still owns the canonical "
+                 rf"database \(pid {holder.pid}: \S+ -c, holding it open at the last probe\)",
+             ):
+            state_relocation.refuse_live_database_owners(self.database)
+
+    def test_process_that_keeps_reopening_the_database_is_refused(self):
+        # Open 0.45 s of every 0.5 s: some probes land in the gap and see
+        # nothing, but the process is alive, so the gate must not pass.
+        opener = self.spawn(REOPEN)
+        with mock.patch.object(database_owners, "SETTLE_SECONDS", 3.0), \
+             self.assertRaisesRegex(
+                 state_relocation.MaintenanceBusy,
+                 rf"^runtime_active: a live process still owns the canonical "
+                 rf"database \(pid {opener.pid}: \S+ -c, (holding it open at the "
+                 rf"last probe|not holding it at the last probe but still running)\)",
+             ):
+            state_relocation.refuse_live_database_owners(self.database)
+        self.assertIsNone(opener.poll())
+
+    def test_process_that_exits_within_the_wait_passes_and_is_reported(self):
+        brief = self.spawn(BRIEF)
+        # Reap it as its parent would, so the exit is visible to the gate.
+        threading.Thread(target=brief.wait, daemon=True).start()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            state_relocation.refuse_live_database_owners(self.database)
+        self.assertRegex(
+            stderr.getvalue(),
+            rf"^database ownership: proven after waiting \d+\.\ds; "
+            rf"pid {brief.pid} \(\S+ -c\) held it and has exited\n$",
+        )
 
 
 if __name__ == "__main__":
