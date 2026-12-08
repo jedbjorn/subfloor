@@ -1242,12 +1242,26 @@ def run_adopt(*, domain: str, ssh_user: str | None = None,
         return _error(
             "adopt_config_invalid", NO_TTY, [],
         )
-    return Adoption(
+    adoption = Adoption(
         domain=domain, ssh_user=user, snapshot=snapshot, libvirt_uri=libvirt_uri,
         ssh_host=ssh_host, password_file=password_file,
         bootstrap_url=bootstrap_url, provision=provision, wait=wait,
         saved=saved,
-    ).run()
+    )
+    # The pin file lives under the checkout and is named to ssh inside
+    # `-o UserKnownHostsFile=...`. A checkout path ssh would not read as one
+    # file name is refused here, before a key is installed in the guest,
+    # not at the first verb that reads the pin.
+    if problem := vm.known_hosts_problem(
+            "the adoption known-hosts path", str(adoption.known_hosts)):
+        return _error(
+            "adopt_config_invalid",
+            f"{problem} - this checkout's path cannot hold the guest's pinned "
+            "host key; adopt from a checkout whose path has none of those "
+            "characters",
+            [],
+        )
+    return adoption.run()
 
 
 _MARK = {"done": "✓", "skipped": "-", "failed": "✗"}
