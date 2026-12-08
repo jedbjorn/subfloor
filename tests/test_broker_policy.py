@@ -369,17 +369,28 @@ class DockerClientTests(_Store):
         self.addCleanup(patcher.stop)
 
     def test_approved_verbs_work_from_the_sandbox(self):
-        done = mock.Mock(returncode=0, stdout="ok", stderr="")
-        with mock.patch("subprocess.run", return_value=done) as run:
+        nonce = "ab" * 16
+
+        def done(argv, **_keywords):
+            # The remote side of `tailscale ssh` reports the command's exit
+            # status in a trailer on stdout (flag #780); pm2 has none.
+            trailer = f"sc-ts-exit:{nonce}:0\n" if argv[0] == "tailscale" else ""
+            return mock.Mock(returncode=0, stdout="ok" + trailer, stderr="")
+
+        with mock.patch("subprocess.run", side_effect=done) as run, \
+             mock.patch.object(self.ts.secrets, "token_hex", return_value=nonce):
             output = io.StringIO()
             with redirect_stdout(output):
                 code = self.ts.client_main(["exec", "seat", "--", "id"])
             restart = self.pm2.broker_call("POST", "/restart", {"proc": "app"})
         self.assertEqual(code, 0, output.getvalue())
+        self.assertEqual(json.loads(output.getvalue())["stdout"], "ok")
         self.assertTrue(restart["ok"])
         argvs = [call.args[0] for call in run.call_args_list]
-        self.assertEqual(argvs, [["tailscale", "ssh", "ops@seat", "id"],
-                                 ["pm2", "restart", "app"]])
+        self.assertEqual(argvs, [
+            ["tailscale", "ssh", "ops@seat",
+             self.ts._with_status_trailer("id", nonce)],
+            ["pm2", "restart", "app"]])
 
     def test_the_sandbox_cannot_change_or_substitute_policy(self):
         with mock.patch("subprocess.run") as run, \

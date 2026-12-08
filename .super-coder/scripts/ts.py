@@ -32,14 +32,17 @@ verbs over the broker's unix socket. The broker
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
+import secrets
 import shlex
 import socket
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 
 import broker_policy
 import ports
@@ -192,13 +195,196 @@ def _ts(cfg: dict, *args: str) -> list[str]:
     return [_bin(cfg), *args]
 
 
+class ArgvRefused(ValueError):
+    """`_ssh_argv` was asked for an argv with an element the host's ssh
+    client could read as one of its own options. Nothing is run."""
+
+
+def _name_problem(cfg: dict, host: str) -> str | None:
+    """Why `[user@]host` must not become an argv element, or None. A
+    hand-edited block is not validated on the way in."""
+    user = _user_for(cfg, host)
+    if not valid_host(host) or (user and not valid_user(user)):
+        return (f"exec: the saved host or user name for '{host}' is "
+                "not a valid name; fix the ts block")
+    return None
+
+
 def _ssh_argv(cfg: dict, host: str, remote: str) -> list[str]:
     """A `tailscale ssh [user@]host <command>` invocation. Auth is the host
     node's tailnet identity governed by the tailnet's SSH ACLs — no key, no
-    password prompt, so it stays non-interactive without BatchMode."""
+    password prompt, so it stays non-interactive without BatchMode.
+
+    This is the one place the argv is built, so the rule lives here: no
+    element after `ssh` may begin with `-`. The ssh client that `tailscale
+    ssh` runs keeps reading options after the destination, so a remote string
+    that begins with a dash would be taken as an option of the HOST's ssh
+    client instead of being sent to the remote side (flag #806). The target
+    is held to HOST_NAME / USER_NAME, and a remote string whose first
+    non-blank character is a dash is refused with ArgvRefused. Every caller
+    sends the status wrapper below, which begins with fixed text, so a
+    caller's command is never the start of the element whatever it is.
+    """
+    if problem := _name_problem(cfg, host):
+        raise ArgvRefused(problem)
+    if remote.lstrip()[:1] == "-":
+        raise ArgvRefused(
+            "exec: the remote command would begin with '-' and be read as "
+            "an ssh option on the host; nothing was run")
     user = _user_for(cfg, host)
     target = f"{user}@{host}" if user else host
     return [_bin(cfg), "ssh", target, remote]
+
+
+# -- the remote exit status ---------------------------------------------------
+#
+# The return code of `tailscale ssh` is not the command's exit status on every
+# host. A macOS node's Tailscale SSH server starts the session as
+# `/usr/bin/login -f -pq -h <peer> <user> <shell> -c <command>`, and login(1)
+# exits 0 whatever its child returned, so every command on such a host came
+# back as exit 0 (flag #780). The status is therefore carried in-band: the
+# command is sent inside a small wrapper that runs it and then prints one
+# trailer line, `sc-ts-exit:<nonce>:<status>`, as the last thing on stdout.
+# The broker reads the status from that line and removes the line again.
+#
+# - The nonce is random per call, so output that merely looks like a trailer
+#   is left alone and cannot set the status. It guards against accident, not
+#   against the caller: whoever chooses the command already chooses its status.
+# - No trailer means no proof. The result is then a failure that says the
+#   status is unknown, whatever `tailscale ssh` itself returned.
+#
+# The wrapper is two lines that sh, bash, zsh and fish all parse:
+#
+#     test -z "$FISH_VERSION" && eval '<sh part>'
+#     eval '<fish part>'
+#
+# sh/bash/zsh run the first line: `( eval '<command>' )`, a subshell of the
+# very login shell that ran the bare command before, so its options, functions
+# and variables are the same and an `exit` or `exec` in the command ends only
+# the subshell. The sh part ends in `exit`, so the second line is reached only
+# by fish. fish has no subshell, so it runs the command in a child of the same
+# fish binary (`status fish-path`), a login shell when the outer one is, which
+# reads the same config. Any other login shell is not expected to run the
+# wrapper; it prints no trailer and is reported as status unknown.
+#
+# The shape of the first line is load-bearing. A shell ignores `set -e` and
+# does not run an ERR trap in every command of an AND-OR list except the
+# last, and that carries into subshells and `eval`. The `eval` must therefore
+# be the LAST member of its list (`a && eval`, never `a && eval || b`), and
+# the subshell inside it a plain statement, or a command such as
+# `set -e; build; test` would run on past a failure. `test -z ... &&` rather
+# than `test -n ... ||` so the command starts with `$?` at 0, as it did bare.
+
+EXIT_TRAILER = "sc-ts-exit"
+EXIT_STATUS_UNKNOWN = "exit_status_unknown"
+COMMAND_TOO_LONG = "command_too_long"
+
+
+class RemoteResult(NamedTuple):
+    """One finished `tailscale ssh` call. `status` is the command's own exit
+    status as the remote side reported it, or None when it did not arrive;
+    `transport` is the return code of `tailscale ssh` itself."""
+    status: int | None
+    stdout: str
+    stderr: str
+    transport: int
+
+
+def _shell_word(text: str) -> str:
+    """`text` as one word that sh, bash, zsh and fish all read back unchanged.
+
+    Inside single quotes a backslash is literal to a POSIX shell but an
+    escape character to fish, so neither a backslash nor a single quote is
+    ever put inside quotes: each is written as a backslash escape between
+    quoted runs, which every one of these shells reads the same way.
+    """
+    parts = []
+    for run in re.split(r"(['\\])", text):
+        if run in ("'", "\\"):
+            parts.append("\\" + run)
+        elif run:
+            parts.append("'" + run + "'")
+    return "".join(parts) or "''"
+
+
+def _with_status_trailer(command: str, nonce: str) -> str:
+    """The string sent to the remote login shell in place of `command`: it
+    runs `command` and then prints the status trailer for `nonce`."""
+    report = f"printf '{EXIT_TRAILER}:{nonce}:%s\\n'"
+    posix = "\n".join((
+        f"( eval {_shell_word(command)} )",
+        "sc_ts_status=$?",
+        f'{report} "$sc_ts_status"',
+        'exit "$sc_ts_status"',
+    ))
+    fish = "\n".join((
+        "set -g sc_ts_fish (status fish-path)",
+        "set -g sc_ts_login",
+        "status is-login; and set sc_ts_login -l",
+        f"$sc_ts_fish $sc_ts_login -c {_shell_word(command)}",
+        "set -g sc_ts_status $status",
+        f"{report} $sc_ts_status",
+        "exit $sc_ts_status",
+    ))
+    return (f'test -z "$FISH_VERSION" && eval {_shell_word(posix)}\n'
+            f"eval {_shell_word(fish)}")
+
+
+def _split_status_trailer(stdout: str, nonce: str) -> tuple[int | None, str]:
+    """(status, stdout without the trailer). Status is None when no trailer
+    for this nonce is present; stdout is then returned untouched. The last
+    trailer wins: it is printed after the command has finished."""
+    pattern = re.escape(f"{EXIT_TRAILER}:{nonce}:") + r"([0-9]{1,3})\n"
+    found = None
+    for found in re.finditer(pattern, stdout):
+        pass
+    if found is None:
+        return None, stdout
+    return int(found.group(1)), stdout[:found.start()] + stdout[found.end():]
+
+
+def _remote(cfg: dict, host: str, command: str, timeout: int) -> RemoteResult:
+    """Run `command` on `host` and establish its exit status from the trailer.
+    ArgvRefused, OSError (FileNotFoundError among them) and
+    subprocess.TimeoutExpired are the caller's to map."""
+    nonce = secrets.token_hex(16)
+    remote = _with_status_trailer(command, nonce)
+    # The exec verb deliberately accepts an arbitrary remote command, as it
+    # did before the wrapper. _ssh_argv builds a fixed host-side argv, never
+    # invokes a host shell, and refuses (ArgvRefused) a host or user name that
+    # is not a valid name and a remote string that begins with a dash.
+    p = subprocess.run(_ssh_argv(cfg, host, remote),  # codeql[py/command-line-injection]
+                       capture_output=True, text=True, timeout=timeout)
+    status, stdout = _split_status_trailer(p.stdout, nonce)
+    return RemoteResult(status, stdout, p.stderr, p.returncode)
+
+
+SUPPORTED_SHELLS = "sh, bash, zsh or fish"
+
+
+def _status_unknown_message(host: str, transport: int) -> str:
+    """Cause first: callers may show only the start of this."""
+    if transport == 0:
+        cause = ("the session ran, so the login shell on that host is "
+                 f"probably not {SUPPORTED_SHELLS}, or it was killed before "
+                 "it finished")
+    else:
+        cause = "the session failed or was cut off; stderr has the reason"
+    return (f"exit status unknown on '{host}': `tailscale ssh` returned "
+            f"{transport} without the status trailer, so this is a failure; "
+            f"{cause}.")
+
+
+def _not_started(cfg: dict, error: OSError) -> tuple[str | None, str]:
+    """(error code, message) for a `tailscale ssh` that could not be started
+    for a reason other than a missing binary."""
+    if error.errno == errno.E2BIG:
+        return COMMAND_TOO_LONG, (
+            "exec: the command is too long to send. With its status wrapper "
+            "it must fit in one argument of `tailscale ssh` (131072 bytes on "
+            "Linux), and the wrapper holds the command twice. Put the long "
+            "part in a file on the host and run that.")
+    return None, f"exec: could not run {_bin(cfg)}: {error.strerror or error}"
 
 
 def _user_for(cfg: dict, host: str) -> str:
@@ -340,7 +526,30 @@ def _check_peer(cfg: dict, hosts: list[str] | None = None) -> tuple[bool, str]:
     return True, f"all declared hosts resolve as tailnet peers: {declared}"
 
 
-def _check_ssh(cfg: dict, hosts: list[str] | None = None) -> tuple[bool, str]:
+def _probe(cfg: dict, host: str, timeout: int = 20) -> tuple[bool, str, str | None]:
+    """`echo ok` on one host: (passed, output, error code or None). It passes
+    only when the remote side reports exit status 0: the return code of
+    `tailscale ssh` alone is not proof (see "the remote exit status" above),
+    and a host whose status cannot be read would fail every exec the same
+    way. The code is EXIT_STATUS_UNKNOWN when the session ran but no status
+    came back, which is a login shell problem, not an access problem."""
+    try:
+        result = _remote(cfg, host, "echo ok", timeout)
+    except ArgvRefused as e:
+        return False, str(e), None
+    except FileNotFoundError as e:
+        return False, f"command not found: {e.filename} — is it installed on the host?", None
+    except subprocess.TimeoutExpired:
+        return False, f"timed out (>{timeout}s)", None
+    except OSError as e:
+        return False, _not_started(cfg, e)[1], None
+    out = (result.stdout + result.stderr).strip()
+    if result.status is None and result.transport == 0:
+        return False, out, EXIT_STATUS_UNKNOWN
+    return result.status == 0, out, None
+
+
+def _check_ssh(cfg: dict, hosts: list[str] | None = None) -> tuple[bool, str, str | None]:
     """Probe `tailscale ssh` as each host's own user.
 
     With no `hosts` the first declared host is probed (the wizard's quick
@@ -351,20 +560,29 @@ def _check_ssh(cfg: dict, hosts: list[str] | None = None) -> tuple[bool, str]:
     if not declared:
         return False, "no allowed_hosts or readonly_hosts configured — nothing to probe."
     targets = declared if hosts else declared[:1]
-    passed, failed = [], []
+    passed, failed, codes = [], [], set()
     for host in targets:
-        ok, out = _run(_ssh_argv(cfg, host, "echo ok"), timeout=20)
+        ok, out, code = _probe(cfg, host)
+        user = _user_for(cfg, host) or "(default user)"
         if ok:
             passed.append(f"tailscale ssh to '{host}' works: {out or 'ok'}")
+        elif code == EXIT_STATUS_UNKNOWN:
+            failed.append(
+                f"tailscale ssh to '{host}' as {user} connected, but the "
+                "login shell there did not report an exit status: sc ts exec "
+                f"needs {SUPPORTED_SHELLS} as that user's login shell."
+                + (f"\n{out}" if out else ""))
         else:
-            user = _user_for(cfg, host) or "(default user)"
             failed.append(
                 f"tailscale ssh to '{host}' as {user} failed — check the "
                 "tailnet SSH ACLs, the ssh_user, and that Tailscale SSH is "
                 f"enabled.\n{out}")
+        codes.add(code)
     if failed:
-        return False, "\n".join(failed)
-    return True, "\n".join(passed)
+        # One cause, one code: a mixed failure keeps the general advice.
+        code = EXIT_STATUS_UNKNOWN if codes == {EXIT_STATUS_UNKNOWN} else None
+        return False, "\n".join(failed), code
+    return True, "\n".join(passed), None
 
 
 _CHECKS = {
@@ -379,15 +597,20 @@ def validate(check: str, cfg: dict, hosts: list[str] | None = None) -> dict | No
     """Run one live check against the CANDIDATE config in `cfg` (the in-progress
     form, not necessarily what is saved). Returns {ok, output, check} or None for
     an unknown check name (→ 404 at the API layer). `hosts` narrows the
-    per-host checks (peer, ssh) to the named declared hosts."""
+    per-host checks (peer, ssh) to the named declared hosts. A failed check
+    that knows its cause more precisely than its name adds `error`, a code
+    LINK_NEXT has its own advice for."""
     fn = _CHECKS.get(check)
     if fn is None:
         return None
     if check in ("peer", "ssh") and hosts:
-        ok, out = fn(cfg or {}, [str(host) for host in hosts])
+        ok, out, *code = fn(cfg or {}, [str(host) for host in hosts])
     else:
-        ok, out = fn(cfg or {})
-    return {"ok": ok, "output": out or "(no output)", "check": check}
+        ok, out, *code = fn(cfg or {})
+    result = {"ok": ok, "output": out or "(no output)", "check": check}
+    if code and code[0]:
+        result["error"] = code[0]
+    return result
 
 
 # -- the loop verbs (host-side; the broker exposes these over the socket) -----
@@ -424,7 +647,12 @@ def do_status() -> dict:
 
 def do_exec(host: str, command: str, timeout: int = 120) -> dict:
     """Run one command on a tailnet host over `tailscale ssh`. Scoped by
-    allowed_hosts (fail-closed). Returns {ok, exit, stdout, stderr}."""
+    allowed_hosts (fail-closed). Returns {ok, exit, stdout, stderr}.
+
+    `exit` is the command's own status as the remote side reported it (see
+    "the remote exit status" above), never the return code of `tailscale
+    ssh`. When it cannot be established the result is `ok: false`, `exit: -1`
+    with `error: exit_status_unknown`."""
     cfg = read()
     if not cfg:
         return {"ok": False, "exit": -1, "stdout": "",
@@ -436,26 +664,36 @@ def do_exec(host: str, command: str, timeout: int = 120) -> dict:
     if denied := _denied(cfg, host):
         return {"ok": False, "exit": -1, "stdout": "", "stderr": denied}
     # A hand-edited block is not validated on the way in; never build an argv
-    # element that could be read as an option.
-    user = _user_for(cfg, host)
-    if not valid_host(host) or (user and not valid_user(user)):
-        return {"ok": False, "exit": -1, "stdout": "",
-                "stderr": f"exec: the saved host or user name for '{host}' is "
-                          "not a valid name; fix the ts block"}
+    # element that could be read as an option. _ssh_argv refuses the same
+    # names for every caller; this answers before the read-only table does.
+    if problem := _name_problem(cfg, host):
+        return {"ok": False, "exit": -1, "stdout": "", "stderr": problem}
     if host in (cfg.get("readonly_hosts") or []) and (
         token := readonly_refusal(command)
     ):
         return _readonly_refused(token)
     try:
-        p = subprocess.run(_ssh_argv(cfg, host, command), capture_output=True,
-                           text=True, timeout=timeout)
-        return {"ok": p.returncode == 0, "exit": p.returncode,
-                "stdout": p.stdout, "stderr": p.stderr}
+        result = _remote(cfg, host, command, timeout)
+    except ArgvRefused as e:
+        return {"ok": False, "exit": -1, "stdout": "", "stderr": str(e)}
     except FileNotFoundError as e:
         return {"ok": False, "exit": 127, "stdout": "",
                 "stderr": f"command not found: {e.filename} — is tailscale installed on the host?"}
     except subprocess.TimeoutExpired:
         return {"ok": False, "exit": 124, "stdout": "", "stderr": f"timed out (>{timeout}s)"}
+    except OSError as e:
+        # Most often E2BIG: the wrapped command did not fit in one argument.
+        code, message = _not_started(cfg, e)
+        failure = {"ok": False, "exit": -1, "stdout": "", "stderr": message}
+        return {**failure, "error": code} if code else failure
+    if result.status is None:
+        # Never success without proof, whatever `tailscale ssh` returned.
+        return {"ok": False, "exit": -1, "error": EXIT_STATUS_UNKNOWN,
+                "message": _status_unknown_message(host, result.transport),
+                "transport_exit": result.transport,
+                "stdout": result.stdout, "stderr": result.stderr}
+    return {"ok": result.status == 0, "exit": result.status,
+            "stdout": result.stdout, "stderr": result.stderr}
 
 
 # -- client: HTTP over the broker's unix socket ------------------------------
@@ -518,6 +756,12 @@ LINK_NEXT = {
     "ssh": (
         "allow this node to SSH as that user in the tailnet policy, or set "
         "the host's own user with ./sc ts add-host <user>@<host>"
+    ),
+    # Not a check: the cause a failed `ssh` check may name in `error`.
+    EXIT_STATUS_UNKNOWN: (
+        f"make {SUPPORTED_SHELLS} the login shell of that user on the host "
+        "(for example `chsh -s /bin/bash` there), or declare a user that "
+        "has one with ./sc ts add-host <user>@<host>; then re-run this command"
     ),
 }
 
@@ -645,9 +889,12 @@ def verify_link(cfg: dict, hosts: list[str]) -> dict:
                      "next": "./sc ts-broker-up on the host, then re-run this command"}
         else:
             ok = bool(result["ok"])
+            advice = LINK_NEXT.get(str(result.get("error"))) or LINK_NEXT[check]
             entry = {"check": check, "ok": ok, "skipped": False,
                      "output": str(result.get("output") or "")[:400],
-                     "next": None if ok else LINK_NEXT[check]}
+                     "next": None if ok else advice}
+            if not ok and result.get("error"):
+                entry["error"] = result["error"]
         blocked = not entry["ok"]
         checks.append(entry)
     return {"passed": all(item["ok"] for item in checks), "checks": checks,

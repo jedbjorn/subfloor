@@ -131,11 +131,17 @@ def _ssh_options(entry: dict) -> list[str]:
 
 
 def _ssh_argv(entry: dict, command: str) -> list[str]:
+    """`--` after the destination ends option parsing: ssh keeps reading
+    options there, so a command that begins with `-` would otherwise be taken
+    as an option of the HOST's ssh client instead of being sent to the remote
+    (flag #806). The client consumes the `--`; the remote receives `command`
+    unchanged."""
     return [
         "ssh",
         *_ssh_options(entry),
         "-p", str(entry["port"]),
         f"{entry['user']}@{entry['host']}",
+        "--",
         command,
     ]
 
