@@ -1053,15 +1053,19 @@ def validate(check: str, cfg: dict) -> dict | None:
 # config. (validate() above is the exception: it tests a CANDIDATE block the
 # wizard passes in, before it is saved.)
 
+EXEC_TIMEOUT_MAX = 86400  # one day
+
+
 def _exec_timeout(value: object) -> int | None:
-    """An exec timeout as whole seconds, or None when it is not a number.
-    The broker passes on what the request body held."""
+    """An exec timeout as whole seconds, 1 to EXEC_TIMEOUT_MAX, or None when
+    it is not such a number. The broker passes on what the request body held."""
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
     try:
-        return int(value)
+        seconds = int(value)
     except (ValueError, OverflowError):
         return None
+    return seconds if 1 <= seconds <= EXEC_TIMEOUT_MAX else None
 
 
 def do_exec(command: str, timeout: object = 120) -> dict:
@@ -1073,7 +1077,8 @@ def do_exec(command: str, timeout: object = 120) -> dict:
             "error": "exec_validation_failed",
             "exit": -1,
             "stdout": "",
-            "stderr": "exec: timeout must be a number of seconds",
+            "stderr": ("exec: timeout must be a number of seconds from 1 "
+                       f"to {EXEC_TIMEOUT_MAX}"),
         }
     timeout = seconds
     cfg = read() or {}
