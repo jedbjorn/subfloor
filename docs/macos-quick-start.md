@@ -283,9 +283,15 @@ with QEMU 11.1.3 and Docker 29.10.1 (`linux/arm64`).
 
 The Claude turn ran in zsh under a temporary LaunchAgent in the signed-in
 user's GUI login domain. The same installed command from the brokered SSH
-session asked for Claude sign-in and exited `1`. Check authentication from the
-account session that will run the turn. In this test, the `doctor` summary
-reported a saved Claude login even though the SSH session could not use it.
+session asked for Claude sign-in and exited `1`. The desktop sign-in is stored
+in the login Keychain, which the SSH session could not open. Check
+authentication from the account session that will run the turn. On a host
+runtime, `doctor` asks Claude and Codex for their sign-in status in the session
+that runs the command, and reports opencode by whether its credential file
+exists. A later check reported Claude signed out over SSH and signed in from
+the desktop login domain, matching `claude auth status` in each. On the
+candidate in the table, `doctor` read a saved credential file instead and
+reported a Claude login that the SSH session could not use.
 See the [native installed-turn receipts](https://github.com/jedbjorn/subfloor/pull/1868#developer-evidence).
 
 The release review repeated both native turns at
