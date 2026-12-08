@@ -297,8 +297,9 @@ class Adoption:
         self.address_source = "unknown"
         self.mac: str | None = None
         self.network: str | None = None
-        self.ssh_port = int(self.saved.get("ssh_port") or 22)
-        self.mcp_port = int(self.saved.get("mcp_port") or winbox.DEFAULT_MCP_PORT)
+        # The same reading every broker verb uses: a port number, else 22.
+        self.ssh_port = vm._ssh_port(self.saved)
+        self.mcp_port = vm._mcp_port(self.saved) or winbox.DEFAULT_MCP_PORT
         self.key_path = _state_dir() / f"{_safe(self.domain)}.key"
         self.known_hosts = _state_dir() / f"{_safe(self.domain)}.known_hosts"
         self.workspace = winbox.DEFAULT_WORKSPACE
@@ -387,7 +388,12 @@ class Adoption:
 
         # Already adopted and still answering: there is nothing to discover.
         # Observation, not a stored flag — the guest has to actually answer.
+        # The saved block is a file a sandboxed shell can write. A host that
+        # is not a valid name is never probed or used: adoption discovers
+        # the address again instead.
         saved_host = str(self.saved.get("ssh_host") or "").strip()
+        if vm.host_problem(saved_host):
+            saved_host = ""
         if saved_host and _tcp_open(saved_host, self.ssh_port):
             self.ssh_host = saved_host
             self.address_source = "the saved vm block"
@@ -649,7 +655,13 @@ class Adoption:
 
     def _password_ssh_argv(self, remote: str) -> list[str]:
         """One password-only ssh. BatchMode off (it would suppress the askpass
-        call); pubkey off so a half-installed key cannot mask a failure."""
+        call); pubkey off so a half-installed key cannot mask a failure.
+
+        The destination comes from `vm.ssh_destination` (a valid user and
+        host, never an option; vm.ArgvRefused otherwise) and `--` follows it,
+        so `remote` is sent to the guest whatever it begins with (flag #806).
+        """
+        destination = vm.ssh_destination(self.ssh_user, self.ssh_host)
         return [
             "ssh",
             "-o", "BatchMode=no",
@@ -660,8 +672,18 @@ class Adoption:
             "-o", f"UserKnownHostsFile={self.known_hosts}",
             "-o", "StrictHostKeyChecking=accept-new",
             "-p", str(self.ssh_port),
-            f"{self.ssh_user}@{self.ssh_host}",
+            destination,
+            "--",
             remote,
+        ]
+
+    def _keyscan_argv(self) -> list[str]:
+        """`ssh-keyscan` for the guest's host keys. The host is the one
+        positional argument, so `vm.host_argument` holds it to a host name,
+        which cannot begin with `-` (vm.ArgvRefused otherwise)."""
+        return [
+            "ssh-keyscan", "-p", str(self.ssh_port), "-t", "ed25519,ecdsa,rsa",
+            vm.host_argument(self.ssh_host),
         ]
 
     @staticmethod
@@ -795,11 +817,7 @@ else { Write-Output 'UNCHANGED' }
         return f"reserved {self.ssh_host} for {self.mac} on '{self.network}'"
 
     def _pin_host_key(self) -> tuple[str, bool]:
-        code, out, err = _capture(
-            ["ssh-keyscan", "-p", str(self.ssh_port), "-t", "ed25519,ecdsa,rsa",
-             self.ssh_host],
-            timeout=KEYSCAN_TIMEOUT,
-        )
+        code, out, err = _capture(self._keyscan_argv(), timeout=KEYSCAN_TIMEOUT)
         keys = "\n".join(
             line.strip() for line in out.splitlines()
             if line.strip() and not line.startswith("#")
@@ -1107,6 +1125,13 @@ else { Write-Output 'UNCHANGED' }
                 failure.code, failure.message, self.phases,
                 warnings=self.warnings, bootstrap_line=self.console_line,
             )
+        except vm.ArgvRefused as refused:
+            # A value of a shape ssh, scp or virsh could read as an option
+            # (the saved block's key path, say). Nothing was run with it.
+            return _error(
+                "adopt_config_invalid", str(refused), self.phases,
+                warnings=self.warnings, bootstrap_line=self.console_line,
+            )
         result = {
             "domain": self.domain,
             "phases": self.phases,
@@ -1185,6 +1210,19 @@ def run_adopt(*, domain: str, ssh_user: str | None = None,
             "snapshot name must match [a-z0-9][a-z0-9-]{0,31}",
             [],
         )
+    # Every one of these becomes an argv element of virsh, ssh, scp or
+    # ssh-keyscan on this host, and `user` may come from the saved block,
+    # which a sandboxed shell can write. Refuse a shape those commands could
+    # read as an option before anything is started (flag #806).
+    requested_host = str(ssh_host or "").strip()
+    problem = (
+        vm._domain_problem({"domain": domain, "libvirt_uri": libvirt_uri})
+        or vm.user_problem(user)
+        or (vm.host_problem(requested_host, "--ssh-host")
+            if requested_host else None)
+    )
+    if problem:
+        return _error("adopt_config_invalid", problem, [])
     if (not password_file and not str(saved.get("ssh_key_path") or "").strip()
             and not _stdin_is_tty()):
         # `getpass` falls back to reading stdin WITH ECHO when there is no
