@@ -220,18 +220,27 @@ def _ssh_argv(cfg: dict, host: str, remote: str) -> list[str]:
 # - No trailer means no proof. The result is then a failure that says the
 #   status is unknown, whatever `tailscale ssh` itself returned.
 #
-# The wrapper is one string that sh, bash, zsh and fish all parse:
+# The wrapper is two lines that sh, bash, zsh and fish all parse:
 #
-#     test -z "$FISH_VERSION" && eval '<sh part>' || eval '<fish part>'
+#     test -z "$FISH_VERSION" && eval '<sh part>'
+#     eval '<fish part>'
 #
-# sh/bash/zsh take the first branch: `( eval '<command>' )`, a subshell of the
+# sh/bash/zsh run the first line: `( eval '<command>' )`, a subshell of the
 # very login shell that ran the bare command before, so its options, functions
 # and variables are the same and an `exit` or `exec` in the command ends only
-# the subshell. fish has no subshell, so its branch runs the command in a
-# child of the same fish binary (`status fish-path`), a login shell when the
-# outer one is, which reads the same config. Any other login shell is not
-# expected to run the wrapper; it prints no trailer and is reported as status
-# unknown.
+# the subshell. The sh part ends in `exit`, so the second line is reached only
+# by fish. fish has no subshell, so it runs the command in a child of the same
+# fish binary (`status fish-path`), a login shell when the outer one is, which
+# reads the same config. Any other login shell is not expected to run the
+# wrapper; it prints no trailer and is reported as status unknown.
+#
+# The shape of the first line is load-bearing. A shell ignores `set -e` and
+# does not run an ERR trap in every command of an AND-OR list except the
+# last, and that carries into subshells and `eval`. The `eval` must therefore
+# be the LAST member of its list (`a && eval`, never `a && eval || b`), and
+# the subshell inside it a plain statement, or a command such as
+# `set -e; build; test` would run on past a failure. `test -z ... &&` rather
+# than `test -n ... ||` so the command starts with `$?` at 0, as it did bare.
 
 EXIT_TRAILER = "sc-ts-exit"
 EXIT_STATUS_UNKNOWN = "exit_status_unknown"
@@ -283,8 +292,8 @@ def _with_status_trailer(command: str, nonce: str) -> str:
         f"{report} $sc_ts_status",
         "exit $sc_ts_status",
     ))
-    return (f'test -z "$FISH_VERSION" && eval {_shell_word(posix)} '
-            f"|| eval {_shell_word(fish)}")
+    return (f'test -z "$FISH_VERSION" && eval {_shell_word(posix)}\n'
+            f"eval {_shell_word(fish)}")
 
 
 def _split_status_trailer(stdout: str, nonce: str) -> tuple[int | None, str]:

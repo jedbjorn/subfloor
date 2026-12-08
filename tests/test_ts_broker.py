@@ -450,6 +450,7 @@ class WrapperInRealShellTests(unittest.TestCase):
     way a macOS node does."""
 
     SHELLS = ("sh", "bash", "zsh", "fish", "dash")
+    SAME = object()
     # (command, exit status). None: a syntax error, some non-zero status.
     # stdout is compared with what the same shell prints for the bare command.
     CASES = (
@@ -469,6 +470,22 @@ class WrapperInRealShellTests(unittest.TestCase):
         ("printf '%s' unterminated '", None),
         ("# only a comment", 0),
         ("cat", 0),
+    )
+    # Shell options, traps and pipeline status the command sets itself, in
+    # POSIX syntax. SAME: whatever this shell does with the bare command,
+    # status included (dash has no ERR trap, an old sh no pipefail). fish
+    # reads none of this as sh does, so every case is SAME there.
+    OPTION_CASES = (
+        ("set -e; false; echo reached", 1),
+        ("set -e; cd /nonexistent-directory; echo reached", SAME),
+        ("f() { false; }; set -e; f; echo reached", 1),
+        ("set -euo pipefail; false | true; echo reached", SAME),
+        ("set -o pipefail; false | true; echo \"$?\"", SAME),
+        ("false | true; echo \"$?\"", 0),
+        ("trap 'echo trapped' ERR; false; echo after", SAME),
+        ("trap 'echo bye' EXIT; exit 3", 3),
+        ("echo \"$?\"", 0),
+        ("return 3", SAME),
     )
 
     @staticmethod
@@ -491,17 +508,34 @@ class WrapperInRealShellTests(unittest.TestCase):
         available = [name for name in self.SHELLS if shutil.which(name)]
         self.assertIn("sh", available)
         for shell in available:
-            for command, status in self.CASES:
+            for command, status in (*self.CASES, *self.OPTION_CASES):
+                if shell == "fish" and (command, status) in self.OPTION_CASES:
+                    status = self.SAME
                 with self.subTest(shell=shell, command=command):
                     result = self.run_in(shell, command)
+                    bare = self.bare(shell, command)
                     self.assertNotIn("error", result, result)
+                    if status is self.SAME:
+                        status = bare.returncode
                     if status is None:
                         self.assertNotEqual(result["exit"], 0)
                     else:
                         self.assertEqual(result["exit"], status, result)
                     self.assertEqual(result["ok"], status == 0)
-                    self.assertEqual(
-                        result["stdout"], self.bare(shell, command).stdout)
+                    self.assertEqual(result["stdout"], bare.stdout)
+
+    def test_errexit_stops_the_command_where_it_stopped_bare(self):
+        # The wrapper once ran the command inside `a && eval ... || b`, where
+        # a shell ignores `set -e`: a failing build ran on into its tests and
+        # the last command's status was reported.
+        for shell in ("sh", "bash", "zsh", "dash"):
+            if not shutil.which(shell):
+                continue
+            with self.subTest(shell=shell):
+                result = self.run_in(shell, "set -e; false; echo reached")
+                self.assertEqual(
+                    (result["ok"], result["exit"], result["stdout"]),
+                    (False, 1, ""))
 
     def test_the_command_sees_the_shell_state_the_bare_command_saw(self):
         # sh/bash/zsh run the command in a subshell of the same shell: status,
