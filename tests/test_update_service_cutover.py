@@ -261,6 +261,88 @@ class UpdateServiceCutoverTest(unittest.TestCase):
         health.assert_called_once_with()
         self.assertFalse(self.intent_path.exists())
 
+    def test_rerun_after_an_ownership_refusal_publishes_the_pin_and_relaunches(self):
+        # Flag #798: the gate refused at the snapshot step, after the
+        # migration and before the pin. The same command must then finish.
+        state = mock.Mock()
+        host = (str(update.REPO_ROOT / "sc"), "host")
+        target = "c" * 40
+        refusal = update.state_relocation.MaintenanceBusy(
+            "runtime_active: a live process still owns the canonical database "
+            "(pid 4242: helper); stop the repo runtime with ./sc down and retry"
+        )
+
+        def reconcile():
+            update.reconcile_under_cutover(
+                source=False,
+                target_sha=target,
+                worktrees=(),
+                target_source="file:///engine-source",
+            )
+
+        with mock.patch.object(
+            update.instance_state, "resolve", return_value=state
+        ), mock.patch.object(
+            # The Mac owner fence resolves real private state; it is not
+            # what this test is about.
+            update.instance_state,
+            "native_owner_fence",
+            side_effect=lambda *_args, **_kwargs: contextlib.nullcontext(),
+        ), mock.patch.multiple(
+            update,
+            stop_docker_review_server=mock.Mock(return_value=None),
+            stop_pm2_review_server=mock.Mock(return_value=None),
+            # Running on the first attempt, already stopped on the rerun.
+            stop_host_review_server=mock.Mock(side_effect=[host, None]),
+            bind_cutover_state=mock.Mock(),
+            migrate_or_rebuild=mock.Mock(),
+            refresh_installed_brokers=mock.Mock(),
+            reconcile_database=mock.Mock(),
+            run_script=mock.Mock(),
+            snapshot_under_cutover=mock.Mock(side_effect=[refusal, None]),
+            publish_engine_provenance=mock.Mock(),
+            reconcile_linked_dispatchers=mock.Mock(),
+            start_pm2_review_server=mock.Mock(),
+            start_docker_review_server=mock.Mock(),
+            start_host_review_server=mock.Mock(),
+            require_restarted_runtime_health=mock.Mock(),
+        ), mock.patch.object(
+            update.state_relocation,
+            "exclusive_maintenance",
+            side_effect=lambda *_args, **_kwargs: contextlib.nullcontext(),
+        ), mock.patch.object(
+            update.state_relocation,
+            "relocate_legacy_state",
+            return_value=mock.Mock(database=update.DB_PATH),
+        ), mock.patch.object(
+            update.instance_state, "active_database_path", return_value=update.DB_PATH
+        ), mock.patch.object(
+            update.shell_alias, "install", return_value=[]
+        ), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(
+                SystemExit,
+                r"runtime remains stopped: runtime_active: .*\(pid 4242: helper\)",
+            ):
+                update.migrate_with_service_cutover(reconcile=reconcile)
+
+            update.migrate_or_rebuild.assert_called_once()
+            update.publish_engine_provenance.assert_not_called()
+            update.start_host_review_server.assert_not_called()
+            self.assertEqual(
+                json.loads(self.intent_path.read_text()),
+                {"runtimes": ["host"], "version": 1},
+            )
+
+            update.migrate_with_service_cutover(reconcile=reconcile)
+
+            self.assertEqual(update.snapshot_under_cutover.call_count, 2)
+            update.publish_engine_provenance.assert_called_once_with(
+                target, "file:///engine-source"
+            )
+            update.start_host_review_server.assert_called_once_with(host)
+            update.require_restarted_runtime_health.assert_called_once_with()
+            self.assertFalse(self.intent_path.exists())
+
     def test_absent_docker_container_is_recreated_through_normal_launch(self):
         completed = [
             mock.Mock(returncode=1, stdout="", stderr="No such container"),

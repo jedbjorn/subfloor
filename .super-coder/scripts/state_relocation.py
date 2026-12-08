@@ -10,7 +10,6 @@ import secrets
 import shutil
 import sqlite3
 import stat
-import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
@@ -19,11 +18,12 @@ from datetime import datetime, timezone
 from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 from pathlib import Path
 
+import database_owners
 import instance_state
 
 RECEIPT_VERSION = 1
 GENERATION_LENGTH = 32
-DATABASE_SUFFIXES = ("", "-wal", "-shm", "-journal")
+DATABASE_SUFFIXES = database_owners.DATABASE_SUFFIXES
 
 
 class RelocationError(RuntimeError):
@@ -229,22 +229,7 @@ def refuse_live_database_owners(
     """Refuse a legacy process holding the DB or a SQLite sidecar open."""
     targets = tuple(Path(str(database) + suffix) for suffix in DATABASE_SUFFIXES)
     if sys.platform == "darwin":
-        existing = [str(path) for path in targets if path.exists()]
-        if not existing:
-            return
-        try:
-            result = subprocess.run(
-                ["/usr/sbin/lsof", "-nP", "-w", "-Fp", "--", *existing],
-                capture_output=True, text=True, check=False, timeout=10,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise MaintenanceBusy(f"could not inspect live database ownership: {exc}") from exc
-        owners = set(result.stdout.splitlines()) - {f"p{os.getpid()}"}
-        if owners or result.returncode not in (0, 1) or result.stderr:
-            raise MaintenanceBusy(
-                "runtime_active: could not prove exclusive database ownership; "
-                "stop the repo runtime with ./sc down and retry"
-            )
+        database_owners.refuse(database)
         return
     identities = _database_identities(targets)
     if not identities or not proc_root.exists():
