@@ -658,6 +658,12 @@ def check_darwin_runtime(selected_runtime: str, *, bootstrap_checkout: Path | No
 # host login is what makes those cred files exist. We detect + guide; the login
 # itself is an interactive oauth flow we can't script.
 
+def _opencode_credentials_saved() -> bool:
+    """Whether opencode's own credential store, auth.json, holds anything."""
+    oc = Path.home() / ".local" / "share" / "opencode" / "auth.json"
+    return oc.exists() and oc.stat().st_size > 2
+
+
 def harness_login_status() -> dict:
     """Heuristic 'logged in?' per harness, from the host cred files the sandbox
     mounts. claude stores an oauthAccount in ~/.claude.json; opencode writes
@@ -669,8 +675,7 @@ def harness_login_status() -> dict:
             claude = "oauthAccount" in json.loads(cj.read_text())
         except (json.JSONDecodeError, OSError):
             claude = False
-    oc = Path.home() / ".local" / "share" / "opencode" / "auth.json"
-    opencode = oc.exists() and oc.stat().st_size > 2
+    opencode = _opencode_credentials_saved()
     # codex writes ~/.codex/auth.json on ChatGPT/API login (unless using the
     # system keyring, which we can't probe — false negative is safe: it only
     # downgrades the ✓ to a ⚠ reminder).
@@ -703,9 +708,10 @@ def report_logins() -> dict:
 
 # ── Harness sign-in on a host runtime ────────────────────────────────────────
 # On a host runtime the harness runs in the account session that runs `sc`, so
-# a saved credential file proves nothing: on macOS the sign-in may sit in a
-# Keychain that this session cannot open. Ask each harness instead, and say
-# unknown when it gives no verdict.
+# a saved Claude or Codex file proves nothing: on macOS the sign-in may sit in
+# a Keychain that this session cannot open. Ask each of those harnesses, and
+# say unknown when it gives no verdict. opencode has no status command, and
+# auth.json is the store it reads, so it is reported as that file and no more.
 
 HOST_LOGIN_TIMEOUT = 10  # seconds allowed for one harness status command
 HOST_LOGIN_COMMANDS = {
@@ -713,9 +719,13 @@ HOST_LOGIN_COMMANDS = {
     "claude": ("claude auth status", "claude auth login"),
     "codex": ("codex login status", "codex login"),
 }
+OPENCODE_AUTH_DISPLAY = "~/.local/share/opencode/auth.json"
 SIGNED_IN = "signed-in"
 SIGNED_OUT = "signed-out"
 SIGN_IN_UNKNOWN = "unknown"
+SIGN_IN_TIMED_OUT = "timed-out"
+CREDENTIAL_FILE = "credential-file"
+NO_CREDENTIAL_FILE = "no-credential-file"
 NOT_INSTALLED = "not-installed"
 
 
@@ -733,8 +743,9 @@ def _harness_executable(name: str) -> str | None:
 def host_login_status() -> dict:
     """Sign-in state per harness for the account session running this command.
 
-    The verdict comes from the harness's own status command. A harness with
-    no such command, or one that does not answer in time, is `unknown`.
+    Claude and Codex answer through their own status commands; one that gives
+    no verdict is `unknown`, or `timed-out` when it ran out of time. opencode
+    is reported by whether its credential file exists.
     """
     import harness_cli  # imported here because harness_cli imports this module
 
@@ -743,11 +754,15 @@ def host_login_status() -> dict:
         executable = _harness_executable(name)
         if executable is None:
             status[name] = NOT_INSTALLED
-        elif name not in HOST_LOGIN_COMMANDS:
-            status[name] = SIGN_IN_UNKNOWN
+        elif name == "opencode":
+            status[name] = CREDENTIAL_FILE if _opencode_credentials_saved() else NO_CREDENTIAL_FILE
         else:
-            verdict = harness_cli.login_status(name, executable, timeout=HOST_LOGIN_TIMEOUT)
-            status[name] = {True: SIGNED_IN, False: SIGNED_OUT}.get(verdict, SIGN_IN_UNKNOWN)
+            verdict, timed_out = harness_cli.login_check(
+                name, executable, timeout=HOST_LOGIN_TIMEOUT)
+            if timed_out:
+                status[name] = SIGN_IN_TIMED_OUT
+            else:
+                status[name] = {True: SIGNED_IN, False: SIGNED_OUT}.get(verdict, SIGN_IN_UNKNOWN)
     return status
 
 
@@ -764,22 +779,32 @@ def report_host_logins() -> dict:
         label = f"  {name:9} "
         if state == NOT_INSTALLED:
             print(f"{label}– not installed — run ./sc ensure-harness")
-            continue
-        if name not in HOST_LOGIN_COMMANDS:
-            print(f"{label}? sign-in not checked — {name} has no sign-in status command;")
-            print(f"            run `{name} auth list` in this session to see its credentials.")
-            continue
-        check, login = HOST_LOGIN_COMMANDS[name]
-        if state == SIGNED_IN:
-            print(f"{label}✓ signed in for this account session (`{check}`)")
+        elif state == CREDENTIAL_FILE:
+            print(f"{label}✓ credential file present — {OPENCODE_AUTH_DISPLAY}, the store")
+            print("            opencode reads. It has no sign-in status command, so this is")
+            print("            not a verified sign-in.")
+        elif state == NO_CREDENTIAL_FILE:
+            print(f"{label}⚠ no credential file — {OPENCODE_AUTH_DISPLAY}, the store")
+            print("            opencode reads, is missing or empty. Run `opencode auth login` here.")
+        elif state == SIGNED_IN:
+            print(f"{label}✓ signed in for this account session (`{HOST_LOGIN_COMMANDS[name][0]}`)")
         elif state == SIGNED_OUT:
-            print(f"{label}⚠ signed out in this account session — run `{login}` here")
             if name == "claude" and _darwin_ssh_session():
+                print(f"{label}⚠ signed out in this account session")
                 print("            A desktop sign-in stored in the macOS Keychain is usable only")
                 print("            from the desktop login session, not from this SSH session.")
+                print("            Run the turn from the desktop login session where Claude is")
+                print("            signed in, or sign in from the session that will run the turn.")
+            else:
+                print(f"{label}⚠ signed out in this account session — "
+                      f"run `{HOST_LOGIN_COMMANDS[name][1]}` here")
         else:
-            print(f"{label}? sign-in unknown — `{check}` gave no verdict within "
-                  f"{HOST_LOGIN_TIMEOUT}s;")
+            check = HOST_LOGIN_COMMANDS[name][0]
+            if state == SIGN_IN_TIMED_OUT:
+                print(f"{label}? sign-in unknown — `{check}` did not answer within "
+                      f"{HOST_LOGIN_TIMEOUT}s;")
+            else:
+                print(f"{label}? sign-in unknown — `{check}` gave no verdict;")
             print("            run it in this session to check.")
     return st
 

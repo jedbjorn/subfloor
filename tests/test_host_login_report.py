@@ -30,6 +30,7 @@ SIGNED_OUT_SCRIPTS = {
     "codex": "echo 'Not logged in' >&2\nexit 1\n",
 }
 STATUS_ARGV = {"claude": "auth status --json", "codex": "login status"}
+STATUS_COMMANDS = {"claude": "claude auth status", "codex": "codex login status"}
 
 
 @pytest.fixture
@@ -78,6 +79,9 @@ def test_signed_in_comes_from_the_status_command_without_the_account(host, name,
     assert ACCOUNT not in out
 
 
+LOGIN_COMMANDS = {"claude": "claude auth login", "codex": "codex login"}
+
+
 @pytest.mark.parametrize("name", ["claude", "codex"])
 def test_signed_out_is_reported_even_when_a_saved_credential_file_exists(host, name, capsys):
     harness(host, name, SIGNED_OUT_SCRIPTS[name])
@@ -86,7 +90,8 @@ def test_signed_out_is_reported_even_when_a_saved_credential_file_exists(host, n
     assert install_mod.report_host_logins()[name] == install_mod.SIGNED_OUT
 
     out = capsys.readouterr().out
-    assert f"  {name:9} ⚠ signed out in this account session" in out
+    assert (f"  {name:9} ⚠ signed out in this account session — "
+            f"run `{LOGIN_COMMANDS[name]}` here\n") in out
     assert "✓" not in out
     assert "Keychain" not in out
 
@@ -104,13 +109,16 @@ def test_a_missing_harness_is_not_installed_rather_than_signed_in(host, capsys):
 
 
 @pytest.mark.parametrize("name", ["claude", "codex"])
-def test_a_harness_without_the_status_command_is_unknown(host, name, capsys):
+def test_a_harness_without_the_status_command_is_unknown_and_blames_no_timeout(
+    host, name, capsys,
+):
     harness(host, name, "echo \"error: unknown command 'status'\" >&2\nexit 2\n")
 
     assert install_mod.report_host_logins()[name] == install_mod.SIGN_IN_UNKNOWN
 
     out = capsys.readouterr().out
-    assert f"  {name:9} ? sign-in unknown" in out
+    assert f"  {name:9} ? sign-in unknown — `{STATUS_COMMANDS[name]}` gave no verdict;\n" in out
+    assert "within" not in out
     assert "✓" not in out
 
 
@@ -119,30 +127,56 @@ def test_a_status_command_that_vanishes_before_it_runs_is_unknown(host, name, ca
     gone = str(host / "gone" / name)
     with mock.patch.object(install_mod, "_harness_executable", return_value=gone):
         assert install_mod.report_host_logins()[name] == install_mod.SIGN_IN_UNKNOWN
-    assert "✓" not in capsys.readouterr().out
+
+    out = capsys.readouterr().out
+    assert f"  {name:9} ? sign-in unknown — `{STATUS_COMMANDS[name]}` gave no verdict;\n" in out
+    assert "within" not in out
+    assert "signed in" not in out
 
 
 @pytest.mark.parametrize("name", ["claude", "codex"])
-def test_a_status_command_that_times_out_is_unknown(host, name, capsys, monkeypatch):
+def test_a_status_command_that_times_out_is_unknown_and_names_the_limit(
+    host, name, capsys, monkeypatch,
+):
     harness(host, name, "exec /bin/sleep 30\n")
     monkeypatch.setattr(install_mod, "HOST_LOGIN_TIMEOUT", 0.2)
 
-    assert install_mod.report_host_logins()[name] == install_mod.SIGN_IN_UNKNOWN
+    assert install_mod.report_host_logins()[name] == install_mod.SIGN_IN_TIMED_OUT
 
     out = capsys.readouterr().out
-    assert f"  {name:9} ? sign-in unknown" in out
-    assert "gave no verdict within 0.2s" in out
+    assert (f"  {name:9} ? sign-in unknown — `{STATUS_COMMANDS[name]}` "
+            "did not answer within 0.2s;\n") in out
+    assert "gave no verdict" not in out
     assert "✓" not in out
 
 
-def test_opencode_is_never_signed_in_from_its_saved_file(host, capsys):
+def test_opencode_is_reported_as_its_credential_file_not_as_a_sign_in(host, capsys):
     harness(host, "opencode", "exit 0\n")
 
-    assert install_mod.harness_login_status()["opencode"] is True  # the file heuristic
-    assert install_mod.report_host_logins()["opencode"] == install_mod.SIGN_IN_UNKNOWN
+    assert install_mod.report_host_logins()["opencode"] == install_mod.CREDENTIAL_FILE
 
     out = capsys.readouterr().out
-    assert "  opencode  ? sign-in not checked" in out
+    assert ("  opencode  ✓ credential file present — "
+            "~/.local/share/opencode/auth.json, the store\n") in out
+    assert "not a verified sign-in" in out
+    assert "signed in" not in out
+    assert "logged in" not in out
+
+
+@pytest.mark.parametrize("content", [None, "{}"])
+def test_opencode_without_a_credential_file_says_so(host, content, capsys):
+    harness(host, "opencode", "exit 0\n")
+    auth = host.parent / "home" / ".local" / "share" / "opencode" / "auth.json"
+    auth.unlink()
+    if content is not None:
+        auth.write_text(content)
+
+    assert install_mod.report_host_logins()["opencode"] == install_mod.NO_CREDENTIAL_FILE
+
+    out = capsys.readouterr().out
+    assert ("  opencode  ⚠ no credential file — "
+            "~/.local/share/opencode/auth.json, the store\n") in out
+    assert "Run `opencode auth login` here." in out
     assert "✓" not in out
 
 
@@ -156,12 +190,21 @@ def test_the_installer_bin_directory_is_used_when_path_has_no_harness(host, caps
     assert install_mod.report_host_logins()["claude"] == install_mod.SIGNED_IN
 
 
+KEYCHAIN_ADVICE = (
+    "  claude    ⚠ signed out in this account session\n"
+    "            A desktop sign-in stored in the macOS Keychain is usable only\n"
+    "            from the desktop login session, not from this SSH session.\n"
+    "            Run the turn from the desktop login session where Claude is\n"
+    "            signed in, or sign in from the session that will run the turn.\n"
+)
+
+
 @pytest.mark.parametrize(("system", "ssh", "expected"), [
     ("Darwin", True, True),
     ("Darwin", False, False),
     ("Linux", True, False),
 ])
-def test_keychain_sentence_only_for_claude_signed_out_over_ssh_on_macos(
+def test_keychain_advice_replaces_the_login_remedy_for_claude_over_ssh_on_macos(
     host, system, ssh, expected, capsys, monkeypatch,
 ):
     for name in ("claude", "codex"):
@@ -173,11 +216,12 @@ def test_keychain_sentence_only_for_claude_signed_out_over_ssh_on_macos(
     install_mod.report_host_logins()
 
     out = capsys.readouterr().out
-    sentence = "A desktop sign-in stored in the macOS Keychain is usable only"
-    assert out.count(sentence) == (1 if expected else 0)
-    if expected:
-        claude_line = out.index("  claude    ⚠ signed out")
-        assert claude_line < out.index(sentence) < out.index("  opencode  ")
+    plain = "  claude    ⚠ signed out in this account session — run `claude auth login` here\n"
+    assert (KEYCHAIN_ADVICE in out) is expected
+    assert (plain in out) is not expected
+    assert out.count("Keychain") == (1 if expected else 0)
+    # Codex has no Keychain sentence, so it keeps the plain remedy everywhere.
+    assert "  codex     ⚠ signed out in this account session — run `codex login` here\n" in out
 
 
 def test_host_doctor_reports_the_session_sign_in_not_the_saved_file(host, capsys):
