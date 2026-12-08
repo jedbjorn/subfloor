@@ -282,6 +282,12 @@ class UpdateServiceCutoverTest(unittest.TestCase):
 
         with mock.patch.object(
             update.instance_state, "resolve", return_value=state
+        ), mock.patch.object(
+            # The Mac owner fence resolves real private state; it is not
+            # what this test is about.
+            update.instance_state,
+            "native_owner_fence",
+            side_effect=lambda *_args, **_kwargs: contextlib.nullcontext(),
         ), mock.patch.multiple(
             update,
             stop_docker_review_server=mock.Mock(return_value=None),
