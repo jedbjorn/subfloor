@@ -45,9 +45,11 @@ reset, or snapshot instead of improvising one.
 
 ## Set up once per fork
 
-The FnB links the targets; each command writes only its own block of the
-gitignored `instance.json` and reports whether the broker is up plus the
-command that starts it (`./sc vm-broker-up`).
+Host-side Admin links the targets, and sets up and re-adopts a VM, on the
+FnB's word; the FnB decides when a shared baseline is refreshed (decision
+#487). Each command writes only its own block of the gitignored
+`instance.json` and reports whether the broker is up plus the command that
+starts it (`./sc vm-broker-up`).
 
 ```bash
 ./sc vm adopt --domain <libvirt-domain> --ssh-user <guest-account>

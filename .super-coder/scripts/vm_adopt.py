@@ -986,18 +986,18 @@ else { Write-Output 'UNCHANGED' }
             )
             code, out, err = _capture(vm._ssh_argv(cfg, probe), timeout=60)
             if code != 0 or "True" not in out:
-                # NOT a failure. Windows-MCP is registered as a per-user LOGON
-                # task, so on a guest with no interactive desktop session it is
-                # installed and correct but has never started. Adoption
+                # NOT a failure. The dos-win-mcp service starts at sign-in,
+                # so on a guest with no interactive desktop session it is
+                # installed and correct but has not started. Adoption
                 # continues; `./sc vm mcp up` reports readiness, and
-                # `windows_testing` documents re-running the install over exec
-                # once a console session exists.
+                # `windows_testing` documents `dos-win-mcp service start` over
+                # exec, or a console login.
                 warned.append(self._warn(
-                    f"no Windows-MCP listener on 127.0.0.1:{port} yet — the "
-                    "per-user login task has not run (no desktop session). "
-                    "`./sc vm mcp up` reports readiness; re-run "
-                    "`windows-mcp install` over `./sc vm exec` once the "
-                    "adopting account is logged in on the console"
+                    f"no dos-win-mcp listener on 127.0.0.1:{port} yet — the "
+                    "service has not started (no desktop session). "
+                    "`./sc vm mcp up` reports readiness; run "
+                    "`./sc vm exec -- dos-win-mcp service start`, or log the "
+                    "adopting account in on the console"
                 ))
             else:
                 passed.append(f"MCP listener on 127.0.0.1:{port}")

@@ -75,7 +75,7 @@ preserves keys it does not own, and neither block holds key material.
   "ssh_port": 22,
   "known_hosts_path": "/home/op/repo/.sc-state/local/vm/w10c-testing.known_hosts",
   "workspace": "C:\\SubfloorTest",
-  "mcp_port": 8000
+  "mcp_port": 8765
 }
 ```
 
@@ -87,7 +87,7 @@ preserves keys it does not own, and neither block holds key material.
 | `ssh_host`, `ssh_user`, `ssh_key_path`, `ssh_port` | guest SSH for `exec`, `push`, `pull`, readiness waits and the MCP tunnel |
 | `known_hosts_path` | host-owned known-hosts file the guest's key is pinned into during adoption; every later `ssh`/`scp` uses it |
 | `workspace` | guest-side working directory; `push` defaults its destination to `<workspace>\<basename>` (default `C:\SubfloorTest`) |
-| `mcp_port` | guest port the Windows-MCP tunnel forwards to (default 8000) |
+| `mcp_port` | guest port the GUI tunnel forwards to, where dos-win-mcp listens (default 8765; a saved 8000, the retired Windows-MCP default, is read as 8765) |
 
 The host-share field older blocks carried is ignored and never written back;
 the guest share it named is retired in favour of `scp` over the guest's SSH.
@@ -188,13 +188,17 @@ refuses up front rather than reading the password with echo on. The engine
 never installs or licenses Windows itself.
 
 Adoption reports `warnings` alongside its phases, and the commonest one is a
-Windows-MCP listener that has not appeared: `windows-mcp install` registers a
-per-user **login** task, so on a guest with no interactive desktop session the
-tool is installed and correct and has simply never started. That is a warning,
-not a failed adoption. `./sc vm mcp up` reports readiness; the recovery is to
-log the adopting account in on the console, or to re-run
-`windows-mcp install --transport streamable-http --host 127.0.0.1 --port <mcp_port>`
-over `./sc vm exec` once a session exists.
+dos-win-mcp listener that has not appeared: the service starts at **sign-in**,
+so on a guest with no interactive desktop session it is installed and correct
+and has simply not started. That is a warning, not a failed adoption.
+`./sc vm mcp up` reports readiness; the recovery is
+`./sc vm exec -- dos-win-mcp service start`, or a console login when no desktop
+session exists.
+
+Provisioning installs dos-win-mcp from its latest release on every adoption,
+upgrading in place. A fork whose guest still carries only Windows-MCP loses the
+GUI tunnel until the guest is adopted again; exec, push, pull, capture and
+reset are unaffected.
 
 A declared `checks` entry is a command line run through the guest's `cmd.exe`,
 so it must not contain a double quote — cmd re-parses the line and the quotes
@@ -281,7 +285,7 @@ candidate `vm` block passed in the body.
 | `POST` | `/pull` `{src, dest}` | `scp` one file from the guest into the repo or `.sc-state/local/` |
 | `POST` | `/exec` `{command}` | ssh the guest → `{ok, exit, stdout, stderr}` |
 | `POST` | `/capture` `{command?}` | optional exec plus a `virsh screenshot` (base64) |
-| `POST` | `/mcp/up` · `/mcp/down` · `GET /mcp/status` | the Windows-MCP tunnel to the `vm` block's `mcp_port` |
+| `POST` | `/mcp/up` · `/mcp/down` · `GET /mcp/status` | the GUI (dos-win-mcp) tunnel to the `vm` block's `mcp_port` |
 | `GET` | `/remote/<name>/status` | SSH readiness with the broker-held key |
 | `POST` | `/remote/<name>/exec` `{command}` | one command on the named remote |
 | `POST` | `/remote/<name>/push` `{src, dest}` | scp one repo-contained file to the remote |
@@ -401,22 +405,22 @@ opt-in (`common: false`).
 - `remote_seats` — both postures, the three setup commands, the sharing rule,
   structured-error handling. Linux targets need nothing more.
 - `windows_testing` — the Windows add-on: preparing a guest, the shell's
-  authority over it, PowerShell exec conventions, capture, Windows-MCP
-  transport.
+  authority over it, PowerShell exec conventions, capture, and the dos-win-mcp
+  GUI transport (`observe`, `act`, `wait`, `execute_script`).
 - `tailscale_diagnostics` — the tailnet route and its read-only tier for
   machines in real use; see the [tailnet broker](tailscale-broker.md).
 
 ## Limits
 
 - A GUI surface for `remotes` — hand-run `./sc remote add` for now.
-- Routing the Windows-MCP tunnel to a posture 2 remote — it stays bound to the
+- Routing the GUI tunnel to a posture 2 remote — it stays bound to the
   `vm` block.
 - Installing, licensing or activating Windows itself, unattended answer files,
   virtio driver download and VM creation. This is a bring-your-own-licence
   seat: the operator supplies a booted, licensed Windows 10 or 11 guest with a
   working network and an admin account, and the engine takes it from there.
   Guest provisioning above that line — OpenSSH, the key, the toolchain and
-  Windows-MCP — is `./sc vm adopt`'s job.
+  dos-win-mcp — is `./sc vm adopt`'s job.
 - `adopt` for Linux guests — the bootstrap is PowerShell; use `./sc vm init`.
 - Multi-tenant scheduling or leases across shells — the mutation lock is the
   only concurrency control; the skill states the sharing rule.

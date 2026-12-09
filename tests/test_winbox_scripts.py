@@ -189,11 +189,8 @@ def test_provision_runs_the_spec_commands(provision: str) -> None:
         "'import', '--import-file', $manifestPath",
         "'--accept-package-agreements', '--accept-source-agreements'",
         "'--disable-interactivity'",
-        "'install', '--id', 'Python.Python.3.13', '-e'",
-        "'install', '--id', 'astral-sh.uv', '-e'",
-        "@('tool', 'install', '--upgrade', 'windows-mcp')",
-        "'install', '--transport', 'streamable-http'",
-        "'--host', '127.0.0.1', '--port', [string]$mcpPort",
+        "https://github.com/jedbjorn/dos-win-mcp/releases/latest/download/dos-win-mcp-setup.exe",
+        "'/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MODE=quiet', \"/PORT=$mcpPort\"",
         "Get-NetTCPConnection -State Listen",
         "ConvertTo-Json -Compress -Depth 4",
         "cmd.exe /c",
@@ -214,7 +211,7 @@ def test_provision_invokes_tools_natively_not_through_cmd(provision: str) -> Non
     shell = provision.split("function Invoke-Shell", 1)[1].split("\n}", 1)[0]
     assert "cmd.exe /c $CommandLine" in shell
     # Every engine-built tool call goes through the native helper.
-    for tool in ("'winget'", "'uv'", "'python'", "'windows-mcp'"):
+    for tool in ("'winget'",):
         assert f"Invoke-Native -Exe {tool}" in provision, tool
     assert "Invoke-Capture" not in provision, "the cmd.exe helper is retired"
     # A missing executable stays a RESULT: `& 'python'` with no python throws.
@@ -256,30 +253,46 @@ def test_provision_reads_winget_idempotence_from_the_exit_code(provision: str) -
     assert "already installed" in provision
 
 
-def test_provision_compares_python_versions_numerically(provision: str) -> None:
-    """A digit-enumerating regex answers wrongly for 3.130 and for 4.x."""
-    assert "function Test-PythonVersionOk" in provision
-    assert provision.count("Test-PythonVersionOk -Text") == 2, (
-        "both the first check and the post-install recheck must use it"
-    )
-    assert "Python\\s+3\\.(1[3-9]" not in provision
+def test_provision_no_longer_installs_windows_mcp_python_or_uv(provision: str) -> None:
+    """dos-win-mcp replaced Windows-MCP, so step 4 installs nothing else."""
+    for gone in (
+        "Python.Python", "astral-sh.uv", "uv tool", "windows-mcp install",
+        "Test-PythonVersionOk", "Invoke-Native -Exe 'python'",
+        "Invoke-Native -Exe 'uv'", "Invoke-Native -Exe 'windows-mcp'",
+    ):
+        assert gone not in provision, gone
+    assert "-Name 'mcp_port' -Default 8765" in provision
+
+
+def test_provision_reads_the_dos_win_mcp_installer_exit_code(provision: str) -> None:
+    """0 is ok; 7 and 9 fail the step and say why."""
+    step = provision.split("# --- Step 4: dos-win-mcp", 1)[1].split("# --- Step 5", 1)[0]
+    assert "installer exit 7: files in use, nothing changed" in step
+    assert "installer exit 9: installed, but a service step failed" in step
+    assert "Add-StepResult -Name 'dos-win-mcp' -Ok $mcpOk" in step
+    # The installer is waited on directly; -Wait would also wait on the
+    # service it starts.
+    assert "-ArgumentList $setupArgs -Wait" not in step
+    assert "-ArgumentList $setupArgs -PassThru -ErrorAction Stop" in step
+    assert "$proc.WaitForExit(" in step
+    # No skip logic: the installer runs on every adoption.
+    assert step.count("Start-Process -FilePath $setupPath") == 1
 
 
 def test_provision_keeps_remembered_path_directories_across_refreshes(
     provision: str,
 ) -> None:
-    """uv's tool bin dir is not in the registry PATH, so a plain refresh from
-    the registry drops it again."""
+    """The per-user WindowsApps alias dir is not in the registry PATH, so a
+    plain refresh from the registry drops it again."""
     assert "$script:PathExtras" in provision
     assert "function Add-PathExtra" in provision
     extras = provision.split("function Update-PathFromRegistry", 1)[1]
     assert "foreach ($extra in $script:PathExtras) { $parts += $extra }" in extras
-    assert "Add-PathExtra -Directory $binDir" in provision
     assert "Add-PathExtra -Directory $aliasDir" in provision
 
 
 def test_provision_treats_an_unneeded_winget_as_satisfied(provision: str) -> None:
-    assert "nothing declared needs it (no winget_manifest, mcp off)" in provision
+    assert "nothing declared needs it (no winget_manifest)" in provision
 
 
 def test_provision_always_emits_a_checks_step(provision: str) -> None:
@@ -315,8 +328,8 @@ def test_provision_emits_one_json_report_last(provision: str) -> None:
 
 def test_provision_handles_the_honest_mcp_outcome(provision: str) -> None:
     # The listener warning is prefixed so the host can carry it as a warning
-    # rather than a failure: `windows-mcp install` registers a per-user LOGON
-    # task, which never runs on a guest with no desktop session.
+    # rather than a failure: the dos-win-mcp service starts at sign-in, which
+    # never happens on a guest with no desktop session.
     assert (
         "WARNING: installed but no listener yet; a desktop login session may be required"
         in provision

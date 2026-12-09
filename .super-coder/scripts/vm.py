@@ -57,7 +57,7 @@ RUN_DIR = ports.ENGINE / "run"
 SOCKET = RUN_DIR / "vm-broker.sock"
 
 # The GUI seam (#263): a broker-owned `ssh -N -L` forwards this unix socket to
-# the guest's localhost-bound Windows-MCP port. Same posture as the broker
+# the guest's localhost-bound GUI server port (dos-win-mcp). Same posture as the broker
 # socket — lives in the bind mount, fs-perm gated (0600), no network surface.
 MCP_SOCKET = RUN_DIR / "vm-mcp.sock"
 MCP_PIDFILE = RUN_DIR / "vm-mcp-tunnel.pid"
@@ -2012,11 +2012,22 @@ def mcp_status() -> dict:
             "unverified": listening and not owns_listener}
 
 
+# 8000 was only ever the Windows-MCP default, and nothing is installed there
+# now: every seat runs dos-win-mcp on 8765. Every adopted fork has 8000 saved,
+# so a saved 8000 reads as 8765 rather than needing a hand edit. The cost: a
+# guest whose server really listens on 8000 needs another port in its block.
+_RETIRED_MCP_PORT = 8000
+
+
 def _mcp_port(cfg: dict) -> int | None:
     """The guest port the tunnel forwards to: the block's `mcp_port` (default
-    8000) as a port number, or None when it is not one. It becomes part of
-    the `-L` argument, so it is never passed through unchecked."""
-    return port_number(cfg.get("mcp_port", 8000))
+    winbox.DEFAULT_MCP_PORT, 8765; a saved 8000 reads as 8765) as a port
+    number, or None when it is not one. It becomes part of the `-L` argument,
+    so it is never passed through unchecked."""
+    port = port_number(cfg.get("mcp_port", winbox.DEFAULT_MCP_PORT))
+    if port == _RETIRED_MCP_PORT:
+        return winbox.DEFAULT_MCP_PORT
+    return port
 
 
 def port_number(value: object) -> int | None:
@@ -2057,8 +2068,8 @@ def _tunnel_argv(cfg: dict, port: int) -> list[str]:
 
 def do_mcp_up(wait: float = 15) -> dict:
     """Open the MCP tunnel. Idempotent — an already-live tunnel is reported, not
-    doubled. The forward target is the SAVED block's `mcp_port` (default 8000,
-    what provisioning registers Windows-MCP on), never a caller-named port — same
+    doubled. The forward target is the SAVED block's `mcp_port` (default 8765,
+    what provisioning installs dos-win-mcp on), never a caller-named port — same
     rule as every other verb: the sandbox names an action, not a destination."""
     cfg = read() or {}
     if m := _missing(cfg, "ssh_host", "ssh_user", "ssh_key_path"):
@@ -4021,7 +4032,7 @@ def client_main(argv: list[str]) -> int:
         # --transfer-dir, so accept it, drop it, and say so instead of failing.
         config.pop("transfer_dir", None)  # retired-compat (spec #232)
         config.setdefault("ssh_port", 22)
-        config.setdefault("mcp_port", 8000)
+        config.setdefault("mcp_port", winbox.DEFAULT_MCP_PORT)
         config.setdefault("workspace", winbox.DEFAULT_WORKSPACE)
         missing = _missing(
             config,

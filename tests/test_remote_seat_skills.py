@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / ".super-coder"
 SKILLS = ENGINE / "assets" / "skills"
 SEED = ENGINE / "migrations" / "0001_seed_skills.sql"
-RESEED = ENGINE / "migrations" / "0294_vm_mcp_instance_port.sql"
+RESEED = ENGINE / "migrations" / "0296_dos_win_mcp_skills.sql"
 README = ROOT / "docs" / "README.md"
 REMOTE_SEATS_DOC = ENGINE / "docs" / "remote-seats.md"
 TAILNET_DOC = ENGINE / "docs" / "tailscale-broker.md"
@@ -27,7 +27,7 @@ RETIRED_DOCS = (
 )
 NEW_SKILLS = ("remote_seats", "tailscale_diagnostics", "windows_testing")
 # The trailing reseed carries only the skills the latest reseed rewrote.
-RESEED_SKILLS = ("windows_testing",)
+RESEED_SKILLS = ("remote_seats", "windows_testing")
 # `0001_seed_skills.sql` is regenerated only when the skill *set* changes, so a
 # body-only edit deliberately leaves 0001 carrying the previous text and the
 # trailing reseed carries the current one. Only skills no later reseed has
@@ -116,6 +116,14 @@ class SkillAssetTests(unittest.TestCase):
             self.assertIn(phrase, _flat(body))
         self.assertIsNone(RETIRED_GUIDANCE.search(body), RETIRED_GUIDANCE.search(body))
 
+    def test_remote_seats_names_who_adopts_a_vm(self) -> None:
+        """Decision #487: host-side Admin adopts on the FnB's word."""
+        body = _flat(_specs()["remote_seats"]["content"])
+        self.assertIn("Host-side Admin links the targets, and sets up and re-adopts a VM", body)
+        self.assertIn("the FnB decides when a shared baseline is refreshed", body)
+        self.assertIn("decision #487", body)
+        self.assertNotIn("The FnB links the targets", body)
+
     def test_remote_seats_carries_the_adoption_verbs_and_error_codes(self) -> None:
         """Spec #232: the posture-1 verb list and structured errors grew."""
         body = _flat(_specs()["remote_seats"]["content"])
@@ -178,15 +186,18 @@ class SkillAssetTests(unittest.TestCase):
             "./sc vm adopt", "bootstrap.ps1", ".subfloor/winbox.json",
             "winget_manifest", "mcp_port", "C:\\SubfloorTest",
             "## Authority", "decision #434", "decision #353",
-            "windows-mcp-server",
-            "windows-mcp install --transport streamable-http",
+            # The GUI server is dos-win-mcp: four tools, the served API
+            # reference, one caller at a time, and the service repair.
+            "`observe`", "`act`", "`wait`", "`execute_script`",
+            "winmcp://reference/api", "`busy`", "administrator rights",
+            "Windows 10 22H2", "dos-win-mcp service start",
             "./sc vm bake", "--command-file",
             "[Convert]::ToBase64String(...)",
             # The pin lives in .sc-state (callable_floor.read_engine_ref).
             "`.sc-state/engine.ref`",
-            # A LOGIN task: no desktop session means no listener, and that is
-            # a warning on a fully adopted guest, not a broken one.
-            "LOGIN task",
+            # The service starts at sign-in: no desktop session means no
+            # listener, and that is a warning on a fully adopted guest.
+            "starts at sign-in",
             # Guest paths take either separator; the key never reaches a shell.
             "C:/SubfloorTest/out.bin",
             "generated on the host and never handed to a shell",
@@ -198,6 +209,8 @@ class SkillAssetTests(unittest.TestCase):
         for retired in (
             "the engine installs nothing",
             "never install or reconfigure a guest",
+            "windows-mcp install", "windows-mcp-server", "\"mcp_port\": 8000",
+            "`mcp_port` 8000",
         ):
             with self.subTest(retired=retired):
                 self.assertNotIn(retired, body.lower())

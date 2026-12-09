@@ -76,33 +76,37 @@ stdout. Steps:
    package (and the `Microsoft.Winget.Source` index) is re-registered for this
    user and `winget` is resolved again. When it is still absent the step fails
    with the App Installer hint — unless nothing declared needs it (no
-   `winget_manifest` and `mcp` false), in which case the step is satisfied. The
-   engine never installs winget.
+   `winget_manifest`; dos-win-mcp ships its own installer), in which case the
+   step is satisfied. The engine never installs winget.
 3. `winget-import` — `winget import --import-file <manifest>
    --accept-package-agreements --accept-source-agreements
    --disable-interactivity` when `winget_manifest` is set. Exit code
    `-1978335131` ("no applicable upgrade") is treated as success; the English
    "already installed" text is only a fallback for an older winget.
-4. `windows-mcp` — when `mcp` is true: Python 3.13+
-   (`winget install --id Python.Python.3.13 -e ...` when missing or older),
-   `uv` (`winget install --id astral-sh.uv -e ...`),
-   `uv tool install --upgrade windows-mcp`, then
-   `windows-mcp install --transport streamable-http --host 127.0.0.1 --port <mcp_port>`,
-   then a listener confirmation on `127.0.0.1:<mcp_port>` retried for about 60s.
-   No listener is reported as `WARNING: installed but no listener yet` and does
-   NOT fail the step: `windows-mcp install` registers a per-user LOGIN task, so
-   a guest with no desktop session has it installed and never started. PATH is
-   refreshed from the Machine and User registry values after each winget
-   install, plus a remembered list of directories the registry does not name
-   (uv's tool bin dir), so later steps see the new tools. Loopback only; the
-   broker tunnel is the route in.
+4. `dos-win-mcp` — when `mcp` is true: downloads the latest release's
+   `dos-win-mcp-setup.exe`
+   (`https://github.com/jedbjorn/dos-win-mcp/releases/latest/download/dos-win-mcp-setup.exe`)
+   into the workspace and runs it as the current user with
+   `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /MODE=quiet /PORT=<mcp_port>`,
+   waiting for it to exit. It runs on every adoption and upgrades in place,
+   over a running service too (the installer stops and restarts it). It
+   installs to `%LOCALAPPDATA%\Programs\dos-win-mcp`. Exit code 0 is
+   ok; 7 (files in use, nothing changed) and 9 (installed, but a service step
+   failed) fail the step and say so, as does any other code. Then a listener
+   confirmation on `127.0.0.1:<mcp_port>` retried for about 60s. No listener is
+   reported as `WARNING: installed but no listener yet` and does NOT fail the
+   step: the service starts at sign-in, so a guest with no desktop session has
+   it installed and not started (`dos-win-mcp service start` over
+   `./sc vm exec` starts it). Loopback only; the broker tunnel is the route in.
+   Python and uv are no longer installed; a fork that needs them lists them in
+   its winget manifest.
 5. `check: <command>` — one step per `checks` entry, run through `cmd /c` with
    stdout and stderr captured; non-zero exit fails that step. No entries emits
    one `checks` step reporting "no checks declared". A check must NOT contain a
    double quote: cmd re-parses the line and the quotes reach the program as
    literal characters. Put anything that needs quoting in a `.cmd` file.
 
-Every tool the engine itself runs (`winget`, `python`, `uv`, `windows-mcp`) is
+Every tool the engine itself runs (`winget`) is
 invoked NATIVELY with an argument array, never through `cmd.exe`, for exactly
 that reason — a quoted manifest path handed to cmd arrives with its quotes
 intact and the file is never found. `cmd.exe` survives only for the fork's own
@@ -137,7 +141,7 @@ present, so the guest never reads fork files:
   "winget_manifest": "winget-manifest.json",
   "checks": ["dotnet --version", "git --version"],
   "mcp": true,
-  "mcp_port": 8000,
+  "mcp_port": 8765,
   "workspace": "C:\\SubfloorTest"
 }
 ```
@@ -146,8 +150,8 @@ present, so the guest never reads fork files:
 |---|---|---|---|
 | `winget_manifest` | string or null | `winget-manifest.json` when it exists at the repo root, else null | filename of the manifest, shipped next to `provision.ps1` |
 | `checks` | list of strings | `[]` | commands run through `cmd /c`; also drive the engine's toolchain check |
-| `mcp` | bool | `true` | install and register Windows-MCP |
-| `mcp_port` | int | `8000` | loopback port for the Windows-MCP listener |
+| `mcp` | bool | `true` | install dos-win-mcp |
+| `mcp_port` | int | `8765` | loopback port for the dos-win-mcp listener (a saved `vm` block's `8000`, the retired Windows-MCP default, is read as `8765`) |
 | `workspace` | string | `C:\SubfloorTest` | guest working directory |
 
 In the resolved copy the guest receives, `winget_manifest` is a bare filename
