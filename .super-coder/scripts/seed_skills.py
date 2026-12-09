@@ -196,7 +196,14 @@ def reconcile_tombstoned_skills(con) -> TombstoneReconciliation:
 def reconcile_standard_flavor_packs(
     con, flavors: "list[str] | tuple[str, ...] | None" = None
 ) -> int:
-    """Converge engine-managed grants while preserving fork-local skill grants."""
+    """Converge engine-managed grants while preserving fork-local skill grants.
+
+    A common-inheriting pack converges only the skills some standard pack
+    grants (common skills, template lists, tombstones). An opt-in engine skill
+    that no template lists, such as remote_seats or windows_testing, reaches a
+    pack only through `sc skill grant`, so that grant is the operator's and is
+    kept (shell_factory.reconcile_flavor_pack). An opt-out pack
+    (`inherit_common_skills: false`) stays exact over every engine skill."""
     if con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='flavor_skills'"
     ).fetchone() is None:
@@ -211,7 +218,8 @@ def reconcile_standard_flavor_packs(
         raise ValueError(f"unknown standard flavor: {unknown[0]}")
 
     upstream = set(seeded_skill_names())
-    managed = (upstream | set(tombstoned_skill_names()) | {"dev_kit"}) - {"drive_browser"}
+    tombstones = set(tombstoned_skill_names())
+    engine_owned = (upstream | tombstones | {"dev_kit"}) - {"drive_browser"}
     # Browser grants are owned by feature enable/disable, not the default pack.
     common = {
         row[0]
@@ -220,12 +228,19 @@ def reconcile_standard_flavor_packs(
         )
         if row[0] in upstream
     }
+    pack_granted = common | tombstones | {
+        name for template in templates.values()
+        for name in template.get("skills", ())
+    }
     changed = 0
     for flavor in selected:
         template = templates[flavor]
         desired = set(template.get("skills", ()))
         if template.get("inherit_common_skills", True):
             desired.update(common)
+            managed = engine_owned & pack_granted
+        else:
+            managed = engine_owned
 
         managed_marks = ",".join("?" for _ in managed)
         desired_clause = ""
