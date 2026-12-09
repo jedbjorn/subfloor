@@ -163,6 +163,85 @@ function Test-CommandPresent {
     return ($null -ne $found)
 }
 
+function Wait-WingetAlias {
+    # The winget.exe execution alias appears in the per-user WindowsApps dir a
+    # moment after App Installer is registered; put the dir on PATH and wait
+    # for the alias for up to 30 seconds.
+    $aliasDir = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps'
+    Add-PathExtra -Directory $aliasDir
+    for ($attempt = 1; $attempt -le 6; $attempt++) {
+        if (Test-Path -LiteralPath (Join-Path $aliasDir 'winget.exe')) { break }
+        Start-Sleep -Seconds 5
+    }
+}
+
+function Install-Winget {
+    # Install App Installer (winget) for the current user from Microsoft's own
+    # winget-cli GitHub release: the msixbundle plus the dependency packages
+    # Microsoft publishes beside it (DesktopAppInstaller_Dependencies.zip:
+    # VCLibs, VCLibs UWPDesktop and the Windows App Runtime, one folder per
+    # architecture). No Store, no PowerShell Gallery. Returns
+    # @{ Ok; Detail } and never throws.
+    param([string]$Directory)
+    $release = 'https://github.com/microsoft/winget-cli/releases/latest/download'
+    $bundleName = 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle'
+    $depsName = 'DesktopAppInstaller_Dependencies.zip'
+    $arch = $env:PROCESSOR_ARCHITEW6432
+    if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+    switch ([string]$arch) {
+        'AMD64' { $archDir = 'x64' }
+        'ARM64' { $archDir = 'arm64' }
+        'x86' { $archDir = 'x86' }
+        default { return @{ Ok = $false; Detail = "unsupported processor architecture '$arch'" } }
+    }
+    if (-not $Directory) { return @{ Ok = $false; Detail = 'no download directory (workspace is empty)' } }
+    $stage = "create $Directory"
+    try {
+        if (-not (Test-Path -LiteralPath $Directory)) {
+            New-Item -ItemType Directory -Path $Directory -Force -ErrorAction Stop | Out-Null
+        }
+        $bundlePath = Join-Path $Directory $bundleName
+        $depsZip = Join-Path $Directory $depsName
+        $depsDir = Join-Path $Directory 'deps'
+        # Windows PowerShell 5.1 may still default to TLS 1.0; GitHub needs 1.2.
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $savedProgress = $ProgressPreference
+        $ProgressPreference = 'SilentlyContinue'
+        try {
+            foreach ($name in @($depsName, $bundleName)) {
+                $stage = "download $release/$name"
+                Write-Host "downloading $release/$name ..."
+                Invoke-WebRequest -Uri "$release/$name" -OutFile (Join-Path $Directory $name) -UseBasicParsing -ErrorAction Stop
+            }
+            $stage = "extract $depsName"
+            if (Test-Path -LiteralPath $depsDir) { Remove-Item -LiteralPath $depsDir -Recurse -Force -ErrorAction Stop }
+            Expand-Archive -LiteralPath $depsZip -DestinationPath $depsDir -Force -ErrorAction Stop
+            $depFiles = @(Get-ChildItem -LiteralPath (Join-Path $depsDir $archDir) -File -ErrorAction Stop |
+                Where-Object { $_.Extension -eq '.appx' -or $_.Extension -eq '.msix' } |
+                ForEach-Object { $_.FullName })
+            if ($depFiles.Count -eq 0) {
+                return @{ Ok = $false; Detail = "extract ${depsName}: no $archDir dependency packages in it" }
+            }
+            # A dependency already installed at a newer version is satisfied
+            # and skipped; only a missing or older one is installed.
+            $stage = 'Add-AppxPackage ' + $bundleName
+            Write-Host "installing $bundleName with $($depFiles.Count) dependency package(s) ..."
+            Add-AppxPackage -Path $bundlePath -DependencyPath $depFiles -ForceApplicationShutdown -ErrorAction Stop
+        } finally {
+            $ProgressPreference = $savedProgress
+        }
+        $pkg = Get-AppxPackage -Name 'Microsoft.DesktopAppInstaller' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $pkg) {
+            return @{ Ok = $false; Detail = 'Add-AppxPackage returned but Microsoft.DesktopAppInstaller is not registered for ' + $env:USERNAME }
+        }
+        Remove-Item -LiteralPath $Directory -Recurse -Force -ErrorAction SilentlyContinue
+        $depNames = ($depFiles | ForEach-Object { Split-Path -Leaf $_ }) -join ', '
+        return @{ Ok = $true; Detail = ('installed App Installer ' + $pkg.Version + ' from ' + $release + '/' + $bundleName + ' with ' + $depNames) }
+    } catch {
+        return @{ Ok = $false; Detail = ($stage + ': ' + $_.Exception.Message) }
+    }
+}
+
 Write-Host 'Subfloor winbox provisioning'
 
 try {
@@ -254,12 +333,7 @@ if (-not $wingetPresent) {
         } catch {
             $wingetNotes += ('App Installer re-register failed: ' + $_.Exception.Message)
         }
-        $aliasDir = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps'
-        Add-PathExtra -Directory $aliasDir
-        for ($attempt = 1; $attempt -le 6; $attempt++) {
-            if (Test-Path -LiteralPath (Join-Path $aliasDir 'winget.exe')) { break }
-            Start-Sleep -Seconds 5
-        }
+        Wait-WingetAlias
         # Resolve again AFTER the registration and the PATH change: the whole
         # point of the block above is that `winget` was not resolvable before.
         $wingetPresent = Test-CommandPresent -Name 'winget'
@@ -267,6 +341,31 @@ if (-not $wingetPresent) {
         $wingetNotes += 'App Installer package not present on this machine'
     }
 }
+$wingetInstalled = $false
+$wingetInstallError = $null
+if (-not $wingetPresent -and $wingetManifest) {
+    # A declared manifest needs winget, so adoption installs it rather than
+    # stopping for a person to do it (decision #491). The step fails only
+    # when this install fails, and says which part failed.
+    Write-Host 'winget not found and winget_manifest is declared; installing App Installer ...'
+    # String-only combine: Join-Path resolves the drive and would throw outside
+    # Install-Winget for a workspace on a missing drive.
+    $install = Install-Winget -Directory ([IO.Path]::Combine($workspace, 'winget-install'))
+    if ($install.Ok) {
+        $wingetNotes += $install.Detail
+        Wait-WingetAlias
+        $wingetPresent = Test-CommandPresent -Name 'winget'
+        if ($wingetPresent) {
+            $wingetInstalled = $true
+        } else {
+            $wingetInstallError = $install.Detail + ', but winget still does not resolve'
+        }
+    } else {
+        $wingetInstallError = $install.Detail
+    }
+}
+# One path for "winget is present now", whether it was there already, came
+# back with the re-registration, or was just installed.
 if ($wingetPresent) {
     # Same per-user gap for the source index: Microsoft.Winget.Source is
     # provisioned machine-wide but a first-time account has no registration,
@@ -286,6 +385,7 @@ if ($wingetPresent) {
     }
     $wingetVersion = Invoke-Native -Exe 'winget' -Arguments @('--version')
     $detail = 'present ' + (Get-Truncated -Text $wingetVersion.Output)
+    if ($wingetInstalled) { $detail = 'installed winget; ' + $detail }
     if ($wingetNotes.Count -gt 0) { $detail = $detail + '; ' + ($wingetNotes -join '; ') }
     Add-StepResult -Name 'winget' -Ok $true -Detail $detail
 } elseif (-not $wingetManifest) {
@@ -296,7 +396,7 @@ if ($wingetPresent) {
     if ($wingetNotes.Count -gt 0) { $detail = $detail + ' (' + ($wingetNotes -join '; ') + ')' }
     Add-StepResult -Name 'winget' -Ok $true -Detail $detail
 } else {
-    $detail = 'winget not found. Install App Installer from the Microsoft Store (https://aka.ms/getwinget); the engine does not install winget because it needs the Store or an MSIX bundle.'
+    $detail = 'winget not found and installing it failed: ' + $wingetInstallError
     if ($wingetNotes.Count -gt 0) { $detail = $detail + ' (' + ($wingetNotes -join '; ') + ')' }
     Add-StepResult -Name 'winget' -Ok $false -Detail $detail
 }
