@@ -274,6 +274,28 @@ class ShapeTests(unittest.TestCase):
                     "QEMU:///system", "qemu:///system#x", 5, ["qemu:///system"]):
             self.assertIsNotNone(vm.libvirt_uri_problem(bad), repr(bad))
 
+    def test_a_saved_block_an_older_engine_accepted_names_its_repair(self):
+        self.assertEqual(vm.saved_block_problems(SAVED), [])
+        # Only fields the block holds are judged; a half-written block's
+        # verbs already name what is missing.
+        self.assertEqual(vm.saved_block_problems({"domain": "win-test"}), [])
+        for uri, local in (
+            ("qemu+unix:///system?socket=/run/libvirt/libvirt-sock", "qemu:///system"),
+            ("qemu+unix:///session", "qemu:///session"),
+            ("qemu+ssh://host/system", "qemu:///system"),
+        ):
+            with self.subTest(uri=uri):
+                [(problem, repair)] = vm.saved_block_problems(
+                    dict(SAVED, libvirt_uri=uri))
+                self.assertIn("libvirt_uri must name a local hypervisor", problem)
+                self.assertEqual(
+                    repair, f"./sc vm init --libvirt-uri {local} --no-verify")
+                # The repair command's value is one the verbs accept.
+                self.assertIsNone(vm.libvirt_uri_problem(local))
+        [(problem, repair)] = vm.saved_block_problems(dict(SAVED, ssh_user=OPTION))
+        self.assertTrue(problem.startswith("ssh_user "), problem)
+        self.assertEqual(repair, "./sc vm init --ssh-user VALUE --no-verify")
+
     def test_domain_names(self):
         for good in ("win-test", "w10c-testing", "Win11", "win_11.2", "a", "0a"):
             self.assertIsNone(vm._domain_problem({"domain": good}), good)

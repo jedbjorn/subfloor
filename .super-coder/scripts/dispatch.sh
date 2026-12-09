@@ -1463,6 +1463,26 @@ case "$cmd" in
   *) sc_require_supported_host ;;
 esac
 
+# -h/--help is not an action (sc_help_form). The verbs below ignore their
+# arguments, or hand them to a script or daemon that does not parse help, so
+# their help form used to run the action: `./sc vm-broker-up --help` started
+# the broker, `./sc snapshot --help` wrote a snapshot and `./sc clean-db
+# --help` deleted the engine DB. Answer from the `help --all` reference first,
+# from any checkout. tests/test_dispatch_help_forms.py walks this list.
+SC_REFERENCE_HELP_VERBS="snapshot clean-db verify render ensure-harness update-harnesses build preview serve db-init pg-init pg-up pg-down vm-bake vm-mcp-relay vm-broker vm-broker-up vm-broker-down vm-broker-install vm-broker-uninstall ts-broker ts-broker-up ts-broker-down ts-broker-install ts-broker-uninstall pm2-broker pm2-broker-up pm2-broker-down pm2-broker-install pm2-broker-uninstall db-broker db-broker-up db-broker-down db-broker-install db-broker-uninstall engine-ops engine-ops-up engine-ops-down engine-ops-port"
+case " $SC_REFERENCE_HELP_VERBS " in
+  *" $cmd "*)
+    if sc_help_form "$@"; then
+      echo "usage: ./sc $cmd"
+      "$0" help --all | awk -v verb="  ./sc $cmd" '
+        index($0, verb) == 1 && (length($0) == length(verb) ||
+          substr($0, length(verb) + 1, 1) == " ") { on = 1; print; next }
+        on && /^                         / { print; next }
+        { on = 0 }'
+      exit 0
+    fi ;;
+esac
+
 # Capability-check every dispatcher route that can execute host Python before
 # it reaches imports or mutation. Shell-implemented help (deps/map/admin/
 # launch/restart) stays dependency-free; script-owned help (remove/rebuild/

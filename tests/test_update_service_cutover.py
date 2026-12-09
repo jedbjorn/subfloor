@@ -756,5 +756,53 @@ class UpdateServiceCutoverTest(unittest.TestCase):
         migrate.assert_not_called()
 
 
+class EngineOpsRefreshTest(unittest.TestCase):
+    """The update bounced the review server and broker units but left the
+    engine-ops service on the previous engine's code."""
+
+    def refresh(self, results: dict[str, int], *, recorded: bool = True):
+        calls: list[str] = []
+
+        def run(argv, **_kwargs):
+            verb = argv[-1]
+            calls.append(verb)
+            return subprocess.CompletedProcess(
+                argv, results.get(verb, 0), "", f"{verb} said no")
+
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": td}), \
+                mock.patch.object(update.sys, "platform", "linux"), \
+                mock.patch.object(update.subprocess, "run", side_effect=run), \
+                contextlib.redirect_stdout(output):
+            os.environ.pop("SC_SANDBOX", None)
+            import sandbox_devkit
+
+            record = sandbox_devkit.engine_ops_state_dir(update.REPO_ROOT)
+            if recorded:
+                record.mkdir(parents=True)
+                (record / "service.json").write_text("{}")
+            update.reset_update_report()
+            update.refresh_engine_ops()
+            update.render_update_report(only_if_any=True)
+        return calls, output.getvalue()
+
+    def test_a_running_service_is_restarted(self):
+        calls, output = self.refresh({})
+        self.assertEqual(calls, ["alive", "down", "up"])
+        self.assertIn("restarted the engine-ops service", output)
+
+    def test_a_stopped_or_never_started_service_is_left_alone(self):
+        self.assertEqual(self.refresh({"alive": 1})[0], ["alive"])
+        self.assertEqual(self.refresh({}, recorded=False)[0], [])
+
+    def test_a_failed_restart_is_an_update_advisory(self):
+        calls, output = self.refresh({"down": 1})
+        self.assertEqual(calls, ["alive", "down"])
+        self.assertIn("[engine-ops]", output)
+        self.assertIn("down said no", output)
+        self.assertIn("./sc engine-ops-down && ./sc engine-ops-up", output)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -390,7 +390,6 @@ DOMAIN_STATE_TIMEOUT = 15
 DOMAIN_START_TIMEOUT = 30
 DOMAIN_STOP_TIMEOUT = 60
 DOMAIN_STOP_INTERVAL = 2
-RESET_COMMAND_TIMEOUT = 60
 SNAPSHOT_COMMAND_TIMEOUT = 120
 # `scp -s` (force the SFTP protocol) arrived in OpenSSH 8.7. An older client
 # answers with a usage line naming the option, which is unreadable as a
@@ -404,6 +403,11 @@ TOOLCHAIN_CHECK_TIMEOUT = 20
 TRANSFER_COMMAND_TIMEOUT = 300
 BAKE_SHUTDOWN_TIMEOUT = 180
 BAKE_SNAPSHOT_TIMEOUT = 300
+# Reverting an internal snapshot rewrites the image about as much as writing
+# it did, so the revert gets the bake's snapshot budget. A flat 60s reported
+# `reset_result_unknown` for an offline revert of a baked image that libvirt
+# finished in about 75s.
+RESET_COMMAND_TIMEOUT = BAKE_SNAPSHOT_TIMEOUT
 # `--off` against a LIVE snapshot does the revert AND a bounded graceful stop
 # inside the one broker call, so the client budget has to cover both; a flat
 # 130s expired mid-stop and reported `reset_result_unknown` for a reset that
@@ -768,6 +772,52 @@ def libvirt_uri_problem(uri: object) -> str | None:
         return ("libvirt_uri must name a local hypervisor such as "
                 f"qemu:///system or qemu:///session: {_shown(uri)}")
     return None
+
+
+# The unix-socket spelling of a local URI (`qemu+unix:///system`, optionally
+# with `?socket=...`). Still refused: it is recognised only so a block saved
+# before flag #806 can be pointed at the plain spelling of the same hypervisor.
+_UNIX_SOCKET_URI = re.compile(r"([a-z][a-z0-9]{0,15})\+unix:///([a-z]{0,16})(\?.*)?\Z")
+
+
+def libvirt_uri_repair(uri: object) -> str:
+    """The `./sc vm init` command that replaces a refused saved `libvirt_uri`.
+
+    `driver+unix:///path` becomes `driver:///path`, the same hypervisor through
+    its default socket; anything else becomes `qemu:///system`, because a
+    remote hypervisor is not supported at all."""
+    match = _UNIX_SOCKET_URI.fullmatch(uri.strip()) if isinstance(uri, str) else None
+    local = f"{match[1]}:///{match[2]}" if match else "qemu:///system"
+    return f"./sc vm init --libvirt-uri {local} --no-verify"
+
+
+def saved_block_problems(cfg: dict) -> list[tuple[str, str]]:
+    """(problem, repair command) for each saved vm value every verb refuses.
+
+    The shapes `_missing` applies before a verb builds an argv, checked one
+    field at a time and only for fields the block holds: a block written by an
+    older engine can hold a value that engine accepted and this one refuses,
+    and every verb then fails on it (`./sc update` reports these). An absent
+    field is not reported; the verbs already name what is missing."""
+    checks = (
+        ("domain", lambda value: _domain_problem({"domain": value})),
+        ("libvirt_uri", libvirt_uri_problem),
+        ("ssh_user", user_problem),
+        ("ssh_host", host_problem),
+        ("ssh_key_path", lambda value: path_problem("ssh_key_path", value)),
+        ("known_hosts_path",
+         lambda value: known_hosts_problem("known_hosts_path", value)),
+    )
+    found = []
+    for field, check in checks:
+        value = cfg.get(field)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        if problem := check(value):
+            repair = (libvirt_uri_repair(value) if field == "libvirt_uri" else
+                      f"./sc vm init --{field.replace('_', '-')} VALUE --no-verify")
+            found.append((problem, repair))
+    return found
 
 
 SSH_FIELDS = frozenset({"ssh_host", "ssh_user", "ssh_key_path"})

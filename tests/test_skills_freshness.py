@@ -162,5 +162,37 @@ class SkillsFreshnessTest(unittest.TestCase):
             con.close()
 
 
+class SeedMatchesAssetsTest(unittest.TestCase):
+    """`./sc update` re-applies 0001 AFTER the migrations (update.sync_skills),
+    so the committed seed is the catalogue every fork ends an update on. A body
+    edited under assets/skills/ without regenerating 0001 shipped once: the
+    trailing reseed migration landed the new text and the sync in the same
+    update put the old text back."""
+
+    def test_committed_seed_is_the_rendering_of_assets(self):
+        self.assertEqual(
+            seed_skills.OUT.read_text(),
+            seed_skills.render_seed(seed_skills.engine_skill_specs()),
+            "migrations/0001_seed_skills.sql differs from assets/skills/ — "
+            "run `./sc seed-skills` in the source repo and commit the result",
+        )
+
+    def test_update_sync_after_migrations_leaves_no_stale_engine_skill(self):
+        import update  # noqa: PLC0415 - heavy import only for this test
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "shell_db.db"
+            build_engine_db(db)
+            with mock.patch.object(update, "DB_PATH", db), \
+                    mock.patch.object(seed_skills, "apply_retired", return_value=[]), \
+                    redirect_stdout(io.StringIO()):
+                update.sync_skills()
+            con = sqlite3.connect(db)
+            try:
+                self.assertEqual(seed_skills.stale_engine_skills(con), [])
+            finally:
+                con.close()
+
+
 if __name__ == "__main__":
     unittest.main()

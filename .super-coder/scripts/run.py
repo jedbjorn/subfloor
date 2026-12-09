@@ -2183,7 +2183,23 @@ ADMIN_IN_SANDBOX_REFUSAL = (
 )
 
 
+def _asks_for_help(args: list[str]) -> bool:
+    """-h/--help as an option, not as the value of a value-taking flag."""
+    valued = ("--harness", "-m", "--model", "--effort", "-p", "--prompt")
+    i = 0
+    while i < len(args):
+        if args[i] in ("-h", "--help"):
+            return True
+        i += 2 if args[i] in valued else 1
+    return False
+
+
 def main() -> None:
+    # Help is not an action: answer it before the floor check and the global
+    # pointer reconcile below (`./sc run --help` used to reach the launcher).
+    if _asks_for_help(sys.argv[1:]):
+        print(__doc__.strip())
+        return
     # The one Admin-in-sandbox check (Feature #91 C8), first in main(): no
     # floor or launch state is read before it. Module import can still fail
     # earlier (instance_state may raise MaintenanceCutoverRequired), so this is

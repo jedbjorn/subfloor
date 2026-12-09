@@ -226,6 +226,52 @@ class LegacyUpdateCompatTest(unittest.TestCase):
         new_ref = commit(root, "bridge floor")
         return old_ref, new_ref
 
+    def test_refused_saved_vm_block_is_an_update_advisory(self) -> None:
+        import global_pointer
+        import vm
+
+        block = {
+            "domain": "win-test",
+            "libvirt_uri": "qemu+unix:///system?socket=/run/libvirt/libvirt-sock",
+        }
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            vm, "read", return_value=block
+        ), mock.patch.object(
+            update_compat, "_pending_update_ref", return_value=None
+        ), mock.patch.object(
+            update_compat, "_current_update_ref", return_value="a" * 40
+        ), mock.patch.object(
+            update_compat, "SKILL_SWEEP_MARKER", Path(td) / "sweep.ref"
+        ), mock.patch.object(
+            update_compat, "needs_legacy_bridge", return_value=(False, None)
+        ), mock.patch.object(update_compat, "reconcile_host_wrapper"), \
+                mock.patch.object(update_compat, "reconcile_shell_alias"), \
+                mock.patch.object(global_pointer, "reconcile"), \
+                mock.patch.object(update, "repair_callable_dispatcher"), \
+                mock.patch.object(update, "reconcile_linked_dispatchers"), \
+                mock.patch.object(
+                    update, "reconcile_skill_projections", return_value={}), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(0, update_compat.main())
+
+        rendered = output.getvalue()
+        self.assertIn("update report:", rendered)
+        self.assertIn("[vm]", rendered)
+        self.assertIn("libvirt_uri must name a local hypervisor", rendered)
+        self.assertIn(
+            "run `./sc vm init --libvirt-uri qemu:///system --no-verify`", rendered)
+
+        # A block the verbs accept, or none, adds nothing.
+        for clean in (dict(block, libvirt_uri="qemu:///system"), None):
+            with self.subTest(block=clean), mock.patch.object(
+                vm, "read", return_value=clean
+            ), contextlib.redirect_stdout(io.StringIO()) as quiet:
+                update.reset_update_report()
+                update.check_saved_vm_block()
+                self.assertEqual(0, update.render_update_report(only_if_any=True))
+            self.assertEqual("", quiet.getvalue())
+
     def test_runs_once_when_previous_engine_lacked_bridge(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "fork"
