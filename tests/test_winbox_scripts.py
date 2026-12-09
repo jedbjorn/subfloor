@@ -191,8 +191,6 @@ def test_provision_runs_the_spec_commands(provision: str) -> None:
         "'--disable-interactivity'",
         "https://github.com/jedbjorn/dos-win-mcp/releases/latest/download/dos-win-mcp-setup.exe",
         "'/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MODE=quiet', \"/PORT=$mcpPort\"",
-        "Programs\\dos-win-mcp\\dos-win-mcp.exe",
-        "@('service', 'stop')",
         "Get-NetTCPConnection -State Listen",
         "ConvertTo-Json -Compress -Depth 4",
         "cmd.exe /c",
@@ -213,7 +211,7 @@ def test_provision_invokes_tools_natively_not_through_cmd(provision: str) -> Non
     shell = provision.split("function Invoke-Shell", 1)[1].split("\n}", 1)[0]
     assert "cmd.exe /c $CommandLine" in shell
     # Every engine-built tool call goes through the native helper.
-    for tool in ("'winget'", "$dwmExe"):
+    for tool in ("'winget'",):
         assert f"Invoke-Native -Exe {tool}" in provision, tool
     assert "Invoke-Capture" not in provision, "the cmd.exe helper is retired"
     # A missing executable stays a RESULT: `& 'python'` with no python throws.

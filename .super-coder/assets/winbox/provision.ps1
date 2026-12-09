@@ -349,9 +349,6 @@ if (-not $mcp) {
     $listenerMissing = $false
     $setupUrl = 'https://github.com/jedbjorn/dos-win-mcp/releases/latest/download/dos-win-mcp-setup.exe'
     $setupPath = Join-Path $workspace 'dos-win-mcp-setup.exe'
-    # PATH is not refreshed inside this session after the install, so the
-    # program is always named by its full path.
-    $dwmExe = Join-Path $env:LOCALAPPDATA 'Programs\dos-win-mcp\dos-win-mcp.exe'
 
     Write-Host "downloading $setupUrl ..."
     try {
@@ -371,12 +368,9 @@ if (-not $mcp) {
     }
 
     if ($mcpOk) {
-        # A rerun against the running service can find its files in use (7).
-        # Stop it first; the installer starts it again.
-        if (Test-Path -LiteralPath $dwmExe) {
-            $stop = Invoke-Native -Exe $dwmExe -Arguments @('service', 'stop')
-            $mcpNotes += "service stop before upgrade: exit $($stop.ExitCode)"
-        }
+        # No `service stop` first: checked on a Windows 10 seat, the
+        # installer upgrades over the running service itself (exit 0) and
+        # restarts it.
         Write-Host "running dos-win-mcp-setup.exe /PORT=$mcpPort ..."
         $setupArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MODE=quiet', "/PORT=$mcpPort")
         $setupCode = $null

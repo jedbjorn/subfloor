@@ -88,11 +88,9 @@ stdout. Steps:
    (`https://github.com/jedbjorn/dos-win-mcp/releases/latest/download/dos-win-mcp-setup.exe`)
    into the workspace and runs it as the current user with
    `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /MODE=quiet /PORT=<mcp_port>`,
-   waiting for it to exit. It runs on every adoption and upgrades in place;
-   when the program is already installed, `dos-win-mcp service stop` runs first
-   so its files are not in use. It installs to
-   `%LOCALAPPDATA%\Programs\dos-win-mcp` and is called there by full path,
-   because PATH is not refreshed inside the running session. Exit code 0 is
+   waiting for it to exit. It runs on every adoption and upgrades in place,
+   over a running service too (the installer stops and restarts it). It
+   installs to `%LOCALAPPDATA%\Programs\dos-win-mcp`. Exit code 0 is
    ok; 7 (files in use, nothing changed) and 9 (installed, but a service step
    failed) fail the step and say so, as does any other code. Then a listener
    confirmation on `127.0.0.1:<mcp_port>` retried for about 60s. No listener is
@@ -108,7 +106,7 @@ stdout. Steps:
    double quote: cmd re-parses the line and the quotes reach the program as
    literal characters. Put anything that needs quoting in a `.cmd` file.
 
-Every tool the engine itself runs (`winget`, `dos-win-mcp`) is
+Every tool the engine itself runs (`winget`) is
 invoked NATIVELY with an argument array, never through `cmd.exe`, for exactly
 that reason — a quoted manifest path handed to cmd arrives with its quotes
 intact and the file is never found. `cmd.exe` survives only for the fork's own
