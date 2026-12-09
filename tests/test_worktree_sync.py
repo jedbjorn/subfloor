@@ -241,6 +241,31 @@ class EnsureWorktreeTest(unittest.TestCase):
         self.assertEqual(git(wt, "symbolic-ref", "--short", "HEAD"),
                          "shell/pln1")
 
+    def test_git_that_never_returns_ends_the_boot_with_a_clear_error(self) -> None:
+        """A share that restarts directory listings makes Git spin forever on
+        its worktree records; the boot must stop and say so."""
+        wt = self.repo / ".sc-worktrees" / "pln1"
+        with mock.patch.object(run_mod, "REPO_ROOT", self.repo):
+            ensure_worktree(wt, "PLN1")
+
+        def never_returns(command, **kwargs):
+            self.assertEqual(kwargs["timeout"], run_mod.WORKTREE_GIT_TIMEOUT_S)
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        for existing, expected in ((wt, "worktree repair"),
+                                   (self.repo / ".sc-worktrees" / "dev9", "worktree list")):
+            with self.subTest(expected=expected), \
+                    mock.patch.object(run_mod, "REPO_ROOT", self.repo), \
+                    mock.patch.object(run_mod.subprocess, "run", side_effect=never_returns) as git_run, \
+                    self.assertRaises(SystemExit) as stopped:
+                ensure_worktree(existing, existing.name.upper())
+            message = str(stopped.exception)
+            self.assertIn(expected, message)
+            self.assertIn(f"did not finish within {run_mod.WORKTREE_GIT_TIMEOUT_S} seconds", message)
+            self.assertIn("restarting directory listings", message)
+            self.assertEqual(git_run.call_count, 1)
+        self.assertFalse((self.repo / ".sc-worktrees" / "dev9").exists())
+
     def test_repairs_existing_worktree_after_repo_relocation(self) -> None:
         wt = self.repo / ".sc-worktrees" / "pln1"
         with mock.patch.object(run_mod, "REPO_ROOT", self.repo):

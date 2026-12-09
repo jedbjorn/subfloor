@@ -21,7 +21,7 @@ from broker_client_socket import DARWIN_ENDPOINTS, DARWIN_MARKER
 from darwin_broker_forward import broker_binding
 from darwin_broker_forward import lease as broker_lease
 from darwin_broker_forward import recover as recover_brokers
-from darwin_docker_state import LABEL, VOLUME_ROOT, DockerOwner, _mount
+from darwin_docker_state import LABEL, VOLUME_ROOT, DockerOwner, _mount, check_listing
 from darwin_sidecar import SandboxSidecar
 from state_switch import SwitchControl
 
@@ -241,6 +241,11 @@ def preflight(docker: DockerOwner, *, keep_network: bool = False) -> str:
     import darwin_bridge
     import ports
 
+    # A share that restarts directory listings hangs Git on every turn, and
+    # can start doing so after the install-time check passed.
+    check_listing(
+        docker.scripts.parent.parent, context=docker.binding.context, image=docker.binding.image,
+    )
     try:
         targets = darwin_bridge.installation_ports(ports.resolve(), checkout=docker.scripts.parent.parent)
     except (KeyError, TypeError, ValueError) as exc:

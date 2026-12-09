@@ -262,9 +262,13 @@ If launch reports a failed Docker connection, start the enrolled Lima instance
 and check `docker --context "$DOCKER_CONTEXT" info` before retrying. If launch
 names a missing bind source, restore that path to the configured share and
 check the original absolute path from the VM. If the bridge probe refuses
-launch, check the guest firewall and DNS settings. For a provider outage while
-running, restore the context, then run `./sc down` and relaunch to recover the
-broker lease and services.
+launch, check the guest firewall and DNS settings. If install or launch says
+the provider's file share restarts directory listings, Git cannot finish on
+that share and a shell turn would never start. Share the checkout another
+way, for example a Lima instance with `vmType: vz` and `mountType: virtiofs`,
+or change the QEMU or Lima version, then enroll that provider and retry. For
+a provider outage while running, restore the context, then run `./sc down`
+and relaunch to recover the broker lease and services.
 
 Stop the sandbox before updating. From the primary checkout, run these
 commands in order.
@@ -402,6 +406,23 @@ candidates.
   contacted its provider was not shown. Each turn exited `1` with no reply,
   and that exit status reached the caller. The two signed-in Docker rows
   above are still pending.
+- **Directory listings on a QEMU 9p share**, 2026-12-09, at
+  [`ef08e1b406e8`](https://github.com/jedbjorn/subfloor/commit/ef08e1b406e806c4c1b5d41a6a7fae32d4456e53).
+  On an Apple Silicon Mac running macOS 26.6.2, the provider was
+  Lima 2.1.2 with QEMU 11.1.4, an Ubuntu 24.04 guest on kernel 6.8.0-117 and
+  Docker 29.10.1, with the checkout on a writable 9p share. Install, launch
+  and the health check passed. The first headless turn then produced no
+  output: `git worktree repair` inside the container ran for more than ten
+  minutes, reading `.git/worktrees` again and again without reaching the end
+  of the directory. `git worktree list` did the same in the container and in
+  the VM. After files elsewhere on the share were opened and closed, the next
+  read of an open directory returned its entries again. Git worked a few
+  times shortly after the VM first booted, then failed on 40 of 40 runs, and
+  on 20 of 20 after a VM restart. On a second Lima instance sharing the same
+  checkout with `vmType: vz` and `mountType: virtiofs`, the directory read
+  ended correctly on 200 of 200 runs and `git worktree list` passed 40 of
+  40. No Subfloor
+  install, launch or turn was run on that instance.
 
 The checks at `d5548f54575c` and `38897f1d3ba9` reused cached image layers,
 so no cold image build has run on the test VM under the one-hour limit.

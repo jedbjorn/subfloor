@@ -614,7 +614,7 @@ def check_darwin_runtime(selected_runtime: str, *, bootstrap_checkout: Path | No
             sys.exit(f"install: {exc}")
         return None
     from darwin_bridge import installation_ports, validate
-    from darwin_docker_state import DockerOwner, check_checkout, selected_context
+    from darwin_docker_state import DockerOwner, ShareListingError, check_checkout, selected_context
     from darwin_lima import REMEDY, Lima
     from sandbox_devkit import DEFAULT_PARENT_IMAGE
     from state_switch import SwitchControl
@@ -645,6 +645,11 @@ def check_darwin_runtime(selected_runtime: str, *, bootstrap_checkout: Path | No
             check_checkout(checkout, context=context, image=DEFAULT_PARENT_IMAGE, pull="missing")
             docker = DockerOwner.discover(ENGINE, candidate, DEFAULT_PARENT_IMAGE, context=context)
             validate(docker, targets)
+    except ShareListingError as exc:
+        # The provider is enrolled and answering; its share is the fault, so
+        # the enrollment remedy would mislead.
+        sys.exit(f"install: Mac Docker checkout check failed: {exc}, "
+                 "or use ./sc install --runtime host.")
     except (RuntimeError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         sys.exit(f"install: Mac Docker checkout check failed: {exc}. "
                  f"{REMEDY}, or use ./sc install --runtime host.")

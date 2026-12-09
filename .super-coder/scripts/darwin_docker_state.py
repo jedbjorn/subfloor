@@ -40,6 +40,85 @@ if (source.stat().st_uid, source.stat().st_gid) != (uid, gid):
 Path('/probe/from-linux').write_bytes(source.read_bytes())
 """
 
+LISTING_ROUNDS = 200
+LISTING_TIMEOUT = 120
+LISTING_ENDS = "listing-ends"
+LISTING_RESTARTS = "listing-restarts"
+LISTING_REMEDY = (
+    "Use a file share that passes this check, for example a Lima instance with "
+    "vmType vz and mountType virtiofs, or a different QEMU or Lima version, then retry"
+)
+# Runs in the container against a read-only bind of the checkout. A healthy
+# share ends a directory listing after its last entry. The defect this finds
+# starts the listing again once other files on the share have been opened,
+# read and closed, so a reader that opens files while it lists (Git reading
+# .git/worktrees) never reaches the end. A repeated name shows the restart.
+# One open between the two reads was not always enough to show it, and a
+# provider that has opened few files may not show it at all, so every round
+# opens several files and the probe first opens every file it collected.
+LISTING_PROBE = """
+import os
+import sys
+
+root, rounds = sys.argv[1], int(sys.argv[2])
+directories, files, pending = [], [], [root]
+while pending and len(directories) < 64 and len(files) < 512:
+    current = pending.pop(0)
+    try:
+        with os.scandir(current) as stream:
+            entries = [entry for entry, _ in zip(stream, range(1024))]
+        kinds = [(entry, entry.is_dir(follow_symlinks=False), entry.is_file(follow_symlinks=False))
+                 for entry in entries]
+    except OSError:
+        continue
+    if entries:
+        directories.append(current)
+    pending.extend(entry.path for entry, is_dir, _ in kinds if is_dir)
+    files.extend(entry.path for entry, _, is_file in kinds if is_file)
+
+
+def touch(path):
+    try:
+        with open(path, "rb") as handle:
+            handle.read(1)
+    except OSError:
+        return False
+    return True
+
+
+def restarts(directory, others):
+    seen = set()
+    with os.scandir(directory) as stream:
+        first = next(stream, None)
+        if first is None or sum(touch(other) for other in others) < 2:
+            return None
+        seen.add(first.name)
+        for entry in stream:
+            if entry.name in seen:
+                return True
+            seen.add(entry.name)
+            if len(seen) > 8192:
+                return None
+    return False
+
+
+files = [path for path in files[:512] if touch(path)]
+completed = 0
+for index in range(rounds if files else 0):
+    directory = directories[index % len(directories)]
+    try:
+        verdict = restarts(directory, [files[(index * 8 + step) % len(files)] for step in range(8)])
+    except OSError:
+        continue
+    if verdict:
+        print("listing-restarts", os.path.relpath(directory, root))
+        raise SystemExit(0)
+    completed += verdict is False
+if completed < max(1, rounds // 2):
+    raise SystemExit("the checkout has too few readable files to test directory listings")
+print("listing-ends")
+"""
+
 
 def _mount(kind: str, source: str | Path, target: Path, *flags: str) -> str:
     encoded = io.StringIO()
@@ -147,8 +226,57 @@ def selected_context() -> str:
     return context
 
 
+class ShareListingError(relocation.RelocationError):
+    """The provider's file share cannot be listed reliably; the message carries the remedy."""
+
+
+def check_listing(checkout: Path, *, context: str, image: str, pull: str = "never") -> None:
+    """Refuse a share that restarts a directory listing after other files are read.
+
+    The probe only reads: the checkout is bound read-only, with no network.
+    """
+    _, _, architecture = _daemon(context)
+    name = f"sc-listing-probe-{secrets.token_hex(12)}"
+    try:
+        output = _docker(
+            ["run", "--rm", "--name", name, "--pull", pull, "--platform", f"linux/{architecture}",
+             "--network", "none", "--read-only",
+             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+             "--user", f"{os.getuid()}:{os.getgid()}",
+             "--mount", _mount("bind", checkout, Path("/probe"), "readonly"),
+             "--entrypoint", "python3", image, "-I", "-B", "-c", LISTING_PROBE,
+             "/probe", str(LISTING_ROUNDS)],
+            context=context, timeout=LISTING_TIMEOUT,
+        )
+    except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+        try:
+            _docker(["rm", "-f", name], context=context)
+        except (relocation.RelocationError, OSError, subprocess.SubprocessError):
+            pass
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        raise ShareListingError(
+            f"reading directories on the Docker provider's share of {checkout} did not finish "
+            f"within {LISTING_TIMEOUT} seconds, so Git cannot be relied on to finish there either. "
+            f"{LISTING_REMEDY}"
+        ) from exc
+    verdict = output.decode(errors="replace").strip()
+    if verdict == LISTING_ENDS:
+        return
+    if verdict.split(" ", 1)[0] != LISTING_RESTARTS:
+        raise relocation.RelocationError("the directory listing probe returned an inconclusive result")
+    directory = verdict.partition(" ")[2] or "."
+    raise ShareListingError(
+        f"the Docker provider's file share of {checkout} restarts directory listings: after other "
+        f"files on the share were read, listing {directory!r} returned its entries again instead of "
+        "ending. Git never finishes over such a share, so every shell turn would hang. "
+        f"{LISTING_REMEDY}"
+    )
+
+
 def check_checkout(checkout: Path, *, context: str, image: str, pull: str = "never") -> None:
     """Prove an ordinary checkout bind using only disposable files."""
+    check_listing(checkout, context=context, image=image, pull=pull)
     _, _, architecture = _daemon(context)
     uid, gid = os.getuid(), os.getgid()
     with TemporaryDirectory(prefix=".sc-checkout-probe-", dir=checkout) as temporary:

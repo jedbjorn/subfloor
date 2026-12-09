@@ -87,6 +87,10 @@ DEFAULT_HEADLESS_PROMPT = "Check your inbox and act on your unread messages."
 NATIVE_TERMINAL_HARNESSES = {"claude", "codex"}
 SESSION_OPEN_RETRY_DELAYS_S = (0.1, 0.3)
 VENV_PROBE_TIMEOUT_S = 3
+# Git's worktree bookkeeping reads a few small files and finishes in well
+# under a second. On a file share that restarts directory listings it never
+# returns, so a boot waits this long and then says so.
+WORKTREE_GIT_TIMEOUT_S = 60
 VENV_PROBE_SCRIPT = (
     "import json, sys; "
     "print(json.dumps({'version': list(sys.version_info[:2]), "
@@ -887,6 +891,23 @@ def shell_work_dir(
     return root
 
 
+def _worktree_git(*args: str, cwd: Path) -> subprocess.CompletedProcess:
+    """Run one of Git's quick worktree bookkeeping commands, bounded."""
+    command = ["git", "-C", str(cwd), *args]
+    try:
+        return subprocess.run(
+            command, capture_output=True, text=True, timeout=WORKTREE_GIT_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        sys.exit(
+            f"FATAL: `{' '.join(command)}` did not finish within "
+            f"{WORKTREE_GIT_TIMEOUT_S} seconds. Git cannot read this checkout's "
+            "worktree records. If the checkout is on a virtual machine's file "
+            "share, the share may be restarting directory listings; on a Mac "
+            "sandbox, `./sc launch` checks for that and names the remedy."
+        )
+
+
 def ensure_worktree(work_dir: Path, shortname: str) -> None:
     """Create a git worktree for a shell at work_dir on branch shell/<shortname>.
 
@@ -899,24 +920,13 @@ def ensure_worktree(work_dir: Path, shortname: str) -> None:
     yet; checks it out if it does. Exits with a clear message on git failure.
     """
     if work_dir.exists():
-        repair = subprocess.run(
-            [
-                "git", "-C", str(REPO_ROOT), "worktree", "repair",
-                str(work_dir),
-            ],
-            capture_output=True,
-            text=True,
-        )
+        repair = _worktree_git("worktree", "repair", str(work_dir), cwd=REPO_ROOT)
         if repair.returncode != 0:
             sys.exit(
                 f"FATAL: could not repair existing worktree at {work_dir}:\n"
                 f"{repair.stderr.strip()}"
             )
-        probe = subprocess.run(
-            ["git", "-C", str(work_dir), "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-        )
+        probe = _worktree_git("rev-parse", "--show-toplevel", cwd=work_dir)
         if probe.returncode != 0:
             sys.exit(
                 f"FATAL: existing shell worktree at {work_dir} is not usable "
@@ -927,10 +937,11 @@ def ensure_worktree(work_dir: Path, shortname: str) -> None:
         return
     work_dir.parent.mkdir(parents=True, exist_ok=True)
     branch = f"shell/{shortname.lower()}"
-    existing = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "branch", "--list", branch],
-        capture_output=True, text=True,
-    )
+    # Listing reads the same records `worktree add` reads. Adding stays
+    # unbounded because a large checkout takes as long as it takes, so the
+    # bounded listing is what stops a share Git cannot finish on.
+    _worktree_git("worktree", "list", "--porcelain", cwd=REPO_ROOT)
+    existing = _worktree_git("branch", "--list", branch, cwd=REPO_ROOT)
     branch_exists = bool(existing.stdout.strip())
     cmd = ["git", "-C", str(REPO_ROOT), "worktree", "add", str(work_dir)]
     cmd += [branch] if branch_exists else ["-b", branch]
