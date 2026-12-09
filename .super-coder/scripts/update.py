@@ -320,6 +320,49 @@ def refresh_installed_brokers() -> tuple[str, ...]:
     return tuple(refreshed)
 
 
+def refresh_engine_ops() -> None:
+    """Restart a running engine-ops service so it serves the new floor.
+
+    The update bounces the review server and the installed broker units, but
+    the engine-ops service kept running the previous engine's code until the
+    next `./sc restart`. Its operations (this update among them, when the GUI
+    started it) run detached in their own session and scope, so stopping the
+    service does not stop them. A service that is not running is left alone.
+    Linux only: on macOS the service is a launchd job.
+    """
+    if os.environ.get("SC_SANDBOX") or sys.platform == "darwin":
+        return
+    script = ENGINE / "api" / "engine_ops.py"
+    try:
+        import sandbox_devkit  # lazy: update.py is also copied standalone
+
+        # A pure path: asking the service itself would create its state.
+        record = sandbox_devkit.engine_ops_state_dir(REPO_ROOT) / "service.json"
+    except Exception:  # noqa: BLE001 - no derivable state: nothing to refresh
+        return
+    if not script.is_file() or not record.is_file():
+        return
+
+    def ops(verb: str) -> subprocess.CompletedProcess:
+        return subprocess.run([PY, str(script), verb], capture_output=True,
+                              text=True, check=False)
+
+    if ops("alive").returncode != 0:
+        return
+    for verb in ("down", "up"):
+        result = ops(verb)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            record_update_advisory(
+                "engine-ops",
+                "the engine-ops service still runs the previous engine: "
+                f"`engine-ops {verb}` failed{': ' + detail if detail else ''}",
+                "run `./sc engine-ops-down && ./sc engine-ops-up`",
+            )
+            return
+    print("→ restarted the engine-ops service onto the new floor")
+
+
 def check_saved_vm_block() -> None:
     """Report a saved vm block this engine's `./sc vm` verbs would refuse.
 
@@ -2096,6 +2139,7 @@ def _main(args: argparse.Namespace, *, release=None) -> int:
         reconcile_host_release(source=source, target_sha=target_sha, worktrees=worktrees, target_source=target_source)
         release.finish()
 
+    refresh_engine_ops()
     check_saved_vm_block()
     print("\nupdate: done — new floor laid in place; your rows are intact.")
     render_update_report()
