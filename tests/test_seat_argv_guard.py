@@ -421,7 +421,12 @@ class VmBuilderTests(unittest.TestCase):
         self.assertEqual(vm._domain(SAVED), "win-test")
 
     def test_the_mcp_port_is_a_port_number(self):
-        self.assertEqual(vm._mcp_port({}), 8000)
+        self.assertEqual(vm._mcp_port({}), 8765)
+        # The retired Windows-MCP default every adopted fork has saved reads
+        # as the dos-win-mcp port; any other saved port is kept.
+        self.assertEqual(vm._mcp_port({"mcp_port": 8000}), 8765)
+        self.assertEqual(vm._mcp_port({"mcp_port": "8000"}), 8765)
+        self.assertEqual(vm._mcp_port({"mcp_port": 8001}), 8001)
         self.assertEqual(vm._mcp_port({"mcp_port": 9000}), 9000)
         self.assertEqual(vm._mcp_port({"mcp_port": "9000"}), 9000)
         for bad in (0, -1, 65536, True, "x", "-9", "9000 ", "9000\n", 1.5,
@@ -1141,7 +1146,7 @@ class AdoptBuilderTests(NothingRuns):
 
     def test_the_saved_ports_are_read_as_port_numbers(self):
         adoption = self.adoption(saved={"ssh_port": "-oPort=1", "mcp_port": "x"})
-        self.assertEqual((adoption.ssh_port, adoption.mcp_port), (22, 8000))
+        self.assertEqual((adoption.ssh_port, adoption.mcp_port), (22, 8765))
         adoption = self.adoption(saved={"ssh_port": 2222, "mcp_port": 9000})
         self.assertEqual((adoption.ssh_port, adoption.mcp_port), (2222, 9000))
 

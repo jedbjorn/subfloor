@@ -1449,7 +1449,9 @@ feature` makes the supported block boundary visible and repeatable.
 For a linked VM, use the typed `./sc vm` client; for a named remote,
 `./sc remote`. Keys stay behind the host broker in both postures. Supported
 adapters receive a managed `windows-mcp` definition; `./sc vm mcp up` starts
-and verifies that GUI connection. A Windows guest is adopted in two commands —
+and verifies that GUI connection to dos-win-mcp, the GUI server provisioning
+installs in the guest (four tools: `observe`, `act`, `wait`,
+`execute_script`; guest port 8765). A Windows guest is adopted in two commands —
 one bootstrap line in the guest console, then `./sc vm adopt` on the host, which
 installs the key, provisions the guest, writes the block and takes the baseline
 snapshot; `./sc vm init` remains for hand-linking a guest prepared some other

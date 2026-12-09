@@ -3259,11 +3259,11 @@ const VM_FIELDS = [
   ["snapshot", "baseline", "named baseline snapshot to revert to between runs"],
   ["workspace", "C:\\SubfloorTest", "OPTIONAL — guest-side working directory push/pull default to (default: C:\\SubfloorTest)"],
   ["libvirt_uri", "qemu:///system", "OPTIONAL — virsh connection; set for a system-scope domain (default: qemu:///session)"],
-  ["mcp_port", "8000", "OPTIONAL — guest loopback port the Windows-MCP tunnel forwards to (default: 8000)"],
+  ["mcp_port", "8765", "OPTIONAL — guest loopback port the dos-win-mcp tunnel forwards to (default: 8765)"],
   ["known_hosts_path", "", "OPTIONAL — host-owned known-hosts file the guest key is pinned into; written by `./sc vm adopt`"],
 ];
 // Fields stored as numbers, not strings.
-const VM_NUMERIC_FIELDS = { ssh_port: 22, mcp_port: 8000 };
+const VM_NUMERIC_FIELDS = { ssh_port: 22, mcp_port: 8765 };
 const VM_CHECKS = [
   ["domain", "VM exists + visible to libvirt"],
   ["ssh", "SSH auth + remote exec work"],

@@ -1512,7 +1512,7 @@ class LifecycleClientTests(unittest.TestCase):
             "ssh_user": "tester",
             "ssh_key_path": "/host/key",
             "ssh_port": 22,
-            "mcp_port": 8000,
+            "mcp_port": 8765,
             "workspace": "C:\\SubfloorTest",
         })
 
