@@ -71,6 +71,8 @@ can lose the Mac's local names and split DNS, including VPN-provided names.
 Subfloor checks the resulting connectivity. The operator manages firewall and
 DNS configuration. See the [Lima networking guide](https://lima-vm.io/docs/config/network/user/)
 and the [Lima 2.3.0 template](https://github.com/lima-vm/lima/blob/v2.3.0/templates/default.yaml).
+A [worked Lima example](macos-lima-provider.md) shows one complete file with
+this policy that passed on Lima 2.1.2.
 
 ### Tailscale, PM2 and database brokers on the enrolled Mac sandbox
 

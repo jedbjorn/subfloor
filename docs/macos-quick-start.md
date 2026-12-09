@@ -128,7 +128,9 @@ used a writable 9p share for the checkout, with SQLite on a Linux Docker
 volume. Make the harness paths Subfloor mounts from your launch account's home
 visible to the daemon as well. The checkout and bind sources must be visible
 at their Mac absolute paths. Keep Subfloor's host-private state and the Lima
-configuration outside sandbox-writable shares.
+configuration outside sandbox-writable shares. One bind source,
+`~/.claude.json`, is a file, and Lima shares directories only. The example
+below covers it with a [guest-local file](../.super-coder/docs/macos-lima-provider.md#the-claude-profile-file).
 
 Configure the provider's bridge to block guest access to Mac loopback while
 allowing public DNS and HTTPS. Follow the [Lima network and isolation
@@ -137,6 +139,12 @@ before enrollment. Use a DNS resolver reachable from the VM on your network.
 Configure the Docker socket forward to `sock/docker.sock` under the Lima
 instance directory. Subfloor probes file sharing and the production bridge
 before installing.
+
+A [worked Lima example](../.super-coder/docs/macos-lima-provider.md) gives one
+complete configuration, with its firewall rules explained, that passed
+enrollment, install, launch and the health check on Lima 2.1.2 with QEMU
+11.1.4. It is an example to adapt. You still manage the firewall and DNS
+settings, and its 9p share hung Git worktree commands on that machine.
 
 With the VM running, select the named Docker context that points to its local
 Unix socket. This example assumes a Lima Docker instance and context both
@@ -265,6 +273,12 @@ check the original absolute path from the VM. If the bridge probe refuses
 launch, check the guest firewall and DNS settings. For a provider outage while
 running, restore the context, then run `./sc down` and relaunch to recover the
 broker lease and services.
+
+An installation stays bound to the Docker context and daemon it first used.
+Enrolling another Lima instance does not move it, and moving it is [not
+supported yet](../.super-coder/docs/macos-lima-provider.md#one-provider-for-each-installation).
+If a runtime command reports a failed connection to another instance's
+socket, start that instance and enroll it again.
 
 Stop the sandbox before updating. From the primary checkout, run these
 commands in order.
