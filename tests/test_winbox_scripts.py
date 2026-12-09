@@ -295,6 +295,70 @@ def test_provision_treats_an_unneeded_winget_as_satisfied(provision: str) -> Non
     assert "nothing declared needs it (no winget_manifest)" in provision
 
 
+def _winget_step(provision: str) -> str:
+    block = provision.split("# --- Step 2: winget presence", 1)[1]
+    return block.split("# --- Step 3: winget manifest import", 1)[0]
+
+
+def test_provision_installs_winget_when_a_declared_manifest_needs_it(
+    provision: str,
+) -> None:
+    """Decision #491: a dependency adoption needs is installed by adoption,
+    not left for a person to install by hand."""
+    step = _winget_step(provision)
+    assert "Microsoft Store" not in provision
+    assert "does not install winget" not in provision
+    # The install runs only when winget is still absent AND a manifest needs it.
+    assert "if (-not $wingetPresent -and $wingetManifest) {" in step
+    install = step.split("if (-not $wingetPresent -and $wingetManifest) {", 1)[1]
+    install = install.split("\nif ($wingetPresent) {", 1)[0]
+    assert "Install-Winget -Directory" in install
+    assert "'winget-install'" in install
+    # ...and resolves the command again after installing.
+    assert "Wait-WingetAlias" in install
+    assert "$wingetPresent = Test-CommandPresent -Name 'winget'" in install
+    # The failure names what failed instead of pointing at the Store.
+    assert "'winget not found and installing it failed: ' + $wingetInstallError" in step
+
+
+def test_provision_installs_winget_from_microsofts_release(provision: str) -> None:
+    fn = provision.split("function Install-Winget", 1)[1].split("\nfunction ", 1)[0]
+    fn = fn.split("Write-Host 'Subfloor winbox provisioning'", 1)[0]
+    assert "https://github.com/microsoft/winget-cli/releases/latest/download" in fn
+    assert "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle" in fn
+    assert "DesktopAppInstaller_Dependencies.zip" in fn
+    assert "Expand-Archive" in fn
+    assert "Add-AppxPackage -Path $bundlePath -DependencyPath $depFiles" in fn
+    # Every architecture folder the dependency zip carries.
+    for arch in ("'x64'", "'arm64'", "'x86'"):
+        assert arch in fn
+    # Same download conventions as the dos-win-mcp step.
+    assert "[Net.SecurityProtocolType]::Tls12" in fn
+    assert "$ProgressPreference = 'SilentlyContinue'" in fn
+    assert "-UseBasicParsing -ErrorAction Stop" in fn
+    # No Store, no PowerShell Gallery.
+    assert "Install-Module" not in provision
+    assert "Repair-WinGetPackageManager" not in provision
+    assert "ms-windows-store" not in provision
+
+
+def test_provision_has_one_present_path_for_winget(provision: str) -> None:
+    """The source index registration runs whichever way winget arrived."""
+    step = _winget_step(provision)
+    # Top level (column 0): the install block has its own indented recheck.
+    assert step.count("\nif ($wingetPresent) {") == 1
+    install_at = step.index("\nif (-not $wingetPresent -and $wingetManifest) {")
+    present_at = step.index("\nif ($wingetPresent) {")
+    assert install_at < present_at
+    present = step[present_at:]
+    assert "Microsoft.Winget.Source" in present
+    assert "'installed winget; '" in present
+    # The no-manifest branch stays satisfied and installs nothing.
+    unneeded = present.split("} elseif (-not $wingetManifest) {", 1)[1].split("} else {", 1)[0]
+    assert "-Ok $true" in unneeded
+    assert "Install-Winget" not in unneeded
+
+
 def test_provision_always_emits_a_checks_step(provision: str) -> None:
     assert "-Name 'checks' -Ok $true -Detail 'no checks declared'" in provision
 
@@ -337,7 +401,6 @@ def test_provision_handles_the_honest_mcp_outcome(provision: str) -> None:
     # And the listener probe counts, rather than comparing an array to $null.
     assert "$conn.Count -gt 0" in provision
     assert "-ne $null" not in provision
-    assert "aka.ms/getwinget" in provision, "winget absence must carry the hint"
     assert "Environment]::GetEnvironmentVariable('Path', 'Machine')" in provision
     assert "Environment]::GetEnvironmentVariable('Path', 'User')" in provision
 
@@ -416,5 +479,18 @@ def test_readme_documents_the_shipped_files_and_report(bootstrap: str) -> None:
         "workspace",
         r"C:\SubfloorTest\provision.ps1",
         '{"steps":[{"name":"workspace","ok":true,"detail":"..."}],"ok":true}',
+    ):
+        assert needle in readme, f"README.md is missing {needle!r}"
+
+
+def test_readme_documents_the_winget_install() -> None:
+    readme = _read(README)
+    assert "never installs winget" not in readme
+    assert "Microsoft Store" not in readme
+    for needle in (
+        "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle",
+        "DesktopAppInstaller_Dependencies.zip",
+        "Add-AppxPackage",
+        "installed winget;",
     ):
         assert needle in readme, f"README.md is missing {needle!r}"

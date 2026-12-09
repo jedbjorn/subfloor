@@ -74,10 +74,25 @@ stdout. Steps:
 2. `winget` — presence check; an account that has never signed in
    interactively has App Installer provisioned but no execution alias, so the
    package (and the `Microsoft.Winget.Source` index) is re-registered for this
-   user and `winget` is resolved again. When it is still absent the step fails
-   with the App Installer hint — unless nothing declared needs it (no
-   `winget_manifest`; dos-win-mcp ships its own installer), in which case the
-   step is satisfied. The engine never installs winget.
+   user and `winget` is resolved again. When it is still absent and nothing
+   declared needs it (no `winget_manifest`; dos-win-mcp ships its own
+   installer), the step is satisfied and nothing is installed. When it is
+   still absent and a `winget_manifest` IS declared, the step installs winget
+   itself for the adopting user from Microsoft's `microsoft/winget-cli`
+   GitHub release: it downloads
+   `https://github.com/microsoft/winget-cli/releases/latest/download/DesktopAppInstaller_Dependencies.zip`
+   (VCLibs, VCLibs UWPDesktop and the Windows App Runtime, one folder per
+   architecture) and
+   `https://github.com/microsoft/winget-cli/releases/latest/download/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle`
+   into `<workspace>\winget-install`, runs `Add-AppxPackage -Path <bundle>
+   -DependencyPath <this architecture's packages>` (a dependency already
+   installed at a newer version is skipped), deletes the download directory,
+   and resolves `winget` again. No Store and no PowerShell Gallery. The step
+   fails only when that install fails, and the detail names the part that
+   failed (`create`, `download <url>`, `extract`, `Add-AppxPackage`). Either
+   way winget arrived, the source index registration above runs and the
+   detail reads `present <version>`, prefixed `installed winget;` when this
+   run installed it.
 3. `winget-import` — `winget import --import-file <manifest>
    --accept-package-agreements --accept-source-agreements
    --disable-interactivity` when `winget_manifest` is set. Exit code
