@@ -88,6 +88,21 @@ class Lima:
             raise RelocationError("missing or invalid Lima enrollment") from exc
         return binding
 
+    @classmethod
+    def recorded(cls) -> Lima | None:
+        """The enrollment as written, for a message only. Nothing is verified,
+        so no caller may act on it; `load` is the check."""
+        path = _private_dir() / "binding.json"
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                return None
+            binding = cls(**json.loads(path.read_text()))
+        except (OSError, TypeError, ValueError, instance_state.InstanceStateError):
+            return None
+        fields = (binding.lima_home, binding.instance, binding.context, binding.endpoint, binding.daemon)
+        return binding if all(isinstance(value, str) for value in fields) else None
+
     def guard_mounts(self, sources: list[str]) -> None:
         sockets = Path("/private/tmp") / f"subfloor-brokers-{self.uid}"
         protected = (_private_dir().resolve(), Path(self.lima_home), Path(self.ssh_config), sockets)
@@ -112,6 +127,35 @@ class Lima:
             or settings.get("hostname") not in (["127.0.0.1"], ["localhost"], ["::1"])
         ):
             raise RelocationError("Lima SSH configuration adds a forward, proxy, command or credential delegation")
+
+
+def bound_elsewhere(engine: Path, binding: Lima) -> str | None:
+    """A notice when this checkout's installation is bound to another provider.
+
+    Enrollment is one record per Mac account and may serve other installations,
+    so it is not refused. It also does not move an installation whose sandbox
+    state another provider holds, and the operator is told so here and not by
+    the next `./sc runtime sandbox`.
+    """
+    from state_switch import SwitchControl
+
+    try:
+        if not instance_state.darwin_owner_managed(engine):
+            return None
+        native = instance_state.resolve(instance_config=engine / "instance.json", create=False)
+        bound = SwitchControl(native).read(resume_migration=True, resume_release=True).binding
+    except (RelocationError, instance_state.InstanceStateError, OSError):
+        return None
+    if (bound.context, bound.endpoint, bound.daemon) == (binding.context, binding.endpoint, binding.daemon):
+        return None
+    return (
+        f"Note: the installation in {engine.parent} keeps its sandbox state on Docker context "
+        f"'{bound.context}' at {bound.endpoint} (daemon {bound.daemon}).\n"
+        "  This enrollment does not move it, and changing an installation's provider is not "
+        "supported.\n"
+        "  Its sandbox runtime needs that provider running, its context selected, and that "
+        "provider enrolled again."
+    )
 
 
 def main(argv: list[str]) -> int:
@@ -140,6 +184,9 @@ def main(argv: list[str]) -> int:
     except (RelocationError, instance_state.InstanceStateError, OSError, subprocess.SubprocessError) as exc:
         sys.exit(f"Darwin provider enrollment: {exc}")
     print(f"Enrolled Lima {binding.instance} on context {binding.context} (daemon {binding.daemon})")
+    notice = bound_elsewhere(Path(__file__).resolve().parents[1], binding)
+    if notice:
+        print(notice, file=sys.stderr)
     return 0
 
 

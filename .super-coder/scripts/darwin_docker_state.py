@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import secrets
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -198,11 +199,63 @@ class DockerOwner:
         )
         return cls(engine, instance_id, binding)
 
+    def bound_daemon(self) -> str:
+        """The bound daemon's architecture, once its context still answers as bound."""
+        binding = self.binding
+        try:
+            endpoint, daemon, architecture = _daemon(binding.context)
+        except relocation.RelocationError as exc:
+            raise relocation.RelocationError(
+                self._provider_refusal(f"could not be verified: {exc}")
+            ) from exc
+        if (endpoint, daemon) != (binding.endpoint, binding.daemon):
+            raise relocation.RelocationError(self._provider_refusal(
+                f"changed: context '{binding.context}' now reaches {endpoint} (daemon {daemon})"
+            ))
+        return architecture
+
+    def _provider_refusal(self, problem: str) -> str:
+        """Name the bound provider, the one the operator has now, and the remedy."""
+        binding = self.binding
+        lines = [
+            f"the Docker provider bound to this installation {problem}",
+            f"This installation's sandbox state is on Docker context '{binding.context}' "
+            f"at {binding.endpoint} (daemon {binding.daemon}).",
+        ]
+        try:
+            selected = selected_context()
+        except (relocation.RelocationError, OSError, subprocess.SubprocessError):
+            selected = None
+        if selected is not None and selected != binding.context:
+            lines.append(f"The selected Docker context is '{selected}'.")
+        from darwin_lima import ENROLL, Lima  # it imports this module
+
+        enrolled = Lima.recorded()
+        if enrolled is not None and (enrolled.context, enrolled.endpoint, enrolled.daemon) != (
+            binding.context, binding.endpoint, binding.daemon,
+        ):
+            lines.append(
+                f"The enrolled Lima provider is '{enrolled.instance}' on context "
+                f"'{enrolled.context}' at {enrolled.endpoint}; that enrollment does not "
+                "apply to this installation."
+            )
+        socket_path = Path(binding.endpoint.removeprefix("unix://"))
+        enroll = ENROLL.partition(" [")[0]
+        if socket_path.name == "docker.sock" and socket_path.parent.name == "sock":
+            enroll = shlex.join(
+                ("./sc", "darwin-provider", "enroll", str(socket_path.parents[2]), socket_path.parents[1].name)
+            )
+        lines.append(
+            "An installation stays on the provider that first held its sandbox state; "
+            "changing provider is not supported. Start the bound provider, select its "
+            f"context (`docker context use {binding.context}`), enroll it again with "
+            f"`{enroll}` if another provider was enrolled since, then retry."
+        )
+        return "\n  ".join(lines)
+
     def validate_backend(self, *, require_image: bool = True) -> None:
         binding = self.binding
-        endpoint, daemon, arch = _daemon(binding.context)
-        if (endpoint, daemon) != (binding.endpoint, binding.daemon):
-            raise relocation.RelocationError("the bound Docker context or daemon changed")
+        arch = self.bound_daemon()
         if require_image and _image(binding.context, binding.image, arch) != binding.image:
             raise relocation.RelocationError("the bound Subfloor engine image is unavailable")
 
@@ -273,10 +326,7 @@ class DockerOwner:
             raise relocation.RelocationError("the requested sandbox image differs from the bound engine image")
 
     def runtime_image_id(self, image: str) -> str:
-        endpoint, daemon, architecture = _daemon(self.binding.context)
-        if (endpoint, daemon) != (self.binding.endpoint, self.binding.daemon):
-            raise relocation.RelocationError("the bound Docker context or daemon changed")
-        return _image(self.binding.context, image, architecture)
+        return _image(self.binding.context, image, self.bound_daemon())
 
     def export_running_backup(self, container: dict, destination: BinaryIO) -> None:
         """Export committed WAL pages from the exact running owner."""
