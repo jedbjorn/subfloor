@@ -320,6 +320,29 @@ def refresh_installed_brokers() -> tuple[str, ...]:
     return tuple(refreshed)
 
 
+def check_saved_vm_block() -> None:
+    """Report a saved vm block this engine's `./sc vm` verbs would refuse.
+
+    An older engine may have saved a value a newer one refuses (a socket-form
+    `libvirt_uri` before flag #806). The block is operator configuration, so
+    update does not rewrite it; it names the exact command that does."""
+    try:
+        import vm  # lazy: update.py is also copied standalone
+
+        block = vm.read()
+    except Exception:  # noqa: BLE001 - instance.json problems surface elsewhere
+        return
+    if not isinstance(block, dict):
+        return
+    for problem, repair in vm.saved_block_problems(block):
+        record_update_advisory(
+            "vm",
+            f"the saved vm block is refused by this engine, so every "
+            f"`./sc vm` verb fails until it is changed: {problem}",
+            f"run `{repair}`",
+        )
+
+
 def is_source_repo() -> bool:
     """The SOURCE repo (origin basename in install.SOURCE_REPO_NAMES — both
     names valid across the super-coder → subfloor rename) tracks the engine as
@@ -2073,6 +2096,7 @@ def _main(args: argparse.Namespace, *, release=None) -> int:
         reconcile_host_release(source=source, target_sha=target_sha, worktrees=worktrees, target_source=target_source)
         release.finish()
 
+    check_saved_vm_block()
     print("\nupdate: done — new floor laid in place; your rows are intact.")
     render_update_report()
     if source:
