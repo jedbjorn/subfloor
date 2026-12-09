@@ -390,7 +390,6 @@ DOMAIN_STATE_TIMEOUT = 15
 DOMAIN_START_TIMEOUT = 30
 DOMAIN_STOP_TIMEOUT = 60
 DOMAIN_STOP_INTERVAL = 2
-RESET_COMMAND_TIMEOUT = 60
 SNAPSHOT_COMMAND_TIMEOUT = 120
 # `scp -s` (force the SFTP protocol) arrived in OpenSSH 8.7. An older client
 # answers with a usage line naming the option, which is unreadable as a
@@ -404,6 +403,11 @@ TOOLCHAIN_CHECK_TIMEOUT = 20
 TRANSFER_COMMAND_TIMEOUT = 300
 BAKE_SHUTDOWN_TIMEOUT = 180
 BAKE_SNAPSHOT_TIMEOUT = 300
+# Reverting an internal snapshot rewrites the image about as much as writing
+# it did, so the revert gets the bake's snapshot budget. A flat 60s reported
+# `reset_result_unknown` for an offline revert of a baked image that libvirt
+# finished in about 75s.
+RESET_COMMAND_TIMEOUT = BAKE_SNAPSHOT_TIMEOUT
 # `--off` against a LIVE snapshot does the revert AND a bounded graceful stop
 # inside the one broker call, so the client budget has to cover both; a flat
 # 130s expired mid-stop and reported `reset_result_unknown` for a reset that

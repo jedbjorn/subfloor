@@ -359,15 +359,16 @@ class BrokerReadinessTests(unittest.TestCase):
     def test_reset_timeout_is_unknown_even_when_final_state_matches(self):
         with mock.patch.object(vm, "read", return_value=SAVED), \
              mock.patch.object(
-                 vm, "_run", return_value=(False, "timed out (>60s)")
+                 vm, "_run", return_value=(
+                     False, f"timed out (>{vm.RESET_COMMAND_TIMEOUT}s)")
              ), \
              mock.patch.object(vm, "_domain_state", return_value=(True, "powered_off")):
             result = vm.do_reset(running=False)
         self.assertEqual(result, {
             "ok": False,
             "output": (
-                "the snapshot reset could not be confirmed before the 60s "
-                "command timeout"
+                "the snapshot reset could not be confirmed before the "
+                f"{vm.RESET_COMMAND_TIMEOUT}s command timeout"
             ),
             "domain": "win-test",
             "snapshot": "clean",
@@ -754,7 +755,9 @@ class PublicClientTests(unittest.TestCase):
         )
         self.assertEqual(vm.RESET_CLIENT_TIMEOUT, vm.RESET_BROKER_BUDGET + 30)
         self.assertGreater(vm.RESET_CLIENT_TIMEOUT, vm.RESET_BROKER_BUDGET)
-        self.assertEqual(vm.RESET_COMMAND_TIMEOUT, 60)
+        # The revert itself has the bake's snapshot budget: an offline revert
+        # of a baked image outlasted a flat 60s.
+        self.assertEqual(vm.RESET_COMMAND_TIMEOUT, vm.BAKE_SNAPSHOT_TIMEOUT)
 
     def test_busy_reset_is_distinct_and_known_not_to_have_run(self):
         response = {
