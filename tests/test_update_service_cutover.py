@@ -38,6 +38,13 @@ class UpdateServiceCutoverTest(unittest.TestCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
+        # No test here may reach the real host lane: it reads this checkout's
+        # instance.json and pidfile, and on a Mac it stops the launchd review
+        # job. Unmocked, one test stopped the real review server (2026-10-05).
+        # A test that exercises the host lane patches it again itself.
+        host_stop = mock.patch.object(update, "stop_host_review_server", return_value=None)
+        host_stop.start()
+        self.addCleanup(host_stop.stop)
 
     def test_in_process_snapshot_runs_as_the_lease_holder(self):
         with mock.patch.object(snapshot_mod, "main", return_value=0) as main:
@@ -105,11 +112,6 @@ class UpdateServiceCutoverTest(unittest.TestCase):
             update, "stop_pm2_review_server", return_value=pm2_service
         ), mock.patch.object(
             update, "stop_docker_review_server", return_value=docker_service
-        ), mock.patch.object(
-            # The live module's host-runtime probe reads this checkout's real
-            # instance.json and pidfile; unmocked, this test stopped the real
-            # review server (2026-10-05). The host lane is not under test here.
-            update, "stop_host_review_server", return_value=None
         ), mock.patch.object(
             update.instance_state, "resolve", return_value=mock.Mock()
         ), mock.patch.object(
@@ -667,7 +669,8 @@ class UpdateServiceCutoverTest(unittest.TestCase):
             mock.Mock(returncode=0, stdout="started\n", stderr=""),
             mock.Mock(returncode=0, stdout="true\n", stderr=""),
         ]
-        with mock.patch.object(
+        # The Docker sandbox runtime is Linux-only; macOS never asks it.
+        with mock.patch.object(update.sys, "platform", "linux"), mock.patch.object(
             update.shutil, "which", return_value="/bin/docker"
         ), mock.patch.object(
             update.subprocess, "run", side_effect=completed
