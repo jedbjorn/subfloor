@@ -187,6 +187,41 @@ class DarwinInstallTest(unittest.TestCase):
                 resolve.assert_not_called()
 
 
+class DarwinUpdateSkipsDockerTest(unittest.TestCase):
+    """A leftover docker CLI with no daemon must not stop a Mac update."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        bindir = Path(self.tmp.name)
+        self.calls = bindir / "docker-calls"
+        docker = bindir / "docker"
+        docker.write_text(
+            "#!/bin/sh\n"
+            f"echo \"$@\" >> {str(self.calls)!r}\n"
+            "echo 'Cannot connect to the Docker daemon. Is the docker daemon running?' >&2\n"
+            "exit 1\n"
+        )
+        docker.chmod(0o755)
+        env = mock.patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ.get('PATH', '')}"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_the_failing_docker_would_stop_a_linux_update(self) -> None:
+        with self.assertRaisesRegex(SystemExit, "could not inspect Docker runtime"):
+            update_mod.stop_docker_review_server()
+        self.assertTrue(self.calls.exists())
+
+    def test_darwin_update_never_calls_docker(self) -> None:
+        with (
+            on_darwin(),
+            mock.patch.object(update_mod.install_mod, "roll_harness_epoch", return_value="1"),
+        ):
+            self.assertIsNone(update_mod.stop_docker_review_server())
+            self.assertIsNone(update_mod.expire_sandbox_harnesses())
+        self.assertFalse(self.calls.exists())
+
+
 class LeftoverSandboxStateTest(DarwinInstanceFixture):
     def leftover(self) -> bool:
         with on_darwin():
