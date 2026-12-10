@@ -112,8 +112,10 @@ engine and DB together after a completed update turns out bad. See the
 worktrees named in the plan, then run `./sc remove` and confirm. It preserves a
 verified database backup. See the [removal guide](README.md#host-admin-and-safe-removal).
 
-Removal on macOS does not use Docker. An install that an earlier engine left
-in the Docker sandbox is refused by the lifecycle commands, such as `launch`,
+Engine removal on macOS does not use Docker. The one exception is an
+application Postgres sidecar the fork has configured: it is a Docker container,
+so `launch`, `down` and `remove` still start or remove it through Docker. An
+install that an earlier engine left in the Docker sandbox is refused by the lifecycle commands, such as `launch`,
 `update`, `rollback` and `migrate`. Its engine state stayed in that sandbox
 and is not carried over to the host runtime. To start over, run `./sc remove`,
 then install again as above.
