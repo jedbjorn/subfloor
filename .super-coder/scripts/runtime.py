@@ -28,7 +28,6 @@ Usage:
 from __future__ import annotations
 
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -97,11 +96,9 @@ def is_host(config_path: Path = INSTANCE) -> bool:
 
 
 def darwin_sandbox_leftover(config_path: Path | None = None) -> bool:
-    """Whether a Mac install's saved state names the removed Docker sandbox.
+    """Whether a Mac install's instance.json names the removed Docker sandbox.
 
-    It does when instance.json selects the sandbox runtime, or when the state
-    owner receipt an earlier engine kept for the install names anything but
-    the Mac itself as the settled owner. Reads only; moves nothing.
+    Reads only; moves nothing. Off macOS it is always False.
     """
     if sys.platform != "darwin":
         return False
@@ -109,33 +106,7 @@ def darwin_sandbox_leftover(config_path: Path | None = None) -> bool:
         payload = json.loads(Path(config_path or INSTANCE).read_text())
     except (OSError, json.JSONDecodeError):
         return False
-    if not isinstance(payload, dict):
-        return False
-    receipt = None
-    instance_id = payload.get("instance_id")
-    if isinstance(instance_id, str) and instance_id.isalnum() and instance_id.isascii():
-        import instance_state
-
-        try:
-            collection = instance_state._state_home(os.environ) / "subfloor" / "instances"
-        except instance_state.InstanceStateError:
-            collection = None
-        if collection is not None:
-            receipt = collection / f"{instance_id}.state-switch" / "switch.json"
-            if not (receipt.exists() or receipt.is_symlink()):
-                receipt = None
-    if receipt is None and payload.get("darwin_owner_managed") is not True:
-        return payload.get(KEY) == SANDBOX
-    try:
-        record = json.loads(receipt.read_text()) if receipt is not None else None
-    except (OSError, json.JSONDecodeError):
-        record = None
-    return not (
-        isinstance(record, dict)
-        and record.get("operation") == "switch"
-        and record.get("phase") == "ready"
-        and record.get("destination") == "native"
-    )
+    return isinstance(payload, dict) and payload.get(KEY) == SANDBOX
 
 
 def require_darwin_host(config_path: Path | None = None, *, command: str) -> None:
@@ -158,6 +129,8 @@ def main(argv: list[str]) -> int:
     if cmd in ("-h", "--help"):
         print(__doc__.strip())
         return 0
+    # The one refusal for every runtime verb, before any read or write.
+    require_darwin_host(command="runtime")
     if cmd == "get":
         # Bare value on stdout for the dispatcher — never decorated.
         print(_read_cli_mode())
@@ -185,7 +158,6 @@ def main(argv: list[str]) -> int:
     if sys.platform == "darwin":
         if value == SANDBOX:
             sys.exit(f"runtime: {DARWIN_SANDBOX_UNAVAILABLE}")
-        require_darwin_host(command="runtime")
         print(f"runtime: already {HOST}")
         return 0
     current = _read_cli_mode()
@@ -208,7 +180,6 @@ def main(argv: list[str]) -> int:
 
 
 def _read_cli_mode() -> str:
-    require_darwin_host(command="runtime")
     try:
         return read_mode()
     except (RuntimeError, OSError) as exc:

@@ -53,12 +53,6 @@ class DarwinInstanceFixture(unittest.TestCase):
     def write_config(self, **values) -> None:
         self.config.write_text(json.dumps({"instance_id": INSTANCE_ID, **values}))
 
-    def write_receipt(self, **record) -> None:
-        receipt = (self.state_home / "subfloor" / "instances"
-                   / f"{INSTANCE_ID}.state-switch" / "switch.json")
-        receipt.parent.mkdir(parents=True, exist_ok=True)
-        receipt.write_text(json.dumps({"version": 1, **record}))
-
 
 class DarwinRuntimeSelectionTest(DarwinInstanceFixture):
     def test_darwin_reads_host_whatever_the_config_says(self) -> None:
@@ -253,23 +247,9 @@ class LeftoverSandboxStateTest(DarwinInstanceFixture):
         with on_darwin():
             return runtime_mod.darwin_sandbox_leftover(self.config)
 
-    def test_saved_sandbox_runtime_or_docker_owner_is_refused(self) -> None:
+    def test_saved_sandbox_runtime_is_refused(self) -> None:
         self.write_config(runtime="sandbox")
         self.assertTrue(self.leftover())
-        self.write_config(runtime="host", darwin_owner_managed=True)
-        self.assertTrue(self.leftover())  # marker without a readable receipt
-        self.write_receipt(operation="switch", phase="ready", source="native", destination="docker")
-        self.assertTrue(self.leftover())
-
-    def test_a_pending_switch_or_removal_is_refused(self) -> None:
-        self.write_config(runtime="host")
-        self.write_receipt(operation="switch", phase="publishing", source="docker", destination="native")
-        self.assertTrue(self.leftover())
-        for phase in ("removing", "removed"):
-            with self.subTest(operation="remove", phase=phase):
-                self.write_receipt(operation="remove", phase=phase,
-                                   source="native", destination="native")
-                self.assertTrue(self.leftover())
 
     def test_a_host_install_keeps_working(self) -> None:
         self.assertFalse(self.leftover())  # no config yet
@@ -277,13 +257,11 @@ class LeftoverSandboxStateTest(DarwinInstanceFixture):
         self.assertFalse(self.leftover())
         self.write_config()  # no runtime key
         self.assertFalse(self.leftover())
-        # Switched back to the Mac by an earlier engine: its state is local.
-        self.write_config(runtime="sandbox", darwin_owner_managed=True)
-        self.write_receipt(operation="switch", phase="ready", source="docker", destination="native")
+        self.config.write_text("{not json")
         self.assertFalse(self.leftover())
 
     def test_linux_never_reads_the_mac_markers(self) -> None:
-        self.write_config(runtime="sandbox", darwin_owner_managed=True)
+        self.write_config(runtime="sandbox")
         self.assertFalse(runtime_mod.darwin_sandbox_leftover(self.config))
 
     def assert_refused(self, code: object, command: str) -> None:
@@ -294,6 +272,8 @@ class LeftoverSandboxStateTest(DarwinInstanceFixture):
         self.assertIn("./sc remove", message)
 
     def test_lifecycle_verbs_refuse_once_before_touching_state(self) -> None:
+        """Snapshot is intentionally not refused: it only reads and backs up
+        the host DB path, so it has no sandbox state to act on."""
         self.write_config(runtime="sandbox", installed_at="2026-12-01")
         before = self.config.read_bytes()
         untouched = AssertionError("state was touched")
@@ -320,6 +300,30 @@ class LeftoverSandboxStateTest(DarwinInstanceFixture):
                         call()
                     self.assert_refused(refused.exception.code, command)
         self.assertEqual(self.config.read_bytes(), before)
+
+    def test_host_install_passes_the_check_once_into_maintenance(self) -> None:
+        self.write_config(runtime="host", installed_at="2026-12-01")
+        cases = {
+            "update": (lambda: update_mod.main(["--no-fetch"]),
+                       update_mod.state_relocation, "require_bound_sandbox_state"),
+            "rollback": (lambda: rollback_mod.main([]),
+                         rollback_mod.instance_state, "active_database_path"),
+            "migrate": (lambda: migrate_mod.cli_main(["/nowhere/shell_db.db"]),
+                        migrate_mod.instance_state, "active_database_path"),
+        }
+        for command, (call, owner, seam) in cases.items():
+            with (
+                self.subTest(command=command),
+                on_darwin(),
+                mock.patch.object(runtime_mod, "INSTANCE", self.config),
+                mock.patch.object(runtime_mod, "darwin_sandbox_leftover",
+                                  wraps=runtime_mod.darwin_sandbox_leftover) as check,
+                mock.patch.object(owner, seam, side_effect=Stop) as reached,
+            ):
+                with self.assertRaises(Stop):
+                    call()
+                check.assert_called_once()
+                reached.assert_called_once()
 
     def test_reinstall_is_refused_before_identity_or_writes(self) -> None:
         self.write_config(runtime="sandbox", installed_at="2026-12-01")
