@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """macOS runs Subfloor on the host runtime only (decision #492, spec #286).
 
 These run on Linux with the platform set to Darwin. They prove runtime
@@ -22,11 +21,11 @@ ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / ".super-coder"
 sys.path.insert(0, str(ENGINE / "scripts"))
 
-import install as install_mod  # noqa: E402
-import migrate as migrate_mod  # noqa: E402
-import rollback as rollback_mod  # noqa: E402
-import runtime as runtime_mod  # noqa: E402
-import update as update_mod  # noqa: E402
+import install as install_mod
+import migrate as migrate_mod
+import rollback as rollback_mod
+import runtime as runtime_mod
+import update as update_mod
 
 INSTANCE_ID = "a" * 32
 
@@ -96,8 +95,7 @@ class DarwinRuntimeSelectionTest(DarwinInstanceFixture):
         for argv in (("sandbox",), ("set", "sandbox")):
             with self.subTest(argv=argv):
                 code, out = self.run_runtime(*argv)
-                self.assertIsInstance(code, str)
-                self.assertNotEqual(code, 0)
+                assert isinstance(code, str)
                 self.assertIn("the Docker sandbox is not available on macOS", code)
                 self.assertIn("host runtime", code)
                 self.assertIn("install Subfloor inside a Linux VM", code)
