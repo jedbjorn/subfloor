@@ -489,6 +489,21 @@ class DockerDaemonUnreachableTest(RemoveFixture):
         manifest = self.manifest()
         self.assertEqual((manifest["status"], manifest["skipped"]), ("removed", []))
 
+    def test_mac_without_docker_removes_cleanly(self) -> None:
+        self.docker_present = False
+        with (
+            mock.patch.object(remove_mod.sys, "platform", "darwin"),
+            mock.patch.object(remove_mod.subprocess, "run", wraps=subprocess.run) as run,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(remove_mod.main(["--yes"]), 0)
+
+        self.assertFalse([call for call in run.call_args_list if "docker" in str(call.args[0][0])])
+        self.owned.assert_not_called()
+        manifest = self.manifest()
+        self.assertEqual((manifest["status"], manifest["skipped"]), ("removed", []))
+        self.assertFalse(self.engine.exists())
+
     # ── any sign of Docker use: refused, before anything is touched ──
 
     def test_sandbox_launch_then_runtime_flipped_to_host_is_refused(self) -> None:
@@ -692,21 +707,58 @@ class TargetValidationTest(unittest.TestCase):
 
 
 class MacRemovalDockerTest(unittest.TestCase):
-    """macOS runs the host runtime only: removal there never asks Docker."""
+    """macOS has no sandbox, but removal asks a Mac's Docker as on Linux:
+    the application Postgres sidecar is still a Docker container."""
 
-    def test_no_docker_command_runs_on_darwin_even_with_a_docker_cli(self) -> None:
+    def quiesce_on_darwin(self, repo: Path, *, docker: str | None, down: int, listing: str = ""):
+        def run(*args, cwd, check=False):
+            if args[1:3] == ("ps", "-a"):
+                return subprocess.CompletedProcess(args, 0, listing, "")
+            if args[-1] == "down":
+                return subprocess.CompletedProcess(args, down, "", "down failed")
+            return subprocess.CompletedProcess(args, 1, "", "")
+
+        job = mock.Mock()
+        with (
+            mock.patch.object(remove_mod.sys, "platform", "darwin"),
+            mock.patch.object(remove_mod.shutil, "which", return_value=docker),
+            mock.patch.object(remove_mod, "stop_running_jobs"),
+            mock.patch.object(remove_mod, "_run", side_effect=run) as calls,
+            mock.patch.object(launchd, "Job", return_value=job),
+        ):
+            remove_mod.quiesce_runtime(repo)
+        self.assertEqual(job.stop.call_count, len(launchd.BROKERS))
+        return [list(call.args) for call in calls.call_args_list]
+
+    def test_darwin_with_a_docker_cli_runs_the_docker_checks(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
-            repo = Path(raw).resolve()
+            repo = Path(raw).resolve() / "host-project"
+            repo.mkdir()
+            version = subprocess.CompletedProcess([], 0, "27.0.1\n", "")
             with (
                 mock.patch.object(remove_mod.sys, "platform", "darwin"),
                 mock.patch.object(remove_mod.shutil, "which", return_value="/usr/local/bin/docker"),
-                mock.patch.object(remove_mod.subprocess, "run",
-                                  side_effect=AssertionError("Docker was asked")),
+                mock.patch.object(remove_mod.subprocess, "run", return_value=version) as probe,
                 mock.patch.object(remove_mod.sandbox_devkit, "cleanup_owned_resources",
-                                  side_effect=AssertionError("Docker cleanup ran")),
+                                  return_value=["docker volume fixture"]) as cleanup,
             ):
                 self.assertIsNone(remove_mod.docker_daemon_problem(repo))
-                self.assertEqual(remove_mod.cleanup_devkit_resources(repo), [])
+                self.assertEqual(remove_mod.cleanup_devkit_resources(repo), ["docker volume fixture"])
+            self.assertEqual(probe.call_args.args[0][:2], ["/usr/local/bin/docker", "version"])
+            cleanup.assert_called_once_with(repo / ".super-coder")
+            with self.assertRaisesRegex(remove_mod.RemoveError, "left container.*sc-pg-host-project"):
+                self.quiesce_on_darwin(repo, docker="/usr/local/bin/docker", down=0,
+                                       listing="sc-pg-host-project\n")
+
+    def test_darwin_without_docker_or_sidecar_proceeds_as_on_linux(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw).resolve()
+            (repo / ".super-coder").mkdir()
+            (repo / ".super-coder/instance.json").write_text('{"runtime": "host"}\n')
+            with mock.patch.object(remove_mod.sys, "platform", "darwin"):
+                self.assertIsNone(remove_mod.docker_daemon_problem(repo))
+            calls = self.quiesce_on_darwin(repo, docker=None, down=1)
+            self.assertFalse([call for call in calls if "ps" in call])
 
 
 class RuntimeQuiescenceTest(unittest.TestCase):
