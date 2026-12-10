@@ -750,14 +750,24 @@ class MacRemovalDockerTest(unittest.TestCase):
                 self.quiesce_on_darwin(repo, docker="/usr/local/bin/docker", down=0,
                                        listing="sc-pg-host-project\n")
 
-    def test_darwin_without_docker_or_sidecar_proceeds_as_on_linux(self) -> None:
+    def test_darwin_without_docker_or_sidecar_stays_fail_closed_on_a_down_failure(self) -> None:
+        # With no Docker and no sidecar, a failed down on a Mac can only be a
+        # launchd job; removing the engine would leave engine-ops loaded.
         with tempfile.TemporaryDirectory() as raw:
             repo = Path(raw).resolve()
             (repo / ".super-coder").mkdir()
             (repo / ".super-coder/instance.json").write_text('{"runtime": "host"}\n')
             with mock.patch.object(remove_mod.sys, "platform", "darwin"):
                 self.assertIsNone(remove_mod.docker_daemon_problem(repo))
-            calls = self.quiesce_on_darwin(repo, docker=None, down=1)
+            with self.assertRaisesRegex(remove_mod.RemoveError, "runtime shutdown failed"):
+                self.quiesce_on_darwin(repo, docker=None, down=1)
+
+    def test_darwin_without_docker_or_sidecar_quiesces_after_a_clean_down(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw).resolve()
+            (repo / ".super-coder").mkdir()
+            (repo / ".super-coder/instance.json").write_text('{"runtime": "host"}\n')
+            calls = self.quiesce_on_darwin(repo, docker=None, down=0)
             self.assertFalse([call for call in calls if "ps" in call])
 
 

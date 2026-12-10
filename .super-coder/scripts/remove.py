@@ -14,8 +14,9 @@ after the verified backup gate.  An install that shows no sign of ever having
 used Docker does not need it: when a Docker CLI is present but its daemon does
 not answer, the container check and that cleanup are left out and reported,
 never claimed.  An install that has used Docker is refused until it answers.
-macOS runs the host runtime only; Docker there serves only an application
-Postgres sidecar, which removal checks through it exactly as on Linux.
+macOS runs the host runtime only, but a fork may run the Postgres sidecar
+there, so a Mac removal asks Docker the same way as on Linux: the container
+absence check and the dev-kit cleanup.
 
 Usage:
     ./sc remove [--dry-run] [--yes]
@@ -379,8 +380,10 @@ def quiesce_runtime(repo_root: Path, *, container_check: bool = True) -> None:
     if result.stdout:
         print(result.stdout.rstrip())
     if result.returncode != 0:
-        # A no-Docker host cannot run the sidecar absence check.
-        if docker is None and not _pg_configured(repo_root):
+        # A no-Docker Linux host cannot run the sidecar absence check. On a
+        # Mac, down asks Docker only for a configured sidecar, so a failure
+        # there with neither is launchd's and removal stays fail-closed.
+        if sys.platform != "darwin" and docker is None and not _pg_configured(repo_root):
             print("→ no Docker CLI and no configured PG sidecar; checking host listener")
         else:
             raise RemoveError(
