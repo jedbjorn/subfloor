@@ -493,10 +493,16 @@ class DockerDaemonUnreachableTest(RemoveFixture):
         self.docker_present = False
         with (
             mock.patch.object(remove_mod.sys, "platform", "darwin"),
+            # The Darwin owner probe runs /usr/sbin/lsof, absent on Linux CI.
+            mock.patch.object(
+                remove_mod.state_relocation.database_owners, "refuse"
+            ) as owner_probe,
             mock.patch.object(remove_mod.subprocess, "run", wraps=subprocess.run) as run,
             redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(remove_mod.main(["--yes"]), 0)
+
+        owner_probe.assert_called_once()
 
         self.assertFalse([call for call in run.call_args_list if "docker" in str(call.args[0][0])])
         self.owned.assert_not_called()
