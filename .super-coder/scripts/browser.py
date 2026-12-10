@@ -116,7 +116,7 @@ def validate(value: dict) -> dict:
 
 def private() -> Path:
     require_bare_metal()
-    root = instance_state.host_artifact_root(ENGINE) / "browser"
+    root = instance_state.maintenance_state(ENGINE).root / "browser"
     if root.is_symlink():
         raise ValueError("unsafe browser private directory")
     root.mkdir(mode=0o700, exist_ok=True)

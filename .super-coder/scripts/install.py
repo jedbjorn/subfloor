@@ -37,7 +37,6 @@ import json
 import os
 import platform
 import re
-import secrets
 import shlex
 import shutil
 import subprocess
@@ -134,9 +133,10 @@ Options:
   --force                     override source/already-installed safety guards
   --skip-harness-install      detect harnesses without installing them
   --manager                   enable the optional per-user Subfloor Manager after install
-  --runtime MODE              lifecycle runtime: sandbox (default — docker container)
-                              or host (per-user native service, no docker);
-                              recorded in instance.json, later: ./sc runtime <mode>
+  --runtime MODE              lifecycle runtime: sandbox (Linux default — docker
+                              container) or host (per-user native service, no
+                              docker; the only runtime on macOS); recorded in
+                              instance.json, later: ./sc runtime <mode>
   --username NAME             active operator username (required without a TTY)
   --name NAME                 override the primary shell display name
   --shortname NAME            override the primary shell shortname
@@ -558,18 +558,7 @@ def report_docker() -> dict:
     st = docker_status()
     user = os.environ.get("USER", "$USER")
     state = st["state"]
-    if platform.system() == "Darwin":
-        if state == "absent":
-            print("  docker    ✗ Mac Docker CLI unavailable. Install and start Docker Desktop or a local provider.")
-        elif state == "no-daemon":
-            print("  docker    ✗ Mac Docker daemon unavailable. Start your local provider and check docker info.")
-            if st.get("detail"):
-                print(f"            ({st['detail']})")
-        else:
-            print("  docker    ✓ selected context answers docker info")
-        if state in ("absent", "no-daemon"):
-            print("            For native use: ./sc install --runtime host")
-    elif state == "rootless":
+    if state == "rootless":
         print("  docker    ✓ rootless — the default, nothing to set up. The sandbox runs")
         print("            the container as root, which under rootless maps to YOU, so repo")
         print("            writes come out yours (no phantom-uid problem). Only wart: claude")
@@ -604,52 +593,14 @@ def report_host_runtime_selected() -> None:
     print("            docker is not probed, built, or started. Switch: ./sc runtime sandbox")
 
 
-def check_darwin_runtime(selected_runtime: str, *, bootstrap_checkout: Path | None = None) -> str | None:
-    if selected_runtime == RUNTIME_HOST:
-        import launchd_services
-
-        try:
-            launchd_services.require_login()
-        except (launchd_services.ServiceError, OSError, subprocess.SubprocessError) as exc:
-            sys.exit(f"install: {exc}")
-        return None
-    from darwin_bridge import installation_ports, validate
-    from darwin_docker_state import DockerOwner, check_checkout, selected_context
-    from darwin_lima import REMEDY, Lima
-    from sandbox_devkit import DEFAULT_PARENT_IMAGE
-    from state_switch import SwitchControl
+def check_darwin_host() -> None:
+    """Require the launchd login domain the Mac host runtime runs in."""
+    import launchd_services
 
     try:
-        checkout = bootstrap_checkout or REPO_ROOT
-        config = ports_mod.resolve() if bootstrap_checkout is None else ports_mod.prospective(checkout)
-        targets = installation_ports(config, checkout=checkout)
-        if ports_mod.CONFIG.exists() and instance_state.darwin_owner_managed(ENGINE):
-            native = instance_state.resolve(instance_config=ports_mod.CONFIG, create=False)
-            control = SwitchControl(native)
-            with control.fence(exclusive=False):
-                record = control.read()
-                _ = record.active
-                docker = DockerOwner(ENGINE, native.instance_id, record.binding)
-                docker.validate_backend()
-                docker.verify_volume()
-                validate(docker, targets)
-                check_checkout(checkout, context=docker.binding.context, image=docker.binding.image)
-                candidate = native.instance_id
-        else:
-            context = selected_context()
-            provider = Lima.load(context)
-            provider.guard_mounts([str(checkout)])
-            uid = os.geteuid()
-            stored = instance_state._read_instance_config(ports_mod.CONFIG, uid)
-            candidate = instance_state._persisted_instance_id(stored) or secrets.token_hex(16)
-            check_checkout(checkout, context=context, image=DEFAULT_PARENT_IMAGE, pull="missing")
-            docker = DockerOwner.discover(ENGINE, candidate, DEFAULT_PARENT_IMAGE, context=context)
-            validate(docker, targets)
-    except (RuntimeError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
-        sys.exit(f"install: Mac Docker checkout check failed: {exc}. "
-                 f"{REMEDY}, or use ./sc install --runtime host.")
-    print("  docker    ✓ Linux checkout ownership and isolated production bridge")
-    return candidate
+        launchd_services.require_login()
+    except (launchd_services.ServiceError, OSError, subprocess.SubprocessError) as exc:
+        sys.exit(f"install: {exc}")
 
 
 # ── Harness login preflight ──────────────────────────────────────────────────
@@ -1152,18 +1103,6 @@ def record_installation(changes: dict, instance_id: str) -> dict:
     return stored
 
 
-def prepare_darwin_docker_owner(selected_runtime: str) -> None:
-    """The last step of a Mac sandbox install: build the image, bind the volume."""
-    from darwin_state_control import select_runtime
-
-    step("Preparing the Linux-local Docker state owner")
-    try:
-        select_runtime(ENGINE, selected_runtime)
-    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-        sys.exit(f"install: Docker state setup failed: {exc}. "
-                 "After resolving it, run ./sc runtime sandbox to finish setup.")
-
-
 def step(msg: str) -> None:
     print(f"\n\033[1m→ {msg}\033[0m")
 
@@ -1183,6 +1122,10 @@ def main(argv: list[str]) -> int:
             requested_runtime = _runtime_module().validate(requested_runtime)
         except ValueError as exc:
             sys.exit(f"install: {exc}")
+    darwin = platform.system() == "Darwin"
+    # macOS has one runtime. Refuse the removed Docker sandbox before any write.
+    if darwin and requested_runtime == RUNTIME_SANDBOX:
+        sys.exit(f"install: {_runtime_module().DARWIN_SANDBOX_UNAVAILABLE}")
 
     # Standalone, machine-readable: the sandbox harness epoch. `sc` shells out to
     # these rather than reimplementing the file format, so there is one owner of
@@ -1197,24 +1140,12 @@ def main(argv: list[str]) -> int:
     report_host_runtime(report=any(flag in argv for flag in (
         "--update-harnesses", "--ensure-harness", "--check-docker"
     )))
-    selected_runtime = requested_runtime or RUNTIME_SANDBOX
-    darwin = platform.system() == "Darwin"
+    selected_runtime = requested_runtime or (RUNTIME_HOST if darwin else RUNTIME_SANDBOX)
     if darwin and "--manager" in argv:
         sys.exit("install: the optional systemd-managed Subfloor Manager is unavailable on macOS")
     if "--check-install-runtime" in argv:
         if darwin:
-            staged = os.environ.get("SC_BOOTSTRAP_CHECKOUT")
-            checkout = Path(staged).resolve(strict=True) if staged else None
-            if checkout is not None and (
-                REPO_ROOT.parent != checkout / ".sc-state" / "local"
-                or not REPO_ROOT.name.startswith("engine-bootstrap.")
-            ):
-                sys.exit("install: invalid staged bootstrap checkout")
-            candidate = check_darwin_runtime(selected_runtime, bootstrap_checkout=checkout)
-            if staged and candidate:
-                # Publish the challenged ID with the staged engine, never an
-                # untested production bridge chosen after materialization.
-                instance_state.ensure_instance_id(ports_mod.CONFIG, id_factory=lambda: candidate)
+            check_darwin_host()
         return 0
 
     # Standalone: refresh every harness through its managed distribution.
@@ -1242,16 +1173,13 @@ def main(argv: list[str]) -> int:
         if _host_runtime_selected():
             step("Runtime (host)")
             if darwin:
-                check_darwin_runtime(RUNTIME_HOST)
+                check_darwin_host()
             report_host_runtime_selected()
             step("Harness sign-in (this account session — the host IS the runtime)")
             report_host_logins()
         else:
             step("Sandbox runtime (docker)")
-            if darwin:
-                check_darwin_runtime(RUNTIME_SANDBOX)
-            else:
-                report_docker()
+            report_docker()
             step("Harness login (host creds the sandbox mounts in)")
             report_logins()
         return 0
@@ -1271,14 +1199,8 @@ def main(argv: list[str]) -> int:
         sys.exit("install: this fork is already installed (.super-coder/instance.json "
                  "has installed_at). Re-installing destroys content — pass --force "
                  "to override, or just `./sc launch`.")
-    if darwin and ports_mod.CONFIG.exists() and instance_state.darwin_owner_managed(ENGINE):
-        try:
-            if instance_state.darwin_active_owner(ENGINE) != "native":
-                sys.exit("install: switch to the Mac state owner with ./sc runtime host before reinstalling")
-        except instance_state.MaintenanceCutoverRequired as exc:
-            sys.exit(f"install: {exc}")
-    if darwin and installed and requested_runtime is None:
-        selected_runtime = _runtime_module().read_mode(ports_mod.CONFIG)
+    if darwin:
+        _runtime_module().require_darwin_host(ports_mod.CONFIG, command="install")
     try:
         sc_wrapper.check_install()
     except sc_wrapper.WrapperError as exc:
@@ -1288,23 +1210,19 @@ def main(argv: list[str]) -> int:
     except GitignoreError as exc:
         sys.exit(f"install: {exc}")
     pinned, source = install_provenance()
-    candidate = check_darwin_runtime(selected_runtime) if darwin else None
+    if darwin:
+        check_darwin_host()
 
     # Bind this installation before creating any database, snapshot, map, or
     # other per-instance artifact. Retries and --force validate and retain the
     # same identity instead of deriving a second private root.
     step("Establishing installation identity")
     try:
-        installation_state = instance_state.resolve(
-            instance_config=ports_mod.CONFIG,
-            id_factory=(lambda: candidate) if candidate is not None else None,
-        )
+        installation_state = instance_state.resolve(instance_config=ports_mod.CONFIG)
     except instance_state.InstanceStateError as exc:
         # A refused private state directory is an operator fix, not a crash:
         # the message names the directory and the command.
         sys.exit(f"install: {exc}")
-    if candidate is not None and installation_state.instance_id != candidate:
-        sys.exit("install: installation identity changed during the bridge challenge; retry")
     print(f"  instance : {installation_state.instance_id}")
 
     # 2. Requirements ---------------------------------------------------------
@@ -1319,7 +1237,7 @@ def main(argv: list[str]) -> int:
     # host-runtime install never needs docker, so it is not even probed.
     if selected_runtime == RUNTIME_HOST:
         report_host_runtime_selected()
-    elif not darwin:
+    else:
         report_docker()
 
     # 3. Ensure harness CLIs --------------------------------------------------
@@ -1488,9 +1406,6 @@ def main(argv: list[str]) -> int:
         if key in cfg
     }
     stored = record_installation(installer_changes, installation_state.instance_id)
-
-    if darwin and selected_runtime == RUNTIME_SANDBOX:
-        prepare_darwin_docker_owner(selected_runtime)
 
     # 9. Done -----------------------------------------------------------------
     step("Installed ✓")

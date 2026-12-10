@@ -273,36 +273,17 @@ devport() { "$PY" "$S/ports.py" devport; }
 # the docker verbs drive. `host` runs the review server as a transient systemd
 # user service (with its pidfile under .super-coder/run/) and boots shells
 # directly on this host — no image or container anywhere in the path. An absent
-# key reads as `sandbox`, so every existing install keeps its behavior.
-# `./sc install --runtime host` or `./sc runtime host` selects it.
+# key reads as `sandbox`, so every existing Linux install keeps its behavior.
+# `./sc install --runtime host` or `./sc runtime host` selects it. macOS has
+# only the host runtime (launchd); the Docker sandbox is not available there.
 sc_runtime() {
-  if [ -n "${sc_darwin_runtime_mode:-}" ]; then
-    printf '%s\n' "$sc_darwin_runtime_mode"
+  if sc_darwin; then
+    echo host
   else
     "$PY" "$S/runtime.py" get 2>/dev/null || echo sandbox
   fi
 }
 sc_host_runtime() { [ "$(sc_runtime)" = host ]; }
-sc_darwin_sandbox() { sc_darwin && [ "$sc_darwin_runtime_mode" = sandbox ]; }
-sc_darwin_docker_binding() {
-  binding="$("$PY" "$S/darwin_docker_runtime.py" binding)" || return 1
-  IFS=' ' read -r darwin_context darwin_instance <<EOF
-$binding
-EOF
-  if [ "$cmd" = launch ] &&
-     { [ -n "${DOCKER_HOST:-}" ] ||
-       [ "$(docker context show 2>/dev/null)" != "$darwin_context" ]; }; then
-    echo "✗ Mac sandbox launch: select the enrolled Docker context '$darwin_context' and unset DOCKER_HOST." >&2
-    return 1
-  fi
-  DOCKER_CONTEXT="$darwin_context"
-  export DOCKER_CONTEXT
-  unset DOCKER_HOST
-  CNAME="sc-$darwin_instance"
-  SC_NET="sc-net-$darwin_instance"
-  PGNAME="sc-pg-$darwin_instance"
-  PGVOL="$PGNAME-data"
-}
 sc_launchd() {
   sc_refuse_linked "$cmd" "the launchd services of $LIVE_ROOT"
   sc_refuse_sandbox "$cmd"
@@ -533,11 +514,6 @@ SC_PG_SHM="${SC_PG_SHM:-1g}"
 # `./sc install` — it needs sudo + a re-login, so it can't fold into launch.
 dcheck() {
   if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
-    if sc_darwin; then
-      echo "✗ Mac Docker daemon unavailable. Start Docker Desktop or your selected local provider and check docker info." >&2
-      echo "  For native use: ./sc runtime host, then ./sc launch from a signed-in macOS session." >&2
-      exit 1
-    fi
     echo "✗ docker daemon not reachable — the sandbox needs it." >&2
     echo "  Setup (one-time):  ./sc doctor      No docker:  ./sc runtime host, then ./sc launch" >&2
     exit 1
@@ -569,7 +545,6 @@ drootless() {
 # container<->container only: host port publishing stays 127.0.0.1-bound, so no
 # new host exposure. A fork that wants isolation sets SC_NET to its own name.
 dnet() {
-  sc_darwin_sandbox && return 0  # the supervisor owns the instance network
   docker network inspect "$SC_NET" >/dev/null 2>&1 \
     || docker network create "$SC_NET" >/dev/null
 }
@@ -697,9 +672,6 @@ sc_models() {
   if [ -n "${SC_SANDBOX:-}" ] || [ -n "${SC_API_TOKEN:-}" ]; then
     exec "$PY" "$S/models.py" "$@"
   fi
-  if sc_darwin; then
-    sc_darwin_runtime_mode="$("$PY" "$S/runtime.py" get)" || exit 3
-  fi
   if sc_host_runtime; then
     exec "$PY" "$S/models.py" "$@"
   fi
@@ -708,7 +680,6 @@ sc_models() {
     echo "  Setup (one-time):  ./sc doctor      Shells on this host instead:  ./sc runtime host" >&2
     exit 3
   fi
-  if sc_darwin_sandbox; then sc_darwin_docker_binding || exit 3; fi
   if ! docker info >/dev/null 2>&1; then
     echo "✗ ./sc models $1: this install runs shells in the sandbox, and the docker daemon is not reachable." >&2
     echo "  Start the daemon (./sc doctor checks it), then ./sc launch and ./sc models $1." >&2
@@ -1226,10 +1197,6 @@ sc_pg_up() {
   if ! sc_pg_configured; then
     echo "→ pg: no \`pg\` key in instance.json — skipping (run: ./sc pg-init)"; return 0
   fi
-  if sc_darwin_sandbox; then
-    "$PY" "$S/darwin_docker_runtime.py" pg-up "$SC_PG_SHM"
-    return $?
-  fi
   if sc_pg_alive; then echo "→ pg already running ($PGNAME)"; return 0; fi
   dnet
   docker volume create "$PGVOL" >/dev/null
@@ -1244,10 +1211,6 @@ sc_pg_up() {
   echo "→ pg 17 up ($PGNAME on $SC_NET) · DATABASE_URL=postgresql://sc:sc@$PGNAME:5432/sc"
 }
 sc_pg_down() {
-  if sc_darwin_sandbox; then
-    "$PY" "$S/darwin_docker_runtime.py" pg-down
-    return $?
-  fi
   remove_rc=0
   docker rm -f "$PGNAME" >/dev/null 2>&1 || remove_rc=$?
   if sc_pg_absent; then
@@ -1321,9 +1284,8 @@ sc_systemd_unit_loaded() {
 
 sc_wait_until() {
   check="$1"
-  max_attempts="${2:-20}"
   attempts=0
-  while [ "$attempts" -lt "$max_attempts" ]; do
+  while [ "$attempts" -lt 20 ]; do
     "$check" && return 0
     attempts=$((attempts + 1))
     sleep 0.25
@@ -1337,10 +1299,6 @@ sc_sandbox_alive() {
 }
 
 sc_pg_healthy() {
-  if sc_darwin_sandbox; then
-    "$PY" "$S/darwin_docker_runtime.py" pg-health >/dev/null 2>&1
-    return $?
-  fi
   sc_pg_alive && docker exec "$PGNAME" pg_isready -U sc -d sc >/dev/null 2>&1
 }
 
@@ -1469,7 +1427,7 @@ esac
 # migrate) probes first because it executes host Python. Container entry
 # deliberately remains a Docker handoff rather than a host-runtime gate.
 case "$cmd" in
-  install|ensure-harness|doctor|darwin-provider|manager|harness-cleanup|update|update-harnesses|harness-status|docker-cache-gc|rollback|feature|runtime|artifact-mode|eject|remove|init|rebuild|migrate|migration|snapshot|mem|token|persist|job|visual-qa|actions-artifacts|sql|sql-rw|map-sql|map-sql-rw|map-schema|map-extractor|context|render|render-check|map|map-setup|analytics|models|seed-skills|skill|search|ports|url|preview|serve|vm|remote|vm-broker|vm-bake|vm-broker-up|vm-broker-down|vm-broker-sock|vm-mcp-relay|vm-broker-install|vm-broker-uninstall|ts|ts-broker|ts-broker-up|ts-broker-down|ts-broker-sock|ts-broker-install|ts-broker-uninstall|pm2-broker|pm2-broker-up|pm2-broker-down|pm2-broker-sock|pm2-broker-install|pm2-broker-uninstall|engine-ops|engine-ops-up|engine-ops-down|engine-ops-port|engine-ops-pin|auth|db|db-broker|db-broker-up|db-broker-down|db-broker-sock|db-broker-install|db-broker-uninstall|db-init|broker-policy|pg-init|pg-up|pg-down|admin|boot|boot-*|run|deps|test|lint|typecheck|launch|down|restart|build|verify|health|clean-db)
+  install|ensure-harness|doctor|manager|harness-cleanup|update|update-harnesses|harness-status|docker-cache-gc|rollback|feature|runtime|artifact-mode|eject|remove|init|rebuild|migrate|migration|snapshot|mem|token|persist|job|visual-qa|actions-artifacts|sql|sql-rw|map-sql|map-sql-rw|map-schema|map-extractor|context|render|render-check|map|map-setup|analytics|models|seed-skills|skill|search|ports|url|preview|serve|vm|remote|vm-broker|vm-bake|vm-broker-up|vm-broker-down|vm-broker-sock|vm-mcp-relay|vm-broker-install|vm-broker-uninstall|ts|ts-broker|ts-broker-up|ts-broker-down|ts-broker-sock|ts-broker-install|ts-broker-uninstall|pm2-broker|pm2-broker-up|pm2-broker-down|pm2-broker-sock|pm2-broker-install|pm2-broker-uninstall|engine-ops|engine-ops-up|engine-ops-down|engine-ops-port|engine-ops-pin|auth|db|db-broker|db-broker-up|db-broker-down|db-broker-sock|db-broker-install|db-broker-uninstall|db-init|broker-policy|pg-init|pg-up|pg-down|admin|boot|boot-*|run|deps|test|lint|typecheck|launch|down|restart|build|verify|health|clean-db)
     case "$cmd" in
       deps|test|lint|typecheck)
         sc_devkit_help_form "$@" || sc_python_probe ;;
@@ -1480,17 +1438,14 @@ case "$cmd" in
     esac ;;
 esac
 
-sc_darwin_runtime_mode=""
-if [ -n "${SC_DARWIN_VOLUME_STATE:-}" ]; then
-  case "$cmd" in pg-init|pg-up|pg-down) sc_refuse_sandbox "$cmd" ;; esac
-fi
+# macOS runs the host runtime only. runtime.py refuses, once and before the
+# verb runs, a Mac install that an earlier engine left in the removed Docker
+# sandbox. `down` stays open so ./sc remove can stop what is running.
 if sc_darwin && ! sc_help_form "$@"; then
   case "$cmd" in
-    launch|down|restart|build|enter|enter-*|logs|update-harnesses|harness-status|pg-up|pg-down)
-      case "$cmd" in pg-up|pg-down) sc_refuse_linked "$cmd" "the private sidecar of $LIVE_ROOT" ;; esac
+    launch|restart|build|enter|enter-*|logs|update-harnesses|harness-status)
       case "$cmd" in enter|enter-*|logs) sc_python_probe ;; esac
-      sc_darwin_runtime_mode="$("$PY" "$S/runtime.py" get)" || exit 1
-      if [ "$sc_darwin_runtime_mode" = sandbox ]; then sc_darwin_docker_binding || exit 1; fi ;;
+      "$PY" "$S/runtime.py" get >/dev/null || exit 1 ;;
   esac
 fi
 
@@ -1499,8 +1454,6 @@ case "$cmd" in
                    sc_help_form "$@" || sc_refuse_sandbox manager
                    exec "$PY" "$ENGINE/manager/manage.py" "$@" ;;
   install)         exec "$PY" "$S/install.py" "$@" ;;
-  darwin-provider) sc_refuse_sandbox darwin-provider
-                   exec "$PY" "$S/darwin_lima.py" "$@" ;;
   harness-cleanup) exec "$PY" "$S/global_pointer.py" "$@" ;;
   ensure-harness)  exec "$PY" "$S/install.py" --ensure-harness ;;
   doctor)          exec "$PY" "$S/install.py" --check-docker ;;
@@ -1544,13 +1497,7 @@ case "$cmd" in
                 fi
                 exec "$PY" "$S/rollback.py" "$@" ;;
   feature)      exec "$PY" "$S/feature.py" "$@" ;;
-  runtime)      if sc_darwin; then
-                  case "${1:-show}" in
-                    show|get|-h|--help) ;;
-                    *) sc_refuse_linked runtime "the engine state owner of $LIVE_ROOT" ;;
-                  esac
-                fi
-                exec "$PY" "$S/runtime.py" "$@" ;;
+  runtime)      exec "$PY" "$S/runtime.py" "$@" ;;
   artifact-mode) exec "$PY" "$S/artifact_policy.py" "$@" ;;
   # eject rewrites the live root's .gitignore and .sc-state; init seeds the
   # live DB. Neither has anything of its own to act on in a worktree.
@@ -1582,11 +1529,7 @@ case "$cmd" in
   # after the help question, before the action.
   rebuild)      sc_help_form "$@" || sc_refuse_linked rebuild "$(sc_engine_db)"
                 exec "$PY" "$S/rebuild.py" "$@" ;;
-  migrate)      if sc_darwin && [ "$#" -eq 0 ]; then
-                  sc_refuse_linked migrate "the engine state owner of $LIVE_ROOT"
-                  exec "$PY" "$S/migrate.py" --installed-mac-owner
-                fi
-                sc_help_form "$@" || sc_refuse_linked migrate "$(sc_engine_db)"
+  migrate)      sc_help_form "$@" || sc_refuse_linked migrate "$(sc_engine_db)"
                 exec "$PY" "$S/migrate.py" "$(sc_engine_db)" "$@" ;;
   migration)    exec "$PY" "$CALLER_ENGINE/scripts/migration.py" "$@" ;;
   # snapshot/render name the artifact they would overwrite as well as the DB
@@ -1804,8 +1747,7 @@ case "$cmd" in
                       sc_help_form "$@" || sc_refuse_sandbox broker-policy
                       exec "$PY" "$S/broker_policy.py" "$@" ;;
   # ── Postgres sidecar (app-only) ──
-  pg-init)      if sc_darwin; then sc_refuse_linked pg-init "the private sidecar of $LIVE_ROOT"; fi
-                sc_pg_init ;;
+  pg-init)      sc_pg_init ;;
   pg-up)        sc_pg_up ;;
   pg-down)      sc_pg_down ;;
   admin)
@@ -1849,12 +1791,7 @@ case "$cmd" in
       shift
     done
     if sc_darwin; then
-      if sc_host_runtime; then
-        sc_launchd review preflight || exit 1
-      else
-        dcheck
-        "$PY" "$S/darwin_docker_runtime.py" preflight || exit 1
-      fi
+      sc_launchd review preflight || exit 1
     fi
     sc_harness_cleanup
     # Land the engine pin on the fork's default branch (decision #459): warns,
@@ -1929,10 +1866,8 @@ case "$cmd" in
     # when the host uses a non-default XDG_STATE_HOME.
     state_mount=""
     state_namespace_mounts=""
-    if ! sc_darwin; then
-      state_dir="$(dirname "$(sc_engine_db)")"
-    fi
-    if ! sc_darwin && [ "$state_dir" != "$ENGINE" ]; then
+    state_dir="$(dirname "$(sc_engine_db)")"
+    if [ "$state_dir" != "$ENGINE" ]; then
       state_target="$HOME/.local/state/subfloor/instances/$(basename "$state_dir")"
       state_mount="-v $state_dir:$state_target"
     fi
@@ -1950,7 +1885,7 @@ case "$cmd" in
     # otherwise publish the DB there and delete the legacy copy).  With a bind
     # it stays writable, as the bind's mountpoint.  Rootful launch keeps the
     # image-owned uid tree.
-    if ! sc_darwin && [ -n "$github_auth_rootless" ]; then
+    if [ -n "$github_auth_rootless" ]; then
       instances_options="ro,uid=0,gid=0,mode=0700"
       [ -n "$state_mount" ] && instances_options="uid=0,gid=0,mode=0700"
       state_namespace_mounts="--tmpfs $HOME/.local/state:uid=0,gid=0,mode=0700 --tmpfs $HOME/.local/state/subfloor:uid=0,gid=0,mode=0700 --tmpfs $HOME/.local/state/subfloor/instances:$instances_options"
@@ -1968,7 +1903,7 @@ case "$cmd" in
     # interpreter is a system path (don't shadow /usr) or already inside the repo
     # mount; a fork with a plain `python3 -m venv` host venv gets nothing here.
     py_mount=""
-    if ! sc_darwin && [ -e "$here/.venv/bin/python" ]; then
+    if [ -e "$here/.venv/bin/python" ]; then
       pybin="$(readlink -f "$here/.venv/bin/python" 2>/dev/null || true)"
       case "$pybin" in
         "$here"/*) : ;;                         # already under the repo bind-mount
@@ -2026,11 +1961,7 @@ case "$cmd" in
       echo "  repair: ./sc enter --devkit-repair" >&2
       exit "$provision_rc"
     fi
-    sandbox_health_attempts=20
-    # A Mac provider may start Python and read the checkout across its VM
-    # file share. Allow that startup to finish before reporting failure.
-    if sc_darwin_sandbox; then sandbox_health_attempts=120; fi
-    if ! sc_wait_until sc_sandbox_alive "$sandbox_health_attempts"; then
+    if ! sc_wait_until sc_sandbox_alive; then
       echo "✗ sandbox launch failed: review API did not become healthy; retained '$CNAME' for inspection." >&2
       echo "  inspect: ./sc logs" >&2
       echo "  retry:   ./sc launch --no-build" >&2
@@ -2053,21 +1984,15 @@ case "$cmd" in
     # Bring the VM broker up alongside the sandbox when a VM is linked (self-skips
     # otherwise, and no-ops if systemd already owns it). The shells need it to
     # drive the VM; this keeps it from being a forgotten manual step.
-    if sc_darwin; then
-      if sc_vm_broker_configured; then
-        echo "→ vm-broker: unavailable in the Mac sandbox. Use the downstream Mac VM integration from the host." >&2
-      fi
-    else
-      sc_vm_broker_up || true
-      sc_ts_broker_up || true
-      sc_pm2_broker_up || true
-      sc_db_broker_up || true
-    fi
+    sc_vm_broker_up || true
+    sc_ts_broker_up || true
+    sc_pm2_broker_up || true
+    sc_db_broker_up || true
     # The engine-ops service runs the GUI's update / restart / harness update
     # on the host; it needs no linked block, so it always comes up.
     sc_engine_ops_up || true
     # Start the PG sidecar when configured — self-skips otherwise.
-    if sc_darwin_sandbox; then sc_pg_up; else sc_pg_up || true; fi ;;
+    sc_pg_up || true ;;
   enter)
     sc_help_form "$@" || sc_harness_cleanup
     if sc_host_runtime; then sc_host_enter "" "$@"; fi
@@ -2121,17 +2046,12 @@ case "$cmd" in
                   if sc_pg_configured; then sc_pg_down || down_rc=1; fi
                   exit "$down_rc"
                 fi
-                if sc_darwin; then
-                  "$PY" "$S/darwin_docker_runtime.py" down || exit 1
-                else
-                  docker rm -f "$CNAME" >/dev/null 2>&1 && echo "→ sandbox stopped" || echo "→ not running"
-                fi
+                docker rm -f "$CNAME" >/dev/null 2>&1 && echo "→ sandbox stopped" || echo "→ not running"
                 sc_vm_broker_down
                 sc_ts_broker_down
                 sc_pm2_broker_down
                 sc_db_broker_down
                 sc_engine_ops_down
-                if sc_darwin_sandbox; then exit 0; fi
                 sc_pg_down ;;
   # restart is a hard bounce — down runs `docker rm -f`, which SIGKILLs every
   # live session inside the sandbox along with whatever those sessions had not
@@ -2205,12 +2125,8 @@ case "$cmd" in
       fi
       echo "→ sandbox resource policy needs recreation; continuing with the confirmed restart" >&2
     fi
-    if sc_darwin; then
-      "$PY" "$S/darwin_docker_runtime.py" backup || exit 1
-    else
-      backup_dir="$(sc_db_backup_preflight)"
-      sc_db_backup prerestart "$backup_dir"
-    fi
+    backup_dir="$(sc_db_backup_preflight)"
+    sc_db_backup prerestart "$backup_dir"
     if ! "$0" down; then
       echo "✗ restart stopped: teardown did not complete; no replacement services were launched." >&2
       exit 1
@@ -2221,6 +2137,10 @@ case "$cmd" in
   # --harnesses expires the baked harness CLIs first, so the build re-runs their
   # installers instead of serving them from a cache that has no expiry of its own.
   build)
+    if sc_darwin; then
+      echo "sc build: macOS runs the host runtime — there is no sandbox image to build" >&2
+      exit 2
+    fi
     if sc_host_runtime; then
       echo "sc build: runtime is host — there is no sandbox image to build (./sc runtime sandbox to switch)" >&2
       exit 2
@@ -2319,8 +2239,6 @@ Subfloor — forkable shell substrate — full command reference (./sc help for 
   ./sc ensure-harness      install claude + opencode + codex + vibe + kimi if missing (official native installers, no npm)
   ./sc doctor              runtime readiness: docker (rootless/rootful) + harness login — or, under
                              runtime host, the host process contract + harness login
-  ./sc darwin-provider enroll <LIMA_HOME> <instance> [--broker-ref <commit>]
-                           enroll the selected Lima instance and Docker context for macOS sandboxes
   ./sc update              fetch + materialize the engine (gitignored dep) + reconcile IN PLACE (migrate, sync skills, map);
                              --no-fetch skips the fetch · --ref <tag|sha> pins a version · --branch <name> tracks a
                              different upstream branch (default main) · blocks on local engine edits (--force discards them)
@@ -2417,10 +2335,11 @@ Subfloor — forkable shell substrate — full command reference (./sc help for 
   Sandbox (docker — the default way to run; allow-everything is safe because the
   container only sees this repo + your harness creds):
   ./sc manager install     enable the optional per-user GUI; ./sc manager --help lists manager commands
-  ./sc runtime [mode]      show or select the lifecycle runtime: sandbox (docker, the default) · host
+  ./sc runtime [mode]      show or select the lifecycle runtime: sandbox (docker, the Linux default) · host
                              (review server supervised by systemd on Linux or launchd on macOS;
-                             no docker anywhere). launch/enter/down/restart/logs/build/update-harnesses/
-                             doctor/update follow the selection; ./sc install --runtime host sets it at install
+                             no docker anywhere; the only runtime on macOS). launch/enter/down/restart/logs/
+                             build/update-harnesses/doctor/update follow the selection; ./sc install --runtime host
+                             sets it at install
   ./sc sandbox-memory [SIZE|default]
                            show or set the sandbox RAM ceiling; swap is bounded to the same total
                              default targets 12 GiB while reserving 20% of Docker-visible RAM

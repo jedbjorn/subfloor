@@ -138,9 +138,8 @@ def resolve(
         path = db_path()
         return Caller(token=token, flavor=None if path is None else local_flavor(token, path))
     try:
-        with instance_state.native_database_access(ENGINE, command="engine-identity"):
-            path = _active_db(ENGINE)
-            return Caller(token=token, flavor=None if path is None else local_flavor(token, path))
+        path = _active_db(ENGINE)
+        return Caller(token=token, flavor=None if path is None else local_flavor(token, path))
     except instance_state.InstanceStateError:
         return Caller(token=token, flavor=None)
 

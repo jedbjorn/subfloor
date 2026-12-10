@@ -134,7 +134,7 @@ sc_bootstrap_engine() {
     [ -r "$sc_boot_candidate/.super-coder/schema.sql" ] ||
     sc_bootstrap_refuse "the staged engine is incomplete"
   if [ "$(command -p uname -s)" = Darwin ]; then
-    PYTHONDONTWRITEBYTECODE=1 SC_CALLER_ROOT="$sc_boot_candidate" SC_BOOTSTRAP_CHECKOUT="$CALLER_ROOT" \
+    PYTHONDONTWRITEBYTECODE=1 SC_CALLER_ROOT="$sc_boot_candidate" \
       sh "$sc_boot_candidate/.super-coder/scripts/dispatch.sh" "$@" --check-install-runtime ||
       sc_bootstrap_refuse "the selected macOS runtime did not pass preflight"
   fi
