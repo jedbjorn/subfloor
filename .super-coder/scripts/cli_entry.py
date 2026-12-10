@@ -70,22 +70,10 @@ def _flush_stdout() -> None:
         pass  # a closed or detached stream: not this wrapper's business
 
 
-def run_cli(fn: Callable[..., Any], *args: Any, native_database=None, **kwargs: Any) -> Any:
+def run_cli(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Call a CLI main, quietly absorbing a reader that closed stdout early."""
     try:
-        if native_database is None or sys.platform != "darwin":
-            rc = fn(*args, **kwargs)
-        else:
-            from pathlib import Path
-
-            import instance_state
-
-            command = Path(sys.argv[0]).stem
-            try:
-                with instance_state.native_database_access(native_database, command=command):
-                    rc = fn(*args, **kwargs)
-            except instance_state.InstanceStateError as exc:
-                raise SystemExit(f"{command}: {exc}") from exc
+        rc = fn(*args, **kwargs)
     except BrokenPipeError:
         rc = 0  # the reader closed mid-run; it got what it asked for
     except BaseException:

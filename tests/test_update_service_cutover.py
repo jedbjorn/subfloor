@@ -6,7 +6,6 @@ import io
 import json
 import os
 import sqlite3
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,28 +21,6 @@ import engine_identity  # noqa: E402
 
 class Stop(Exception):
     """Sentinel proving main reached the service cutover seam."""
-
-
-class DockerOwnerReleaseImportTest(unittest.TestCase):
-    def test_host_release_imports_do_not_resolve_the_inactive_database(self):
-        result = subprocess.run(
-            [sys.executable, "-c", """
-import sys
-from unittest.mock import patch
-sys.path.insert(0, sys.argv[1])
-import instance_state
-with (
-    patch.object(instance_state, 'darwin_owner_managed', return_value=True),
-    patch.object(instance_state, 'active_database_path', side_effect=AssertionError('DB lookup')),
-    patch.object(instance_state, 'maintenance_database_path', side_effect=AssertionError('DB lookup')),
-):
-    import update
-    import rollback
-    assert update.DB_PATH is None and rollback.DB_PATH is None
-""", str(ENGINE / "scripts")],
-            capture_output=True, text=True, timeout=10,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class UpdateServiceCutoverTest(unittest.TestCase):
@@ -282,12 +259,6 @@ class UpdateServiceCutoverTest(unittest.TestCase):
 
         with mock.patch.object(
             update.instance_state, "resolve", return_value=state
-        ), mock.patch.object(
-            # The Mac owner fence resolves real private state; it is not
-            # what this test is about.
-            update.instance_state,
-            "native_owner_fence",
-            side_effect=lambda *_args, **_kwargs: contextlib.nullcontext(),
         ), mock.patch.multiple(
             update,
             stop_docker_review_server=mock.Mock(return_value=None),
@@ -641,16 +612,10 @@ class UpdateServiceCutoverTest(unittest.TestCase):
             update.state_relocation, "require_bound_sandbox_state",
             side_effect=refusal,
         ) as gate, mock.patch.object(
-            update.instance_state, "darwin_owner_managed"
-        ) as owner, mock.patch.object(
-            update.instance_state, "native_owner_fence"
-        ) as fence, mock.patch.object(
             update, "_main", side_effect=AssertionError("update ran past the gate")
         ), self.assertRaises(SystemExit) as exit_:
             update.main(["--no-fetch"])
         gate.assert_called_once_with(update.ENGINE)
-        owner.assert_not_called()
-        fence.assert_not_called()
         self.assertIn("Run ./sc update on the host", str(exit_.exception.code))
 
     def test_post_stop_failure_keeps_both_runtimes_down(self):

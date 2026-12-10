@@ -166,16 +166,17 @@ def _backup_sqlite_once(source: Path, destination: Path) -> bool:
     return True
 
 
-def prepare_local_state(*, include_snapshot: bool = True) -> list[Path]:
+def prepare_local_state() -> list[Path]:
     """Copy old tracked state into local mode once, without deleting the source.
 
     Deletion/untracking stays a separate, reviewable Git change. A failed
     migration therefore leaves the old reconstruction source untouched.
     """
     copied: list[Path] = []
-    pairs = [(STATE_DIR / "skills_retired.json", LOCAL_DIR / "skills_retired.json")]
-    if include_snapshot:
-        pairs.insert(0, (STATE_DIR / "content.sql", content_path()))
+    pairs = [
+        (STATE_DIR / "content.sql", content_path()),
+        (STATE_DIR / "skills_retired.json", LOCAL_DIR / "skills_retired.json"),
+    ]
     for source, destination in pairs:
         if _copy_file_once(source, destination):
             copied.append(destination)

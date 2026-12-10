@@ -94,15 +94,16 @@ installer seeds ten shells after asking for your operator
 username. Commit the install before entering a shell worktree.
 
 Use Python 3.14.x with `sqlite3`, Git and curl on Arch Linux (including CachyOS),
-Ubuntu LTS or macOS. `SC_PYTHON` selects an absolute interpreter path. For Apple
-Silicon native and Docker sandbox setup, see the [macOS quick start](macos-quick-start.md).
+Ubuntu LTS or macOS. `SC_PYTHON` selects an absolute interpreter path. On Apple
+Silicon macOS, Subfloor runs on the host runtime only; see the [macOS quick start](macos-quick-start.md).
 On Windows, use a Linux VM and prefer guest-owned storage.
 
-The default **sandbox** runtime requires a reachable Docker daemon.
+The default Linux **sandbox** runtime requires a reachable Docker daemon.
 `./sc install --runtime host` selects native shell processes and a host server
-supervised by systemd on Linux or launchd on macOS. `./sc doctor` reports
+supervised by systemd on Linux or launchd on macOS. macOS has no sandbox
+runtime: install there selects host, and `--runtime sandbox` is refused. `./sc doctor` reports
 prerequisites and the selected runtime.
-Both runtimes drive the same lifecycle verbs — `launch`, `enter`, `down`,
+On Linux both runtimes drive the same lifecycle verbs — `launch`, `enter`, `down`,
 `restart`, `logs`, `build`, `update-harnesses`, `harness-status`, `doctor` and
 `update` all follow the selection, and `./sc runtime [mode]` shows or changes it
 for the next launch. `subfloor admin` is the host maintenance entry. The host
@@ -195,9 +196,7 @@ local visibility files; those files do not enter Git.
 
 The harnesses are CLIs. `./sc install`, `./sc update` and `./sc ensure-harness`
 install the binaries. Authenticate with your own account or subscription. On
-a Linux host or on native macOS, start with the commands below. For Codex
-and Claude in the macOS Docker sandbox, follow the [installed Linux client
-sign-in procedure](macos-quick-start.md#sign-in-and-verify-the-installed-docker-turns).
+a Linux host or on macOS, start with the commands below.
 
 ```bash
 claude                      # Claude Code — prompts to sign in on first run

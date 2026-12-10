@@ -1291,20 +1291,6 @@ KNOWN_BUILDERS = {
     ("scripts/ts.py", "_ssh_argv"),
     # `ssh -T git@github.com` with pinned options: a fixed destination.
     ("scripts/github_auth.py", "_probe_ssh_transport"),
-    # The Mac's Lima provider. None takes a vm or remotes value. In all four
-    # the destination is `lima-<instance>`: fixed text, then a name that
-    # `Lima._derive` holds to `[a-zA-Z0-9][a-zA-Z0-9_.-]*`, read from the
-    # host-private, owner-only enrollment record. The config path after
-    # `-F` is derived from that record too, and every option is engine text.
-    # `ssh -G` only: it reads the resolved configuration, connects nowhere.
-    ("scripts/darwin_lima.py", "check_ssh_config"),
-    # The shared options above; no destination of its own.
-    ("scripts/darwin_broker_endpoint.py", "ssh_arguments"),
-    # The remote argv after the destination is a fixed program, a fixed
-    # verb, the uid and tokens checked against LEASE_ID / VM_NAME.
-    ("scripts/darwin_broker_endpoint.py", "endpoint"),
-    # The `-R` forwards; each spec is the value of its own `-R`.
-    ("scripts/darwin_broker_forward.py", "_run_worker"),
 }
 PROGRAMS = {"ssh", "scp", "sftp", "virsh", "ssh-keyscan"}
 # Words that run the command that follows them.
@@ -1617,15 +1603,15 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(len(argv_sites(source, {"_ssh_executable": "ssh"})), 1)
 
     def test_a_program_or_an_argv_from_another_module_is_followed(self):
-        lima = Programs(ast.parse('SSH = "/usr/bin/ssh"\nGIT = "/usr/bin/git"\n'))
+        provider = Programs(ast.parse('SSH = "/usr/bin/ssh"\nGIT = "/usr/bin/git"\n'))
         for imported, expected in (("SSH", 1), ("SSH as S", 1), ("GIT", 0)):
             name = imported.rsplit(" ", 1)[-1]
-            source = (f"from darwin_lima import {imported}\n"
+            source = (f"from provider import {imported}\n"
                       f"def f(c, d):\n    return [{name}, '-F', c, d]\n")
             with self.subTest(imported=imported):
                 self.assertEqual(len(argv_sites(source)), 0)
                 self.assertEqual(
-                    len(argv_sites(source, modules={"darwin_lima": lima})), expected)
+                    len(argv_sites(source, modules={"provider": provider})), expected)
         source = 'def f(p, d):\n    return [*ssh_arguments(p), "-N", d]\n'
         self.assertEqual(len(argv_sites(source)), 0)
         self.assertEqual(
@@ -1649,11 +1635,8 @@ class SourceTests(unittest.TestCase):
         for programs in modules.values():
             helpers.update(programs.helpers)
             argv_helpers.update(programs.argv_helpers)
-        # The engine's own "which ssh" helper, its absolute-path ssh and the
-        # function that hands its options on are among them.
+        # The engine's own "which ssh" helper is among them.
         self.assertEqual(helpers.get("_ssh_executable"), "ssh")
-        self.assertEqual(modules["darwin_lima"].names.get("SSH"), "ssh")
-        self.assertIn("ssh_arguments", argv_helpers)
         found = {
             (relative, function, line)
             for relative, source in sources.items()

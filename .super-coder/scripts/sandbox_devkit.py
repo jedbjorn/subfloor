@@ -373,10 +373,7 @@ def image_plan(
     )
 
 
-def _run(
-    command: Sequence[str], *, runner: Runner, capture: bool = False,
-    display_command: str | None = None,
-) -> str:
+def _run(command: Sequence[str], *, runner: Runner, capture: bool = False) -> str:
     try:
         done = runner(
             tuple(command),
@@ -390,7 +387,7 @@ def _run(
         detail = ((done.stderr or "") if capture else "").strip()
         suffix = f": {detail}" if detail else ""
         raise SandboxImageError(
-            f"command failed ({done.returncode}): {display_command or ' '.join(command)}{suffix}"
+            f"command failed ({done.returncode}): {' '.join(command)}{suffix}"
         )
     return (done.stdout or "").strip() if capture else ""
 
@@ -1682,9 +1679,10 @@ def preflight_image(
 
 
 def volume_plans(plan: ImagePlan) -> tuple[VolumePlan, ...]:
-    sandbox = plan.declaration.sandbox if plan.declaration is not None else None
+    if plan.declaration is None or plan.declaration.sandbox is None:
+        return ()
     result = []
-    for mount in sandbox.mounts if sandbox is not None else ():
+    for mount in plan.declaration.sandbox.mounts:
         target_digest = _sha256_text(mount.target_declared)
         name = (
             f"{IMAGE_PREFIX}-devkit-{plan.installation_identity[:20]}-"
@@ -1697,19 +1695,6 @@ def volume_plans(plan: ImagePlan) -> tuple[VolumePlan, ...]:
             "sc.mount_target": mount.target_declared,
         }
         result.append(VolumePlan(mount.name, name, mount.target, labels))
-    if sys.platform == "darwin":
-        target = plan.checkout / ".venv"
-        if target.is_symlink():
-            raise SandboxImageError(f"cannot isolate the Mac checkout's symlinked dependency path {target}")
-        if not any(volume.target == target for volume in result):
-            name = f"{IMAGE_PREFIX}-devkit-{plan.installation_identity[:20]}-linux-venv"
-            labels = {
-                "sc.resource_kind": "devkit-volume",
-                "sc.fork_identity": plan.installation_identity,
-                "sc.mount_name": "linux-venv",
-                "sc.mount_target": ".venv",
-            }
-            result.append(VolumePlan("linux-venv", name, target, labels))
     return tuple(result)
 
 
@@ -2002,12 +1987,6 @@ def _mount_bind(
     return _host_path(sources[0], cwd, what), readonly, target
 
 
-def _mount_source(value: str, cwd: str | os.PathLike[str]) -> str | None:
-    """The host path of one `--mount` value, or None when it binds none."""
-    bind = _mount_bind(value, cwd)
-    return None if bind is None else bind[0]
-
-
 def _volume_bind(
     value: str, cwd: str | os.PathLike[str],
 ) -> tuple[str, bool, str] | None:
@@ -2041,12 +2020,6 @@ def _volume_bind(
     if _VOLUME_NAME.match(source):
         return None
     raise _refuse(f"{what} has a source that is neither a path nor a volume name")
-
-
-def _volume_source(value: str, cwd: str | os.PathLike[str]) -> str | None:
-    """The host path of one `-v` value, or None when it binds none."""
-    bind = _volume_bind(value, cwd)
-    return None if bind is None else bind[0]
 
 
 def run_options(arguments: Sequence[str]) -> list[tuple[str, str | None]]:
@@ -2105,18 +2078,6 @@ def bind_mounts(
         if bind is not None:
             mounts.append(bind)
     return mounts
-
-
-def bind_sources(
-    arguments: Sequence[str],
-    cwd: str | os.PathLike[str] | None = None,
-) -> list[str]:
-    """Every host path a `docker run` argument list bind-mounts, absolute.
-
-    Read-only binds count: a read still leaks. Raises SandboxImageError for an
-    option outside the grammar or a mount value that cannot be classified.
-    """
-    return [source for source, _readonly, _target in bind_mounts(arguments, cwd)]
 
 
 def guard_engine_ops_state(
@@ -2260,20 +2221,15 @@ def auth_sessions_mount_value(
     return f"type=bind,{source},dst={AUTH_SESSIONS_TARGET},readonly"
 
 
-def expand_home_mounts(arguments: Sequence[str], *, container_home: Path | None = None) -> list[str]:
-    """Replace the marker with individual mounts into the selected runtime's home."""
+def expand_home_mounts(arguments: Sequence[str]) -> list[str]:
+    """Replace HOME_MOUNT_MARKER with one `-v path:path` per home bind mount."""
     expanded: list[str] = []
     for argument in arguments:
         if argument != HOME_MOUNT_MARKER:
             expanded.append(argument)
             continue
-        for relative, source in zip(HOME_BIND_MOUNTS, home_bind_paths(), strict=True):
-            if container_home is None:
-                expanded.extend(("-v", f"{source}:{source}"))
-            else:
-                from darwin_docker_state import _mount
-
-                expanded.extend(("--mount", _mount("bind", source, container_home / relative)))
+        for path in home_bind_paths():
+            expanded.extend(("-v", f"{path}:{path}"))
     return expanded
 
 
@@ -2283,23 +2239,16 @@ def docker_run(
     *,
     runner: Runner = subprocess.run,
     memory_policy: sandbox_resources.MemoryPolicy | None = None,
-    darwin_brokers: str | None = None,
 ) -> None:
     if arguments.count(MOUNT_MARKER) != 1:
         raise SandboxImageError(
             f"docker-run arguments must contain one {MOUNT_MARKER} marker"
         )
-    darwin = sys.platform == "darwin"
-    arguments = expand_home_mounts(arguments, container_home=Path("/home") / plan.user if darwin else None)
+    arguments = expand_home_mounts(arguments)
     volumes = ensure_volumes(plan, runner=runner)
     marker = arguments.index(MOUNT_MARKER)
     mount_arguments = []
     for volume in volumes:
-        if darwin:
-            from darwin_docker_state import _mount
-
-            mount_arguments.extend(("--mount", _mount("volume", volume.volume_name, volume.target, "volume-nocopy")))
-            continue
         mount_arguments.extend(
             (
                 "--mount",
@@ -2326,29 +2275,16 @@ def docker_run(
         # The session-hash list the in-sandbox review server verifies browser
         # sessions against: read-only, and the only thing of the host auth
         # authority's that the sandbox sees.
-        *([] if darwin else auth_sessions_mount(plan.engine.parent)),
+        *auth_sessions_mount(plan.engine.parent),
         *arguments[marker + 1 :],
     )
     # The final argument list, every mount in it: nothing reaches a sandbox
     # that overlaps the engine-ops service's private state, and the
     # session-hash directory is reached only by the read-only mount above.
     guard_engine_ops_state(command, plan.engine.parent)
-    if darwin:
-        from darwin_broker_forward import verify_mounts
-        from darwin_lima import Lima
-
-        context = os.environ.get("DOCKER_CONTEXT", "")
-        try:
-            Lima.load(context).guard_mounts(bind_sources(command))
-            verify_mounts(command, darwin_brokers)
-        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-            raise SandboxImageError(f"refusing Mac sandbox mounts: {exc}") from exc
     # `docker run -d` prints only the container ID.  Suppress that transport
-    # detail here so callers can leave provisioning output visible. The Mac
-    # supervisor forwards a bounded receipt, so report daemon diagnostics
-    # without the long launch arguments, which may include credentials.
-    _run(command, runner=runner, capture=True,
-         display_command="docker run on the selected Mac context" if darwin else None)
+    # detail here so callers can leave provisioning output visible.
+    _run(command, runner=runner, capture=True)
     print(
         "sandbox resources: memory "
         f"{sandbox_resources.human_size(memory_policy.bytes)} hard limit; swap disabled"
@@ -3032,8 +2968,6 @@ def launch_container(
     git_runner: Runner = subprocess.run,
     lock_timeout: float = 30.0,
     emit: bool = True,
-    replace_existing: bool = True,
-    darwin_brokers: str | None = None,
 ) -> dict[str, Any]:
     # Resolve and validate host capacity before any existing container is
     # removed. A malformed or unsafe operator override must leave the healthy
@@ -3044,15 +2978,13 @@ def launch_container(
     )
 
     def start(selected: ImagePlan) -> None:
-        if replace_existing:
-            _remove_container(container, runner=runner)
-        options = {"darwin_brokers": darwin_brokers} if darwin_brokers else {}
-        docker_run(selected, arguments, runner=runner, memory_policy=memory_policy, **options)
+        _remove_container(container, runner=runner)
+        docker_run(selected, arguments, runner=runner, memory_policy=memory_policy)
 
     status = _read_status(plan)
     if status is not None and status.get("native_packages") == "advisory":
         if (
-            replace_existing and status.get("selected_runtime") == "existing_unchanged"
+            status.get("selected_runtime") == "existing_unchanged"
             and _container_identity(container, runner=runner)
         ):
             enforce_container_resources(plan, container, runner=runner)
@@ -3351,8 +3283,6 @@ def main(argv: Sequence[str]) -> int:
     elif command == "docker-run":
         if not extra or extra[0] != "--":
             raise SandboxImageError("docker-run requires -- before Docker arguments")
-        if sys.platform == "darwin":
-            raise SandboxImageError("launch the Mac sandbox through its owner supervisor")
         docker_run(plan, extra[1:])
     elif command == "enforce-resources":
         if len(extra) != 1:
@@ -3363,14 +3293,6 @@ def main(argv: Sequence[str]) -> int:
             raise SandboxImageError(
                 "launch-container requires <container> -- <Docker arguments>"
             )
-        if sys.platform == "darwin":
-            import darwin_docker_runtime
-
-            try:
-                darwin_docker_runtime.launch(plan.engine, argv)
-            except darwin_docker_runtime.LIFECYCLE_ERRORS as exc:
-                raise SandboxImageError(str(exc)) from exc
-            return 0
         result = launch_container(plan, extra[0], extra[2:])
         if result["state"] == "not_declared":
             print("dev-kit provision state: absent — no fork provisioning declared")

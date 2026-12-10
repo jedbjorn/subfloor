@@ -1,10 +1,11 @@
 # Subfloor on macOS from the terminal
 
-On Apple Silicon, choose the [native host runtime](#install-and-launch-the-native-runtime)
-or the [Docker sandbox](#install-and-launch-the-docker-sandbox). Both start
-from a Mac Git checkout. In native mode, sign in to the Mac desktop as the
-account that will run Subfloor. Its launchd login session supervises the local
-services, and harnesses run with that account's access to the Mac.
+On Apple Silicon, Subfloor runs on the host runtime. Install it from a Mac Git
+checkout and sign in to the Mac desktop as the account that will run
+Subfloor. Its launchd login session supervises the local services. Harnesses
+run with that account's access to the Mac: its files, credentials and network.
+For an isolated install, see [Isolation in a Linux VM](#isolation-in-a-linux-vm).
+The Docker sandbox is not available on macOS.
 
 ## Install and launch the native runtime
 
@@ -24,7 +25,7 @@ The installer asks for an operator username and creates the starting team.
 git remote add -t main super-coder https://github.com/jedbjorn/subfloor.git
 git fetch super-coder
 git checkout super-coder/main -- .super-coder sc
-./sc install --runtime host
+./sc install
 git add -A && git commit --no-verify -m "chore: install subfloor"
 ```
 
@@ -111,196 +112,34 @@ engine and DB together after a completed update turns out bad. See the
 worktrees named in the plan, then run `./sc remove` and confirm. It preserves a
 verified database backup. See the [removal guide](README.md#host-admin-and-safe-removal).
 
-If a Docker CLI is installed and no daemon is running, removal of an install
-that never used Docker still completes. The plan and the result list the
-container check and the volume and image cleanup it did not perform, with the
-commands to run once Docker is up. An install that has used Docker, for
-example one with a Postgres sidecar, is refused until the daemon answers.
+Engine removal on macOS does not use Docker. The one exception is an
+application Postgres sidecar the fork has configured: it is a Docker container,
+so `launch`, `down` and `remove` still start or remove it through Docker. An
+install that an earlier engine left in the Docker sandbox is refused by the lifecycle commands, such as `launch`,
+`update`, `rollback` and `migrate`. Its engine state stayed in that sandbox
+and is not carried over to the host runtime. To start over, run `./sc remove`,
+then install again as above.
 
-## Install and launch the Docker sandbox
+## Isolation in a Linux VM
 
-Use the Mac terminal and the same Git, curl and Python 3.14 prerequisites as
-the native runtime. The tested provider runs Linux arm64 Docker in a local
-Lima VM with QEMU. The [Lima Docker
-template](https://github.com/lima-vm/lima/blob/v2.3.0/templates/docker-rootful.yaml)
-provides a starting point for the VM and its Docker socket. The tested setup
-used a writable 9p share for the checkout, with SQLite on a Linux Docker
-volume. Make the harness paths Subfloor mounts from your launch account's home
-visible to the daemon as well. The checkout and bind sources must be visible
-at their Mac absolute paths. Keep Subfloor's host-private state and the Lima
-configuration outside sandbox-writable shares.
-
-Configure the provider's bridge to block guest access to Mac loopback while
-allowing public DNS and HTTPS. Follow the [Lima network and isolation
-settings](../.super-coder/docs/engine-ops.md#boundary-host-loopback-tcp-and-state-the-sandbox-cannot-write)
-before enrollment. Use a DNS resolver reachable from the VM on your network.
-Configure the Docker socket forward to `sock/docker.sock` under the Lima
-instance directory. Subfloor probes file sharing and the production bridge
-before installing.
-
-With the VM running, select the named Docker context that points to its local
-Unix socket. This example assumes a Lima Docker instance and context both
-named `subfloor-docker`. Use the names and Lima home for your provider. Create
-the Docker context once, or select your existing context.
-
-```zsh
-lima_home="${LIMA_HOME:-$HOME/.lima}"
-lima_instance=subfloor-docker
-unset DOCKER_HOST DOCKER_CONTEXT
-docker context create subfloor-docker \
-  --docker "host=unix://$lima_home/$lima_instance/sock/docker.sock"
-export DOCKER_CONTEXT=subfloor-docker
-docker info --format '{{.OSType}}/{{.Architecture}}'
-```
-
-On Apple Silicon the last command prints `linux/aarch64`. Docker reports the
-VM kernel's name for the architecture. Images on the same daemon are labelled
-`linux/arm64`. Subfloor treats the two names as the same architecture.
-
-In the primary checkout, fetch the engine as shown in the native bootstrap
-above or use a [release bootstrap](https://github.com/jedbjorn/subfloor/releases)
-that includes macOS sandbox support. With `./sc` in the checkout, enroll the
-provider before installing. The Docker sandbox is the default.
-
-```zsh
-./sc darwin-provider enroll "$lima_home" "$lima_instance"
-./sc install
-git add -A && git commit --no-verify -m "chore: install subfloor"
-./sc launch
-./sc health
-```
-
-The first install builds the Linux sandbox image, which can take more than ten
-minutes on an emulated provider. The installer stops a build that is still
-running after one hour and says so. Run `./sc runtime sandbox` to continue
-from the steps Docker finished, or set
-[`SC_SANDBOX_IMAGE_BUILD_SECONDS`](environment.md#operator-knobs) to allow
-longer.
-
-For Tailscale, PM2 or database broker access, add `--broker-ref` and the full
-trusted Subfloor release commit to the enrollment command, then configure the
-policies from the Mac. See the [enrolled broker setup](../.super-coder/docs/engine-ops.md#tailscale-pm2-and-database-brokers-on-the-enrolled-mac-sandbox).
-The app sidecar uses the private Docker network. Review and preview are
-published to Mac loopback.
-
-### Sign in and verify the installed Docker turns
-
-Use the installed Linux clients so the credentials land in the harness paths
-used by the Docker turns. Mac desktop sign-in can use the Mac Keychain. Use a
-device sign-in for Codex and follow the Linux Claude CLI's interactive login
-prompts. These steps are the post-deploy verification procedure for the two
-pending Docker rows below.
-
-In the Mac terminal, from the primary checkout after a healthy sandbox launch,
-find the instance container and enter it as the sandbox launch user. Leave the
-Mac terminal's Docker context set to the enrolled context.
-
-```zsh
-instance_id=$("${SC_PYTHON:-python3.14}" -c \
-  'import json; print(json.load(open(".super-coder/instance.json"))["instance_id"])')
-sandbox="sc-$instance_id"
-checkout=$(pwd -P)
-docker --context "$DOCKER_CONTEXT" exec -it -w "$checkout" -e HISTFILE=/dev/null \
-  "$sandbox" /bin/bash --noprofile --norc
-```
-
-In that Linux shell, complete each interactive prompt, then check the two
-login statuses and exit back to the Mac.
-
-```sh
-codex login --device-auth
-codex login status
-claude auth login
-claude auth status
-exit
-```
-
-For interactive project work from the Mac checkout, use `./sc enter DEV1`.
-For the installed headless checks, use two idle shells assigned to your
-operator account. Substitute their names if they differ and set `sc_operator`
-to the Subfloor username you chose during install. Run both turns in the
-original Mac terminal.
-
-```zsh
-sc_operator='your-subfloor-username'
-docker --context "$DOCKER_CONTEXT" exec -w "$checkout" -e "SC_USER=$sc_operator" \
-  "$sandbox" ./sc run DEV1 \
-  --harness codex -m gpt-6.2-sol --effort medium \
-  -p 'Reply with exactly S39_WU178_CODEX_OK. Do not use tools or change files.'
-codex_rc=$?
-docker --context "$DOCKER_CONTEXT" exec -w "$checkout" -e "SC_USER=$sc_operator" \
-  "$sandbox" ./sc run DEV2 \
-  --harness claude -m claude-sonnet-5-5 --effort medium \
-  -p 'Reply with exactly S39_WU178_CLAUDE_OK. Do not use tools or change files.'
-claude_rc=$?
-printf 'Codex=%s Claude=%s\n' "$codex_rc" "$claude_rc"
-```
-
-For each turn, record the installed engine ref, CLI version, exact model,
-effective effort, reply and exit. Expect the requested reply and exit `0`.
-Keep account tokens, device codes and callback URLs out of shared results.
-
-### Switch, recover and remove the sandbox
-
-Stop the instance before a runtime change. Subfloor uses a Docker volume for
-SQLite in sandbox mode and a verified Mac archive when moving state between
-runtimes. For example, switch to native mode, then return to the sandbox.
-
-```zsh
-./sc down
-./sc runtime host
-./sc launch
-./sc health
-
-./sc down
-./sc runtime sandbox
-./sc launch
-./sc health
-```
-
-If launch reports a failed Docker connection, start the enrolled Lima instance
-and check `docker --context "$DOCKER_CONTEXT" info` before retrying. If launch
-names a missing bind source, restore that path to the configured share and
-check the original absolute path from the VM. If the bridge probe refuses
-launch, check the guest firewall and DNS settings. For a provider outage while
-running, restore the context, then run `./sc down` and relaunch to recover the
-broker lease and services.
-
-Stop the sandbox before updating. From the primary checkout, run these
-commands in order.
-
-```zsh
-./sc down
-./sc update
-./sc launch
-./sc health
-```
-
-To uninstall, use `./sc down`, review the plan with
-`./sc remove --dry-run`, then confirm `./sc remove`. Keep the verified backup
-location printed by removal. The enrolled provider must be running, also after
-a switch to native mode, because removal archives and removes the Docker state
-volume. With the provider stopped, the plan says removal will be refused and
-`./sc remove` stops before it changes anything.
+The host runtime gives every harness the Mac account's access. To narrow that,
+create a Linux VM, clone the repository onto the VM's own disk rather than a
+shared folder, and follow the [Linux quick start](quick-start.md) inside the
+VM. Subfloor then runs in the VM with the default Docker sandbox or the Linux
+host runtime.
 
 ## Tested combinations
 
 Developer checks used disposable Git forks on an Apple Silicon Mac test VM
 running macOS 26.6.2 build `25G83` (`arm64`) and Python 3.14.10. Native checks
-used launchd and preinstalled harnesses. The Docker provider ran Lima 2.3.0
-with QEMU 11.1.3 and Docker 29.10.1. `docker info` reported `linux/aarch64` and
-the images were `linux/arm64`.
+used launchd and preinstalled harnesses.
 
 | Runtime | Engine candidate | Harness and route | Observed result |
 |---|---|---|---|
 | macOS host | [`859ecde99dd8`][native-candidate] | Codex CLI 0.172.0, `gpt-6.2-sol`, medium | Returned `MAC_CODEX_177_OK`. The Codex banner reported the exact model and medium. Exit `0`. |
 | macOS host, signed-in desktop login domain | [`859ecde99dd8`][native-candidate] | Claude Code 2.1.332, `claude-sonnet-5-5`, medium | Returned `MAC_CLAUDE_177_OK`. The Claude transcript reported the exact model and medium in both effort fields. Exit `0`. |
-| macOS Docker sandbox | [`bb7e0d09694b`][docker-candidate] | Codex CLI 0.172.0, `gpt-6.2-sol`, medium | **pending, post-deploy operator verification (#781)**. [Run #469][docker-turn-evidence] displayed the exact model and medium, received HTTP 401 while signed out, and exited `1`. No expected reply. |
-| macOS Docker sandbox | [`bb7e0d09694b`][docker-candidate] | Claude Code 2.1.332, `claude-sonnet-5-5`, medium | **pending, post-deploy operator verification (#781)**. [Run #469][docker-turn-evidence] reached the installed CLI, which requested login and exited `1`. No expected reply or authenticated model and effort evidence. |
 
 [native-candidate]: https://github.com/jedbjorn/subfloor/commit/859ecde99dd83bafe9f7e2302b0190ca29618bcb
-[docker-candidate]: https://github.com/jedbjorn/subfloor/commit/bb7e0d09694b3d7f6ad41fdcafe3bd7e83d0f38d
-[docker-turn-evidence]: https://github.com/jedbjorn/subfloor/pull/1881#developer-evidence
 
 The Claude turn ran in zsh under a temporary LaunchAgent in the signed-in
 user's GUI login domain. The same installed command from the brokered SSH
@@ -341,36 +180,9 @@ harnesses to preserve the shared Mac account's installed tools.
 The same interruption and retry also passed when updating from
 `859ecde99dd8` to the engine with the terminal job change.
 
-On the Docker candidate, a fresh default install and launch passed with the
-Linux arm64 engine image. The test confirmed two-way checkout writes, real
-SQLite WAL writer contention, the busy runtime-switch fence, a declared project
-hook, and a private Postgres TCP and SQL round trip. Mac loopback review and
-preview answered from the host, and the sandbox was blocked from reaching Mac
-loopback. Public DNS, HTTPS and a Git HTTPS read succeeded from the sandbox.
-The enrolled Tailscale, PM2 and database brokers accepted permitted calls and
-refused out-of-policy calls.
-
-Restart restored the sidecar and broker lease. A stopped provider, missing
-Docker context and unshared harness home each caused launch to refuse. After
-restoring the prerequisites, the test relaunched and confirmed the saved
-SQLite row and database integrity. A sandbox–host–sandbox switch preserved the
-same state. Teardown verified that the disposable resources were gone and the
-prepared checkout and enrolled provider were available.
-
 Later checks on the same test VM used engines newer than the table's
 candidates.
 
-- **Signed-out Docker turns** at
-  [`67cdbb689e56`](https://github.com/jedbjorn/subfloor/commit/67cdbb689e5639aa4a215a05fc4974287e38c40a).
-  A fresh default install needed two manual steps on that engine: `chmod 700`
-  on the private state directory that enrollment had created, and
-  `./sc runtime sandbox` after the cold image build ran past that engine's
-  ten-minute limit. Launch and the health check then passed. The installed
-  image carried Codex CLI 0.174.0 and Claude Code 2.1.339. Each turn was
-  started with the model and medium effort named in the rows above and
-  reached its installed CLI. Codex received HTTP 401, Claude reported that it
-  was not logged in, and each exited `1` with no reply. The two signed-in
-  Docker rows above are still pending.
 - **Native update** at
   [`60c94ced8416`](https://github.com/jedbjorn/subfloor/commit/60c94ced84162bf5cbf35b0922f9bd26e0423321).
   Five consecutive updates, each the first update of a fresh install at
@@ -379,32 +191,6 @@ candidates.
   process. After the helper stopped, the same `./sc update --ref` advanced
   the pin. A helper that opened the database and then exited did not stop the
   update.
-- **First install and removal** at
-  [`d5548f54575c`](https://github.com/jedbjorn/subfloor/commit/d5548f54575c39572f680a29a0063aabd2072e88).
-  On a state directory that did not exist beforehand, provider enrollment,
-  the default install, launch and health check passed without the `chmod`.
-  With the provider stopped, `./sc remove --dry-run` said removal would be
-  refused and `./sc remove --yes` stopped before changing anything. After the
-  provider started, `./sc down` and then removal completed. A native install
-  that had never used Docker was removed with the Docker CLI pointed at a
-  socket where no daemon answered. Its plan and its removal both reported the
-  container check and the Docker cleanup as not performed.
-- **Signed-out Docker turns on merged `main`** at
-  [`38897f1d3ba9`](https://github.com/jedbjorn/subfloor/commit/38897f1d3ba99eb421e86078950c9858d5271ba4).
-  On a state directory that did not exist beforehand, provider enrollment,
-  the default install, launch and health check passed with no manual step.
-  The installed image carried Codex CLI 0.174.0 and Claude Code 2.1.339, and
-  neither was signed in. Each turn was started through the installed engine
-  with the model and medium effort named in the rows above. For each, the CLI
-  process ran inside the sandbox container with that model and effort on its
-  command line, and the prompt reached it. Codex was refused by its provider
-  with HTTP 401. Claude reported that it was not logged in; whether it
-  contacted its provider was not shown. Each turn exited `1` with no reply,
-  and that exit status reached the caller. The two signed-in Docker rows
-  above are still pending.
 
-The checks at `d5548f54575c` and `38897f1d3ba9` reused cached image layers,
-so no cold image build has run on the test VM under the one-hour limit.
-
-Intel Macs, other macOS versions, Docker Desktop, SSH-agent forwarding and
-browser operation are outside this test record. Release review is pending.
+Intel Macs, other macOS versions, SSH-agent forwarding and browser operation
+are outside this test record. Release review is pending.
