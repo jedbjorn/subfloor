@@ -5,7 +5,7 @@ checkout and sign in to the Mac desktop as the account that will run
 Subfloor. Its launchd login session supervises the local services. Harnesses
 run with that account's access to the Mac: its files, credentials and network.
 For an isolated install, see [Isolation in a Linux VM](#isolation-in-a-linux-vm).
-The Docker sandbox is not available on macOS.
+Subfloor on macOS has no Docker sandbox.
 
 ## Install and launch the native runtime
 
@@ -112,13 +112,12 @@ engine and DB together after a completed update turns out bad. See the
 worktrees named in the plan, then run `./sc remove` and confirm. It preserves a
 verified database backup. See the [removal guide](README.md#host-admin-and-safe-removal).
 
-Engine removal on macOS does not use Docker. The one exception is an
+Engine removal on macOS does not need Docker. The one exception is an
 application Postgres sidecar the fork has configured: it is a Docker container,
-so `launch`, `down` and `remove` still start or remove it through Docker. An
-install that an earlier engine left in the Docker sandbox is refused by the lifecycle commands, such as `launch`,
-`update`, `rollback` and `migrate`. Its engine state stayed in that sandbox
-and is not carried over to the host runtime. To start over, run `./sc remove`,
-then install again as above.
+so `launch`, `down` and `remove` still start, stop or check it through Docker.
+An install whose saved runtime is the removed Docker sandbox is refused by the
+lifecycle commands, such as `launch`, `update`, `rollback` and `migrate`. Run
+`./sc remove`, then install again as above.
 
 ## Isolation in a Linux VM
 
