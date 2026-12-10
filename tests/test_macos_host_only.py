@@ -232,7 +232,9 @@ class DarwinUpdateSkipsDockerTest(unittest.TestCase):
             update_mod.stop_docker_review_server()
         self.assertTrue(self.calls.exists())
 
-    def test_darwin_update_never_calls_docker(self) -> None:
+    def test_darwin_update_never_touches_a_sandbox_container(self) -> None:
+        # The container stop keeps its own Darwin branch; the epoch step
+        # answers from the host runtime every Mac selects. Neither asks Docker.
         with (
             on_darwin(),
             mock.patch.object(update_mod.install_mod, "roll_harness_epoch", return_value="1"),
