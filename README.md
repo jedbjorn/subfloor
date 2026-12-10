@@ -59,7 +59,7 @@ ongoing work and durable records.
 The Linux steps below use Arch Linux (including CachyOS) or Ubuntu LTS, Git, curl,
 Python 3.14.x with `sqlite3`, and a reachable Docker daemon for the default sandbox.
 Select `./sc install --runtime host` for the systemd-supervised Linux host runtime.
-For Apple Silicon native and Docker sandbox setup, see the [macOS CLI quick start](docs/macos-quick-start.md).
+On Apple Silicon macOS, Subfloor runs on the host runtime only; see the [macOS CLI quick start](docs/macos-quick-start.md).
 On Windows, use a Linux VM and keep the checkout on guest storage.
 Set `SC_PYTHON` to an absolute interpreter path if needed.
 Claude Code 2.1.304 or later is the supported minimum; older versions are not
@@ -139,7 +139,7 @@ for setup, boundaries, and the separate operator-run real-extension acceptance.
 | Start here | Purpose |
 |---|---|
 | [Quick start](docs/quick-start.md) | Installation through the first reviewed PR |
-| [macOS CLI quick start](docs/macos-quick-start.md) | Native and Docker sandbox setup, terminal sessions, maintenance and tested combinations |
+| [macOS CLI quick start](docs/macos-quick-start.md) | Native host setup, isolation in a Linux VM, terminal sessions, maintenance and tested combinations |
 | [User and operator guide](docs/README.md) | Everyday concepts, Sprints, browser conversations and lifecycle |
 | [Dev kit reference](docs/dev-kit.md) | The `.subfloor/dev-kit.json` schema: hooks, provisioning and sandbox extension |
 | [Environment variables](docs/environment.md) | Every variable the engine reads, by audience |
