@@ -1443,7 +1443,7 @@ esac
 # sandbox. `down` stays open so ./sc remove can stop what is running.
 if sc_darwin && ! sc_help_form "$@"; then
   case "$cmd" in
-    launch|restart|build|enter|enter-*|logs|update-harnesses|harness-status)
+    launch|restart|build|serve|enter|enter-*|logs|update-harnesses|harness-status)
       case "$cmd" in enter|enter-*|logs) sc_python_probe ;; esac
       "$PY" "$S/runtime.py" get >/dev/null || exit 1 ;;
   esac

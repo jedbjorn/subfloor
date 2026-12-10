@@ -269,11 +269,15 @@ class DispatcherRuntimeProbeTest(unittest.TestCase):
             "import sys\nsys.exit('runtime: this install last ran in the Docker sandbox')\n"
         )
         ran = scripts / "lifecycle-ran"
-        for name in ("launchd_services.py", "fork_repin.py", "global_pointer.py", "install.py"):
-            (scripts / name).write_text(
+        api = scripts.parent / "api"
+        api.mkdir()
+        for path in (*(scripts / name for name in (
+                "launchd_services.py", "fork_repin.py", "global_pointer.py", "install.py")),
+                api / "server.py"):
+            path.write_text(
                 f"from pathlib import Path\nPath({str(ran)!r}).write_text('ran')\n"
             )
-        for argv in (("launch", "--no-build"), ("restart", "--yes"), ("build",),
+        for argv in (("launch", "--no-build"), ("restart", "--yes"), ("build",), ("serve",),
                      ("update-harnesses",), ("harness-status",), ("enter", "DEV1"), ("logs",)):
             with self.subTest(argv=argv):
                 result = self.invoke(sys.executable, *argv)
