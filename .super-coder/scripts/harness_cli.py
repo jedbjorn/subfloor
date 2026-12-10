@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -19,7 +18,7 @@ def command(name: str) -> str | None:
     """Prefer the caller's PATH, then the native installer's path on Darwin."""
     if shutil.which(name):
         return name
-    if sys.platform == "darwin" and not os.environ.get("SC_SANDBOX"):
+    if sys.platform == "darwin":
         if name in _NATIVE_AUTH_COMMANDS:
             candidate = install.HARNESS_BIN[name]
             if shutil.which(candidate):
@@ -70,8 +69,7 @@ def login_status(name: str, executable: str) -> bool | None:
 
 def native_login_notice(name: str, binary: str) -> str | None:
     """Diagnose sign-in from the same native account session as the launcher."""
-    if (sys.platform != "darwin" or os.environ.get("SC_SANDBOX")
-            or name not in _NATIVE_AUTH_COMMANDS):
+    if sys.platform != "darwin" or name not in _NATIVE_AUTH_COMMANDS:
         return None
     executable = command(binary)
     if executable is None:
