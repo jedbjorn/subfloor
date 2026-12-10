@@ -1207,6 +1207,10 @@ def start_pm2_review_server(service: tuple[str, str] | None) -> None:
 
 def stop_docker_review_server() -> tuple[str, str] | None:
     """Stop this fork's running sandbox, if one exists: none on macOS."""
+    # Load-bearing: a Mac may keep a Docker CLI for the Postgres sidecar, and
+    # nothing below checks the runtime. Asking it would fail the update when
+    # Docker Desktop is not running, and could stop and later restart a stray
+    # sc-<repo> container that is not this fork's runtime.
     if sys.platform == "darwin":
         return None
     docker = shutil.which("docker")
@@ -1783,14 +1787,12 @@ def expire_sandbox_harnesses() -> str | None:
     to expire) but announcing it would describe a runtime this host does not have.
     """
     epoch = install_mod.roll_harness_epoch()
-    # macOS runs the host runtime only: there is no image, so Docker is not asked.
-    if sys.platform == "darwin":
+    # A host-runtime install (every Mac, read_mode answers host there) may well
+    # have docker for other reasons, but its shells never run an image: the
+    # roll stays harmless and unannounced, and Docker is not asked.
+    if _host_runtime_selected():
         return None
     if install_mod.docker_status().get("state") == "absent":
-        return None
-    # A host-runtime install may well have docker for other reasons, but its
-    # shells never run an image: the roll stays harmless and unannounced.
-    if _host_runtime_selected():
         return None
     return epoch
 
