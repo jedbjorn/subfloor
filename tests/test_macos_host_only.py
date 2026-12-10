@@ -56,7 +56,7 @@ class DarwinInstanceFixture(unittest.TestCase):
     def write_receipt(self, **record) -> None:
         receipt = (self.state_home / "subfloor" / "instances"
                    / f"{INSTANCE_ID}.state-switch" / "switch.json")
-        receipt.parent.mkdir(parents=True)
+        receipt.parent.mkdir(parents=True, exist_ok=True)
         receipt.write_text(json.dumps({"version": 1, **record}))
 
 
@@ -142,16 +142,42 @@ class DarwinInstallTest(unittest.TestCase):
         return mock.patch.multiple(install_mod, **seams)
 
     def test_install_selects_host_on_darwin_without_a_flag(self) -> None:
+        record = mock.Mock(side_effect=Stop)
         with (
             mock.patch.object(install_mod.platform, "system", return_value="Darwin"),
-            self.guards(),
+            self.guards(report_host_runtime_selected=mock.Mock()),
             mock.patch("sc_wrapper.check_install"),
             mock.patch.object(install_mod.instance_state, "resolve",
                               return_value=mock.Mock(instance_id=INSTANCE_ID)),
+            # The install phases between the guards and the instance.json write.
+            mock.patch.multiple(
+                install_mod,
+                ensure_harnesses=mock.Mock(),
+                detect_harness=mock.Mock(return_value="claude"),
+                report_host_logins=mock.Mock(),
+                report_logins=mock.Mock(side_effect=AssertionError("sandbox logins")),
+                ensure_gitignore=mock.Mock(return_value=False),
+                untrack_engine=mock.Mock(return_value=False),
+                create_shared_scaffolds=mock.Mock(),
+                STRIP=[],
+                run_critical_phase=mock.Mock(),
+                starting_team_exists=mock.Mock(return_value=True),
+                record_installation=record,
+            ),
+            mock.patch.object(install_mod.callable_floor, "require_callable_floor"),
+            mock.patch.object(install_mod.engine_manifest, "write_manifest", return_value=0),
+            mock.patch("engine_identity.engine_internal_env", return_value={}),
+            mock.patch.object(install_mod.shell_alias, "install", return_value=[]),
+            mock.patch("sc_wrapper.register_install", return_value="wrapper"),
+            mock.patch.object(install_mod.ports_mod, "resolve", return_value={"port": 8800}),
             contextlib.redirect_stdout(io.StringIO()),
             self.assertRaises(Stop),
         ):
             install_mod.main(["--username", "operator"])
+        self.seams["report_host_runtime_selected"].assert_called_once_with()
+        changes, instance_id = record.call_args.args
+        self.assertEqual(changes[install_mod.RUNTIME_KEY], "host")
+        self.assertEqual(instance_id, INSTANCE_ID)
 
     def test_install_keeps_sandbox_as_the_linux_default(self) -> None:
         with (
@@ -239,6 +265,11 @@ class LeftoverSandboxStateTest(DarwinInstanceFixture):
         self.write_config(runtime="host")
         self.write_receipt(operation="switch", phase="publishing", source="docker", destination="native")
         self.assertTrue(self.leftover())
+        for phase in ("removing", "removed"):
+            with self.subTest(operation="remove", phase=phase):
+                self.write_receipt(operation="remove", phase=phase,
+                                   source="native", destination="native")
+                self.assertTrue(self.leftover())
 
     def test_a_host_install_keeps_working(self) -> None:
         self.assertFalse(self.leftover())  # no config yet
