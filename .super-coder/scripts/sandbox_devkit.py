@@ -1987,12 +1987,6 @@ def _mount_bind(
     return _host_path(sources[0], cwd, what), readonly, target
 
 
-def _mount_source(value: str, cwd: str | os.PathLike[str]) -> str | None:
-    """The host path of one `--mount` value, or None when it binds none."""
-    bind = _mount_bind(value, cwd)
-    return None if bind is None else bind[0]
-
-
 def _volume_bind(
     value: str, cwd: str | os.PathLike[str],
 ) -> tuple[str, bool, str] | None:
@@ -2026,12 +2020,6 @@ def _volume_bind(
     if _VOLUME_NAME.match(source):
         return None
     raise _refuse(f"{what} has a source that is neither a path nor a volume name")
-
-
-def _volume_source(value: str, cwd: str | os.PathLike[str]) -> str | None:
-    """The host path of one `-v` value, or None when it binds none."""
-    bind = _volume_bind(value, cwd)
-    return None if bind is None else bind[0]
 
 
 def run_options(arguments: Sequence[str]) -> list[tuple[str, str | None]]:
@@ -2090,18 +2078,6 @@ def bind_mounts(
         if bind is not None:
             mounts.append(bind)
     return mounts
-
-
-def bind_sources(
-    arguments: Sequence[str],
-    cwd: str | os.PathLike[str] | None = None,
-) -> list[str]:
-    """Every host path a `docker run` argument list bind-mounts, absolute.
-
-    Read-only binds count: a read still leaks. Raises SandboxImageError for an
-    option outside the grammar or a mount value that cannot be classified.
-    """
-    return [source for source, _readonly, _target in bind_mounts(arguments, cwd)]
 
 
 def guard_engine_ops_state(
