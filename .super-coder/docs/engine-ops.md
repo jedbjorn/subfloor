@@ -40,60 +40,9 @@ these verbs replace the engine.
 
 **Transport.** The service listens on its own host loopback TCP port
 (`127.0.0.1` only, never configurable). `./sc launch` publishes the review port
-and the dev port on host loopback. The browser on the host calls engine-ops
-directly. A bridged Mac sandbox has that isolation only when the provider
-blocks its guest's route to the Mac's loopback. Lima's default QEMU user-mode
-network can provide such a route through its host alias.
-
-On Darwin, the operator explicitly enrolls one local Lima Docker provider.
-Select its named Docker context and run `./sc darwin-provider enroll <LIMA_HOME>
-<instance>` from a checkout that already contains the engine. Enrollment keeps
-the provider paths, context, daemon identity, and owner UID in the host's
-private state. Docker Desktop and unrecognized providers are unqualified.
-Install, including fresh bootstrap, challenges the prospective production
-bridge before it publishes instance state. Launch tests the bound bridge
-before it changes the installation and rechecks the actual bridge before
-starting the sandbox. The probe has no operator mounts or credentials. It
-checks the Mac review and engine-ops ports and random IPv4 and IPv6 loopback
-listeners through the host aliases and bridge gateways, as well as public DNS
-and TLS connectivity.
-
-The tested provider used Lima 2.3.0 with QEMU's default user-mode network and a
-Lima `provision` entry in `mode: boot`. Its guest nftables policy rejects TCP
-and UDP to `192.168.5.2`, `fec0::2` and `fe80::2` in the forward and output
-hooks before Docker's normal filtering. Preserve DHCP renewal and replies to
-the provider's incoming SSH control connection. Keep the policy outside
-the sandbox and leave Docker socket access and `NET_ADMIN` unavailable to it.
-Configure `hostResolver.enabled: false` and specify a reachable non-Mac upstream
-in the Lima `dns` list. The mac-test resolver `10.211.55.1` is specific to its
-network. Choose the resolver for your network. Disabling the Lima host resolver
-can lose the Mac's local names and split DNS, including VPN-provided names.
-Subfloor checks the resulting connectivity. The operator manages firewall and
-DNS configuration. See the [Lima networking guide](https://lima-vm.io/docs/config/network/user/)
-and the [Lima 2.3.0 template](https://github.com/lima-vm/lima/blob/v2.3.0/templates/default.yaml).
-
-### Tailscale, PM2 and database brokers on the enrolled Mac sandbox
-
-Enroll the provider with `./sc darwin-provider enroll <LIMA_HOME> <instance>
---broker-ref <full Subfloor commit SHA>`. Use a trusted Subfloor release
-containing the Darwin broker service, and choose the ref from the host.
-Enrollment fetches that commit into host-private state. The forwarding worker
-uses those modules and an isolated host Python. Refresh the enrolled ref from
-the host when updating the broker code. A running sandbox retains its lease
-until it stops.
-
-Configure the three brokers through the host's `./sc broker-policy`
-commands. For DB, `./sc db-init` prepares the driver, or the operator can
-select a protected Python with the driver installed in the host policy. The
-sandbox sees a read-only endpoint directory containing one Unix socket for
-each enabled broker. Use `./sc ts-broker-sock`, `./sc pm2-broker-sock` or
-`./sc db-broker-sock` to locate it. Forwarded clients can use the saved
-operation policy. Configuration and validation run from the host.
-
-The Mac runtime supervisor owns the forwarding lease. If the connection to
-Lima drops, run `./sc down` and relaunch after the enrolled context is
-reachable. Launch, down and remove recover a prior lease using the record for
-that instance. Docker Desktop remains unqualified for this forwarding path.
+and the dev port into the container and nothing else, so on the launcher's own
+network the sandbox has no route to it. The browser, which is on the host,
+calls it directly.
 
 **Reaching the port is not enough.** That isolation is the launcher's default,
 not a guarantee: a sandbox launched on the host's network (`SC_NET=host`)

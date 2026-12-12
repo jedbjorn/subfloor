@@ -67,8 +67,7 @@ def seed_authored(con: sqlite3.Connection) -> None:
     # downstream sandboxes the owner-private engine namespace is intentionally
     # unreadable; that boundary must not block an independent derived-map refresh.
     try:
-        with instance_state.native_database_access(ENGINE, command="map-legacy-sections"):
-            rows = _legacy_sections(instance_state.active_database_path(ENGINE))
+        rows = _legacy_sections(instance_state.active_database_path(ENGINE))
     except instance_state.InstanceStateError as exc:
         print(f"map_db: legacy section import unavailable ({exc}) — continuing")
         return

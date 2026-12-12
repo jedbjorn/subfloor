@@ -762,8 +762,7 @@ def main(*, lease_held: bool = False, runtime_owned: bool = False) -> int:
         # ambient shell identity must not decide a mid-cutover serialization.
         require_admin("snapshot")
     if runtime_owned:
-        with instance_state.native_database_access(ENGINE, command="runtime-snapshot"):
-            return _main_runtime_owned()
+        return _main_runtime_owned()
     if not lease_held:
         runtime_output = _snapshot_via_runtime_api()
         if runtime_output is not None:
@@ -772,7 +771,8 @@ def main(*, lease_held: bool = False, runtime_owned: bool = False) -> int:
     if lease_held:
         _refuse_live_database_owners()
         return _main_under_lease()
-    with state_relocation.native_maintenance(ENGINE, command="snapshot"):
+    state = instance_state.maintenance_state(ENGINE)
+    with state_relocation.exclusive_maintenance(state, command="snapshot"):
         _refuse_live_database_owners()
         return _main_under_lease()
 

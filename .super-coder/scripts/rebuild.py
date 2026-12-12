@@ -392,7 +392,8 @@ def main(argv: list[str], *, lease_held: bool = False) -> int:
     if lease_held:
         state_relocation.refuse_live_database_owners(DB_PATH)
         return _main_under_lease(no_backup)
-    with state_relocation.native_maintenance(ENGINE, command="rebuild"):
+    state = instance_state.maintenance_state(ENGINE)
+    with state_relocation.exclusive_maintenance(state, command="rebuild"):
         state_relocation.refuse_live_database_owners(DB_PATH)
         return _main_under_lease(no_backup)
 

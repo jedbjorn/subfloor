@@ -173,19 +173,6 @@ def exclusive_maintenance(
 
 
 @contextmanager
-def native_maintenance(
-    engine: Path, *, command: str, state: instance_state.InstanceState | None = None,
-) -> Iterator[None]:
-    """Keep the installation's Mac fence and owner lease through maintenance."""
-    with instance_state.native_owner_fence(engine) as native:
-        lease_state = state or instance_state.maintenance_state(engine)
-        if native is not None and lease_state != native:
-            raise RelocationError("maintenance state does not match the fenced Mac owner")
-        with exclusive_maintenance(lease_state, command=command):
-            yield
-
-
-@contextmanager
 def shared_runtime(
     state: instance_state.InstanceState,
     *,
@@ -543,7 +530,7 @@ def relocate_legacy_state(
     lease = (
         nullcontext()
         if lease_held
-        else native_maintenance(engine, state=resolved, command=command)
+        else exclusive_maintenance(resolved, command=command)
     )
     with lease:
         receipt = _read_receipt(resolved)
@@ -643,7 +630,7 @@ def restore_legacy_for_old_floor(
     lease = (
         nullcontext()
         if lease_held
-        else native_maintenance(engine, state=state, command="rollback-to-legacy")
+        else exclusive_maintenance(state, command="rollback-to-legacy")
     )
     with lease:
         refuse_live_database_owners(state.database, proc_root=proc_root)

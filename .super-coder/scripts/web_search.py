@@ -67,9 +67,10 @@ class WebSearchError(Exception):
 # -- store --------------------------------------------------------------------
 
 def store_path() -> Path:
-    """The operator-owned key file is independent of the database owner."""
+    """The one file that holds the key: private instance root, else the
+    legacy owner-only `.sc-state/local/` namespace."""
     try:
-        return instance_state.host_artifact_root(ENGINE) / STORE_NAME
+        return instance_state.maintenance_state(ENGINE).root / STORE_NAME
     except instance_state.InstanceStateError as exc:
         raise WebSearchError(503, "store_unavailable", str(exc)) from exc
 

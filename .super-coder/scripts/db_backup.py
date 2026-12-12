@@ -138,12 +138,8 @@ def main(argv: list[str]) -> int:
         if command == "backup" and len(argv) in {4, 5}:
             src = Path(argv[1])
             repo_root = Path(argv[2]).resolve()
-            engine = repo_root / ".super-coder"
-            with instance_state.native_database_access(engine, command="db-backup"):
-                if sys.platform == "darwin" and src.resolve() != instance_state.active_database_path(engine).resolve():
-                    raise BackupDestinationError("backup source does not match this installation's active database")
-                destination = Path(argv[4]) if len(argv) == 5 else select_backup_dir(repo_root)
-                result = backup_database(src, destination, argv[3])
+            destination = Path(argv[4]) if len(argv) == 5 else select_backup_dir(repo_root)
+            result = backup_database(src, destination, argv[3])
             if result is None:
                 print("→ no DB yet — nothing to back up")
             else:
