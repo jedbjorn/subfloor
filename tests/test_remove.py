@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -335,7 +336,7 @@ class RemoveSafetyGateTest(RemoveFixture):
             side_effect=sqlite3.OperationalError("backup fixture failed"),
         ):
             self.assertEqual(remove_mod.main(["--yes"]), 1)
-        remove_mod.quiesce_runtime.assert_called_once_with(self.repo)
+        remove_mod.quiesce_runtime.assert_called_once_with(self.repo, container_check=True)
         self.assertTrue(self.engine.exists())
         self.assertTrue(self.db.exists())
         self.assertTrue((self.repo / "sc").exists())
@@ -364,6 +365,328 @@ class RemoveSafetyGateTest(RemoveFixture):
         self.assertEqual((outside / "keep").read_text(), "safe\n")
 
 
+class DockerDaemonUnreachableTest(RemoveFixture):
+    """Flag #801: a Docker CLI with no daemon behind it."""
+
+    ENDPOINT = "ssh://operator@build-host.example"
+    REASON = f"Cannot connect to the Docker daemon at {ENDPOINT}. Is the docker daemon running?"
+
+    def setUp(self) -> None:
+        super().setUp()
+        real_which = remove_mod.shutil.which
+        self.docker_present = True
+        which = mock.patch.object(
+            remove_mod.shutil, "which",
+            side_effect=lambda name, *a, **k: (
+                ("/fixture/bin/docker" if self.docker_present else None)
+                if name == "docker" else real_which(name, *a, **k)
+            ),
+        )
+        self.cleanup = mock.patch.object(
+            remove_mod.sandbox_devkit, "cleanup_owned_resources",
+            return_value=["docker volume fixture-volume"],
+        )
+        self.owned = self.cleanup.start()
+        which.start()
+        self.patchers += [self.cleanup, which]
+        self.configure(runtime="host")
+
+    def configure(self, **fields) -> None:
+        """An install whose instance.json holds `fields` (plus installed_at)."""
+        (self.engine / "instance.json").write_text(
+            json.dumps({"installed_at": "2026-07-31", **fields}) + "\n"
+        )
+
+    def record_sandbox_launch(self) -> None:
+        """What `./sc launch` on the sandbox runtime leaves in the checkout."""
+        (self.repo / ".sc-state/local/runtime-flags").mkdir(parents=True)
+        root = self.repo / ".sc-state/local/dev-kit/0123456789abcdef0123"
+        root.mkdir(parents=True)
+        (root / "status.json").write_text('{"selected_tag": "super-coder-base:fixture"}\n')
+
+    def remove(self, *argv: str, daemon) -> tuple[int, str, str]:
+        """Run remove with the daemon probe answering `daemon` (a reason or None)."""
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(remove_mod, "docker_daemon_problem", return_value=daemon) as probe,
+            redirect_stdout(out), redirect_stderr(err),
+        ):
+            code = remove_mod.main(list(argv))
+        self.probe = probe
+        return code, out.getvalue(), err.getvalue()
+
+    def manifest(self) -> dict:
+        return json.loads((self.removal_dir() / "manifest.json").read_text())
+
+    def assert_untouched(self) -> None:
+        """Refused before anything was stopped, backed up or deleted."""
+        remove_mod.quiesce_runtime.assert_not_called()
+        self.owned.assert_not_called()
+        self.assertTrue(self.engine.exists())
+        self.assertTrue((self.repo / "sc").exists())
+        self.assertFalse((self.repo / ".sc-state/db_backups").exists())
+
+    # ── no sign of Docker use: removal goes on and says what it left out ──
+
+    def test_install_that_never_used_docker_is_removed_and_reports_three_skipped_checks(self) -> None:
+        checks = remove_mod.skipped_docker_checks(self.repo)  # named from the checkout, which removal deletes
+        self.assertEqual(remove_mod.docker_use_evidence(self.repo), [])
+        code, out, err = self.remove("--yes", daemon=self.REASON)
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(checks), 3)
+        self.assertIn("→ Docker checks NOT performed: the Docker daemon is not reachable", out)
+        self.assertIn(self.REASON, out)
+        for step, command in checks:
+            self.assertIn(step, out)
+            self.assertIn(command, out)
+        self.assertIn("the check that no sc-host-project or sc-pg-host-project container remains", out)
+        self.assertIn("docker ps -a --format '{{.Names}}' | grep -x -e sc-host-project -e sc-pg-host-project", out)
+        remove_mod.quiesce_runtime.assert_called_once_with(self.repo, container_check=False)
+        self.owned.assert_not_called()
+        manifest = self.manifest()
+        self.assertEqual(manifest["status"], "removed")
+        self.assertEqual(len(manifest["skipped"]), 3)
+        for (step, command), entry in zip(checks, manifest["skipped"], strict=True):
+            self.assertIn(step, entry)
+            self.assertIn(command, entry)
+        self.assertFalse([item for item in manifest["removed"] if item.startswith("docker ")])
+        self.assertEqual(manifest["database"]["integrity_check"], "ok")
+        self.assertFalse(self.engine.exists())
+        self.assertFalse((self.repo / "sc").exists())
+
+    def test_manifest_does_not_record_the_docker_endpoint(self) -> None:
+        self.assertEqual(self.remove("--yes", daemon=self.REASON)[0], 0)
+        text = (self.removal_dir() / "manifest.json").read_text()
+        self.assertNotIn(self.ENDPOINT, text)
+        self.assertNotIn("operator@", text)
+        self.assertIn("the Docker daemon did not answer", text)
+
+    def test_reachable_daemon_is_checked_and_cleaned_up_as_before(self) -> None:
+        code, out, _err = self.remove("--yes", daemon=None)
+
+        self.assertEqual(code, 0)
+        remove_mod.quiesce_runtime.assert_called_once_with(self.repo, container_check=True)
+        self.owned.assert_called_once_with(self.engine)
+        self.assertNotIn("NOT performed", out)
+        self.assertNotIn("  docker     :", out)
+        manifest = self.manifest()
+        self.assertIn("docker volume fixture-volume", manifest["removed"])
+        self.assertEqual(manifest["skipped"], [])
+
+    def test_no_docker_cli_is_unchanged(self) -> None:
+        self.docker_present = False
+        out = io.StringIO()
+        with (
+            mock.patch.object(remove_mod.subprocess, "run", wraps=subprocess.run) as run,
+            redirect_stdout(out),
+        ):
+            self.assertEqual(remove_mod.main(["--yes"]), 0)
+
+        self.assertFalse([call for call in run.call_args_list if "docker" in str(call.args[0][0])])
+        self.owned.assert_not_called()
+        self.assertNotIn("docker", out.getvalue().replace("install-owned", "").lower())
+        manifest = self.manifest()
+        self.assertEqual((manifest["status"], manifest["skipped"]), ("removed", []))
+
+    def test_mac_without_docker_removes_cleanly(self) -> None:
+        self.docker_present = False
+        with (
+            mock.patch.object(remove_mod.sys, "platform", "darwin"),
+            # The Darwin owner probe runs /usr/sbin/lsof, absent on Linux CI.
+            mock.patch.object(
+                remove_mod.state_relocation.database_owners, "refuse"
+            ) as owner_probe,
+            mock.patch.object(remove_mod.subprocess, "run", wraps=subprocess.run) as run,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(remove_mod.main(["--yes"]), 0)
+
+        owner_probe.assert_called_once()
+
+        self.assertFalse([call for call in run.call_args_list if "docker" in str(call.args[0][0])])
+        self.owned.assert_not_called()
+        manifest = self.manifest()
+        self.assertEqual((manifest["status"], manifest["skipped"]), ("removed", []))
+        self.assertFalse(self.engine.exists())
+
+    # ── any sign of Docker use: refused, before anything is touched ──
+
+    def test_sandbox_launch_then_runtime_flipped_to_host_is_refused(self) -> None:
+        # The reviewer's scenario: launched on the sandbox, `./sc runtime host`
+        # without the sandbox-mode `./sc down`, daemon stopped. The container
+        # is still there and would come back against a checkout with no engine.
+        self.configure(runtime="host")
+        self.record_sandbox_launch()
+        code, out, err = self.remove("--yes", daemon=self.REASON)
+
+        self.assertEqual(code, 1)
+        self.assertIn("  docker     : removal will be refused: the Docker daemon is not reachable", out)
+        self.assertIn("remove: the Docker daemon is not reachable", err)
+        self.assertIn("a sandbox image step has run (.sc-state/local/runtime-flags)", err)
+        self.assertIn("sandbox image or provisioning records exist (.sc-state/local/dev-kit)", err)
+        self.assertIn("Start Docker, then retry.", err)
+        self.assertNotIn("NOT performed", out)
+        self.assert_untouched()
+
+    def test_each_kind_of_docker_evidence_refuses_removal(self) -> None:
+        def records() -> None:
+            (self.repo / ".sc-state/local/dev-kit/0123456789abcdef0123").mkdir(parents=True)
+
+        cases = {
+            "the sandbox runtime is selected": lambda: self.configure(runtime="sandbox"),
+            "the sandbox runtime is selected ": lambda: self.configure(),  # an absent key means sandbox
+            "a Postgres sidecar is configured": lambda: self.configure(runtime="host", pg={}),
+            "a sandbox memory limit is configured": lambda: self.configure(
+                runtime="host", sandbox_resources={"memory": "8g"}),
+            # What a --no-build launch of an undeclared fork leaves: one empty directory.
+            "a sandbox image step has run": lambda: (
+                self.repo / ".sc-state/local/runtime-flags").mkdir(parents=True),
+            "sandbox image or provisioning records exist": records,
+            "a shell has entered the sandbox": lambda: (
+                self.engine / "run/enter-leases").mkdir(parents=True),
+        }
+        for expected, arrange in cases.items():
+            with self.subTest(evidence=expected.strip()):
+                self.configure(runtime="host")
+                shutil.rmtree(self.repo / ".sc-state/local", ignore_errors=True)
+                shutil.rmtree(self.engine / "run", ignore_errors=True)
+                arrange()
+                code, _out, err = self.remove("--yes", daemon=self.REASON)
+                self.assertEqual(code, 1)
+                self.assertIn(expected.strip(), err)
+                self.assert_untouched()
+
+    def test_what_a_host_runtime_install_keeps_is_not_evidence(self) -> None:
+        # The host runtime writes these too; none of them shows Docker use.
+        local = self.repo / ".sc-state/local"
+        (local / "devkit-logs/test").mkdir(parents=True)
+        (local / "runtime-flags.token").write_text("fixture\n")
+        (self.engine / "run").mkdir(exist_ok=True)
+        (self.engine / "run/server.log").write_text("fixture\n")
+        self.assertEqual(remove_mod.docker_use_evidence(self.repo), [])
+
+    def test_doubt_counts_as_evidence(self) -> None:
+        (self.engine / "instance.json").write_text("{not json")
+        self.assertEqual(
+            remove_mod.docker_use_evidence(self.repo),
+            ["instance.json cannot be read, so its runtime is unknown"],
+        )
+        self.configure(runtime="host")
+        records = self.repo / ".sc-state/local/dev-kit"
+        records.parent.mkdir(parents=True)
+        records.symlink_to(Path(self.tmp.name) / "elsewhere")  # dangling
+        self.assertEqual(len(remove_mod.docker_use_evidence(self.repo)), 1)
+
+    def test_sandbox_runtime_is_refused_before_anything_is_stopped(self) -> None:
+        self.configure(runtime="sandbox")
+        code, out, err = self.remove("--yes", daemon=self.REASON)
+
+        self.assertEqual(code, 1)
+        self.assertIn("  docker     : removal will be refused", out)
+        self.assertIn("the sandbox runtime is selected", err)
+        self.assert_untouched()
+
+    # ── the plan ──
+
+    def test_dry_run_says_what_the_real_run_will_do(self) -> None:
+        _code, skipped_plan, _err = self.remove("--dry-run", daemon=self.REASON)
+        self.assertIn("dry-run: no services stopped and no files changed", skipped_plan)
+        self.assertIn("  docker     : Docker checks NOT performed", skipped_plan)
+        self.assertIn(self.REASON, skipped_plan)
+        for step, command in remove_mod.skipped_docker_checks(self.repo):
+            self.assertIn(step, skipped_plan)
+            self.assertIn(command, skipped_plan)
+
+        self.record_sandbox_launch()
+        code, refused_plan, err = self.remove("--dry-run", daemon=self.REASON)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("  docker     : removal will be refused: the Docker daemon is not reachable", refused_plan)
+        self.assertIn("a sandbox image step has run", refused_plan)
+        self.assertIn("Start Docker, then retry.", refused_plan)
+        self.assertNotIn("NOT performed", refused_plan)
+
+        _code, quiet_plan, _err = self.remove("--dry-run", daemon=None)
+        self.assertNotIn("  docker     :", quiet_plan)
+        self.assert_untouched()
+
+    # ── the pieces ──
+
+    def test_probe_reads_one_line_from_the_docker_cli(self) -> None:
+        def docker(returncode, stdout="", stderr=""):
+            return mock.patch.object(
+                remove_mod.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], returncode, stdout, stderr),
+            )
+
+        with docker(0, "29.10.1\n") as run:
+            self.assertIsNone(remove_mod.docker_daemon_problem(self.repo))
+        self.assertEqual(
+            run.call_args.args[0],
+            ["/fixture/bin/docker", "version", "--format", "{{.Server.Version}}"],
+        )
+        self.assertEqual(run.call_args.kwargs["timeout"], remove_mod.DOCKER_PROBE_SECONDS)
+        with docker(1, "", f"{self.REASON}\nmore detail\n"):
+            self.assertEqual(remove_mod.docker_daemon_problem(self.repo), self.REASON)
+        with docker(1):
+            self.assertEqual(remove_mod.docker_daemon_problem(self.repo), "docker version exited 1")
+        with mock.patch.object(
+            remove_mod.subprocess, "run", side_effect=subprocess.TimeoutExpired("docker", 20),
+        ):
+            self.assertIn("did not answer within 20 seconds", remove_mod.docker_daemon_problem(self.repo))
+        self.docker_present = False
+        with docker(1) as run:
+            self.assertIsNone(remove_mod.docker_daemon_problem(self.repo))
+        run.assert_not_called()
+
+
+class ContainerCheckTest(unittest.TestCase):
+    """quiesce_runtime never passes over its container check in silence."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "host-project"
+        (self.repo / ".super-coder/scripts").mkdir(parents=True)
+
+    def quiesce(self, listing: subprocess.CompletedProcess, **kwargs) -> list[list[str]]:
+        calls: list[list[str]] = []
+
+        def run(*args, cwd, check=False):
+            calls.append(list(args))
+            if args[1:3] == ("ps", "-a"):
+                return listing
+            return subprocess.CompletedProcess(args, 0 if args[-1] == "down" else 1, "", "")
+
+        with (
+            mock.patch.object(remove_mod.shutil, "which", return_value="/fixture/bin/docker"),
+            mock.patch.object(remove_mod, "_run", side_effect=run),
+            mock.patch.object(remove_mod, "stop_running_jobs"),
+            mock.patch.object(remove_mod.sys, "platform", "linux"),
+        ):
+            remove_mod.quiesce_runtime(self.repo, **kwargs)
+        return calls
+
+    def test_a_failed_container_listing_is_a_refusal(self) -> None:
+        down = subprocess.CompletedProcess([], 1, "", "Cannot connect to the Docker daemon\nmore\n")
+        with self.assertRaisesRegex(
+            remove_mod.RemoveError,
+            r"cannot list Docker containers to prove the runtime is stopped: "
+            r"Cannot connect to the Docker daemon\. Start Docker, then retry",
+        ):
+            self.quiesce(down)
+
+    def test_a_remaining_container_is_still_refused(self) -> None:
+        listed = subprocess.CompletedProcess([], 0, "other\nsc-host-project\n", "")
+        with self.assertRaisesRegex(remove_mod.RemoveError, "left container.*sc-host-project"):
+            self.quiesce(listed)
+
+    def test_the_decided_skip_does_not_ask_docker_at_all(self) -> None:
+        down = subprocess.CompletedProcess([], 1, "", "Cannot connect to the Docker daemon\n")
+        calls = self.quiesce(down, container_check=False)
+        self.assertFalse([call for call in calls if call[1:3] == ["ps", "-a"]])
+
+
 class TargetValidationTest(unittest.TestCase):
     def test_source_repo_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -387,6 +710,71 @@ class TargetValidationTest(unittest.TestCase):
             (repo / ".git").write_text("gitdir: elsewhere\n")
             with self.assertRaises(remove_mod.RemoveError):
                 remove_mod.validate_target(repo)
+
+
+class MacRemovalDockerTest(unittest.TestCase):
+    """macOS has no sandbox, but removal asks a Mac's Docker as on Linux:
+    the application Postgres sidecar is still a Docker container."""
+
+    def quiesce_on_darwin(self, repo: Path, *, docker: str | None, down: int, listing: str = ""):
+        def run(*args, cwd, check=False):
+            if args[1:3] == ("ps", "-a"):
+                return subprocess.CompletedProcess(args, 0, listing, "")
+            if args[-1] == "down":
+                return subprocess.CompletedProcess(args, down, "", "down failed")
+            return subprocess.CompletedProcess(args, 1, "", "")
+
+        job = mock.Mock()
+        with (
+            mock.patch.object(remove_mod.sys, "platform", "darwin"),
+            mock.patch.object(remove_mod.shutil, "which", return_value=docker),
+            mock.patch.object(remove_mod, "stop_running_jobs"),
+            mock.patch.object(remove_mod, "_run", side_effect=run) as calls,
+            mock.patch.object(launchd, "Job", return_value=job),
+        ):
+            remove_mod.quiesce_runtime(repo)
+        self.assertEqual(job.stop.call_count, len(launchd.BROKERS))
+        return [list(call.args) for call in calls.call_args_list]
+
+    def test_darwin_with_a_docker_cli_runs_the_docker_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw).resolve() / "host-project"
+            repo.mkdir()
+            version = subprocess.CompletedProcess([], 0, "27.0.1\n", "")
+            with (
+                mock.patch.object(remove_mod.sys, "platform", "darwin"),
+                mock.patch.object(remove_mod.shutil, "which", return_value="/usr/local/bin/docker"),
+                mock.patch.object(remove_mod.subprocess, "run", return_value=version) as probe,
+                mock.patch.object(remove_mod.sandbox_devkit, "cleanup_owned_resources",
+                                  return_value=["docker volume fixture"]) as cleanup,
+            ):
+                self.assertIsNone(remove_mod.docker_daemon_problem(repo))
+                self.assertEqual(remove_mod.cleanup_devkit_resources(repo), ["docker volume fixture"])
+            self.assertEqual(probe.call_args.args[0][:2], ["/usr/local/bin/docker", "version"])
+            cleanup.assert_called_once_with(repo / ".super-coder")
+            with self.assertRaisesRegex(remove_mod.RemoveError, "left container.*sc-pg-host-project"):
+                self.quiesce_on_darwin(repo, docker="/usr/local/bin/docker", down=0,
+                                       listing="sc-pg-host-project\n")
+
+    def test_darwin_without_docker_or_sidecar_stays_fail_closed_on_a_down_failure(self) -> None:
+        # With no Docker and no sidecar, a failed down on a Mac can only be a
+        # launchd job; removing the engine would leave engine-ops loaded.
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw).resolve()
+            (repo / ".super-coder").mkdir()
+            (repo / ".super-coder/instance.json").write_text('{"runtime": "host"}\n')
+            with mock.patch.object(remove_mod.sys, "platform", "darwin"):
+                self.assertIsNone(remove_mod.docker_daemon_problem(repo))
+            with self.assertRaisesRegex(remove_mod.RemoveError, "runtime shutdown failed"):
+                self.quiesce_on_darwin(repo, docker=None, down=1)
+
+    def test_darwin_without_docker_or_sidecar_quiesces_after_a_clean_down(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw).resolve()
+            (repo / ".super-coder").mkdir()
+            (repo / ".super-coder/instance.json").write_text('{"runtime": "host"}\n')
+            calls = self.quiesce_on_darwin(repo, docker=None, down=0)
+            self.assertFalse([call for call in calls if "ps" in call])
 
 
 class RuntimeQuiescenceTest(unittest.TestCase):

@@ -671,11 +671,14 @@ class InstallRuntimeFlagTest(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(install_mod, "_host_runtime_selected", return_value=True), \
                 mock.patch.object(install_mod, "report_docker") as docker, \
-                mock.patch.object(install_mod, "report_logins"), \
+                mock.patch.object(install_mod, "report_logins") as saved_files, \
+                mock.patch.object(install_mod, "report_host_logins") as session, \
                 mock.patch.object(install_mod, "report_host_runtime"), \
                 redirect_stdout(out):
             self.assertEqual(install_mod.main(["--check-docker"]), 0)
         docker.assert_not_called()
+        saved_files.assert_not_called()
+        session.assert_called_once_with()
         self.assertIn("runtime   ✓ host", out.getvalue())
 
 

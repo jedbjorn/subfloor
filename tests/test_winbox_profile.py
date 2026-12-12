@@ -44,7 +44,7 @@ class LoadTests(_Repo):
             "winget_manifest": None,
             "checks": [],
             "mcp": True,
-            "mcp_port": 8000,
+            "mcp_port": 8765,
             "workspace": "C:\\SubfloorTest",
             "source": None,
         })

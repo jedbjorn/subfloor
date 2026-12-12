@@ -405,22 +405,33 @@ class McpTunnelTests(unittest.TestCase):
             self.assertEqual(result["error"], "scp_unsupported")
             self.assertIn("OpenSSH 8.7", result["output"])
 
-    def test_mcp_port_defaults_to_8000(self):
+    def _mcp_up_argv(self, cfg: dict) -> list:
         def fake_popen(argv, **kw):
             vm.MCP_SOCKET.touch()
             return mock.Mock(pid=4242, poll=mock.Mock(return_value=None))
-        with mock.patch.object(vm, "read", return_value=SAVED), \
+        with mock.patch.object(vm, "read", return_value=cfg), \
              mock.patch("subprocess.Popen", side_effect=fake_popen) as popen, \
              mock.patch.object(vm, "_tunnel_ready", side_effect=[False, True]), \
              mock.patch.object(vm, "_process_record_matches", return_value=True), \
              mock.patch.object(vm, "_process_owns_unix_listener", return_value=True), \
              mock.patch.object(vm, "_new_process_state", return_value={
                  "schema_version": 1, "kind": "vm-mcp-tunnel", "pid": 4242,
-                 "start_ticks": 123, "executable": "/usr/bin/ssh", "port": 8000,
+                 "start_ticks": 123, "executable": "/usr/bin/ssh", "port": 8765,
              }):
             r = vm.do_mcp_up(wait=5)
         self.assertTrue(r["ok"], r)
-        self.assertIn(f"{vm.MCP_SOCKET}:127.0.0.1:8000", popen.call_args[0][0])
+        return popen.call_args[0][0]
+
+    def test_mcp_port_defaults_to_8765(self):
+        cfg = {k: v for k, v in SAVED.items() if k != "mcp_port"}
+        self.assertIn(f"{vm.MCP_SOCKET}:127.0.0.1:8765", self._mcp_up_argv(cfg))
+
+    def test_a_saved_8000_forwards_to_8765(self):
+        """8000 was the retired Windows-MCP default every adopted fork has
+        saved; dos-win-mcp listens on 8765, so the tunnel goes there."""
+        argv = self._mcp_up_argv(dict(SAVED, mcp_port=8000))
+        self.assertIn(f"{vm.MCP_SOCKET}:127.0.0.1:8765", argv)
+        self.assertNotIn(f"{vm.MCP_SOCKET}:127.0.0.1:8000", argv)
 
     def test_mcp_up_is_idempotent_when_already_live(self):
         # A verified identity + present socket → report it, never stack ssh.

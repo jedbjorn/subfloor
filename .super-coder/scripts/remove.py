@@ -10,8 +10,13 @@ quiesced repo runtime, and a verified WAL-safe database backup.  Machine-wide
 harnesses, credentials, shared engine-base images, project files, branches, and
 unrelated Git configuration are outside this command's ownership boundary.
 Install-labeled fork-extension images and dependency volumes are removed only
-after the verified backup gate.
-Managed Mac installs retain the verified owner archive outside the checkout.
+after the verified backup gate.  An install that shows no sign of ever having
+used Docker does not need it: when a Docker CLI is present but its daemon does
+not answer, the container check and that cleanup are left out and reported,
+never claimed.  An install that has used Docker is refused until it answers.
+macOS runs the host runtime only, but a fork may run the Postgres sidecar
+there, so a Mac removal asks Docker the same way as on Linux: the container
+absence check and the dev-kit cleanup.
 
 Usage:
     ./sc remove [--dry-run] [--yes]
@@ -23,6 +28,7 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import socket
@@ -53,6 +59,8 @@ BACKUP_IGNORE_COMMENT = "# subfloor removal backup — preserved after make dos-
 MANAGED_WORKTREES = ".sc-worktrees"
 VISUAL_QA_WORKFLOW = Path(".github/workflows/subfloor-visual-qa.yml")
 VISUAL_QA_MARKER = "# managed-by: subfloor — visual-qa shim "
+
+DOCKER_PROBE_SECONDS = 20
 
 _ACTIVE_MANIFEST: Path | None = None
 _ACTIVE_DATA: dict | None = None
@@ -172,21 +180,17 @@ def engine_drift(repo_root: Path) -> tuple[dict[str, str], list[str]]:
 
 def show_plan(
     repo_root: Path,
-    database: Path | str,
+    database: Path,
     worktrees: list[Path],
     edits: dict[str, str],
     added: list[str],
     *,
-    mac_archive: Path | None = None,
+    docker_note: list[str] | None = None,
 ) -> None:
     print("subfloor remove — teardown plan")
     print(f"  repository : {repo_root}")
-    display = "(no live DB)" if isinstance(database, Path) and not database.exists() else database
-    print(f"  database   : {display}")
-    if mac_archive is None:
-        print(f"  backups    : {instance_state.removal_backup_root(repo_root) / 'removal'}/<UTC timestamp>/")
-    else:
-        print(f"  backups    : verified Mac archive under {mac_archive}")
+    print(f"  database   : {database if database.exists() else '(no live DB)'}")
+    print(f"  backups    : {instance_state.removal_backup_root(repo_root) / 'removal'}/<UTC timestamp>/")
     print(f"  worktrees  : {len(worktrees)} clean managed worktree(s)")
     if edits or added:
         print(f"  engine drift: {len(edits)} changed + {len(added)} added file(s)")
@@ -196,6 +200,10 @@ def show_plan(
             print(f"    added    {path}")
     print("  remove     : repo runtime, engine, generated state, shell worktrees,")
     print("               install-owned extension images/volumes and integration")
+    if docker_note:
+        print(f"  docker     : {docker_note[0]}")
+        for line in docker_note[1:]:
+            print(f"               {line}")
     print("  scaffolds  : remove only unchanged installer-owned placeholders")
     print("  preserve   : project files, branches, unrelated Git config, shared")
     print("               machine tools, harness profiles,")
@@ -230,18 +238,14 @@ def ensure_backup_ignore(repo_root: Path) -> None:
     )
 
 
-def new_backup_dir(repo_root: Path, *, mac_archive: Path | None = None) -> Path:
-    if mac_archive is not None:
-        root = mac_archive / "removal"
-        state_relocation._ensure_private_directory(root)
+def new_backup_dir(repo_root: Path) -> Path:
+    private_state = instance_state._bound_private_state(repo_root / ".super-coder")
+    if private_state is not None and instance_state.active_database_path(
+        repo_root / ".super-coder", private_state=private_state
+    ) == private_state.database:
+        root = state_relocation.prepare_removal_archive(private_state) / "removal"
     else:
-        private_state = instance_state._bound_private_state(repo_root / ".super-coder")
-        if private_state is not None and instance_state.active_database_path(
-            repo_root / ".super-coder", private_state=private_state
-        ) == private_state.database:
-            root = state_relocation.prepare_removal_archive(private_state) / "removal"
-        else:
-            root = instance_state.removal_backup_root(repo_root) / "removal"
+        root = instance_state.removal_backup_root(repo_root) / "removal"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     destination = root / stamp
     destination.mkdir(parents=True, mode=0o700)
@@ -290,6 +294,7 @@ def removal_manifest(repo_root: Path, destination: Path) -> dict:
         "engine_ref": engine_ref or None,
         "status": "preparing",
         "removed": [],
+        "skipped": [],
         "preserved": [str(destination)],
         "errors": [],
     }
@@ -362,22 +367,29 @@ def _pg_configured(repo_root: Path) -> bool:
     return "pg" in instance
 
 
-def quiesce_runtime(repo_root: Path, *, mac_phase: str | None = None) -> None:
-    docker = shutil.which("docker")
-    if mac_phase not in ("removing", "removed"):
-        stop_running_jobs(repo_root)
-        result = _run(str(repo_root / "sc"), "down", cwd=repo_root)
-        if result.stdout:
-            print(result.stdout.rstrip())
-        if result.returncode != 0:
-            # A no-Docker Linux host cannot run the sidecar absence check.
-            if sys.platform != "darwin" and docker is None and not _pg_configured(repo_root):
-                print("→ no Docker CLI and no configured PG sidecar; checking host listener")
-            else:
-                raise RemoveError(
-                    "runtime shutdown failed: "
-                    + ((result.stderr or result.stdout).strip() or str(result.returncode))
-                )
+def quiesce_runtime(repo_root: Path, *, container_check: bool = True) -> None:
+    """Stop this install's runtime and prove it stopped.
+
+    `container_check=False` is for the one case main has already decided and
+    reported: no Docker daemon answers and nothing shows this install ever
+    used Docker. Otherwise a container listing that fails is a refusal.
+    """
+    docker = _docker_cli()
+    stop_running_jobs(repo_root)
+    result = _run(str(repo_root / "sc"), "down", cwd=repo_root)
+    if result.stdout:
+        print(result.stdout.rstrip())
+    if result.returncode != 0:
+        # A no-Docker Linux host cannot run the sidecar absence check. On a
+        # Mac, down asks Docker only for a configured sidecar, so a failure
+        # there with neither is launchd's and removal stays fail-closed.
+        if sys.platform != "darwin" and docker is None and not _pg_configured(repo_root):
+            print("→ no Docker CLI and no configured PG sidecar; checking host listener")
+        else:
+            raise RemoveError(
+                "runtime shutdown failed: "
+                + ((result.stderr or result.stdout).strip() or str(result.returncode))
+            )
     if sys.platform == "darwin":
         from launchd_services import BROKERS, Job, ServiceError
 
@@ -386,7 +398,7 @@ def quiesce_runtime(repo_root: Path, *, mac_phase: str | None = None) -> None:
                 Job(kind).stop(uninstall=True)
         except (OSError, ValueError, ServiceError, subprocess.SubprocessError) as exc:
             raise RemoveError(f"launchd broker shutdown failed: {exc}") from exc
-    if docker and mac_phase is None:
+    if docker and container_check:
         names = _run(
             docker,
             "ps",
@@ -395,14 +407,18 @@ def quiesce_runtime(repo_root: Path, *, mac_phase: str | None = None) -> None:
             "{{.Names}}",
             cwd=repo_root,
         )
-        if names.returncode == 0:
-            forbidden = {f"sc-{repo_root.name}", f"sc-pg-{repo_root.name}"}
-            remaining = forbidden & set(names.stdout.splitlines())
-            if remaining:
-                raise RemoveError(
-                    "runtime shutdown left container(s): "
-                    + ", ".join(sorted(remaining))
-                )
+        if names.returncode != 0:
+            raise RemoveError(
+                "cannot list Docker containers to prove the runtime is stopped: "
+                + ((names.stderr or names.stdout).strip().splitlines() or [str(names.returncode)])[0]
+                + ". Start Docker, then retry ./sc remove"
+            )
+        remaining = set(install_container_names(repo_root)) & set(names.stdout.splitlines())
+        if remaining:
+            raise RemoveError(
+                "runtime shutdown left container(s): "
+                + ", ".join(sorted(remaining))
+            )
     port_result = _run(
         sys.executable,
         str(repo_root / ".super-coder" / "scripts" / "ports.py"),
@@ -569,58 +585,131 @@ def remove_installation(repo_root: Path) -> tuple[list[str], list[str]]:
     return removed, preserved
 
 
-def cleanup_devkit_resources(repo_root: Path, *, docker_binding=None) -> list[str]:
-    if shutil.which("docker") is None:
-        return []
-    runner = subprocess.run
-    if docker_binding is not None:
-        from darwin_docker_state import DockerOwner, bound_subprocess
+def install_container_names(repo_root: Path) -> tuple[str, str]:
+    """The sandbox and Postgres sidecar containers of the install at `repo_root`."""
+    return f"sc-{repo_root.name}", f"sc-pg-{repo_root.name}"
 
-        engine = repo_root / ".super-coder"
-        native = instance_state.resolve(instance_config=engine / "instance.json", create=False)
-        docker = DockerOwner(engine, native.instance_id, docker_binding)
-        docker.validate_backend(require_image=False)
-        runner = bound_subprocess(docker.binding.context, timeout=60)
+
+def docker_use_evidence(repo_root: Path) -> list[str]:
+    """What this install records about having used Docker; empty when nothing does.
+
+    The `runtime` key is one sign among several and is never trusted alone.
+    It can be switched to host while the sandbox container still exists, and
+    it lives in instance.json, which a sandboxed shell can write. Anything
+    unreadable counts as evidence: the question is whether removal may go on
+    without asking Docker, so doubt answers no.
+    """
+    import runtime
+
+    engine = repo_root / ".super-coder"
     try:
-        return sandbox_devkit.cleanup_owned_resources(repo_root / ".super-coder", runner=runner)
+        config = json.loads((engine / "instance.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        config = None
+    if not isinstance(config, dict):
+        return ["instance.json cannot be read, so its runtime is unknown"]
+    evidence: list[str] = []
+    if runtime.read_mode(engine / "instance.json") != runtime.HOST:
+        evidence.append("the sandbox runtime is selected")
+    if "pg" in config:
+        evidence.append("a Postgres sidecar is configured (pg in instance.json)")
+    if "sandbox_resources" in config:
+        evidence.append("a sandbox memory limit is configured (sandbox_resources in instance.json)")
+    # Directories only the sandbox lifecycle creates. The first is made by
+    # every image build and every --no-build preflight, so it is there after
+    # any sandbox launch; the second holds the image status, the provisioning
+    # receipt and the package proof; the third is made by a sandbox `enter`.
+    # Their existence is the evidence, empty or not.
+    local = repo_root / ".sc-state" / "local"
+    for path, label in (
+        (local / "runtime-flags", "a sandbox image step has run (.sc-state/local/runtime-flags)"),
+        (local / "dev-kit", "sandbox image or provisioning records exist (.sc-state/local/dev-kit)"),
+        (engine / "run" / "enter-leases",
+         "a shell has entered the sandbox (.super-coder/run/enter-leases)"),
+    ):
+        if path.is_symlink() or path.exists():
+            evidence.append(label)
+    return evidence
+
+
+def _docker_cli() -> str | None:
+    """The Docker CLI removal may use, on every OS.
+
+    macOS has no sandbox, but a Mac fork may still run the application Postgres
+    sidecar through Docker, so removal asks the same Docker as on Linux.
+    """
+    return shutil.which("docker")
+
+
+def docker_daemon_problem(repo_root: Path) -> str | None:
+    """Why the Docker daemon cannot be asked anything, in one line.
+
+    None when there is no Docker CLI (nothing to ask with) or the daemon
+    answers. Uses the caller's own Docker selection, the one the container
+    check and the dev-kit cleanup would use. The line is Docker's own and may
+    name the endpoint: it is for the terminal, never for the manifest.
+    """
+    docker = _docker_cli()
+    if docker is None:
+        return None
+    try:
+        result = subprocess.run(
+            [docker, "version", "--format", "{{.Server.Version}}"], cwd=repo_root,
+            capture_output=True, text=True, check=False, timeout=DOCKER_PROBE_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return f"the daemon did not answer within {DOCKER_PROBE_SECONDS} seconds"
+    except OSError as exc:
+        return f"cannot run docker: {exc}"
+    if result.returncode == 0 and result.stdout.strip():
+        return None
+    lines = [line.strip() for line in (result.stderr or result.stdout).splitlines() if line.strip()]
+    return lines[0] if lines else f"docker version exited {result.returncode}"
+
+
+def skipped_docker_checks(repo_root: Path) -> list[tuple[str, str]]:
+    """Each Docker step removal leaves out, with the command that checks it later."""
+    sandbox, sidecar = install_container_names(repo_root)
+    volumes, images = sandbox_devkit.owned_resource_queries(repo_root / ".super-coder")
+    listing = "docker ps -a --format '{{.Names}}' | grep -x " + " ".join(
+        f"-e {shlex.quote(name)}" for name in (sandbox, sidecar)
+    )
+    return [
+        (f"the check that no {sandbox} or {sidecar} container remains", listing),
+        ("the removal of dev-kit volumes this install owns", volumes),
+        ("the removal of fork images this install owns", images),
+    ]
+
+
+def skipped_docker_note(repo_root: Path, problem: str) -> list[str]:
+    """The lines that say which Docker steps are not done, and why."""
+    checks = skipped_docker_checks(repo_root)
+    return [
+        f"Docker checks NOT performed: the Docker daemon is not reachable ({problem}).",
+        "Nothing this install records shows it ever used Docker, so removal continues without:",
+        *(f"  {step}" for step, _command in checks),
+        "With Docker running, confirm nothing is left with:",
+        *(f"  {command}" for _step, command in checks),
+    ]
+
+
+def docker_refusal_note(problem: str, evidence: list[str]) -> list[str]:
+    """The lines that say removal needs Docker and cannot have it."""
+    return [
+        f"removal will be refused: the Docker daemon is not reachable ({problem}).",
+        "This install has used Docker, so its containers, volumes and images must be checked",
+        "and removed through it: " + "; ".join(evidence) + ".",
+        "Start Docker, then retry.",
+    ]
+
+
+def cleanup_devkit_resources(repo_root: Path) -> list[str]:
+    if _docker_cli() is None:
+        return []
+    try:
+        return sandbox_devkit.cleanup_owned_resources(repo_root / ".super-coder")
     except sandbox_devkit.SandboxImageError as exc:
         raise RemoveError(f"could not remove owned dev-kit resources: {exc}") from exc
-
-
-def inspect_mac_removal(engine: Path, private_state: instance_state.InstanceState | None):
-    if not instance_state.darwin_owner_managed(engine):
-        return None
-    from state_switch import SwitchControl
-
-    if private_state is None:
-        raise RemoveError("cannot establish the Mac installation's state identity")
-    control = SwitchControl(private_state)
-    with control.fence(exclusive=False):
-        record = control.read()
-        if record.operation != "remove":
-            _ = record.active
-    return control, record
-
-
-def backup_and_remove_mac_owner(repo_root: Path, destination: Path, record) -> dict:
-    import darwin_state_control
-    import state_transfer
-
-    archive = darwin_state_control.remove_docker_state(repo_root / ".super-coder")
-    verified = state_transfer.verify_archive(archive, record.instance_id)
-    backup = archive / state_transfer.DATABASE
-    data = removal_manifest(repo_root, destination)
-    data["preserved"].append(str(archive))
-    data["database"] = {
-        "file": str(backup),
-        "bytes": backup.stat().st_size,
-        "sha256": verified["files"][state_transfer.DATABASE],
-        "user_version": verified["database"]["user_version"],
-        "integrity_check": verified["database"]["integrity"],
-    }
-    data["removed"].append(f"docker volume {record.binding.volume}")
-    data["status"] = "backed_up"
-    return data
 
 
 def verify_removed(repo_root: Path) -> list[str]:
@@ -674,21 +763,10 @@ def main(argv: list[str]) -> int:
     data: dict | None = None
     maintenance = ExitStack()
     try:
-        if os.environ.get("SC_SANDBOX") and os.environ.get(instance_state.DARWIN_VOLUME_STATE_ENV):
-            raise RemoveError("remove this installation from the Mac host's main checkout")
         repo_root = validate_target()
         engine = repo_root / ".super-coder"
         private_state = instance_state._bound_private_state(engine)
-        managed_mac = inspect_mac_removal(engine, private_state)
-        if managed_mac is None:
-            database = instance_state.active_database_path(engine)
-            show_database = database
-            mac_archive = None
-        else:
-            control, record = managed_mac
-            mac_archive = control.root
-            owner = record.source if record.operation == "remove" else record.active
-            show_database = f"Docker volume {record.binding.volume}" if owner == "docker" else private_state.database
+        database = instance_state.active_database_path(engine)
         worktrees = managed_worktrees(repo_root)
         dirty = dirty_worktrees(worktrees)
         if dirty:
@@ -701,30 +779,42 @@ def main(argv: list[str]) -> int:
             install.validate_gitignore(repo_root)
         except install.GitignoreError as exc:
             raise RemoveError(str(exc)) from exc
-        show_plan(repo_root, show_database, worktrees, edits, added, mac_archive=mac_archive)
+        # An install needs the daemon it used, if it used one.
+        docker_note = refusal = None
+        skip_docker = False
+        problem = docker_daemon_problem(repo_root)
+        if problem is not None:
+            # Only an install that shows no sign of Docker use may be
+            # removed without asking Docker; decided once, here, and
+            # carried through so the report matches what is done.
+            evidence = docker_use_evidence(repo_root)
+            if evidence:
+                docker_note = refusal = docker_refusal_note(problem, evidence)
+            else:
+                skip_docker = True
+                docker_note = skipped_docker_note(repo_root, problem)
+        show_plan(repo_root, database, worktrees, edits, added, docker_note=docker_note)
         if args.dry_run:
             print("dry-run: no services stopped and no files changed")
             return 0
+        if refusal is not None:
+            # Known before anything is stopped: refuse here, with every
+            # service still running and nothing uninstalled.
+            raise RemoveError(" ".join(refusal).removeprefix("removal will be refused: "))
         if not args.yes:
             confirm(repo_root)
 
-        if managed_mac is None:
-            maintenance.enter_context(instance_state.native_owner_fence(engine))
         ensure_backup_ignore(repo_root)
-        destination = new_backup_dir(repo_root, mac_archive=mac_archive)
+        destination = new_backup_dir(repo_root)
         print(f"→ backup destination ready: {destination}")
-        if managed_mac is None:
-            quiesce_runtime(repo_root)
-            lease_state = private_state or instance_state.maintenance_state(engine)
-            maintenance.enter_context(
-                state_relocation.exclusive_maintenance(lease_state, command="remove")
-            )
-            state_relocation.refuse_live_database_owners(database)
-            remove_worktrees(repo_root, worktrees)
-            _backup, data = backup_database(repo_root, destination, database)
-        else:
-            quiesce_runtime(repo_root, mac_phase=record.phase)
-            data = backup_and_remove_mac_owner(repo_root, destination, record)
+        quiesce_runtime(repo_root, container_check=not skip_docker)
+        lease_state = private_state or instance_state.maintenance_state(engine)
+        maintenance.enter_context(
+            state_relocation.exclusive_maintenance(lease_state, command="remove")
+        )
+        state_relocation.refuse_live_database_owners(database)
+        remove_worktrees(repo_root, worktrees)
+        _backup, data = backup_database(repo_root, destination, database)
         manifest_path = destination / "manifest.json"
         _ACTIVE_DATA = data
         _ACTIVE_MANIFEST = manifest_path
@@ -736,18 +826,21 @@ def main(argv: list[str]) -> int:
                 f"→ verified WAL-safe DB backup: {destination / data['database']['file']}"
             )
 
-        if managed_mac is None:
-            data["removed"].extend(cleanup_devkit_resources(repo_root))
+        if skip_docker:
+            # The manifest outlives the checkout. It names each step that
+            # was left out and its check, and no Docker endpoint.
+            data["skipped"].extend(
+                f"docker: {step} was not performed because the Docker daemon did not "
+                f"answer; check with: {command}"
+                for step, command in skipped_docker_checks(repo_root)
+            )
+            print("→ " + "\n  ".join(docker_note))
         else:
-            from darwin_state_control import clear_removed_native_state
-
-            remove_worktrees(repo_root, worktrees)
-            data["removed"].extend(cleanup_devkit_resources(repo_root, docker_binding=record.binding))
-            data["preserved"].append(str(clear_removed_native_state(engine)))
+            data["removed"].extend(cleanup_devkit_resources(repo_root))
         removed, preserved = remove_installation(repo_root)
         data["removed"].extend(removed)
         data["preserved"].extend(preserved)
-        if managed_mac is None and private_state is not None and database == private_state.database:
+        if private_state is not None and database == private_state.database:
             if _backup is None:
                 raise RemoveError("private live state disappeared before removal")
             state_relocation.remove_private_state(

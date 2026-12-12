@@ -57,8 +57,33 @@ class RemoteVerbTests(unittest.TestCase):
         self.assertEqual(argv[0], "ssh")
         self.assertIn(str(self.key), argv)
         self.assertIn(f"UserKnownHostsFile={self.known_hosts}", argv)
-        self.assertIn("tester@remote.example", argv)
-        self.assertEqual(argv[-1], "uname -a")
+        self.assertEqual(argv[-3:], ["tester@remote.example", "--", "uname -a"])
+
+    def test_a_command_can_never_be_read_as_an_ssh_option(self):
+        # Flag #806: ssh keeps reading options after the destination. `--`
+        # ends that; the client consumes it and the remote receives the
+        # command unchanged.
+        for command in ("-V", "-oProxyCommand=x", "-F/tmp/x", "--", " -V"):
+            with self.subTest(command=command), \
+                 mock.patch.object(remote, "read_all",
+                                   return_value={"devbox": self.entry}), \
+                 mock.patch.object(remote, "_run", return_value=(0, "", "")) as run:
+                remote.do_exec("devbox", command)
+                argv = run.call_args.args[0]
+                destination = argv.index("tester@remote.example")
+                self.assertEqual(argv[destination + 1:], ["--", command])
+
+    def test_status_and_transfers_end_option_parsing_too(self):
+        with mock.patch.object(remote, "read_all", return_value={"devbox": self.entry}), \
+             mock.patch.object(remote, "_run", return_value=(0, "ok\n", "")) as run:
+            remote.do_status("devbox")
+        self.assertEqual(run.call_args.args[0][-3:],
+                         ["tester@remote.example", "--", "echo ok"])
+        argv = remote._scp_argv(
+            {**self.entry, "known_hosts_path": str(self.known_hosts)},
+            "-oProxyCommand=x", "tester@remote.example:-F")
+        self.assertEqual(
+            argv[-3:], ["--", "-oProxyCommand=x", "tester@remote.example:-F"])
 
     def test_key_must_be_absolute_regular_and_mode_0600(self):
         relative = {**self.entry, "key_path": "relative-key"}

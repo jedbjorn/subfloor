@@ -133,4 +133,4 @@ through systemd. The enabled user unit survives host restarts. Existing shells
 can use the fixed broker without restarting their sessions.
 
 Every SQL request is recorded in `.super-coder/run/db-broker.audit.log` with
-its result status. `./sc db-broker-sock` prints the socket path for the current runtime.
+its result status. The socket is `.super-coder/run/db-broker.sock` (0600).

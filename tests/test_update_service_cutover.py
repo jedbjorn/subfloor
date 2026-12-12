@@ -6,7 +6,6 @@ import io
 import json
 import os
 import sqlite3
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -24,28 +23,6 @@ class Stop(Exception):
     """Sentinel proving main reached the service cutover seam."""
 
 
-class DockerOwnerReleaseImportTest(unittest.TestCase):
-    def test_host_release_imports_do_not_resolve_the_inactive_database(self):
-        result = subprocess.run(
-            [sys.executable, "-c", """
-import sys
-from unittest.mock import patch
-sys.path.insert(0, sys.argv[1])
-import instance_state
-with (
-    patch.object(instance_state, 'darwin_owner_managed', return_value=True),
-    patch.object(instance_state, 'active_database_path', side_effect=AssertionError('DB lookup')),
-    patch.object(instance_state, 'maintenance_database_path', side_effect=AssertionError('DB lookup')),
-):
-    import update
-    import rollback
-    assert update.DB_PATH is None and rollback.DB_PATH is None
-""", str(ENGINE / "scripts")],
-            capture_output=True, text=True, timeout=10,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-
 class UpdateServiceCutoverTest(unittest.TestCase):
     def setUp(self):
         # The suite often runs inside a sandbox; these tests model the host.
@@ -61,6 +38,13 @@ class UpdateServiceCutoverTest(unittest.TestCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
+        # No test here may reach the real host lane: it reads this checkout's
+        # instance.json and pidfile, and on a Mac it stops the launchd review
+        # job. Unmocked, one test stopped the real review server (2026-10-05).
+        # A test that exercises the host lane patches it again itself.
+        host_stop = mock.patch.object(update, "stop_host_review_server", return_value=None)
+        host_stop.start()
+        self.addCleanup(host_stop.stop)
 
     def test_in_process_snapshot_runs_as_the_lease_holder(self):
         with mock.patch.object(snapshot_mod, "main", return_value=0) as main:
@@ -128,11 +112,6 @@ class UpdateServiceCutoverTest(unittest.TestCase):
             update, "stop_pm2_review_server", return_value=pm2_service
         ), mock.patch.object(
             update, "stop_docker_review_server", return_value=docker_service
-        ), mock.patch.object(
-            # The live module's host-runtime probe reads this checkout's real
-            # instance.json and pidfile; unmocked, this test stopped the real
-            # review server (2026-10-05). The host lane is not under test here.
-            update, "stop_host_review_server", return_value=None
         ), mock.patch.object(
             update.instance_state, "resolve", return_value=mock.Mock()
         ), mock.patch.object(
@@ -260,6 +239,82 @@ class UpdateServiceCutoverTest(unittest.TestCase):
         docker_start.assert_called_once_with(("/bin/docker", f"sc-{update.REPO_ROOT.name}"))
         health.assert_called_once_with()
         self.assertFalse(self.intent_path.exists())
+
+    def test_rerun_after_an_ownership_refusal_publishes_the_pin_and_relaunches(self):
+        # Flag #798: the gate refused at the snapshot step, after the
+        # migration and before the pin. The same command must then finish.
+        state = mock.Mock()
+        host = (str(update.REPO_ROOT / "sc"), "host")
+        target = "c" * 40
+        refusal = update.state_relocation.MaintenanceBusy(
+            "runtime_active: a live process still owns the canonical database "
+            "(pid 4242: helper); stop the repo runtime with ./sc down and retry"
+        )
+
+        def reconcile():
+            update.reconcile_under_cutover(
+                source=False,
+                target_sha=target,
+                worktrees=(),
+                target_source="file:///engine-source",
+            )
+
+        with mock.patch.object(
+            update.instance_state, "resolve", return_value=state
+        ), mock.patch.multiple(
+            update,
+            stop_docker_review_server=mock.Mock(return_value=None),
+            stop_pm2_review_server=mock.Mock(return_value=None),
+            # Running on the first attempt, already stopped on the rerun.
+            stop_host_review_server=mock.Mock(side_effect=[host, None]),
+            bind_cutover_state=mock.Mock(),
+            migrate_or_rebuild=mock.Mock(),
+            refresh_installed_brokers=mock.Mock(),
+            reconcile_database=mock.Mock(),
+            run_script=mock.Mock(),
+            snapshot_under_cutover=mock.Mock(side_effect=[refusal, None]),
+            publish_engine_provenance=mock.Mock(),
+            reconcile_linked_dispatchers=mock.Mock(),
+            start_pm2_review_server=mock.Mock(),
+            start_docker_review_server=mock.Mock(),
+            start_host_review_server=mock.Mock(),
+            require_restarted_runtime_health=mock.Mock(),
+        ), mock.patch.object(
+            update.state_relocation,
+            "exclusive_maintenance",
+            side_effect=lambda *_args, **_kwargs: contextlib.nullcontext(),
+        ), mock.patch.object(
+            update.state_relocation,
+            "relocate_legacy_state",
+            return_value=mock.Mock(database=update.DB_PATH),
+        ), mock.patch.object(
+            update.instance_state, "active_database_path", return_value=update.DB_PATH
+        ), mock.patch.object(
+            update.shell_alias, "install", return_value=[]
+        ), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(
+                SystemExit,
+                r"runtime remains stopped: runtime_active: .*\(pid 4242: helper\)",
+            ):
+                update.migrate_with_service_cutover(reconcile=reconcile)
+
+            update.migrate_or_rebuild.assert_called_once()
+            update.publish_engine_provenance.assert_not_called()
+            update.start_host_review_server.assert_not_called()
+            self.assertEqual(
+                json.loads(self.intent_path.read_text()),
+                {"runtimes": ["host"], "version": 1},
+            )
+
+            update.migrate_with_service_cutover(reconcile=reconcile)
+
+            self.assertEqual(update.snapshot_under_cutover.call_count, 2)
+            update.publish_engine_provenance.assert_called_once_with(
+                target, "file:///engine-source"
+            )
+            update.start_host_review_server.assert_called_once_with(host)
+            update.require_restarted_runtime_health.assert_called_once_with()
+            self.assertFalse(self.intent_path.exists())
 
     def test_absent_docker_container_is_recreated_through_normal_launch(self):
         completed = [
@@ -559,16 +614,10 @@ class UpdateServiceCutoverTest(unittest.TestCase):
             update.state_relocation, "require_bound_sandbox_state",
             side_effect=refusal,
         ) as gate, mock.patch.object(
-            update.instance_state, "darwin_owner_managed"
-        ) as owner, mock.patch.object(
-            update.instance_state, "native_owner_fence"
-        ) as fence, mock.patch.object(
             update, "_main", side_effect=AssertionError("update ran past the gate")
         ), self.assertRaises(SystemExit) as exit_:
             update.main(["--no-fetch"])
         gate.assert_called_once_with(update.ENGINE)
-        owner.assert_not_called()
-        fence.assert_not_called()
         self.assertIn("Run ./sc update on the host", str(exit_.exception.code))
 
     def test_post_stop_failure_keeps_both_runtimes_down(self):
@@ -620,7 +669,8 @@ class UpdateServiceCutoverTest(unittest.TestCase):
             mock.Mock(returncode=0, stdout="started\n", stderr=""),
             mock.Mock(returncode=0, stdout="true\n", stderr=""),
         ]
-        with mock.patch.object(
+        # The Docker sandbox runtime is Linux-only; macOS never asks it.
+        with mock.patch.object(update.sys, "platform", "linux"), mock.patch.object(
             update.shutil, "which", return_value="/bin/docker"
         ), mock.patch.object(
             update.subprocess, "run", side_effect=completed

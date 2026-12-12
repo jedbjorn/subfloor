@@ -71,7 +71,7 @@ REPORT = json.dumps({
     "steps": [
         {"name": "workspace", "ok": True, "detail": "C:\\SubfloorTest"},
         {"name": "winget", "ok": True, "detail": "v1.9"},
-        {"name": "windows-mcp", "ok": True, "detail": "listening on 127.0.0.1:8000"},
+        {"name": "dos-win-mcp", "ok": True, "detail": "listener on 127.0.0.1:8765"},
     ],
     "ok": True,
 })
@@ -568,6 +568,10 @@ class PasswordContainmentTest(AdoptTestBase):
         self.assertIn("PreferredAuthentications=password", argv)
         self.assertIn("NumberOfPasswordPrompts=1", argv)
         self.assertIn("BatchMode=no", argv)
+        # Flag #806: `--` after the destination, so the command that follows
+        # is sent to the guest and never read as an option of this ssh.
+        self.assertEqual(argv[-3:-1], [f"sctest@{ARP_IP}", "--"])
+        self.assertIn("administrators_authorized_keys", argv[-1])
 
     def test_askpass_temp_dir_is_removed_even_when_the_phase_fails(self):
         harness = Harness(self.root, key_auth=False)
@@ -652,8 +656,8 @@ class ProvisionAndVerifyTest(AdoptTestBase):
         self.assertEqual(harness.baked, [])
 
     def test_missing_mcp_listener_warns_and_adoption_continues(self):
-        """Windows-MCP registers a per-user LOGON task. On a guest with no
-        desktop session it is installed and correct but has never started, so
+        """The dos-win-mcp service starts at sign-in. On a guest with no
+        desktop session it is installed and correct but has not started, so
         a missing listener is a warning, not a reason to abandon a guest that
         is otherwise fully adopted."""
         harness = Harness(self.root, mcp_listening=False)
@@ -662,17 +666,17 @@ class ProvisionAndVerifyTest(AdoptTestBase):
         verify = next(p for p in value["phases"] if p["name"] == "verify")
         self.assertEqual(verify["status"], "done")
         self.assertIn("warning:", verify["detail"])
-        self.assertIn("127.0.0.1:8000", verify["detail"])
+        self.assertIn("127.0.0.1:8765", verify["detail"])
         self.assertEqual(len(value["warnings"]), 1)
-        self.assertIn("no Windows-MCP listener", value["warnings"][0])
-        self.assertIn("./sc vm exec", value["warnings"][0])
+        self.assertIn("no dos-win-mcp listener", value["warnings"][0])
+        self.assertIn("./sc vm exec -- dos-win-mcp service start", value["warnings"][0])
         # The block IS written and the baseline IS taken.
         self.assertIsNotNone(harness.written)
         self.assertEqual(harness.baked, ["baseline"])
         # And the operator sees it on the summary line.
         text = vm_adopt.human_report(value)
         self.assertIn("1 warning(s)", text)
-        self.assertIn("no Windows-MCP listener", text)
+        self.assertIn("no dos-win-mcp listener", text)
 
     def test_the_mcp_probe_counts_listeners_instead_of_comparing_to_null(self):
         """`(...) -ne $null` on an EMPTY array yields nothing at all under the
@@ -924,7 +928,7 @@ class AlreadyAdoptedTest(AdoptTestBase):
                 self.root / ".sc-state" / "local" / "vm" / "w10c-testing.key"
             ),
             "ssh_port": 22,
-            "mcp_port": 8000,
+            "mcp_port": 8765,
             "known_hosts_path": str(
                 self.root / ".sc-state" / "local" / "vm"
                 / "w10c-testing.known_hosts"

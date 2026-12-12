@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / ".super-coder"
 SKILLS = ENGINE / "assets" / "skills"
 SEED = ENGINE / "migrations" / "0001_seed_skills.sql"
-RESEED = ENGINE / "migrations" / "0294_vm_mcp_instance_port.sql"
+WINDOWS_RESEED = ENGINE / "migrations" / "0296_dos_win_mcp_skills.sql"
+RESEED = ENGINE / "migrations" / "0297_reseed_broker_host_policy_skills.sql"
 README = ROOT / "docs" / "README.md"
 REMOTE_SEATS_DOC = ENGINE / "docs" / "remote-seats.md"
 TAILNET_DOC = ENGINE / "docs" / "tailscale-broker.md"
@@ -27,12 +28,12 @@ RETIRED_DOCS = (
 )
 NEW_SKILLS = ("remote_seats", "tailscale_diagnostics", "windows_testing")
 # The trailing reseed carries only the skills the latest reseed rewrote.
-RESEED_SKILLS = ("windows_testing",)
-# `0001_seed_skills.sql` is regenerated only when the skill *set* changes, so a
-# body-only edit deliberately leaves 0001 carrying the previous text and the
-# trailing reseed carries the current one. Only skills no later reseed has
-# rewritten can be compared against the assets at 0001.
-SEED_SKILLS = tuple(name for name in NEW_SKILLS if name not in RESEED_SKILLS)
+RESEED_SKILLS = ("remote_seats", "tailscale_diagnostics")
+# `0001_seed_skills.sql` must carry the current text of every skill: `./sc
+# update` re-applies it after the migrations, so a stale 0001 reverts the
+# trailing reseed on every fork (tests/test_skills_freshness.py guards the
+# whole seed against assets/skills/).
+SEED_SKILLS = NEW_SKILLS
 RETIRED_GUIDANCE = re.compile(
     r"lease|forcecommand|sc vm test|acquire|release --force|baseline promote"
     r"|windows-test-client|windows_test_controller",
@@ -116,6 +117,14 @@ class SkillAssetTests(unittest.TestCase):
             self.assertIn(phrase, _flat(body))
         self.assertIsNone(RETIRED_GUIDANCE.search(body), RETIRED_GUIDANCE.search(body))
 
+    def test_remote_seats_names_who_adopts_a_vm(self) -> None:
+        """Decision #487: host-side Admin adopts on the FnB's word."""
+        body = _flat(_specs()["remote_seats"]["content"])
+        self.assertIn("Host-side Admin links the targets, and sets up and re-adopts a VM", body)
+        self.assertIn("the FnB decides when a shared baseline is refreshed", body)
+        self.assertIn("decision #487", body)
+        self.assertNotIn("The FnB links the targets", body)
+
     def test_remote_seats_carries_the_adoption_verbs_and_error_codes(self) -> None:
         """Spec #232: the posture-1 verb list and structured errors grew."""
         body = _flat(_specs()["remote_seats"]["content"])
@@ -178,15 +187,18 @@ class SkillAssetTests(unittest.TestCase):
             "./sc vm adopt", "bootstrap.ps1", ".subfloor/winbox.json",
             "winget_manifest", "mcp_port", "C:\\SubfloorTest",
             "## Authority", "decision #434", "decision #353",
-            "windows-mcp-server",
-            "windows-mcp install --transport streamable-http",
+            # The GUI server is dos-win-mcp: four tools, the served API
+            # reference, one caller at a time, and the service repair.
+            "`observe`", "`act`", "`wait`", "`execute_script`",
+            "winmcp://reference/api", "`busy`", "administrator rights",
+            "Windows 10 22H2", "dos-win-mcp service start",
             "./sc vm bake", "--command-file",
             "[Convert]::ToBase64String(...)",
             # The pin lives in .sc-state (callable_floor.read_engine_ref).
             "`.sc-state/engine.ref`",
-            # A LOGIN task: no desktop session means no listener, and that is
-            # a warning on a fully adopted guest, not a broken one.
-            "LOGIN task",
+            # The service starts at sign-in: no desktop session means no
+            # listener, and that is a warning on a fully adopted guest.
+            "starts at sign-in",
             # Guest paths take either separator; the key never reaches a shell.
             "C:/SubfloorTest/out.bin",
             "generated on the host and never handed to a shell",
@@ -198,6 +210,8 @@ class SkillAssetTests(unittest.TestCase):
         for retired in (
             "the engine installs nothing",
             "never install or reconfigure a guest",
+            "windows-mcp install", "windows-mcp-server", "\"mcp_port\": 8000",
+            "`mcp_port` 8000",
         ):
             with self.subTest(retired=retired):
                 self.assertNotIn(retired, body.lower())
@@ -222,7 +236,7 @@ class ReseedMigrationTests(unittest.TestCase):
             "(41,'remote_seats','old','fork',NULL,1,'stale',1),"
             "(99,'fork_windows_lab','local','fork',NULL,0,'bespoke body',0);"
         )
-        migration = RESEED.read_text()
+        migration = WINDOWS_RESEED.read_text() + RESEED.read_text()
         con.executescript(migration)
         con.executescript(migration)
 
@@ -234,7 +248,7 @@ class ReseedMigrationTests(unittest.TestCase):
             )
         }
         specs = _specs()
-        for name in RESEED_SKILLS:
+        for name in NEW_SKILLS:
             spec = specs[name]
             with self.subTest(skill=name):
                 self.assertEqual(
@@ -254,7 +268,11 @@ class ReseedMigrationTests(unittest.TestCase):
 
     def test_seed_and_reseed_agree_with_assets(self) -> None:
         specs = _specs()
-        for migration, names in ((SEED, SEED_SKILLS), (RESEED, RESEED_SKILLS)):
+        for migration, names in (
+            (SEED, SEED_SKILLS),
+            (WINDOWS_RESEED, ("windows_testing",)),
+            (RESEED, RESEED_SKILLS),
+        ):
             con = sqlite3.connect(":memory:")
             con.executescript(SKILL_SCHEMA + migration.read_text())
             for name in names:

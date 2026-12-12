@@ -27,7 +27,8 @@ $global:LASTEXITCODE = 0
 
 $script:Steps = @()
 # Directories a tool was installed into that the registry PATH does not name
-# (uv's tool bin dir is the standing example). Re-applied after every refresh.
+# (the per-user WindowsApps alias dir is the standing example). Re-applied
+# after every refresh.
 $script:PathExtras = @()
 $DetailLimit = 2000
 
@@ -132,7 +133,7 @@ function Update-PathFromRegistry {
     # running process. Refresh from Machine + User so later steps see them -
     # and re-prepend every remembered extra, because a refresh built purely
     # from the registry would otherwise drop a directory that is not in it
-    # (uv's tool bin dir being the one that bites).
+    # (the WindowsApps alias dir being the one that bites).
     $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     $user = [Environment]::GetEnvironmentVariable('Path', 'User')
     # Extras go AFTER the registry PATH. The per-user WindowsApps directory is
@@ -162,17 +163,83 @@ function Test-CommandPresent {
     return ($null -ne $found)
 }
 
-function Test-PythonVersionOk {
-    # True when the `python --version` text names 3.13 or newer. A NUMERIC
-    # comparison, never a version-shaped regex: `Python 3.130` and `Python 4.1`
-    # both have to answer correctly, and a pattern enumerating digits does not.
-    param([string]$Text)
-    if (-not $Text) { return $false }
-    if ($Text -notmatch 'Python\s+(\d+)\.(\d+)') { return $false }
-    $major = [int]$Matches[1]
-    $minor = [int]$Matches[2]
-    if ($major -gt 3) { return $true }
-    return ($major -eq 3 -and $minor -ge 13)
+function Wait-WingetAlias {
+    # The winget.exe execution alias appears in the per-user WindowsApps dir a
+    # moment after App Installer is registered; put the dir on PATH and wait
+    # for the alias for up to 30 seconds.
+    $aliasDir = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps'
+    Add-PathExtra -Directory $aliasDir
+    for ($attempt = 1; $attempt -le 6; $attempt++) {
+        if (Test-Path -LiteralPath (Join-Path $aliasDir 'winget.exe')) { break }
+        Start-Sleep -Seconds 5
+    }
+}
+
+function Install-Winget {
+    # Install App Installer (winget) for the current user from Microsoft's own
+    # winget-cli GitHub release: the msixbundle plus the dependency packages
+    # Microsoft publishes beside it (DesktopAppInstaller_Dependencies.zip:
+    # VCLibs, VCLibs UWPDesktop and the Windows App Runtime, one folder per
+    # architecture). No Store, no PowerShell Gallery. Returns
+    # @{ Ok; Detail } and never throws.
+    param([string]$Directory)
+    $release = 'https://github.com/microsoft/winget-cli/releases/latest/download'
+    $bundleName = 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle'
+    $depsName = 'DesktopAppInstaller_Dependencies.zip'
+    $arch = $env:PROCESSOR_ARCHITEW6432
+    if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+    switch ([string]$arch) {
+        'AMD64' { $archDir = 'x64' }
+        'ARM64' { $archDir = 'arm64' }
+        'x86' { $archDir = 'x86' }
+        default { return @{ Ok = $false; Detail = "unsupported processor architecture '$arch'" } }
+    }
+    if (-not $Directory) { return @{ Ok = $false; Detail = 'no download directory (workspace is empty)' } }
+    $stage = "create $Directory"
+    try {
+        if (-not (Test-Path -LiteralPath $Directory)) {
+            New-Item -ItemType Directory -Path $Directory -Force -ErrorAction Stop | Out-Null
+        }
+        $bundlePath = Join-Path $Directory $bundleName
+        $depsZip = Join-Path $Directory $depsName
+        $depsDir = Join-Path $Directory 'deps'
+        # Windows PowerShell 5.1 may still default to TLS 1.0; GitHub needs 1.2.
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $savedProgress = $ProgressPreference
+        $ProgressPreference = 'SilentlyContinue'
+        try {
+            foreach ($name in @($depsName, $bundleName)) {
+                $stage = "download $release/$name"
+                Write-Host "downloading $release/$name ..."
+                Invoke-WebRequest -Uri "$release/$name" -OutFile (Join-Path $Directory $name) -UseBasicParsing -ErrorAction Stop
+            }
+            $stage = "extract $depsName"
+            if (Test-Path -LiteralPath $depsDir) { Remove-Item -LiteralPath $depsDir -Recurse -Force -ErrorAction Stop }
+            Expand-Archive -LiteralPath $depsZip -DestinationPath $depsDir -Force -ErrorAction Stop
+            $depFiles = @(Get-ChildItem -LiteralPath (Join-Path $depsDir $archDir) -File -ErrorAction Stop |
+                Where-Object { $_.Extension -eq '.appx' -or $_.Extension -eq '.msix' } |
+                ForEach-Object { $_.FullName })
+            if ($depFiles.Count -eq 0) {
+                return @{ Ok = $false; Detail = "extract ${depsName}: no $archDir dependency packages in it" }
+            }
+            # A dependency already installed at a newer version is satisfied
+            # and skipped; only a missing or older one is installed.
+            $stage = 'Add-AppxPackage ' + $bundleName
+            Write-Host "installing $bundleName with $($depFiles.Count) dependency package(s) ..."
+            Add-AppxPackage -Path $bundlePath -DependencyPath $depFiles -ForceApplicationShutdown -ErrorAction Stop
+        } finally {
+            $ProgressPreference = $savedProgress
+        }
+        $pkg = Get-AppxPackage -Name 'Microsoft.DesktopAppInstaller' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $pkg) {
+            return @{ Ok = $false; Detail = 'Add-AppxPackage returned but Microsoft.DesktopAppInstaller is not registered for ' + $env:USERNAME }
+        }
+        Remove-Item -LiteralPath $Directory -Recurse -Force -ErrorAction SilentlyContinue
+        $depNames = ($depFiles | ForEach-Object { Split-Path -Leaf $_ }) -join ', '
+        return @{ Ok = $true; Detail = ('installed App Installer ' + $pkg.Version + ' from ' + $release + '/' + $bundleName + ' with ' + $depNames) }
+    } catch {
+        return @{ Ok = $false; Detail = ($stage + ': ' + $_.Exception.Message) }
+    }
 }
 
 Write-Host 'Subfloor winbox provisioning'
@@ -215,7 +282,7 @@ function Get-ConfigValue {
 $wingetManifest = Get-ConfigValue -Name 'winget_manifest' -Default $null
 $checks = @(Get-ConfigValue -Name 'checks' -Default @())
 $mcp = [bool](Get-ConfigValue -Name 'mcp' -Default $true)
-$mcpPort = [int](Get-ConfigValue -Name 'mcp_port' -Default 8000)
+$mcpPort = [int](Get-ConfigValue -Name 'mcp_port' -Default 8765)
 $workspace = [string](Get-ConfigValue -Name 'workspace' -Default 'C:\SubfloorTest')
 
 Write-Host "config: $configDetail"
@@ -266,12 +333,7 @@ if (-not $wingetPresent) {
         } catch {
             $wingetNotes += ('App Installer re-register failed: ' + $_.Exception.Message)
         }
-        $aliasDir = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps'
-        Add-PathExtra -Directory $aliasDir
-        for ($attempt = 1; $attempt -le 6; $attempt++) {
-            if (Test-Path -LiteralPath (Join-Path $aliasDir 'winget.exe')) { break }
-            Start-Sleep -Seconds 5
-        }
+        Wait-WingetAlias
         # Resolve again AFTER the registration and the PATH change: the whole
         # point of the block above is that `winget` was not resolvable before.
         $wingetPresent = Test-CommandPresent -Name 'winget'
@@ -279,6 +341,31 @@ if (-not $wingetPresent) {
         $wingetNotes += 'App Installer package not present on this machine'
     }
 }
+$wingetInstalled = $false
+$wingetInstallError = $null
+if (-not $wingetPresent -and $wingetManifest) {
+    # A declared manifest needs winget, so adoption installs it rather than
+    # stopping for a person to do it (decision #491). The step fails only
+    # when this install fails, and says which part failed.
+    Write-Host 'winget not found and winget_manifest is declared; installing App Installer ...'
+    # String-only combine: Join-Path resolves the drive and would throw outside
+    # Install-Winget for a workspace on a missing drive.
+    $install = Install-Winget -Directory ([IO.Path]::Combine($workspace, 'winget-install'))
+    if ($install.Ok) {
+        $wingetNotes += $install.Detail
+        Wait-WingetAlias
+        $wingetPresent = Test-CommandPresent -Name 'winget'
+        if ($wingetPresent) {
+            $wingetInstalled = $true
+        } else {
+            $wingetInstallError = $install.Detail + ', but winget still does not resolve'
+        }
+    } else {
+        $wingetInstallError = $install.Detail
+    }
+}
+# One path for "winget is present now", whether it was there already, came
+# back with the re-registration, or was just installed.
 if ($wingetPresent) {
     # Same per-user gap for the source index: Microsoft.Winget.Source is
     # provisioned machine-wide but a first-time account has no registration,
@@ -298,17 +385,18 @@ if ($wingetPresent) {
     }
     $wingetVersion = Invoke-Native -Exe 'winget' -Arguments @('--version')
     $detail = 'present ' + (Get-Truncated -Text $wingetVersion.Output)
+    if ($wingetInstalled) { $detail = 'installed winget; ' + $detail }
     if ($wingetNotes.Count -gt 0) { $detail = $detail + '; ' + ($wingetNotes -join '; ') }
     Add-StepResult -Name 'winget' -Ok $true -Detail $detail
-} elseif ((-not $wingetManifest) -and (-not $mcp)) {
-    # Nothing declared in winbox.json needs winget, so its absence is not a
-    # failure - reporting one would fail an adoption that has everything the
-    # fork actually asked for.
-    $detail = 'not present; nothing declared needs it (no winget_manifest, mcp off)'
+} elseif (-not $wingetManifest) {
+    # Nothing declared in winbox.json needs winget (dos-win-mcp ships its own
+    # installer), so its absence is not a failure - reporting one would fail
+    # an adoption that has everything the fork actually asked for.
+    $detail = 'not present; nothing declared needs it (no winget_manifest)'
     if ($wingetNotes.Count -gt 0) { $detail = $detail + ' (' + ($wingetNotes -join '; ') + ')' }
     Add-StepResult -Name 'winget' -Ok $true -Detail $detail
 } else {
-    $detail = 'winget not found. Install App Installer from the Microsoft Store (https://aka.ms/getwinget); the engine does not install winget because it needs the Store or an MSIX bundle.'
+    $detail = 'winget not found and installing it failed: ' + $wingetInstallError
     if ($wingetNotes.Count -gt 0) { $detail = $detail + ' (' + ($wingetNotes -join '; ') + ')' }
     Add-StepResult -Name 'winget' -Ok $false -Detail $detail
 }
@@ -346,97 +434,79 @@ if (-not $wingetManifest) {
     }
 }
 
-# --- Step 4: Windows-MCP ----------------------------------------------------
+# --- Step 4: dos-win-mcp ----------------------------------------------------
+# The GUI server the managed `windows-mcp` harness entry reaches through the
+# tunnel. Always the latest release: the installer upgrades in place, so it
+# runs on every adoption with no skip logic. It installs per user under
+# %LOCALAPPDATA%\Programs\dos-win-mcp and registers a service that serves
+# Streamable HTTP at /mcp on 127.0.0.1:<mcp_port>.
 
 if (-not $mcp) {
-    Add-StepResult -Name 'windows-mcp' -Ok $true -Detail 'mcp disabled in winbox.json; skipped'
-} elseif (-not $wingetPresent) {
-    Add-StepResult -Name 'windows-mcp' -Ok $false -Detail 'skipped: winget is required to install Python and uv'
+    Add-StepResult -Name 'dos-win-mcp' -Ok $true -Detail 'mcp disabled in winbox.json; skipped'
 } else {
     $mcpOk = $true
     $mcpNotes = @()
     $listenerMissing = $false
+    $setupUrl = 'https://github.com/jedbjorn/dos-win-mcp/releases/latest/download/dos-win-mcp-setup.exe'
+    $setupPath = Join-Path $workspace 'dos-win-mcp-setup.exe'
 
-    # Python 3.13+ (windows-mcp requires it).
-    $pythonVersion = Invoke-Native -Exe 'python' -Arguments @('--version')
-    $versionText = [string]$pythonVersion.Output
-    $pythonOk = ($pythonVersion.ExitCode -eq 0 -and (Test-PythonVersionOk -Text $versionText))
-    if ($pythonOk) {
-        $mcpNotes += ('python ok: ' + $versionText.Trim())
-    } else {
-        Write-Host 'installing Python 3.13 ...'
-        $install = Invoke-Native -Exe 'winget' -Arguments @(
-            'install', '--id', 'Python.Python.3.13', '-e',
-            '--accept-package-agreements', '--accept-source-agreements',
-            '--disable-interactivity'
-        )
-        Update-PathFromRegistry
-        $recheck = Invoke-Native -Exe 'python' -Arguments @('--version')
-        if ($recheck.ExitCode -eq 0 -and (Test-PythonVersionOk -Text ([string]$recheck.Output))) {
-            $mcpNotes += ('python installed: ' + ([string]$recheck.Output).Trim())
-        } else {
-            $mcpOk = $false
-            $mcpNotes += ('python 3.13+ unavailable after install: ' + [string]$install.Output)
+    Write-Host "downloading $setupUrl ..."
+    try {
+        # Windows PowerShell 5.1 may still default to TLS 1.0; GitHub needs 1.2.
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $savedProgress = $ProgressPreference
+        $ProgressPreference = 'SilentlyContinue'
+        try {
+            Invoke-WebRequest -Uri $setupUrl -OutFile $setupPath -UseBasicParsing -ErrorAction Stop
+        } finally {
+            $ProgressPreference = $savedProgress
         }
+        $mcpNotes += "downloaded $setupPath"
+    } catch {
+        $mcpOk = $false
+        $mcpNotes += ('download failed: ' + $_.Exception.Message)
     }
 
-    # uv
     if ($mcpOk) {
-        if (Test-CommandPresent -Name 'uv') {
-            $mcpNotes += 'uv present'
-        } else {
-            Write-Host 'installing uv ...'
-            $install = Invoke-Native -Exe 'winget' -Arguments @(
-                'install', '--id', 'astral-sh.uv', '-e',
-                '--accept-package-agreements', '--accept-source-agreements',
-                '--disable-interactivity'
-            )
-            Update-PathFromRegistry
-            if (Test-CommandPresent -Name 'uv') {
-                $mcpNotes += 'uv installed'
+        # No `service stop` first: checked on a Windows 10 seat, the
+        # installer upgrades over the running service itself (exit 0) and
+        # restarts it.
+        Write-Host "running dos-win-mcp-setup.exe /PORT=$mcpPort ..."
+        $setupArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MODE=quiet', "/PORT=$mcpPort")
+        $setupCode = $null
+        try {
+            # WaitForExit on the installer itself, never Start-Process -Wait:
+            # under 5.1 -Wait also waits for every descendant, and the service
+            # the installer starts never exits. Reading Handle first keeps
+            # ExitCode available once the process has gone.
+            $proc = Start-Process -FilePath $setupPath -ArgumentList $setupArgs -PassThru -ErrorAction Stop
+            $null = $proc.Handle
+            if ($proc.WaitForExit(600000)) {
+                $setupCode = [int]$proc.ExitCode
             } else {
                 $mcpOk = $false
-                $mcpNotes += ('uv unavailable after install: ' + [string]$install.Output)
+                $mcpNotes += 'installer still running after 10 minutes'
             }
-        }
-    }
-
-    # windows-mcp tool
-    if ($mcpOk) {
-        Write-Host 'installing windows-mcp ...'
-        $tool = Invoke-Native -Exe 'uv' -Arguments @('tool', 'install', '--upgrade', 'windows-mcp')
-        if ($tool.ExitCode -ne 0) {
+        } catch {
             $mcpOk = $false
-            $mcpNotes += ('uv tool install windows-mcp failed: ' + [string]$tool.Output)
-        } else {
-            $mcpNotes += 'uv tool install windows-mcp ok'
-            # uv puts tool shims in its own bin dir (%USERPROFILE%\.local\bin),
-            # which an SSH session never has on PATH (observed on halo: the
-            # shim exists but 'windows-mcp' is not recognised). Remember it so
-            # a later registry refresh cannot drop it again.
-            $uvBin = Invoke-Native -Exe 'uv' -Arguments @('tool', 'dir', '--bin')
-            if ($uvBin.ExitCode -eq 0) {
-                $binDir = ([string]$uvBin.Output).Trim()
-                if ($binDir -and (Test-Path -LiteralPath $binDir)) {
-                    Add-PathExtra -Directory $binDir
-                    $mcpNotes += ('uv bin on PATH: ' + $binDir)
+            $mcpNotes += ('installer did not run: ' + $_.Exception.Message)
+        }
+        if ($null -ne $setupCode) {
+            switch ($setupCode) {
+                0 { $mcpNotes += 'installer exit 0' }
+                7 {
+                    $mcpOk = $false
+                    $mcpNotes += 'installer exit 7: files in use, nothing changed'
+                }
+                9 {
+                    $mcpOk = $false
+                    $mcpNotes += 'installer exit 9: installed, but a service step failed'
+                }
+                default {
+                    $mcpOk = $false
+                    $mcpNotes += "installer exit $setupCode"
                 }
             }
-        }
-    }
-
-    # Register and start the per-user login task on the guest loopback only.
-    if ($mcpOk) {
-        Write-Host "registering windows-mcp on 127.0.0.1:$mcpPort ..."
-        $register = Invoke-Native -Exe 'windows-mcp' -Arguments @(
-            'install', '--transport', 'streamable-http',
-            '--host', '127.0.0.1', '--port', [string]$mcpPort
-        )
-        if ($register.ExitCode -ne 0) {
-            $mcpOk = $false
-            $mcpNotes += ('windows-mcp install failed: ' + [string]$register.Output)
-        } else {
-            $mcpNotes += 'windows-mcp install ok'
         }
     }
 
@@ -457,19 +527,18 @@ if (-not $mcp) {
         if ($listening) {
             $mcpNotes += "listener on 127.0.0.1:$mcpPort"
         } else {
-            # NOT a failure. `windows-mcp install` registers a per-user LOGON
-            # task, so on a guest with no interactive desktop session the tool
-            # is installed and correct and has simply never started. Adoption
-            # continues and the host reports this as a warning; the recovery
-            # is a console login, or re-running the install over `./sc vm exec`
-            # once a session exists.
+            # NOT a failure. The service starts at sign-in, so on a guest with
+            # no interactive desktop session it is installed and correct and
+            # has simply not started. Adoption continues and the host reports
+            # this as a warning; the recovery is `dos-win-mcp service start`
+            # over `./sc vm exec`, or a console login.
             $listenerMissing = $true
             $mcpNotes += 'WARNING: installed but no listener yet; a desktop login session may be required'
         }
     }
 
-    Add-StepResult -Name 'windows-mcp' -Ok $mcpOk -Detail ($mcpNotes -join '; ')
-    if ($listenerMissing) { Write-Host 'windows-mcp: no listener yet (see the warning above)' }
+    Add-StepResult -Name 'dos-win-mcp' -Ok $mcpOk -Detail ($mcpNotes -join '; ')
+    if ($listenerMissing) { Write-Host 'dos-win-mcp: no listener yet (see the warning above)' }
 }
 
 # --- Step 5: declared checks ------------------------------------------------

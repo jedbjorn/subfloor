@@ -10,7 +10,6 @@ import secrets
 import shutil
 import sqlite3
 import stat
-import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
@@ -19,11 +18,12 @@ from datetime import datetime, timezone
 from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 from pathlib import Path
 
+import database_owners
 import instance_state
 
 RECEIPT_VERSION = 1
 GENERATION_LENGTH = 32
-DATABASE_SUFFIXES = ("", "-wal", "-shm", "-journal")
+DATABASE_SUFFIXES = database_owners.DATABASE_SUFFIXES
 
 
 class RelocationError(RuntimeError):
@@ -173,19 +173,6 @@ def exclusive_maintenance(
 
 
 @contextmanager
-def native_maintenance(
-    engine: Path, *, command: str, state: instance_state.InstanceState | None = None,
-) -> Iterator[None]:
-    """Keep the installation's Mac fence and owner lease through maintenance."""
-    with instance_state.native_owner_fence(engine) as native:
-        lease_state = state or instance_state.maintenance_state(engine)
-        if native is not None and lease_state != native:
-            raise RelocationError("maintenance state does not match the fenced Mac owner")
-        with exclusive_maintenance(lease_state, command=command):
-            yield
-
-
-@contextmanager
 def shared_runtime(
     state: instance_state.InstanceState,
     *,
@@ -229,22 +216,7 @@ def refuse_live_database_owners(
     """Refuse a legacy process holding the DB or a SQLite sidecar open."""
     targets = tuple(Path(str(database) + suffix) for suffix in DATABASE_SUFFIXES)
     if sys.platform == "darwin":
-        existing = [str(path) for path in targets if path.exists()]
-        if not existing:
-            return
-        try:
-            result = subprocess.run(
-                ["/usr/sbin/lsof", "-nP", "-w", "-Fp", "--", *existing],
-                capture_output=True, text=True, check=False, timeout=10,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise MaintenanceBusy(f"could not inspect live database ownership: {exc}") from exc
-        owners = set(result.stdout.splitlines()) - {f"p{os.getpid()}"}
-        if owners or result.returncode not in (0, 1) or result.stderr:
-            raise MaintenanceBusy(
-                "runtime_active: could not prove exclusive database ownership; "
-                "stop the repo runtime with ./sc down and retry"
-            )
+        database_owners.refuse(database)
         return
     identities = _database_identities(targets)
     if not identities or not proc_root.exists():
@@ -558,7 +530,7 @@ def relocate_legacy_state(
     lease = (
         nullcontext()
         if lease_held
-        else native_maintenance(engine, state=resolved, command=command)
+        else exclusive_maintenance(resolved, command=command)
     )
     with lease:
         receipt = _read_receipt(resolved)
@@ -658,7 +630,7 @@ def restore_legacy_for_old_floor(
     lease = (
         nullcontext()
         if lease_held
-        else native_maintenance(engine, state=state, command="rollback-to-legacy")
+        else exclusive_maintenance(state, command="rollback-to-legacy")
     )
     with lease:
         refuse_live_database_owners(state.database, proc_root=proc_root)

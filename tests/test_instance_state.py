@@ -417,6 +417,24 @@ class InstanceStateResolverTests(unittest.TestCase):
         ):
             self.resolve()
 
+    def test_refuses_a_readable_vendor_directory_and_names_the_fix(self):
+        # Flag #804: the refusal stays, and it tells the operator which
+        # directory and which command, on one line.
+        vendor = self.state_home / "subfloor"
+        vendor.mkdir(parents=True)
+        os.chmod(vendor, 0o755)
+
+        with self.assertRaises(instance_state.InstanceStateError) as refusal:
+            self.resolve()
+
+        message = str(refusal.exception)
+        self.assertIn(f"non-private private state namespace {vendor}", message)
+        self.assertIn("mode is 0755", message)
+        self.assertIn(f"chmod 700 {vendor}", message)
+        self.assertNotIn("\n", message)
+        self.assertEqual(stat.S_IMODE(vendor.stat().st_mode), 0o755)
+        self.assertFalse((vendor / "instances").exists())
+
     def test_refuses_unclaimed_or_foreign_state(self):
         root = self.state_home / "subfloor" / "instances" / self.fixed_id
         root.mkdir(parents=True, mode=0o700)

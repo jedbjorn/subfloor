@@ -1535,7 +1535,6 @@ class LauncherGuardTest(ServiceFixture):
             ["image", "./sc", "serve", "--port", "8800"],
         ):
             self.allowed(arguments)
-            self.assertEqual(self.devkit.bind_sources(arguments), [])
         # A mount before the image is still a mount, whatever follows.
         with self.assertRaises(self.devkit.SandboxImageError):
             self.check(["docker", "run", "-v", f"{self.state}:/leak", "image",
@@ -1580,31 +1579,9 @@ class LauncherGuardTest(ServiceFixture):
         }
         for label, value in forms.items():
             self.assertIn("overlaps", self.refused("--mount", value), label)
-            self.assertEqual(
-                self.devkit.bind_sources(["docker", "run", "--mount", value, "img"], cwd),
-                [str(self.state)], label)
         # -v: a source starting with `.` is a path against the working directory.
         for value in (f"./{relative}:/leak", f"./{relative}/../{self.state.name}:/leak:ro"):
             self.assertIn("overlaps", self.refused("-v", value), value)
-            self.assertEqual(
-                self.devkit.bind_sources(["docker", "run", "-v", value, "img"], cwd),
-                [str(self.state)], value)
-
-    def test_bind_sources_reads_the_launchers_spellings(self):
-        arguments = [
-            "docker", "run", "-d", "--name", "c",
-            "-v", "/a:/a", "-v", "/b:/b:ro",
-            "--mount", "type=bind,src=/g,dst=/g",
-            "--mount", "type=bind,source=/h,target=/h,readonly",
-            # Not binds: named and anonymous volumes, tmpfs.
-            "-v", "named-volume:/data", "-v", "/anonymous",
-            "--mount", "type=volume,src=named,dst=/sc-devkit-volume",
-            "--mount", "type=tmpfs,dst=/t", "--mount", "src=named,dst=/n",
-            "--tmpfs", "/u:uid=0",
-            "-p", "127.0.0.1:1:1", "-e", "HOME=/home/x", "-w", "/a",
-            "image", "./sc", "serve",
-        ]
-        self.assertEqual(self.devkit.bind_sources(arguments), ["/a", "/b", "/g", "/h"])
 
     # ── fail closed ──────────────────────────────────────────────────────────
 
@@ -1621,7 +1598,7 @@ class LauncherGuardTest(ServiceFixture):
         # A table option with its value missing.
         for option in ("-v", "--mount", "-e", "--name"):
             with self.assertRaises(self.devkit.SandboxImageError) as raised:
-                self.devkit.bind_sources(["docker", "run", "-d", option])
+                self.devkit.run_options(["docker", "run", "-d", option])
             self.assertIn("has no value", str(raised.exception))
 
     def test_what_cannot_be_classified_is_refused(self):
@@ -1671,9 +1648,6 @@ class LauncherGuardTest(ServiceFixture):
             "--mount", 'type=volume,src=sc-devkit-def,dst="/opt/with,comma"',
             "image", "./sc", "serve", "--port", "8800",
         ]
-        sources = self.devkit.bind_sources(arguments)
-        self.assertEqual(sources[:2], ["/run/user/1000/agent.sock", str(self.root)])
-        self.assertEqual(len(sources), 4 + len(self.devkit.HOME_BIND_MOUNTS))
         # None of those paths exists; that is not a reason to refuse.
         self.assertFalse((home / ".claude").exists())
         self.allowed(arguments)

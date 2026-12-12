@@ -45,11 +45,12 @@ reset, or snapshot instead of improvising one.
 
 ## Set up once per fork
 
-The FnB links the targets. The `vm` and `remote` commands each write only
-their own block of the gitignored `instance.json`; `./sc ts init` writes the
-host-private `ts` policy instead. Each reports whether its broker is up plus
-the command that starts it (`./sc vm-broker-up`, or `./sc ts-broker-up` for
-`ts`).
+Host-side Admin links the targets, and sets up and re-adopts a VM, on the
+FnB's word. Only the FnB decides when a shared baseline is refreshed
+(decision #487). The `vm` and `remote` commands each write only their own block of the
+gitignored `instance.json`. `./sc ts init` writes the host-private `ts`
+policy. Each reports whether its broker is up and how to start it
+(`./sc vm-broker-up` or `./sc ts-broker-up`).
 
 ```bash
 ./sc vm adopt --domain <libvirt-domain> --ssh-user <guest-account>

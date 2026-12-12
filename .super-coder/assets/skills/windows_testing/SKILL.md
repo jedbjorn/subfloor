@@ -1,6 +1,6 @@
 ---
 name: windows_testing
-description: Windows-only add-on to remote_seats — two-command guest adoption, the shell's authority over the box, PowerShell exec conventions, capture, and the managed Windows-MCP GUI transport for a posture 1 Windows VM. Opt-in; load with remote_seats.
+description: Windows-only add-on to remote_seats — two-command guest adoption, the shell's authority over the box, PowerShell exec conventions, capture, and the dos-win-mcp GUI transport (observe, act, wait, execute_script) for a posture 1 Windows VM. Opt-in; load with remote_seats.
 category: substrate
 command: sc vm
 common: false
@@ -52,13 +52,13 @@ optional:
   "winget_manifest": "winget-manifest.json",
   "checks": ["dotnet --version", "git --version"],
   "mcp": true,
-  "mcp_port": 8000,
+  "mcp_port": 8765,
   "workspace": "C:\\SubfloorTest"
 }
 ```
 
 Defaults: `winget_manifest` is `winget-manifest.json` at the repo root when that
-file exists, else none; `checks` empty; `mcp` true; `mcp_port` 8000; `workspace`
+file exists, else none; `checks` empty; `mcp` true; `mcp_port` 8765; `workspace`
 `C:\SubfloorTest`. The declared `checks` are also what `./sc vm status` runs as
 the toolchain check — none declared means the check passes with "no checks
 declared". Each entry is a command line run through the guest's `cmd.exe`, so it
@@ -121,7 +121,7 @@ file under `.sc-state/local/vm-captures/`; an explicit `--output` must stay
 there. Installers and dialogs show state on screen, so capture before and after
 a GUI step and after any timeout.
 
-## Windows-MCP transport
+## GUI transport (dos-win-mcp)
 
 ```bash
 ./sc vm mcp status      # adapter, tunnel, relay, endpoint — read-only
@@ -129,23 +129,43 @@ a GUI step and after any timeout.
 ./sc vm mcp down        # stop relay and tunnel; reports each separately
 ```
 
-Supported harnesses receive a managed `windows-mcp` adapter definition;
-`mcp up` is what brings that endpoint online (in a sandbox it also runs the
-in-container relay on this fork's `vm_mcp_port`). Do not add an MCP server by hand or
-edit harness configuration. Drive the GUI through the MCP tools by element,
-verify each step with a capture, and `mcp down` before `reset`.
+The guest runs dos-win-mcp, which serves Streamable HTTP at `/mcp` on the
+guest's loopback port `mcp_port` (8765) only; the tunnel is the only route in.
+Supported harnesses receive a managed adapter definition still named
+`windows-mcp` — a label for the GUI server, not the old program. `mcp up` is
+what brings that endpoint online (in a sandbox it also runs the in-container
+relay on this fork's `vm_mcp_port`). Do not add an MCP server by hand or edit
+harness configuration. Verify GUI steps with a capture when it matters, and
+`mcp down` before `reset`.
 
-Provisioning installs the guest side as the per-user login task
-`windows-mcp-server`, listening on the guest's loopback only; the tunnel is the
-only route in. Because it is a LOGIN task, a guest with no interactive desktop
-session has it installed and correct and never started — adoption reports that
-as a warning and finishes, so a freshly adopted guest with no listener is
-expected, not broken. `./sc vm mcp up` is what reports readiness. When it finds
-no listener, log the adopting account in on the console, or re-run the install
-yourself over exec:
+The server has four tools:
+
+- `observe` — the window list and a numbered view of the window you name.
+- `act` — act on a numbered control from the last `observe`.
+- `wait` — wait for anything that takes time (a window, a control, a state)
+  instead of sleeping and re-observing.
+- `execute_script` — loops and bulk reads in one call.
+
+The script API `execute_script` accepts is served by the server itself as the
+resource `winmcp://reference/api`; read it there rather than guessing.
+
+The server takes one call at a time per seat. A `busy` answer means another
+caller has the desktop: follow the sharing rule in `remote_seats` and do not
+retry in a loop. On an adopted guest the service runs with administrator
+rights, so any program it starts is elevated. It is tested on Windows 10 22H2
+only.
+
+Provisioning installs the newest dos-win-mcp on every adoption, in place.
+The service starts at sign-in, so a guest with no interactive desktop session
+has it installed and correct but not started — adoption reports that as a
+warning and finishes, so a freshly adopted guest with no listener is expected,
+not broken. `./sc vm mcp up` is what reports readiness. When it finds no
+listener, start the service over exec, or log the adopting account in on the
+console when no desktop session exists:
 
 ```bash
-./sc vm exec -- windows-mcp install --transport streamable-http --host 127.0.0.1 --port <mcp_port>
+./sc vm exec -- dos-win-mcp service start
+./sc vm exec -- dos-win-mcp service status --json
 ```
 
 That is a legitimate repair under Authority above, not a workaround. Report what

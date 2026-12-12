@@ -118,6 +118,15 @@ class Handler(BaseHTTPRequestHandler):
     def _guard(self, action) -> None:
         try:
             action()
+        except vm.ArgvRefused as refused:
+            # A saved or candidate value of a shape ssh, scp or virsh could
+            # read as an option (flag #806). Every verb reports that itself
+            # before it builds an argv; this is the same answer for a path
+            # that did not. Nothing was run, so it is a result, not a fault.
+            self._log("argv_refused")
+            self._send(200, {
+                "ok": False, "error": "argv_refused", "output": str(refused),
+            })
         except Exception as exc:  # noqa: BLE001 — broker boundary survives verb faults
             self._log("handler_error", error=type(exc).__name__)
             self._send(500, {"ok": False, "error": "broker request failed"})
@@ -195,7 +204,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/exec":
             b = self._body()
             return self._mutate(
-                lambda: vm.do_exec(b.get("command", ""), int(b.get("timeout", 120)))
+                lambda: vm.do_exec(b.get("command", ""), b.get("timeout", 120))
             )
         if self.path == "/start":
             return self._mutate(vm.do_start)

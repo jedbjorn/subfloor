@@ -878,11 +878,10 @@ def engine_users() -> list[dict]:
     import instance_state  # noqa: PLC0415  (scripts/, on sys.path)
 
     try:
-        with instance_state.native_database_access(engine_ops.ENGINE, command="host-auth-users"):
-            path = instance_state.active_database_path(engine_ops.ENGINE)
-            return _engine_users_at(path)
+        path = instance_state.active_database_path(engine_ops.ENGINE)
     except instance_state.InstanceStateError as exc:
         raise engine_ops.StateError(str(exc)) from exc
+    return _engine_users_at(path)
 
 
 def _engine_users_at(path: Path) -> list[dict]:

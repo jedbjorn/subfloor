@@ -8,8 +8,8 @@ guest with sane defaults:
 
     winget_manifest  winget-manifest.json at the repo root when it exists
     checks           []          verification commands, run over ssh
-    mcp              true        install + register Windows-MCP in the guest
-    mcp_port         8000        guest loopback port for Windows-MCP
+    mcp              true        install dos-win-mcp in the guest
+    mcp_port         8765        guest loopback port for dos-win-mcp
     workspace        C:\\SubfloorTest   guest working directory
 
 `load()` resolves and validates; `parse_report()` reads back the single JSON
@@ -28,7 +28,7 @@ from pathlib import Path
 CONFIG_RELATIVE_PATH = Path(".subfloor") / "winbox.json"
 DEFAULT_MANIFEST_NAME = "winget-manifest.json"
 DEFAULT_WORKSPACE = "C:\\SubfloorTest"
-DEFAULT_MCP_PORT = 8000
+DEFAULT_MCP_PORT = 8765
 
 # A guest path is absolute when it names a drive (C:\...) or a UNC share
 # (\\server\share). Anything else would resolve against whatever directory the

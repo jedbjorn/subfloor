@@ -76,20 +76,19 @@ class LegacyUpdateCompatTest(unittest.TestCase):
                 config.write_text('{"runtime": "host"}')
                 self.assertEqual("host", read_mode(config))
 
-    def test_materialized_runtime_honors_current_mac_owner_and_errors(self) -> None:
-        current_state = types.ModuleType("instance_state")
-        current_state.darwin_active_owner = mock.Mock(return_value="docker")
-        with mock.patch.dict(sys.modules, {"instance_state": current_state}):
+    def test_materialized_runtime_answers_host_on_mac_without_engine_state(self) -> None:
+        # An older updater keeps its own instance_state loaded and may import
+        # this runtime.py after materializing. On a Mac it must answer host
+        # from the platform alone, whatever that older module offers.
+        old_state = mock.NonCallableMock(spec=[])
+        with mock.patch.dict(sys.modules, {"instance_state": old_state}):
             read_mode = runpy.run_path(str(SCRIPTS / "runtime.py"))["read_mode"]
             read_mode.__globals__["sys"] = types.SimpleNamespace(platform="darwin")
             with tempfile.TemporaryDirectory() as td:
                 config = Path(td) / "instance.json"
-                config.write_text('{"runtime": "host"}')
-                self.assertEqual("sandbox", read_mode(config))
-                current_state.darwin_active_owner.assert_called_once_with(config.parent)
-                current_state.darwin_active_owner.side_effect = AttributeError("broken current owner selector")
-                with self.assertRaisesRegex(AttributeError, "broken current owner selector"):
-                    read_mode(config)
+                config.write_text('{"runtime": "sandbox", "darwin_owner_managed": true}')
+                self.assertEqual("host", read_mode(config))
+                self.assertEqual("host", read_mode(Path(td) / "missing.json"))
 
     def test_old_visual_qa_reader_can_cross_retirement(self) -> None:
         """The old loaded updater still reads both templates after materialize."""

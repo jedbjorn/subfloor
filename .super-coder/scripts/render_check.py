@@ -220,4 +220,4 @@ def main() -> int:
 if __name__ == "__main__":
     from cli_entry import run_cli
 
-    raise SystemExit(run_cli(main, native_database=ENGINE))
+    raise SystemExit(run_cli(main))
