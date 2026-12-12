@@ -951,6 +951,24 @@ class HeadlessSessionFailureTest(unittest.TestCase):
             self.assertIn("unknown option", str(raised.exception))
             open_db.assert_not_called()
 
+    def test_help_prints_usage_before_any_launch_state(self) -> None:
+        for argv in (["--headless", "--help"], ["--headless", "pln1", "-h"],
+                     ["--help"]):
+            with self.subTest(argv=argv), mock.patch.object(
+                    run.sys, "argv", ["run.py", *argv]
+                ), mock.patch.object(run, "open_db") as open_db, \
+                    mock.patch.object(run.global_pointer, "reconcile") as pointers, \
+                    mock.patch.object(run.callable_floor,
+                                      "require_callable_floor") as floor, \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                run.main()
+            self.assertIn("Usage:", out.getvalue())
+            open_db.assert_not_called()
+            pointers.assert_not_called()
+            floor.assert_not_called()
+        # A prompt that merely reads "--help" is a prompt, not a help request.
+        self.assertFalse(run._asks_for_help(["--headless", "pln1", "-p", "--help"]))
+
     def test_sc_run_exits_before_worktree_or_harness_artifacts(self) -> None:
         con = mock.Mock()
         con.execute.return_value.fetchall.return_value = []

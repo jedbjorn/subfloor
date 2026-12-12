@@ -341,7 +341,7 @@ Act on the code.
 | `snapshot_protected`, `snapshot_name_invalid` | a lifecycle guard tripped; the baseline is redefined with `bake`, not deleted |
 | `snapshot_live_unsupported` | libvirt refused a live internal snapshot (UEFI pflash, non-migratable CPU flags); the normal case on many hosts. Checkpoint offline: `mcp down` if up, `stop`, `snapshot create <name>`, `start`; `reset <name> --running` restores it booted |
 | `stop_timeout`, `reset_result_unknown` | the final state was not confirmed; read `status` |
-| `adopt_guest_not_found` | no address resolved from the lease table, ARP or `--ssh-host` |
+| `adopt_guest_not_found` | no address resolved from the lease table, ARP, `--ssh-host` or the saved vm block |
 | `adopt_ssh_timeout` | the guest never answered on TCP 22 inside the wait window — the bootstrap line has not run yet |
 | `adopt_key_install_failed` | the password-authenticated key install did not take |
 | `adopt_provision_failed` | `provision.ps1` reported a failed step |

@@ -28,11 +28,11 @@ RETIRED_DOCS = (
 NEW_SKILLS = ("remote_seats", "tailscale_diagnostics", "windows_testing")
 # The trailing reseed carries only the skills the latest reseed rewrote.
 RESEED_SKILLS = ("remote_seats", "windows_testing")
-# `0001_seed_skills.sql` is regenerated only when the skill *set* changes, so a
-# body-only edit deliberately leaves 0001 carrying the previous text and the
-# trailing reseed carries the current one. Only skills no later reseed has
-# rewritten can be compared against the assets at 0001.
-SEED_SKILLS = tuple(name for name in NEW_SKILLS if name not in RESEED_SKILLS)
+# `0001_seed_skills.sql` must carry the current text of every skill: `./sc
+# update` re-applies it after the migrations, so a stale 0001 reverts the
+# trailing reseed on every fork (tests/test_skills_freshness.py guards the
+# whole seed against assets/skills/).
+SEED_SKILLS = NEW_SKILLS
 RETIRED_GUIDANCE = re.compile(
     r"lease|forcecommand|sc vm test|acquire|release --force|baseline promote"
     r"|windows-test-client|windows_test_controller",

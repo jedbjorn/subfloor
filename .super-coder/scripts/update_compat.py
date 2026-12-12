@@ -165,6 +165,11 @@ def main() -> int:
                     "  compatibility skill sweep incomplete; marker retained "
                     "for retry"
                 )
+        # The parent updater may predate this check; this process runs the
+        # target floor's vm validators either way.
+        check_vm_block = getattr(update, "check_saved_vm_block", None)
+        if check_vm_block is not None:
+            check_vm_block()
         render_report = getattr(update, "render_update_report", None)
         if render_report is not None:
             render_report(only_if_any=True)

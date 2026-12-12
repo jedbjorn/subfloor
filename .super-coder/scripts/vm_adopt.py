@@ -443,6 +443,12 @@ class Adoption:
                 self.ssh_host, self.address_source = address, "virsh domifaddr --source arp"
             elif self.requested_host:
                 self.ssh_host, self.address_source = self.requested_host, "--ssh-host"
+            elif saved_host:
+                # Known but not answering yet (a guest still booting after
+                # `vm reset --running`, with a static address the lease
+                # table and ARP do not show). `wait` polls it next.
+                self.ssh_host = saved_host
+                self.address_source = "the saved vm block (not answering yet)"
 
         if not self.ssh_host:
             detail = (
