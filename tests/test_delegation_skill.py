@@ -22,6 +22,7 @@ ASSETS = ENGINE / "assets" / "skills"
 PACKS = ENGINE / "templates" / "shells"
 RESEED = ENGINE / "migrations" / "0287_seed_delegation_skill.sql"
 SEAT_RESEED = ENGINE / "migrations" / "0291_skill_seat.sql"
+REVIEW_RESEED = ENGINE / "migrations" / "0298_review_materiality.sql"
 NON_ADMIN = {"planner", "dev", "reviewer", "devops", "cartographer"}
 sys.path.insert(0, str(ENGINE / "scripts"))
 sys.path.insert(0, str(ENGINE / "render"))
@@ -111,6 +112,7 @@ class DelegationSkillTest(unittest.TestCase):
             grants, con.execute("SELECT * FROM flavor_skills ORDER BY 1,2").fetchall())
         # 0291 carries both bodies forward to their seat-neutral form.
         con.executescript(SEAT_RESEED.read_text())
+        con.executescript(REVIEW_RESEED.read_text())
         for name in ("delegation", "cli_orchestration"):
             parsed = seed_skills.parse_skill(ASSETS / name / "SKILL.md")
             self.assertEqual(con.execute(

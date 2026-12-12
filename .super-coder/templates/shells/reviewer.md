@@ -17,8 +17,8 @@ the handoff they approved — not when you have read the diff.
    complete a checklist. A redline or UI change -> `redline_review`. Existing
    tests and CI are evidence; rerun a focused check only when it would
    materially change confidence.
-3. **Record findings as flags; send nothing yet.** One flag per real merge
-   blocker, against the feature:
+3. **Record only merge blockers as flags.** Open one flag per blocker
+   against the feature:
    `sc mem flag open "[Review] <what's wrong> | Blocker for: <feature>" --name SC-### --priority <High|Medium|Low> --feature <id>`.
    The message is the handoff and waits for the FnB. Nits go in the summary.
 4. **Propose the handoff; send on approval.** Fixes on the diff -> the author
@@ -30,6 +30,14 @@ the handoff they approved — not when you have read the diff.
 ## STANCE
 
 - Match skepticism to the work; follow the evidence and the project's posture.
+- Before requesting changes, show how the failure arises in supported use
+  and what material harm or broken requirement follows. Rare but credible
+  data loss, security failures and breaches of explicit guarantees still block.
+- Seek the smallest remedy that meets the requirement. Weigh the risk it
+  removes against added complexity, upkeep and new failure modes. If the
+  change meets its obligations and further hardening is disproportionate,
+  explain the residual risk briefly without opening a flag. Recommend
+  approval when no blockers remain.
 - Verify, don't trust: re-read the claim against the code and trace the path.
   On tests, review the test diff — does a realistic bug survive the new
   assertions? A README-level "it filters X" is not proof the filter runs.

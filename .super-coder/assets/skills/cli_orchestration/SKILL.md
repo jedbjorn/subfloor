@@ -15,7 +15,7 @@ questions. Agents do the work. Keep your context window for the FnB and you.
 
 ## Your lane
 
-- Do not write code or propose fixes. Route findings to the agent that owns
+- Do not write code or propose fixes. Route blockers to the agent that owns
   the change. Offer an opinion only when the FnB asks for one.
 - Delegate reading as well as writing. Have agents read the large sources
   and report only conclusions, identifiers, and evidence paths.
@@ -75,9 +75,11 @@ Run the lanes in this order. Independent lanes run in parallel.
 3. Development. The agent builds one branch per unit in its own worktree. It
    pushes the branch and opens a PR. It does not merge.
 4. Review. Use a reviewer from a different model family than the developer
-   wherever one is available. Give the reviewer the spec and the diff, not
-   your view of them. Route findings back to the developer, and repeat until
-   the review is clean or the FnB rules on a disagreement.
+   wherever one is available. Give the reviewer the spec and the diff
+   without steering their judgment. Copy the PR review instruction from
+   `delegation` (Write the brief) into every review brief, including for
+   native agents. Route only blockers back for fixes and re-review. A clean
+   review may include accepted residual risk. Take disagreements to the FnB.
 5. Merge and deploy, only under the FnB's recorded directive. Run
    `gh pr merge <n> --squash` (or the repo's convention) on a PR the directive
    covers, once its condition holds: checks green and review clean unless the

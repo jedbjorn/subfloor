@@ -69,6 +69,14 @@ instruction is the FnB's board-level override.
 
 ## Severity rubric
 
+Apply the Reviewer's STANCE before assigning severity, on every pass.
+Trace a realistic path to material harm or a broken requirement in supported
+use. Rare but credible security failures, data loss and violations of explicit
+guarantees still block. Weigh the smallest adequate fix against the complexity
+and failure modes it adds. When requirements hold and further hardening is
+disproportionate, explain the residual risk as a Low note. With checks green
+and no blockers, approve without requesting another round or opening a flag.
+
 - **Critical** — active security/authority violation, destructive corruption,
   or unsafe continued operation.
 - **Major** — wrong behavior, data loss, broken invariant, material spec

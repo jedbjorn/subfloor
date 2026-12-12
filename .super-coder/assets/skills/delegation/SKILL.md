@@ -78,6 +78,15 @@ A brief is at most 64 KiB and states:
 - the shape of the report: PR number and URL, commit SHAs, each test run with
   its result, evidence paths, open questions.
 
+For a PR review, include this instruction in the brief.
+
+> For each blocker, show a realistic path in supported use to material harm
+> or a broken requirement. Rare but credible data loss, security failures
+> and breaches of explicit guarantees still block. Weigh the smallest adequate
+> fix against the complexity and failure modes it adds. If requirements hold
+> and further hardening is disproportionate, explain the residual risk as a
+> nonblocking note. Recommend approval when no blockers remain.
+
 ## Launch, then end your turn
 
 ```bash
