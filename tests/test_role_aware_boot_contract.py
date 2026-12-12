@@ -196,9 +196,13 @@ class StandardPromptRefreshTest(unittest.TestCase):
         self.con.close()
 
     def test_refresh_updates_standard_only_and_is_idempotent(self):
+        self.con.execute(
+            "INSERT INTO shells VALUES (3,'Reviewer','Review shell',"
+            "'Review this project','reviewer','old review guidance',0)"
+        )
         self.assertEqual(
             shell_factory.refresh_standard_prompts(self.con, repo="sample-app"),
-            1,
+            2,
         )
         standard = self.con.execute(
             "SELECT role, mandate, system_prompt FROM shells WHERE shell_id=1"
@@ -220,6 +224,11 @@ class StandardPromptRefreshTest(unittest.TestCase):
         for text in WORKER_FORBIDDEN:
             self.assertNotIn(text, standard[2])
         self.assertEqual(bespoke, "authored bespoke prompt")
+        reviewer = self.con.execute(
+            "SELECT system_prompt FROM shells WHERE shell_id=3"
+        ).fetchone()[0]
+        self.assertIn("residual risk", reviewer)
+        self.assertIn("explicit guarantees still block", reviewer)
         self.assertEqual(
             shell_factory.refresh_standard_prompts(self.con, repo="sample-app"),
             0,

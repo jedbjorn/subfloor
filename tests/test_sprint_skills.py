@@ -42,6 +42,7 @@ RECONCILIATION = (
     ENGINE / "migrations" / "0280_remove_sprint_followups.sql",
     ENGINE / "migrations" / "0282_skills_dedupe_posture.sql",
     ENGINE / "migrations" / "0284_reseed_sprint_consistency.sql",
+    ENGINE / "migrations" / "0298_review_materiality.sql",
 )
 RETIRED = (
     "memory", "db_map", "bootstrap", "surface_catalogue", "messaging", "flags",

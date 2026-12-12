@@ -22,7 +22,7 @@ questions. Agents do the work. Keep your context window for the FnB and you.
 
 ## Your lane
 
-- Do not write code or propose fixes. Route findings to the agent that owns
+- Do not write code or propose fixes. Route blockers to the agent that owns
   the change. Offer an opinion only when the FnB asks for one.
 - Delegate reading as well as writing. Have agents read the large sources
   and report only conclusions, identifiers, and evidence paths.
@@ -82,9 +82,11 @@ Run the lanes in this order. Independent lanes run in parallel.
 3. Development. The agent builds one branch per unit in its own worktree. It
    pushes the branch and opens a PR. It does not merge.
 4. Review. Use a reviewer from a different model family than the developer
-   wherever one is available. Give the reviewer the spec and the diff, not
-   your view of them. Route findings back to the developer, and repeat until
-   the review is clean or the FnB rules on a disagreement.
+   wherever one is available. Give the reviewer the spec and the diff
+   without steering their judgment. Copy the PR review instruction from
+   `delegation` (Write the brief) into every review brief, including for
+   native agents. Route only blockers back for fixes and re-review. A clean
+   review may include accepted residual risk. Take disagreements to the FnB.
 5. Merge and deploy, only under the FnB''s recorded directive. Run
    `gh pr merge <n> --squash` (or the repo''s convention) on a PR the directive
    covers, once its condition holds: checks green and review clean unless the
@@ -390,6 +392,15 @@ A brief is at most 64 KiB and states:
   report it instead of choosing;
 - the shape of the report: PR number and URL, commit SHAs, each test run with
   its result, evidence paths, open questions.
+
+For a PR review, include this instruction in the brief.
+
+> For each blocker, show a realistic path in supported use to material harm
+> or a broken requirement. Rare but credible data loss, security failures
+> and breaches of explicit guarantees still block. Weigh the smallest adequate
+> fix against the complexity and failure modes it adds. If requirements hold
+> and further hardening is disproportionate, explain the residual risk as a
+> nonblocking note. Recommend approval when no blockers remain.
 
 ## Launch, then end your turn
 
@@ -3046,6 +3057,14 @@ supported by returned durable state, never an improvised bypass. A live FnB
 instruction is the FnB''s board-level override.
 
 ## Severity rubric
+
+Apply the Reviewer''s STANCE before assigning severity, on every pass.
+Trace a realistic path to material harm or a broken requirement in supported
+use. Rare but credible security failures, data loss and violations of explicit
+guarantees still block. Weigh the smallest adequate fix against the complexity
+and failure modes it adds. When requirements hold and further hardening is
+disproportionate, explain the residual risk as a Low note. With checks green
+and no blockers, approve without requesting another round or opening a flag.
 
 - **Critical** — active security/authority violation, destructive corruption,
   or unsafe continued operation.

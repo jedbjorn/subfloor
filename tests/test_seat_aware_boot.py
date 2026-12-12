@@ -371,6 +371,7 @@ def test_ac11_upgrade_keeps_ids_and_grants():
         ).fetchone()) == (before, "tui")
         assert [tuple(r) for r in old.execute(
             "SELECT * FROM flavor_skills ORDER BY 1, 2")] == grants
+        old.executescript((ENGINE / "migrations" / "0298_review_materiality.sql").read_text())
         for name in ("cli_orchestration", "delegation", "spec_execution"):
             spec = seed_skills.parse_skill(ENGINE / "assets" / "skills" / name / "SKILL.md")
             assert tuple(old.execute(
