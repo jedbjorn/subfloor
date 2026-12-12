@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / ".super-coder"
 SKILLS = ENGINE / "assets" / "skills"
 SEED = ENGINE / "migrations" / "0001_seed_skills.sql"
-RESEED = ENGINE / "migrations" / "0296_dos_win_mcp_skills.sql"
+WINDOWS_RESEED = ENGINE / "migrations" / "0296_dos_win_mcp_skills.sql"
+RESEED = ENGINE / "migrations" / "0297_reseed_broker_host_policy_skills.sql"
 README = ROOT / "docs" / "README.md"
 REMOTE_SEATS_DOC = ENGINE / "docs" / "remote-seats.md"
 TAILNET_DOC = ENGINE / "docs" / "tailscale-broker.md"
@@ -27,7 +28,7 @@ RETIRED_DOCS = (
 )
 NEW_SKILLS = ("remote_seats", "tailscale_diagnostics", "windows_testing")
 # The trailing reseed carries only the skills the latest reseed rewrote.
-RESEED_SKILLS = ("remote_seats", "windows_testing")
+RESEED_SKILLS = ("remote_seats", "tailscale_diagnostics")
 # `0001_seed_skills.sql` must carry the current text of every skill: `./sc
 # update` re-applies it after the migrations, so a stale 0001 reverts the
 # trailing reseed on every fork (tests/test_skills_freshness.py guards the
@@ -235,7 +236,7 @@ class ReseedMigrationTests(unittest.TestCase):
             "(41,'remote_seats','old','fork',NULL,1,'stale',1),"
             "(99,'fork_windows_lab','local','fork',NULL,0,'bespoke body',0);"
         )
-        migration = RESEED.read_text()
+        migration = WINDOWS_RESEED.read_text() + RESEED.read_text()
         con.executescript(migration)
         con.executescript(migration)
 
@@ -247,7 +248,7 @@ class ReseedMigrationTests(unittest.TestCase):
             )
         }
         specs = _specs()
-        for name in RESEED_SKILLS:
+        for name in NEW_SKILLS:
             spec = specs[name]
             with self.subTest(skill=name):
                 self.assertEqual(
@@ -267,7 +268,11 @@ class ReseedMigrationTests(unittest.TestCase):
 
     def test_seed_and_reseed_agree_with_assets(self) -> None:
         specs = _specs()
-        for migration, names in ((SEED, SEED_SKILLS), (RESEED, RESEED_SKILLS)):
+        for migration, names in (
+            (SEED, SEED_SKILLS),
+            (WINDOWS_RESEED, ("windows_testing",)),
+            (RESEED, RESEED_SKILLS),
+        ):
             con = sqlite3.connect(":memory:")
             con.executescript(SKILL_SCHEMA + migration.read_text())
             for name in names:
