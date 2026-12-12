@@ -1574,9 +1574,12 @@ reset, or snapshot instead of improvising one.
 
 ## Set up once per fork
 
-The FnB links the targets; each command writes only its own block of the
-gitignored `instance.json` and reports whether the broker is up plus the
-command that starts it (`./sc vm-broker-up`).
+Host-side Admin links the targets, and sets up and re-adopts a VM, on the
+FnB''s word. Only the FnB decides when a shared baseline is refreshed
+(decision #487). The `vm` and `remote` commands each write only their own block of the
+gitignored `instance.json`. `./sc ts init` writes the host-private `ts`
+policy. Each reports whether its broker is up and how to start it
+(`./sc vm-broker-up` or `./sc ts-broker-up`).
 
 ```bash
 ./sc vm adopt --domain <libvirt-domain> --ssh-user <guest-account>
@@ -3218,11 +3221,12 @@ owner''s call (decision #434; `remote_seats` holds the seat rules).
 
 The ts-broker runs on the host with the host''s Tailscale identity and serves
 two verbs over a unix socket; `./sc ts` is the client. Keeping that identity
-host-side is hygiene, not a mechanism that confines you. The fork''s `ts` block
-names `readonly_hosts` (machines in real use: diagnostic verbs only) and
-`allowed_hosts` (unrestricted exec as the configured `ssh_user`; a test seat
-belongs here). A host in `readonly_hosts` is implicitly allowed; a host in
-neither list is refused.
+host-side is hygiene, not a mechanism that confines you. Its policy is
+host-private: only the host operator sets it, and nothing in the checkout or
+the sandbox can change it. The policy names `readonly_hosts` (machines in
+real use: diagnostic verbs only) and `allowed_hosts` (unrestricted exec as
+the configured `ssh_user`; a test seat belongs here). A host in
+`readonly_hosts` is implicitly allowed; a host in neither list is refused.
 
 ```bash
 ./sc ts status                        # tailnet backend, self, peers
@@ -3230,9 +3234,13 @@ neither list is refused.
 ./sc ts init --ssh-user <user> [--allowed-host H]... [--readonly-host H]... [--tailscale-bin <path>]
 ```
 
-`init` writes only the `ts` block and prints whether the broker is ready and
-the command that starts it (`./sc ts-broker-up`). Every result is one JSON
-object: `{ok, exit, stdout, stderr}` for `exec`.
+`init` is a host command: it writes the host-private `ts` policy and prints
+whether the broker is ready and the command that starts it
+(`./sc ts-broker-up`). Inside the sandbox it is refused. A `ts` block in
+`instance.json` is not used until the operator reviews it with
+`./sc broker-policy adopt ts` and confirms with the `--yes <digest>` that
+command prints. Every result is one JSON object: `{ok, exit, stdout, stderr}`
+for `exec`.
 
 ## Read-only doctrine
 
@@ -3278,10 +3286,15 @@ real use stays read-only unless your mandate or an explicit FnB assignment
 covers the change.
 
 Other refusals: `not in allowed_hosts or readonly_hosts` means the fork has
-not declared the host — ask the FnB; `ts_not_linked` means no `ts` block
-exists, so `./sc ts-broker-up` starts nothing — ask the FnB to run
-`./sc ts init`; `broker_unreachable` means a tailnet is linked but the
-ts-broker is down — report the printed start command.',
+not declared the host — ask the FnB. `ts_not_linked` (returned on the host
+only) and a result whose `output` or `stderr` reads
+`no host ts broker policy is set` both mean no host `ts` policy is set, so
+`./sc ts-broker-up` starts nothing — ask the FnB to run `./sc ts init`, or
+`./sc broker-policy adopt ts` when that text names an unconfirmed
+`instance.json` block.
+`broker_unreachable` on the host means a tailnet is linked but the ts-broker
+is down; from the sandbox it cannot tell a missing policy from a stopped
+broker — report the message and the printed start command either way.',
   0
 )
 ON CONFLICT(name) DO UPDATE SET
@@ -3572,7 +3585,7 @@ ON CONFLICT(name) DO UPDATE SET
 
 INSERT INTO skills (name, description, category, command, common, content, is_deleted) VALUES (
   'windows_testing',
-  'Windows-only add-on to remote_seats — two-command guest adoption, the shell''s authority over the box, PowerShell exec conventions, capture, and the managed Windows-MCP GUI transport for a posture 1 Windows VM. Opt-in; load with remote_seats.',
+  'Windows-only add-on to remote_seats — two-command guest adoption, the shell''s authority over the box, PowerShell exec conventions, capture, and the dos-win-mcp GUI transport (observe, act, wait, execute_script) for a posture 1 Windows VM. Opt-in; load with remote_seats.',
   'substrate',
   'sc vm',
   0,
@@ -3622,13 +3635,13 @@ optional:
   "winget_manifest": "winget-manifest.json",
   "checks": ["dotnet --version", "git --version"],
   "mcp": true,
-  "mcp_port": 8000,
+  "mcp_port": 8765,
   "workspace": "C:\\SubfloorTest"
 }
 ```
 
 Defaults: `winget_manifest` is `winget-manifest.json` at the repo root when that
-file exists, else none; `checks` empty; `mcp` true; `mcp_port` 8000; `workspace`
+file exists, else none; `checks` empty; `mcp` true; `mcp_port` 8765; `workspace`
 `C:\SubfloorTest`. The declared `checks` are also what `./sc vm status` runs as
 the toolchain check — none declared means the check passes with "no checks
 declared". Each entry is a command line run through the guest''s `cmd.exe`, so it
@@ -3691,7 +3704,7 @@ file under `.sc-state/local/vm-captures/`; an explicit `--output` must stay
 there. Installers and dialogs show state on screen, so capture before and after
 a GUI step and after any timeout.
 
-## Windows-MCP transport
+## GUI transport (dos-win-mcp)
 
 ```bash
 ./sc vm mcp status      # adapter, tunnel, relay, endpoint — read-only
@@ -3699,23 +3712,43 @@ a GUI step and after any timeout.
 ./sc vm mcp down        # stop relay and tunnel; reports each separately
 ```
 
-Supported harnesses receive a managed `windows-mcp` adapter definition;
-`mcp up` is what brings that endpoint online (in a sandbox it also runs the
-in-container relay on this fork''s `vm_mcp_port`). Do not add an MCP server by hand or
-edit harness configuration. Drive the GUI through the MCP tools by element,
-verify each step with a capture, and `mcp down` before `reset`.
+The guest runs dos-win-mcp, which serves Streamable HTTP at `/mcp` on the
+guest''s loopback port `mcp_port` (8765) only; the tunnel is the only route in.
+Supported harnesses receive a managed adapter definition still named
+`windows-mcp` — a label for the GUI server, not the old program. `mcp up` is
+what brings that endpoint online (in a sandbox it also runs the in-container
+relay on this fork''s `vm_mcp_port`). Do not add an MCP server by hand or edit
+harness configuration. Verify GUI steps with a capture when it matters, and
+`mcp down` before `reset`.
 
-Provisioning installs the guest side as the per-user login task
-`windows-mcp-server`, listening on the guest''s loopback only; the tunnel is the
-only route in. Because it is a LOGIN task, a guest with no interactive desktop
-session has it installed and correct and never started — adoption reports that
-as a warning and finishes, so a freshly adopted guest with no listener is
-expected, not broken. `./sc vm mcp up` is what reports readiness. When it finds
-no listener, log the adopting account in on the console, or re-run the install
-yourself over exec:
+The server has four tools:
+
+- `observe` — the window list and a numbered view of the window you name.
+- `act` — act on a numbered control from the last `observe`.
+- `wait` — wait for anything that takes time (a window, a control, a state)
+  instead of sleeping and re-observing.
+- `execute_script` — loops and bulk reads in one call.
+
+The script API `execute_script` accepts is served by the server itself as the
+resource `winmcp://reference/api`; read it there rather than guessing.
+
+The server takes one call at a time per seat. A `busy` answer means another
+caller has the desktop: follow the sharing rule in `remote_seats` and do not
+retry in a loop. On an adopted guest the service runs with administrator
+rights, so any program it starts is elevated. It is tested on Windows 10 22H2
+only.
+
+Provisioning installs the newest dos-win-mcp on every adoption, in place.
+The service starts at sign-in, so a guest with no interactive desktop session
+has it installed and correct but not started — adoption reports that as a
+warning and finishes, so a freshly adopted guest with no listener is expected,
+not broken. `./sc vm mcp up` is what reports readiness. When it finds no
+listener, start the service over exec, or log the adopting account in on the
+console when no desktop session exists:
 
 ```bash
-./sc vm exec -- windows-mcp install --transport streamable-http --host 127.0.0.1 --port <mcp_port>
+./sc vm exec -- dos-win-mcp service start
+./sc vm exec -- dos-win-mcp service status --json
 ```
 
 That is a legitimate repair under Authority above, not a workaround. Report what

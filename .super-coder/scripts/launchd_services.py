@@ -39,6 +39,12 @@ ENV_KEYS = (
     "SC_CHAT_COMPACT_WINDOW_CLAUDE", "SC_CHAT_COMPACT_WINDOW_CODEX",
     "SC_CHAT_COLD_RETURN_TOKENS", "SC_CHAT_COLD_RETURN_MINUTES",
 )
+# How long a started job may take to answer its health route. A process that
+# launchd reports as exited ends the wait at once, so only one that is still
+# coming up uses this. A first start after install has been seen to need more
+# than ten seconds.
+READY_SECONDS = 60.0
+READY_POLL_SECONDS = 0.25
 
 
 class ServiceError(RuntimeError):
@@ -139,6 +145,9 @@ class Job:
         self.persistent = persistent_path(kind)
         self.script = str(ENGINE / "api" / SCRIPTS[kind])
         self.log = self.run / ("server.log" if kind == "review" else f"{kind}.log")
+        # What launchd last said about the job's process, for the report of a
+        # start that did not become ready: {"state", "runs", "exit"}.
+        self.reported: dict[str, str] = {}
 
     def definition(self, path: Path) -> dict | None:
         try:
@@ -158,6 +167,7 @@ class Job:
 
     def loaded(self) -> tuple[Path, int | None] | None:
         result = command(LAUNCHCTL, "print", self.target)
+        self.reported = {}
         if result.returncode:
             if result.returncode == 113 and "Could not find service" in result.stderr:
                 return None
@@ -173,6 +183,10 @@ class Job:
                 "Restore the original plist, or verify and unload the job in launchd, then retry."
             )
         pid = re.search(r"^\s*pid = (\d+)$", result.stdout, re.MULTILINE)
+        for key, name in (("state", "state"), ("runs", "runs"), ("exit", "last exit code")):
+            value = re.search(rf"^\s*{name} = (.+)$", result.stdout, re.MULTILINE)
+            if value:
+                self.reported[key] = value[1].strip()
         return path, int(pid[1]) if pid else None
 
     @contextmanager
@@ -208,8 +222,9 @@ class Job:
         return sock, "/health"
 
     def healthy(self, address: int | Path, route: str, pid: int) -> bool:
-        if not owns_listener(address, pid):
-            return False
+        return owns_listener(address, pid) and self.answers(address, route)
+
+    def answers(self, address: int | Path, route: str) -> bool:
         args = ["/usr/bin/curl", "-fsS", "--max-time", "1"]
         if isinstance(address, int):
             target = f"http://127.0.0.1:{address}{route}"
@@ -269,15 +284,10 @@ class Job:
             if changed:
                 write_plist(path, data)
             self.bootstrap(path)
-            for _ in range(40):
-                loaded = self.loaded()
-                if loaded and loaded[1] and self.healthy(address, route, loaded[1]):
-                    if path != self.transient and self.definition(self.transient):
-                        self.transient.unlink()
-                    print(f"→ {self.kind} ready at {address} (launchd, pid {loaded[1]}) · log {self.log}")
-                    return
-                time.sleep(0.25)
-            raise ServiceError(f"{self.kind} did not become ready; see {self.log}")
+            pid = self.await_ready(address, route)
+            if path != self.transient and self.definition(self.transient):
+                self.transient.unlink()
+            print(f"→ {self.kind} ready at {address} (launchd, pid {pid}) · log {self.log}")
         except (OSError, ValueError, ServiceError, subprocess.SubprocessError):
             loaded = self.loaded()
             if loaded and loaded[0] == path:
@@ -290,6 +300,58 @@ class Job:
             if existing:
                 self.bootstrap(existing[0])
             raise
+
+    def await_ready(self, address: int | Path, route: str) -> int:
+        """The pid that owns the endpoint and answers its health route.
+
+        Raises once launchd reports that the process exited, or when
+        READY_SECONDS pass. The error says how far the start got, because the
+        caller boots the job out and launchd's own record goes with it.
+        """
+        endpoint = f"127.0.0.1:{address}" if isinstance(address, int) else address
+        deadline = time.monotonic() + READY_SECONDS
+        seen = None
+        while True:
+            loaded = self.loaded()
+            pid = loaded[1] if loaded else None
+            exited = self.reported.get("exit", "(never exited)") != "(never exited)"
+            if pid:
+                seen = pid
+                listening = owns_listener(address, pid)
+                if listening and self.answers(address, route):
+                    return pid
+                reason = (
+                    f"pid {pid} is listening on {endpoint} but did not answer {route}"
+                    if listening else
+                    f"pid {pid} is running but is not listening on {endpoint}")
+            elif loaded is None:
+                reason = "launchd does not list the job"
+            elif seen or (exited and self.reported.get("runs", "0") != "0"):
+                # launchd does not start a failed process again soon enough to
+                # be worth the wait, and a KeepAlive job that exits during
+                # startup is not ready either.
+                raise ServiceError(
+                    f"{self.kind} did not become ready: its process exited before "
+                    f"answering on {endpoint}{self.launchd_said()}; {self.log_hint()}")
+            else:
+                reason = "launchd has not started its process"
+            if time.monotonic() >= deadline:
+                raise ServiceError(
+                    f"{self.kind} did not become ready in {READY_SECONDS:g}s: "
+                    f"{reason}{self.launchd_said()}; {self.log_hint()}")
+            time.sleep(READY_POLL_SECONDS)
+
+    def launchd_said(self) -> str:
+        said = ", ".join(f"{name} {self.reported[key]}" for key, name in (
+            ("state", "state"), ("exit", "last exit code")) if key in self.reported)
+        return f" (launchd: {said})" if said else ""
+
+    def log_hint(self) -> str:
+        try:
+            size = self.log.stat().st_size
+        except OSError:
+            return f"it wrote no log at {self.log}"
+        return f"its log {self.log} is empty" if not size else f"see {self.log}"
 
     def plist(self, python: str, address: int | Path, persist: bool) -> dict:
         args = [os.path.abspath(python), self.script]

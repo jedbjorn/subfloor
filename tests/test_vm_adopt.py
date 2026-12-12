@@ -421,6 +421,30 @@ class DiscoveryTest(AdoptTestBase):
         self.assertEqual(harness.written["ssh_host"], FLAG_IP)
         self.assertIn("--ssh-host", value["phases"][0]["detail"])
 
+    def test_a_saved_address_not_answering_yet_is_carried_into_wait(self):
+        """Adopt straight after `vm reset --running`: the saved host is not
+        answering yet and the lease table and ARP are empty. Locate used to
+        give up with adopt_guest_not_found; `wait` exists for this."""
+        harness = Harness(self.root, lease=False, arp=False)
+        answers = iter([False])          # locate's probe; later probes answer
+        harness.tcp = lambda host, port, timeout=5: next(answers, True)
+        value = self.adopt(harness, saved={"domain": "w10c-testing",
+                                           "ssh_host": FLAG_IP})
+        self.assertTrue(value["ok"], json.dumps(value, indent=2))
+        self.assertEqual(harness.written["ssh_host"], FLAG_IP)
+        self.assertEqual(self.statuses(value)[:2],
+                         [("locate", "done"), ("wait", "done")])
+        self.assertIn("saved vm block", value["phases"][0]["detail"])
+        # An explicit --ssh-host still wins over a saved address that is not
+        # answering.
+        harness = Harness(self.root, lease=False, arp=False)
+        answers = iter([False])
+        harness.tcp = lambda host, port, timeout=5: next(answers, True)
+        value = self.adopt(harness, saved={"domain": "w10c-testing",
+                                           "ssh_host": FLAG_IP},
+                           ssh_host=ARP_IP)
+        self.assertEqual(harness.written["ssh_host"], ARP_IP)
+
     def test_nothing_resolves_reports_guest_not_found_with_the_bootstrap_line(self):
         harness = Harness(self.root, lease=False, arp=False)
         value = self.adopt(harness)

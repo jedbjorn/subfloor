@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sqlite3
 import sys
@@ -893,6 +894,84 @@ class RenderAndSnapshotTest(unittest.TestCase):
             "WHERE name='snapshot';",
             shell_dump,
         )
+
+
+class OperatorOptInGrantTest(unittest.TestCase):
+    """An opt-in engine skill no template lists reaches a standard pack only
+    through `sc skill grant`. Every reconcile (boot and render heal, snapshot,
+    rebuild, update) used to delete that grant again."""
+
+    OPT_INS = ("remote_seats", "windows_testing")
+
+    def setUp(self) -> None:
+        import skill  # noqa: PLC0415 - the operator's grant path
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name) / "shell_db.db"
+        con = build_db()
+        con.execute("VACUUM INTO ?", (str(self.db),))
+        con.close()
+        self.con = sqlite3.connect(self.db)
+        self.addCleanup(self.con.close)
+        for name in self.OPT_INS:
+            skill.set_flavor_grant(self.con, "planner", skill_id(self.con, name), True)
+        # A stale pack grant: a template skill on a pack whose template does
+        # not list it. Pack-managed, so it still converges away.
+        self.con.execute(
+            "INSERT INTO flavor_skills (flavor, skill_id) VALUES ('dev', ?)",
+            (skill_id(self.con, "sprint_pln"),))
+        self.con.commit()
+
+    def planner_and_dev(self) -> tuple[set[str], set[str]]:
+        def names(flavor: str) -> set[str]:
+            return {row[0] for row in self.con.execute(
+                "SELECT s.name FROM flavor_skills fs JOIN skills s "
+                "USING (skill_id) WHERE fs.flavor=?", (flavor,))}
+        return names("planner"), names("dev")
+
+    def assert_converged(self) -> None:
+        planner, dev = self.planner_and_dev()
+        for name in self.OPT_INS:
+            self.assertIn(name, planner)
+            self.assertNotIn(name, dev)
+        self.assertNotIn("sprint_pln", dev)
+        self.assertIn("sprint_pln", planner)
+
+    def test_the_templates_do_not_list_the_opt_ins(self) -> None:
+        for path in (ENGINE / "templates" / "shells").glob("*.json"):
+            listed = set(json.loads(path.read_text()).get("skills", ()))
+            self.assertFalse(listed & set(self.OPT_INS), path.name)
+
+    def test_boot_render_heal_keeps_the_grant(self) -> None:
+        with mock.patch.object(seed_skills, "apply_retired", return_value=[]):
+            seed_skills.sync_engine_skills(self.con)
+        self.assert_converged()
+
+    def test_snapshot_rebuild_and_factory_reconcile_keeps_the_grant(self) -> None:
+        seed_skills.reconcile_standard_flavor_packs(self.con)
+        shell_factory.reconcile_flavor_pack(self.con, "planner")
+        self.assert_converged()
+
+    def test_update_reconcile_keeps_the_grant(self) -> None:
+        import update  # noqa: PLC0415 - heavy import only for this test
+
+        with mock.patch.object(update, "DB_PATH", self.db), \
+                mock.patch.object(seed_skills, "apply_retired", return_value=[]), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            update.sync_skills()
+            update.regrant()
+        self.assert_converged()
+
+    def test_an_opt_out_pack_stays_exact(self) -> None:
+        with tempfile.TemporaryDirectory() as templates:
+            (Path(templates) / "planner.json").write_text(json.dumps({
+                "flavor": "planner", "skills": ["git"],
+                "inherit_common_skills": False}))
+            with mock.patch.object(seed_skills, "SHELL_TEMPLATES", Path(templates)):
+                seed_skills.reconcile_standard_flavor_packs(self.con, ["planner"])
+        planner, _dev = self.planner_and_dev()
+        self.assertEqual(planner, {"git"})
 
 
 if __name__ == "__main__":
