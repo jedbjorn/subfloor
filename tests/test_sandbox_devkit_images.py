@@ -849,16 +849,13 @@ class SandboxImagePlanTest(unittest.TestCase):
         remaining_ids = {image["Id"] for image in docker.images.values()}
         current_id = "sha256:" + "b" * 64
         self.assertIn(current_id, remaining_ids)
-        self.assertNotIn(prior_ids[0], remaining_ids)
-        self.assertNotIn(prior_ids[1], remaining_ids)
-        self.assertIn(prior_ids[2], remaining_ids)
-        self.assertIn(prior_ids[3], remaining_ids)
         self.assertIn(foreign_id, remaining_ids)
+        self.assertTrue(remaining_ids.isdisjoint(prior_ids))
         removals = [
             command for command in docker.commands
             if command[:3] == ("docker", "image", "rm")
         ]
-        self.assertEqual({command[3] for command in removals}, set(prior_ids[:2]))
+        self.assertEqual({command[3] for command in removals}, set(prior_ids))
         self.assertNotIn(current_id, {command[3] for command in removals})
         listing = next(
             command for command in docker.commands
@@ -914,12 +911,12 @@ class SandboxImagePlanTest(unittest.TestCase):
 
         remaining_ids = {image["Id"] for image in docker.images.values()}
         self.assertNotIn(old_runtime_id, remaining_ids)
-        self.assertNotIn(old_base_ids[0], remaining_ids)
+        self.assertTrue(remaining_ids.isdisjoint(old_base_ids))
         removals = [
             command[3] for command in docker.commands
             if command[:3] == ("docker", "image", "rm")
         ]
-        self.assertEqual(removals, [old_runtime_id, old_base_ids[0]])
+        self.assertEqual(removals, [old_runtime_id, *reversed(old_base_ids)])
         self.assertNotIn("sha256:" + "e" * 64, removals)
         self.assertNotIn("sha256:" + "b" * 64, removals)
 

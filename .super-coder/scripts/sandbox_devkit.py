@@ -36,7 +36,7 @@ DEFAULT_PARENT_IMAGE = "python:3.14-slim"
 PACKAGE_CONTRACT_VERSION = 1
 READINESS_CONTRACT_VERSION = 2
 CONTEXT_CONTRACT_VERSION = 1
-BASE_IMAGE_HISTORY = 2
+BASE_IMAGE_HISTORY = 0
 HEX_REF = re.compile(r"\A[0-9a-f]{40,64}\Z")
 SAFE_EPOCH = re.compile(r"\A[0-9A-Za-z_.:-]+\Z")
 BASE_LABELS = (
@@ -516,7 +516,7 @@ def retire_superseded_base_images(
     keep_prior: int = BASE_IMAGE_HISTORY,
     runner: Runner = subprocess.run,
 ) -> list[str]:
-    """Retain current and recent shared engine-base generations."""
+    """Retire unused shared engine bases after a successful build, keeping the current one."""
     return _retire_superseded_images(
         image_kind="engine-base",
         identity_label="sc.build_identity",
