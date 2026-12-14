@@ -9,7 +9,8 @@ from pathlib import Path
 # Only these public projects have opted into publishing their traffic.
 PROJECTS = (
     "anj-cloud", "drive-it", "fai-browser", "gantt-it", "md-converter", "pick-it",
-    "plasma-live-wallpapers", "rst-c", "sc-cachy", "splash-it", "storybench", "subfloor",
+    "plasma-live-wallpapers", "rst-c", "sc-cachy", "splash-it", "storybench",
+    "storybench-next", "subfloor",
 )
 
 
