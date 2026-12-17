@@ -61,6 +61,20 @@ def latest_preupdate_backup(repo_root: Path) -> Path | None:
     return db_backup_mod.latest_backup(repo_root, "shell_db.preupdate.*.db")
 
 
+class PreupdateBackupMismatch(state_relocation.RelocationError):
+    """Rollback cannot select the backup just made for this update."""
+
+
+def _require_preupdate_backup(new: Path) -> None:
+    selected = latest_preupdate_backup(REPO_ROOT)
+    if selected != new:
+        raise PreupdateBackupMismatch(
+            "rollback would not select the new pre-update database backup.\n"
+            f"  new backup: {new}\n"
+            f"  selected backup: {selected or 'none'}"
+        )
+
+
 def _promote_legacy_update_restore_point(target: Path) -> None:
     """Bridge one update launched by the pre-prefix engine.
 
@@ -224,11 +238,13 @@ def backup_existing(prefix: str = "prerebuild") -> Path | None:
     ts = datetime.now().strftime(stamp)
     dst = target / f"shell_db.{prefix}.{ts}.db"
     backup_db(dst)
+    # Retention sorts by filename, while rollback uses modification time.
+    # Never prune away a conflict or migrate if pruning removed the new copy.
+    if prefix == "preupdate":
+        _require_preupdate_backup(dst)
     prune_backups(f"shell_db.{prefix}", target)
-    if prefix == "preupdate" and latest_preupdate_backup(REPO_ROOT) != dst:
-        raise state_relocation.RelocationError(
-            "rollback would not select the new pre-update database backup"
-        )
+    if prefix == "preupdate":
+        _require_preupdate_backup(dst)
     print(f"rebuild: backed up existing DB -> {dst}")
     return dst
 
