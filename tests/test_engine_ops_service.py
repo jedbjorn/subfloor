@@ -916,6 +916,25 @@ class StatusTest(ServiceFixture):
             self.assertNotEqual(first["operation"]["started_at"],
                                 second["operation"]["started_at"])
             self.assertIn(".", second["operation"]["started_at"])
+            self.finished()
+            code, _headers, third = self.post("update")
+            self.assertEqual(code, 202, third)
+            self.assertEqual(len({record["operation"]["started_at"]
+                                  for record in (first, second, third)}), 3)
+
+    def test_clock_rollback_keeps_new_starting_claim_current(self):
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        current = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        future = (now + timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        with mock.patch.object(engine_ops, "_now", return_value=current):
+            started = engine_ops._next_started_at({"started_at": future})
+        self.assertEqual(started, current)
+        self.assertEqual(engine_ops.effective_state({
+            "op": "update", "state": "starting", "boot_id": engine_ops.boot_id(),
+            "started_at": started,
+        }), "starting")
 
     def test_subsecond_starting_claim_expires(self):
         engine_ops.write_private(self.status_file, {

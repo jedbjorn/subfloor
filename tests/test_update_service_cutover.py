@@ -9,8 +9,11 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ENGINE = Path(__file__).resolve().parents[1] / ".super-coder"
@@ -56,19 +59,22 @@ class UpdateServiceCutoverTest(unittest.TestCase):
             nonlocal attempts
             attempts += 1
             if attempts < 3:
-                raise update.state_relocation.MaintenanceBusy("maintenance_busy")
+                raise update.state_relocation.MaintenanceLeaseContended("maintenance_busy")
             yield
 
+        output = io.StringIO()
         with mock.patch.object(update.state_relocation, "exclusive_maintenance", side_effect=lease), \
-             mock.patch.object(update.time, "sleep", side_effect=sleeps.append):
+             mock.patch.object(update.time, "sleep", side_effect=sleeps.append), \
+             contextlib.redirect_stdout(output):
             with update._maintenance_after_shutdown(mock.Mock(), host_stopped=True):
                 self.assertEqual(attempts, 3)
         self.assertEqual(len(sleeps), 2)
+        self.assertEqual(output.getvalue().count("waiting for host"), 1)
 
     def test_competing_maintenance_still_refused_after_host_wait(self):
         with mock.patch.object(
             update.state_relocation, "exclusive_maintenance",
-            side_effect=update.state_relocation.MaintenanceBusy("maintenance_busy"),
+            side_effect=update.state_relocation.MaintenanceLeaseContended("maintenance_busy"),
         ), mock.patch.object(update.time, "monotonic", side_effect=[0, 76]), \
              mock.patch.object(update.time, "sleep") as sleep:
             with self.assertRaises(update.state_relocation.MaintenanceBusy):
@@ -85,6 +91,46 @@ class UpdateServiceCutoverTest(unittest.TestCase):
                 with update._maintenance_after_shutdown(mock.Mock(), host_stopped=False):
                     pass
         sleep.assert_not_called()
+
+    def test_real_host_lease_waits_until_shared_holder_exits(self):
+        with tempfile.TemporaryDirectory() as raw:
+            state = SimpleNamespace(maintenance_lock=Path(raw) / "lease.lock",
+                                    instance_id="fixture")
+            acquired = threading.Event()
+            failures = []
+
+            def wait_for_lease():
+                try:
+                    with update._maintenance_after_shutdown(state, host_stopped=True):
+                        acquired.set()
+                except Exception as exc:
+                    failures.append(exc)
+
+            output = io.StringIO()
+            with update.state_relocation.shared_runtime(state, command="test-server"), \
+                 contextlib.redirect_stdout(output):
+                worker = threading.Thread(target=wait_for_lease)
+                worker.start()
+                time.sleep(0.35)
+                self.assertFalse(acquired.is_set())
+            worker.join(timeout=3)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(failures, [])
+            self.assertTrue(acquired.is_set())
+            self.assertEqual(output.getvalue().count("waiting for host"), 1)
+
+    def test_unsafe_host_lease_refuses_without_waiting(self):
+        with tempfile.TemporaryDirectory() as raw:
+            lock = Path(raw) / "lease.lock"
+            lock.write_text("")
+            lock.chmod(0o666)
+            state = SimpleNamespace(maintenance_lock=lock, instance_id="fixture")
+            with mock.patch.object(update.time, "sleep") as sleep, \
+                 self.assertRaisesRegex(update.state_relocation.MaintenanceBusy,
+                                        "writable-by-others"):
+                with update._maintenance_after_shutdown(state, host_stopped=True):
+                    self.fail("unsafe lock granted maintenance")
+            sleep.assert_not_called()
 
     def test_in_process_snapshot_runs_as_the_lease_holder(self):
         with mock.patch.object(snapshot_mod, "main", return_value=0) as main:

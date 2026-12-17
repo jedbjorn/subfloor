@@ -1638,6 +1638,7 @@ def _maintenance_after_shutdown(state, *, host_stopped: bool):
     still wins the lease and this update fails after the bounded wait.
     """
     deadline = time.monotonic() + 75 if host_stopped else None
+    announced = False
     with ExitStack() as stack:
         while True:
             try:
@@ -1645,9 +1646,13 @@ def _maintenance_after_shutdown(state, *, host_stopped: bool):
                     state_relocation.exclusive_maintenance(state, command="update")
                 )
                 break
-            except state_relocation.MaintenanceBusy:
+            except state_relocation.MaintenanceLeaseContended:
                 if deadline is None or time.monotonic() >= deadline:
                     raise
+                if not announced:
+                    print("→ waiting for host runtime maintenance lease to clear "
+                          "after shutdown (up to 75s)", flush=True)
+                    announced = True
                 time.sleep(0.25)
         yield
 

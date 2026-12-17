@@ -34,6 +34,10 @@ class MaintenanceBusy(RelocationError):
     """Another runtime or maintenance owner prevents canonical mutation."""
 
 
+class MaintenanceLeaseContended(MaintenanceBusy):
+    """The safe maintenance lock is currently held by another process."""
+
+
 @dataclass(frozen=True)
 class RelocationResult:
     database: Path
@@ -148,7 +152,7 @@ def exclusive_maintenance(
         except OSError as exc:
             if exc.errno not in {errno.EACCES, errno.EAGAIN}:
                 raise
-            raise MaintenanceBusy(
+            raise MaintenanceLeaseContended(
                 "maintenance_busy: another runtime or maintenance command owns "
                 "the instance lease"
             ) from exc

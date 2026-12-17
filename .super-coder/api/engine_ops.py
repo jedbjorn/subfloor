@@ -166,7 +166,7 @@ def _now() -> str:
 
 
 def _next_started_at(previous: dict | None) -> str:
-    """Keep the browser's (operation, started_at) key unique across starts."""
+    """Disambiguate a clock tick without moving a new start into the future."""
     stamp = _now()
     prior = previous.get("started_at") if previous else None
     try:
@@ -176,10 +176,11 @@ def _next_started_at(previous: dict | None) -> str:
         return stamp
     if old.tzinfo is None:
         return stamp
-    if now <= old:
-        from datetime import timedelta  # noqa: PLC0415
-        return (old + timedelta(microseconds=1)).isoformat(
-            timespec="microseconds").replace("+00:00", "Z")
+    if now == old and prior.startswith(stamp[:-1]) and prior.endswith("Z"):
+        # Extra trailing fractional zeroes represent the same instant. They
+        # give repeated starts distinct string keys without making a slow
+        # runner's `starting` claim appear to lie in the future.
+        return prior[:-1] + "0Z"
     return stamp
 
 
