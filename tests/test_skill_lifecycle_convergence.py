@@ -109,7 +109,7 @@ class SkillLifecycleConvergenceTest(unittest.TestCase):
 
     @contextmanager
     def patched_rebuild(self):
-        with mock.patch.multiple(
+        with mock.patch.dict("os.environ", SC_SANDBOX=""), mock.patch.multiple(
             rebuild,
             ENGINE=self.fixture.engine,
             REPO_ROOT=self.fixture.root,

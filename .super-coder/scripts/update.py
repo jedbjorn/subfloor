@@ -1679,7 +1679,6 @@ def migrate_with_service_cutover(*, backup: bool = True, reconcile=None) -> None
     if host_service is not None:
         runtime_intent.add("host")
         _write_runtime_intent(state, runtime_intent)
-    legacy_was_present = instance_state.legacy_database_path(ENGINE).exists()
     try:
         with _maintenance_after_shutdown(state, host_stopped=host_service is not None):
             relocation = state_relocation.relocate_legacy_state(
@@ -1698,9 +1697,12 @@ def migrate_with_service_cutover(*, backup: bool = True, reconcile=None) -> None
                     "recovered relocation did not activate its published database"
                 )
             bind_cutover_state(database)
-            # A legacy relocation already created and verified the one preupdate
-            # restore point. An already-private update retains the ordinary backup.
-            migrate_or_rebuild(backup=backup and not legacy_was_present)
+            # Cleaning up a stray legacy DB does not back up private writes.
+            # Reuse only a verified copy that rollback would actually select.
+            paired = relocation.preupdate_backup
+            if backup and paired is not None:
+                backup = paired.resolve() != rebuild_mod.latest_preupdate_backup(REPO_ROOT)
+            migrate_or_rebuild(backup=backup)
             if reconcile is not None:
                 reconcile()
     except (

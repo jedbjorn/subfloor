@@ -44,6 +44,7 @@ class RelocationResult:
     state: instance_state.InstanceState
     relocated: bool
     recovered: bool
+    preupdate_backup: Path | None = None
 
 
 def _utc_now() -> str:
@@ -447,6 +448,27 @@ def _write_receipt(state: instance_state.InstanceState, payload: dict) -> None:
     _atomic_write_json(state.relocation_receipt, payload)
 
 
+def _recovered_backup(state: instance_state.InstanceState, receipt: dict) -> Path | None:
+    """Only reuse the published DB's own, still intact restore point."""
+    name = receipt.get("backup")
+    if not isinstance(name, str):
+        return None
+    backup = Path(name)
+    if backup.parent != state.backups or not backup.match("shell_db.preupdate.*.db"):
+        return None
+    try:
+        _ensure_private_directory(state.backups, create=False)
+        # Rollback copies the main file alone. A WAL must not supply any rows.
+        wal = Path(str(backup) + "-wal")
+        if wal.exists() and wal.stat().st_size:
+            return None
+        if database_fingerprint(backup) == receipt["database"]:
+            return backup
+    except (OSError, sqlite3.Error, RelocationError):
+        pass  # Update will take its ordinary backup before migration.
+    return None
+
+
 def _recover_publishing(
     legacy: Path,
     state: instance_state.InstanceState,
@@ -479,26 +501,51 @@ def _recover_publishing(
     return recovered
 
 
-_is_mount = os.path.ismount  # test seam: unit tests cannot create mounts
+_MOUNTINFO = Path("/proc/self/mountinfo")
+
+
+def _is_mount(path: Path) -> bool:
+    """Linux bind mounts can share their parent's device number."""
+    if sys.platform != "linux":
+        return os.path.ismount(path)
+    try:
+        # Compare the escaped mount point (field 5), never the source or a
+        # parent mount. Escape backslashes first so literal octal text survives.
+        target = os.fsencode(path.resolve(strict=True))
+        target = (
+            target.replace(b"\\", b"\\134").replace(b" ", b"\\040")
+            .replace(b"\t", b"\\011").replace(b"\n", b"\\012")
+        )
+        with _MOUNTINFO.open("rb") as records:
+            for record in records:
+                fields = record.split(b" ")
+                if (
+                    len(fields) >= 10 and fields[-4] == b"-"
+                    and fields[0].isdigit() and fields[1].isdigit()
+                    and fields[4] == target
+                ):
+                    return True
+    except OSError:
+        return False
+    return False
 
 
 def require_bound_sandbox_state(
     engine: Path,
     *,
     state: instance_state.InstanceState | None = None,
+    creating: bool = False,
 ) -> None:
-    """Refuse legacy-state maintenance in a sandbox that cannot keep its result.
+    """Refuse maintenance in a sandbox that cannot keep its result.
 
-    ``./sc launch`` binds the private state directory only once the DB is
-    already private. Before that, the directory resolves into the container's
-    writable layer, so a relocation there would publish the DB and its backup
-    into a layer the next launch discards, after deleting the legacy copy
-    (flag #793). Checked before anything resolves with ``create=True``.
+    Check before resolving with create=True. Install and rebuild can create
+    a DB even when there is no legacy file to relocate.
     """
     if not os.environ.get("SC_SANDBOX"):
         return
     engine = Path(engine)
-    if not instance_state.legacy_database_path(engine).exists():
+    legacy = instance_state.legacy_database_path(engine).exists()
+    if not creating and not legacy:
         return
     if state is None:
         try:
@@ -509,10 +556,10 @@ def require_bound_sandbox_state(
             state = None
     if state is not None and _is_mount(state.root):
         return
+    remedy = "Run ./sc update on the host" if legacy else "Run this command on the host"
     raise RelocationError(
-        "the engine DB is still in the checkout and this sandbox has no bound "
-        "private state directory; moving it here would be lost at the next "
-        "launch. Run ./sc update on the host, then relaunch."
+        "this sandbox has no verified bind for the private state directory. "
+        f"State could be lost at the next launch. {remedy}, then relaunch."
     )
 
 
@@ -574,7 +621,12 @@ def relocate_legacy_state(
                 _relocate_auxiliary_state(repo_root, resolved)
                 _remove_legacy_database(legacy)
             ensure_database_generation(resolved)
-            return RelocationResult(resolved.database, resolved, True, recovered)
+            # A private receipt can outlive many updates and ordinary writes.
+            # Only publishing recovery checked this DB against the receipt.
+            return RelocationResult(
+                resolved.database, resolved, True, recovered,
+                preupdate_backup=_recovered_backup(resolved, receipt) if recovered else None,
+            )
 
         if legacy.exists() and resolved.database.exists():
             raise RelocationError(
@@ -616,7 +668,9 @@ def relocate_legacy_state(
         _write_receipt(resolved, receipt)
         _relocate_auxiliary_state(repo_root, resolved)
         _remove_legacy_database(legacy)
-        return RelocationResult(resolved.database, resolved, True, False)
+        return RelocationResult(
+            resolved.database, resolved, True, False, preupdate_backup=backup
+        )
 
 
 def restore_legacy_for_old_floor(
