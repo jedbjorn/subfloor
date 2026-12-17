@@ -39,6 +39,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -345,9 +346,10 @@ HARNESS_BIN = {
 }
 
 def _harness_installed(name: str) -> bool:
-    return bool(shutil.which(name)) or HARNESS_BIN.get(
-        name, Path("/nonexistent")
-    ).exists()
+    candidate = HARNESS_BIN.get(name)
+    return bool(shutil.which(name)) or bool(
+        candidate and candidate.is_file() and os.access(candidate, os.X_OK)
+    )
 
 
 # ── Harness epoch (sandbox harness freshness) ────────────────────────────────
@@ -424,6 +426,8 @@ def roll_harness_epoch() -> str:
 # a pipe / CI we drop to plain "installing… / done" lines (no escape codes).
 
 _SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+HARNESS_INSTALL_TIMEOUT = 300  # one vendor must not block all later vendors
+HARNESS_INSTALL_CLEANUP_TIMEOUT = 5
 
 
 def _spin(name: str, label: str, stop: threading.Event, t0: float) -> None:
@@ -438,6 +442,27 @@ def _spin(name: str, label: str, stop: threading.Event, t0: float) -> None:
         stop.wait(0.1)
 
 
+def _stop_harness_install(proc: subprocess.Popen, partial: str | bytes = "") -> str:
+    """Stop only this installer's process group and bound pipe cleanup."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        out, _ = proc.communicate(timeout=HARNESS_INSTALL_CLEANUP_TIMEOUT)
+        return out or ""
+    except subprocess.TimeoutExpired as exc:
+        # A process outside our group may still hold the pipe. It is not ours
+        # to signal; close our reader and reap the installer itself.
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=HARNESS_INSTALL_CLEANUP_TIMEOUT)
+        captured = exc.output or partial or b""
+        return captured.decode(errors="replace") if isinstance(captured, bytes) else captured
+
+
 def _run_harness_install(name: str, cmd: str, label: str) -> tuple[int, str, int]:
     """Run one installer with a spinner (TTY) or a plain line (non-TTY). Captures
     combined stdout+stderr (drained safely via communicate, so a chatty installer
@@ -447,20 +472,40 @@ def _run_harness_install(name: str, cmd: str, label: str) -> tuple[int, str, int
     t0 = time.monotonic()
     if not tty:
         print(f"  · {name:9} {label}…  ($ {cmd})", flush=True)
-    proc = subprocess.Popen(["bash", "-o", "pipefail", "-c", cmd], stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True)
+    # Keep the operation's session (engine-ops tracks it), but isolate each
+    # installer in its own group so timeout/interrupt cleanup owns only it.
+    # It runs as a background group, so terminal reads would suspend it.
+    try:
+        proc = subprocess.Popen(["bash", "-o", "pipefail", "-c", cmd],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, errors="replace",
+                                process_group=0)
+    except OSError as exc:
+        return 127, f"installer could not start: {exc}", int(time.monotonic() - t0)
     stop = threading.Event()
     spinner = None
     if tty:
         spinner = threading.Thread(target=_spin, args=(name, label, stop, t0), daemon=True)
         spinner.start()
-    out, _ = proc.communicate()
-    stop.set()
-    if spinner:
-        spinner.join()
-        sys.stdout.write("\r" + " " * 48 + "\r")  # wipe the spinner line
-        sys.stdout.flush()
-    return proc.returncode, out or "", int(time.monotonic() - t0)
+    timed_out = False
+    out = ""
+    try:
+        try:
+            out, _ = proc.communicate(timeout=HARNESS_INSTALL_TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            out = _stop_harness_install(proc, exc.output or "")
+            out = (out or "") + f"\ninstaller timed out after {HARNESS_INSTALL_TIMEOUT}s"
+        except BaseException:
+            _stop_harness_install(proc)
+            raise
+    finally:
+        stop.set()
+        if spinner:
+            spinner.join()
+            sys.stdout.write("\r" + " " * 48 + "\r")  # wipe the spinner line
+            sys.stdout.flush()
+    return (124 if timed_out else proc.returncode), out or "", int(time.monotonic() - t0)
 
 
 def _report_install(name: str, ok: bool, rc: int, out: str, elapsed: int,
@@ -477,6 +522,16 @@ def _report_install(name: str, ok: bool, rc: int, out: str, elapsed: int,
     print(f"    ↪ retry by hand: {cmd}")
 
 
+def _observable_harness_version(name: str) -> str | None:
+    """Use the bounded runtime version probe when this PATH can resolve it."""
+    import harness_versions
+
+    try:
+        return harness_versions.probe(name)
+    except UnicodeError:
+        return None
+
+
 def update_harnesses() -> dict[str, str]:
     """Refresh all harness CLIs through their managed distributions.
 
@@ -491,11 +546,21 @@ def update_harnesses() -> dict[str, str]:
             status[name] = f"no-{tool}"
             continue
         present = _harness_installed(name)
+        before = _observable_harness_version(name) if present else None
         label = "updating" if present else "installing"
         done = "updated" if present else "installed"
         rc, out, elapsed = _run_harness_install(name, cmd, label)
         ok = rc == 0 and _harness_installed(name)
-        _report_install(name, ok, rc, out, elapsed, done, cmd)
+        observed = _observable_harness_version(name) if ok else None
+        if observed and before == observed:
+            outcome = f"installer completed; version unchanged ({observed})"
+        elif observed and before:
+            outcome = f"updated ({before} → {observed})"
+        elif observed:
+            outcome = f"{done} ({observed})"
+        else:
+            outcome = "installer completed; version unavailable" if ok else done
+        _report_install(name, ok, rc, out, elapsed, outcome, cmd)
         status[name] = done if ok else "failed"
     global_pointer.reconcile()
     return status
