@@ -113,7 +113,7 @@ def _probe(name: str) -> str | None:
     try:
         proc = subprocess.run([executable, "--version"], capture_output=True, text=True,
                               timeout=TIMEOUT)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
     if proc.returncode != 0:
         return None

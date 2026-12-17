@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import subprocess
 import sys
@@ -142,3 +143,60 @@ def test_noninteractive_refresh_twice_continues_after_timed_out_child():
             except FileNotFoundError:
                 state = "gone"
             assert state in ("gone", "Z")
+
+
+def test_real_probe_and_conversion_disarm_after_malformed_claude_version():
+    """The post-install conversion runs for both aggregate CLI outcomes."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        home = root / "home"
+        bin_dir = root / "bin"
+        home.mkdir()
+        bin_dir.mkdir()
+        for name in ("claude", "opencode", "codex", "vibe", "kimi"):
+            binary = bin_dir / name
+            version = "printf '\\377'" if name == "claude" else "printf '1.2.3\\n'"
+            binary.write_text(f"#!/bin/sh\nif [ \"$1\" = --version ]; then {version}; exit 0; fi\nexit 0\n")
+            binary.chmod(0o755)
+        curl = bin_dir / "curl"
+        curl.write_text(
+            "#!/bin/sh\n"
+            "case \"$*\" in *opencode.ai*) [ \"$FAIL_VENDOR\" != opencode ] || exit 7;; esac\n"
+            "printf 'exit 0\\n'\n"
+        )
+        curl.chmod(0o755)
+        runner = root / "runner.py"
+        runner.write_text(
+            "import harness_versions, install, seat_conversion, sys\n"
+            "from pathlib import Path\n"
+            "from unittest import mock\n"
+            "seat_conversion.EVIDENCE_DIR = Path(sys.argv[1]) / 'evidence'\n"
+            "assert harness_versions.probe('claude') is None\n"
+            "with mock.patch.object(install.global_pointer, 'reconcile'):\n"
+            " sys.exit(install.main(['--update-harnesses']))\n"
+        )
+        env = os.environ.copy()
+        env.update(HOME=str(home), PATH=f"{bin_dir}:/usr/bin:/bin", PYTHONPATH=str(SCRIPTS))
+        for fail_vendor, expected_rc in (("", 0), ("opencode", 1)):
+            env["FAIL_VENDOR"] = fail_vendor
+            with (root / "operation.log").open("w") as log:
+                result = subprocess.run(
+                    [sys.executable, str(runner), str(root)], cwd=root, env=env,
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                    check=False, timeout=15,
+                )
+            output = (root / "operation.log").read_text()
+            assert result.returncode == expected_rc, output
+            assert "Traceback" not in output
+            assert "Claude GUI conversion: disarmed" in output
+            assert "version unavailable" in output
+            assert output.count("  ✓ ") == 5 - bool(fail_vendor), output
+            if fail_vendor:
+                assert "✗ opencode" in output
+                assert "one or more harness updates failed" in output
+            else:
+                assert "one or more harness updates failed" not in output
+        evidence = [json.loads(path.read_text()) for path in (root / "evidence").glob("*.json")]
+        assert any(item.get("tier") == "disarmed" and item.get("version") is None
+                   and item.get("error") == "Cannot observe Claude version"
+                   for item in evidence)
