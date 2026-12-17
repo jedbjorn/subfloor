@@ -984,6 +984,7 @@
         "| [User and operator guide](docs/README.md) | Everyday concepts, Sprints, browser conversations and lifecycle |"
       ],
       "docs/quick-start.md": [
+        "Sprint-managed chats do not offer **Close**.",
         "5. Give an explicit merge directive naming that PR. Outside an armed Sprint,",
         "## Move to Sprints",
         "Once the manual handoff is familiar, ask the Planner to prepare a Sprint for",

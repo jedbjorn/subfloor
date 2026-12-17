@@ -93,8 +93,8 @@ the resulting catalogue; other shells can read it without becoming map owners.
 
 Alternatively, use **Chats → ＋ Chat** for a shell and a supported browser
 route. Even an idle chat holds the shell. To switch to the terminal, select
-the shell's ordinary chat in **Chats** and choose **Close**. Sprint-managed
-chats do not offer **Close**.
+the shell's ordinary chat in **Chats** and choose **Close**.
+Sprint-managed chats do not offer **Close**.
 
 ## Plan one bounded change
 
