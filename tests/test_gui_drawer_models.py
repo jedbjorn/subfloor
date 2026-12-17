@@ -1374,6 +1374,30 @@ server.versions = () => json(404, {error: "not found"});
 
 
 @needs_node
+@pytest.mark.parametrize("route", ["auth", "status"])
+def test_initial_authority_500_shows_status_retry_without_private_error_or_post(route):
+    script = ENGINE_HARNESS + r"""
+const route = __ROUTE__;
+const failed = () => json(500, {error: {code: "internal_error", message: "boom"}});
+if (route === "auth") server.authRead = failed;
+else server.statusRead = failed;
+(async () => {
+  const mount = await open();
+  // Even a forced handler invocation cannot submit from this state.
+  await press(mount, "Update engine"); await settle();
+  finish({view: snap(mount), posts: serviceRequests.filter((request) =>
+    request.method === "POST").length});
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+    result = run_js(script.replace("__ROUTE__", json.dumps(route)))
+    assert result["view"]["banner"] == (
+        "Engine status could not be read (HTTP 500). Reopen the drawer to retry.")
+    assert "boom" not in result["view"]["banner"]
+    assert [control["disabled"] for control in result["view"]["controls"]] == [True] * 3
+    assert result["posts"] == 0
+
+
+@needs_node
 @pytest.mark.parametrize("setup,banner,service_calls", [
     ("server.serviceUp = false;",
      "The engine-ops service is not running. Start it with ./sc launch.", 1),

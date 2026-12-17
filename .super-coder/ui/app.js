@@ -3870,12 +3870,15 @@ async function engineOpsLoad(signal) {
   try { discovery = await api("/engine-ops", "GET", undefined, {}, signal); }
   catch { /* no route, or the engine is down */ }
   const base = authorityBase(discovery?.url);
-  let auth = null, status = null, refusal = null;
+  let auth = null, status = null, refusal = null, statusReadFailure = null;
   if (base) {
     try {
       const answer = await engineOpsRequest(base, "/auth/status", "GET", {}, signal);
       if (answer.ok) auth = answer.data;
-      else refusal = engineStatusRefusal(answer);
+      else {
+        refusal = engineStatusRefusal(answer);
+        if (!refusal) statusReadFailure = answer.status;
+      }
       if (auth && auth.pinned !== false) {
         if (auth.signed_in === false) {
           goToSignIn();
@@ -3884,14 +3887,17 @@ async function engineOpsLoad(signal) {
         const read = await engineOpsRequest(base, "/status", "GET", {}, signal);
         if (read.ok && read.data.pinned !== false) status = read.data;
         else if (read.ok && read.data.pinned === false) auth = read.data;
-        else if (!read.ok) refusal = engineStatusRefusal(read);
+        else if (!read.ok) {
+          refusal = engineStatusRefusal(read);
+          if (!refusal) statusReadFailure = read.status;
+        }
       }
     } catch { /* the service is not running */ }
   }
-  return { discovery, base, auth, status, refusal };
+  return { discovery, base, auth, status, refusal, statusReadFailure };
 }
 
-function engineView({ discovery, auth = null, status, refusal = null }) {
+function engineView({ discovery, auth = null, status, refusal = null, statusReadFailure = null }) {
   const described = status?.ops || discovery?.ops;
   const ops = {};
   for (const [op] of ENGINE_OPS)
@@ -3904,6 +3910,7 @@ function engineView({ discovery, auth = null, status, refusal = null }) {
       setupCli: auth.setup_cli || null, pinCli: auth.pin_cli || ENGINE_PIN_CLI,
     } : null,
     refusal,
+    statusReadFailure,
     runtime: status?.runtime || discovery?.runtime || null,
     ops,
     recoveryCli: status?.recovery_cli || discovery?.recovery_cli || null,
@@ -4074,6 +4081,7 @@ function renderDrawerEngine(mount) {
         + (view.unpinned.setupCli ? ` (or ${view.unpinned.setupCli} if no GUI user exists yet).` : ".")
       : view.refusal ? "The host authority refused this page: "
         + [view.refusal.code, view.refusal.message].filter(Boolean).join(": ")
+      : view.statusReadFailure ? `Engine status could not be read (HTTP ${view.statusReadFailure}). Reopen the drawer to retry.`
       : !view.up ? "The engine-ops service is not running."
         + (view.startCli ? ` Start it with ${view.startCli}.` : "")
       : "";
