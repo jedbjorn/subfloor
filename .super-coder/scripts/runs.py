@@ -67,6 +67,8 @@ ORPHAN_NOTES = {
 COMMAND_ORPHAN_NOTES = {
     "not_started": "the ledger held no supervisor check-in before reconciliation",
     "stopped": "the engine sent a stop signal to command group {pid} after supervisor loss",
+    "individual": "the engine signalled verified members of command group {pid} individually. "
+                  "Children may have started between the group scan and the signals",
     "unverified": "process {pid} could not be tied to this run, so the engine left it alone",
     "denied": "the engine lacked permission to stop command group {pid}",
     "gone": "the recorded command leader was gone, so its group could not be verified",
@@ -151,10 +153,10 @@ def process_alive(pid, ticks, boot) -> bool | None:
         return None
 
 
-def _kill_command_group(leader_fd: int, pid: int) -> None:
+def _kill_command_group(leader_fd: int, pid: int) -> str:
     try:
         signal.pidfd_send_signal(leader_fd, signal.SIGKILL, None, _PIDFD_SIGNAL_PROCESS_GROUP)
-        return
+        return "stopped"
     except OSError as exc:
         if exc.errno != errno.EINVAL:
             raise
@@ -163,12 +165,21 @@ def _kill_command_group(leader_fd: int, pid: int) -> None:
     # leader pinned while shell_liveness verifies each member against it.
     import shell_liveness
 
-    members = shell_liveness._group_members(leader_fd, pid, {pid})
+    known = {pid}
+    members = shell_liveness._group_members(leader_fd, pid, known)
     try:
         # A reaped leader must report loss of identity, even with no members.
         signal.pidfd_send_signal(leader_fd, signal.SIGKILL)
         for fd in members:
             shell_liveness._send(fd, signal.SIGKILL)
+        # Catch forks during the scan while the leader still owns its PID.
+        # Even this second snapshot cannot prove the whole group is gone.
+        if shell_liveness._exists(leader_fd):
+            late = shell_liveness._group_members(leader_fd, pid, known)
+            members.extend(late)
+            for fd in late:
+                shell_liveness._send(fd, signal.SIGKILL)
+        return "individual"
     finally:
         for fd in members:
             os.close(fd)
@@ -1227,9 +1238,8 @@ class RunStore:
                     [(row["pid"], row["start_ticks"])], term_grace=0, kill_grace=0.25)
                 return "denied" if pending else "stopped"
             if fd is not None:
-                _kill_command_group(fd, row["pid"])
-            else:
-                os.killpg(int(row["pid"]), signal.SIGKILL)
+                return _kill_command_group(fd, row["pid"])
+            os.killpg(int(row["pid"]), signal.SIGKILL)
         except ProcessLookupError:
             return "gone"
         except PermissionError:
@@ -1275,8 +1285,10 @@ class RunStore:
                 continue
             outcome = self._stop_orphan(row)
             error = row["last_error"] or ""
-            if (outcome == "gone" and row["kind"] != "agent"
-                    and COMMAND_ORPHAN_NOTES["stopped"].format(pid=row["pid"]) in error):
+            if outcome == "gone" and row["kind"] != "agent" and any(
+                COMMAND_ORPHAN_NOTES[key].format(pid=row["pid"]) in error
+                for key in ("stopped", "individual")
+            ):
                 continue
             note = self._orphan_note(outcome, row)
             if note and note not in error:
