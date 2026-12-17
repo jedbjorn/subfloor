@@ -4052,7 +4052,8 @@ function renderDrawerEngine(mount) {
       : !view.up ? "The engine-ops service is not running."
         + (view.startCli ? ` Start it with ${view.startCli}.` : "")
       : "";
-    const logWasOpen = last.children.some((node) => node.tagName === "DETAILS" && node.open);
+    const logWasOpen = Array.from(last.children).some(
+      (node) => node.tagName === "DETAILS" && node.open);
     const tail = [];
     if (view.up) {
       tail.push(el("div", { className: "drawer-note" }, engineOperationLine(view.operation)));
