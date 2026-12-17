@@ -327,7 +327,8 @@ def detect_harness() -> str | None:
 HARNESS_INSTALL = {
     "claude":   "curl -fsSL https://claude.ai/install.sh | bash",
     "opencode": "curl -fsSL https://opencode.ai/install | bash",
-    "codex":    "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+    # The Codex installer can prompt via /dev/tty even with stdin redirected.
+    "codex":    "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh",
     "vibe":     "curl -LsSf https://mistral.ai/vibe/install.sh | bash",
     "kimi":     "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash",
 }
