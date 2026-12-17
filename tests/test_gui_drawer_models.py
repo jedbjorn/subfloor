@@ -1848,6 +1848,50 @@ server.post = () => {
 
 
 @needs_node
+@pytest.mark.parametrize("route,review_down", [
+    ("auth", False), ("status", False), ("status", True),
+])
+def test_one_transient_authority_500_does_not_end_accepted_follow(route, review_down):
+    script = ENGINE_HARNESS + r"""
+const route = __ROUTE__, reviewDown = __DOWN__;
+const err = () => json(500, {error: {code: "internal_error", message: "boom"}});
+server.post = () => {
+  server.status = {...server.status, running: true,
+    operation: running("update-harnesses", "2026-10-10T00:00:00Z")};
+  return json(202, {started: true, operation: server.status.operation});
+};
+const seen = [];
+(async () => {
+  const mount = await open();
+  onTick = (tick) => {
+    seen.push(snap(mount).banner);
+    if (tick === 1) {
+      if (reviewDown) server.health = false;
+      if (route === "auth") server.authRead = err;
+      else server.statusRead = err;
+    }
+    if (tick === 2) {
+      server.health = true; server.authRead = null; server.statusRead = null;
+      server.status = {...server.status, running: false,
+        operation: finished("update-harnesses", 0, "2026-10-10T00:00:00Z")};
+    }
+  };
+  press(mount, "Update harnesses"); await settle();
+  const view = snap(mount);
+  finish({ticks, seen, banner: view.banner,
+    disabled: view.controls.map((control) => control.disabled),
+    posts: serviceRequests.filter((request) => request.method === "POST").length});
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+    result = run_js(script.replace("__ROUTE__", json.dumps(route))
+                    .replace("__DOWN__", json.dumps(review_down)))
+    assert result["ticks"] == 2 and result["posts"] == 1
+    assert result["banner"] == "update-harnesses finished."
+    assert result["disabled"] == [False, False, False]
+    assert not any("refused" in banner or "boom" in banner for banner in result["seen"])
+
+
+@needs_node
 def test_refused_or_unanswered_requests_are_reported_in_place():
     script = ENGINE_HARNESS + r"""
 (async () => {

@@ -3851,6 +3851,15 @@ async function engineOpsRequest(base, path, method = "GET", body = {}, signal) {
 }
 
 const ENGINE_PIN_CLI = "./sc auth origin";
+// Only an authority access/origin decision stops follow. A structured 5xx
+// error is still a transient status failure, not a refusal of this page.
+function engineStatusRefusal(answer) {
+  if (!answer || answer.ok) return null;
+  const code = answer.data?.error?.code;
+  return answer.status === 401 || answer.status === 403
+    || (answer.status === 409 && code === "gui_origin_unpinned")
+    ? answer.data.error || { code: String(answer.status) } : null;
+}
 // discovery: where the service is. auth: its /auth/status, asked first
 // because it needs no session and says whether a GUI origin is pinned.
 // status: /status, which needs the session. refusal: the error the service
@@ -3866,7 +3875,7 @@ async function engineOpsLoad(signal) {
     try {
       const answer = await engineOpsRequest(base, "/auth/status", "GET", {}, signal);
       if (answer.ok) auth = answer.data;
-      else refusal = answer.data.error || null;
+      else refusal = engineStatusRefusal(answer);
       if (auth && auth.pinned !== false) {
         if (auth.signed_in === false) {
           goToSignIn();
@@ -3875,7 +3884,7 @@ async function engineOpsLoad(signal) {
         const read = await engineOpsRequest(base, "/status", "GET", {}, signal);
         if (read.ok && read.data.pinned !== false) status = read.data;
         else if (read.ok && read.data.pinned === false) auth = read.data;
-        else if (!read.ok) refusal = read.data.error || null;
+        else if (!read.ok) refusal = engineStatusRefusal(read);
       }
     } catch { /* the service is not running */ }
   }
@@ -4124,8 +4133,8 @@ function renderDrawerEngine(mount) {
           ? await engineWithin((signal) => engineOpsRequest(state.base, "/status", "GET", {}, signal))
             .catch(() => null) : null;
         next = { discovery: state.discovery, base: state.base,
-          auth: answer?.data?.pinned === false ? answer.data : state.auth,
-          refusal: answer && !answer.ok ? answer.data.error || null : null,
+          auth: answer?.ok && answer.data.pinned === false ? answer.data : state.auth,
+          refusal: engineStatusRefusal(answer),
           status: answer?.ok && answer.data.pinned !== false ? answer.data : null };
       }
       if (!alive()) break;
