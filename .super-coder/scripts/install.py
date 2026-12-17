@@ -442,6 +442,27 @@ def _spin(name: str, label: str, stop: threading.Event, t0: float) -> None:
         stop.wait(0.1)
 
 
+def _stop_harness_install(proc: subprocess.Popen, partial: str | bytes = "") -> str:
+    """Stop only this installer's process group and bound pipe cleanup."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        out, _ = proc.communicate(timeout=HARNESS_INSTALL_CLEANUP_TIMEOUT)
+        return out or ""
+    except subprocess.TimeoutExpired as exc:
+        # A process outside our group may still hold the pipe. It is not ours
+        # to signal; close our reader and reap the installer itself.
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=HARNESS_INSTALL_CLEANUP_TIMEOUT)
+        captured = exc.output or partial or b""
+        return captured.decode(errors="replace") if isinstance(captured, bytes) else captured
+
+
 def _run_harness_install(name: str, cmd: str, label: str) -> tuple[int, str, int]:
     """Run one installer with a spinner (TTY) or a plain line (non-TTY). Captures
     combined stdout+stderr (drained safely via communicate, so a chatty installer
@@ -451,14 +472,14 @@ def _run_harness_install(name: str, cmd: str, label: str) -> tuple[int, str, int
     t0 = time.monotonic()
     if not tty:
         print(f"  · {name:9} {label}…  ($ {cmd})", flush=True)
-    # A vendor script can spawn children which inherit the output pipe. Give
-    # the whole installer tree a session so a timeout can stop those children,
-    # then bound the drain as well in case a child escaped that session.
+    # Keep the operation's session (engine-ops tracks it), but isolate each
+    # installer in its own group so timeout/interrupt cleanup owns only it.
+    # It runs as a background group, so terminal reads would suspend it.
     try:
         proc = subprocess.Popen(["bash", "-o", "pipefail", "-c", cmd],
-                                stdout=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, errors="replace",
-                                start_new_session=True)
+                                process_group=0)
     except OSError as exc:
         return 127, f"installer could not start: {exc}", int(time.monotonic() - t0)
     stop = threading.Event()
@@ -473,23 +494,11 @@ def _run_harness_install(name: str, cmd: str, label: str) -> tuple[int, str, int
             out, _ = proc.communicate(timeout=HARNESS_INSTALL_TIMEOUT)
         except subprocess.TimeoutExpired as exc:
             timed_out = True
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                out, _ = proc.communicate(timeout=HARNESS_INSTALL_CLEANUP_TIMEOUT)
-            except subprocess.TimeoutExpired as cleanup_exc:
-                # An unrelated process may have inherited the pipe. Closing it
-                # keeps that process from holding the refresh hostage.
-                if proc.stdout:
-                    proc.stdout.close()
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait(timeout=HARNESS_INSTALL_CLEANUP_TIMEOUT)
-                partial = cleanup_exc.output or exc.output or b""
-                out = partial.decode(errors="replace") if isinstance(partial, bytes) else partial
+            out = _stop_harness_install(proc, exc.output or "")
             out = (out or "") + f"\ninstaller timed out after {HARNESS_INSTALL_TIMEOUT}s"
+        except BaseException:
+            _stop_harness_install(proc)
+            raise
     finally:
         stop.set()
         if spinner:

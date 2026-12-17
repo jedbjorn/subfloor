@@ -4,15 +4,103 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / ".super-coder" / "scripts"
+
+
+def test_installer_keeps_operation_session_and_cannot_read_parent_stdin():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        vendor = root / "vendor.py"
+        vendor.write_text(
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "Path(sys.argv[1]).write_text(json.dumps({"
+            "'pid': os.getpid(), 'sid': os.getsid(0), 'pgid': os.getpgrp(), "
+            "'stdin': sys.stdin.read()}))\n"
+        )
+        runner = root / "runner.py"
+        runner.write_text(
+            "import json, install, os, sys\n"
+            "from pathlib import Path\n"
+            "root = Path(sys.argv[1])\n"
+            "(root / 'parent.json').write_text(json.dumps({"
+            "'sid': os.getsid(0), 'pgid': os.getpgrp()}))\n"
+            "rc, _, _ = install._run_harness_install('test', "
+            "f'{sys.executable} {root / \"vendor.py\"} {root / \"vendor.json\"}', 'updating')\n"
+            "sys.exit(rc)\n"
+        )
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SCRIPTS)
+        result = subprocess.run(
+            [sys.executable, str(runner), str(root)], cwd=root, env=env,
+            input="X", text=True, capture_output=True, start_new_session=True,
+            timeout=5, check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        parent = json.loads((root / "parent.json").read_text())
+        child = json.loads((root / "vendor.json").read_text())
+        assert child["sid"] == parent["sid"]
+        assert child["pgid"] != parent["pgid"]
+        assert child["pgid"] == child["pid"]
+        assert child["stdin"] == ""
+
+
+def test_ctrl_c_stops_owned_installer_group_and_propagates_interrupt():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        runner = root / "runner.py"
+        runner.write_text(
+            "import install, sys\n"
+            "from pathlib import Path\n"
+            "root = Path(sys.argv[1])\n"
+            "try:\n"
+            " install._run_harness_install('test', "
+            "f'echo $$ > {root / \"vendor.pid\"}; sleep 1 & child=$!; "
+            "echo $child > {root / \"child.pid\"}; touch {root / \"started\"}; "
+            "wait $child; touch {root / \"late\"}', 'updating')\n"
+            "except KeyboardInterrupt:\n"
+            " (root / 'interrupted').touch()\n"
+            " sys.exit(130)\n"
+        )
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SCRIPTS)
+        parent = subprocess.Popen(
+            [sys.executable, str(runner), str(root)], cwd=root, env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 4
+            while not (root / "started").exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert (root / "started").exists()
+            os.killpg(parent.pid, signal.SIGINT)
+            output, _ = parent.communicate(timeout=5)
+            assert parent.returncode == 130, output
+            assert (root / "interrupted").exists()
+            for pid_file in ("vendor.pid", "child.pid"):
+                pid = int((root / pid_file).read_text())
+                try:
+                    state = (Path("/proc") / str(pid) / "stat").read_text().split()[2]
+                except FileNotFoundError:
+                    state = "gone"
+                assert state in ("gone", "Z"), pid_file
+            time.sleep(1.2)
+            assert not (root / "late").exists()
+        finally:
+            if parent.poll() is None:
+                os.killpg(parent.pid, signal.SIGKILL)
+                parent.wait(timeout=5)
 
 
 def test_unchanged_observable_version_is_reported_as_unchanged():
