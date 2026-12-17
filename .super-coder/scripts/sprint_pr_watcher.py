@@ -960,10 +960,9 @@ class SprintPRWatcher:
         The owner is the shell named by the head commit's attribution trailer
         (`commit_shell_shortname`), so a shell never has to remember to
         subscribe and what it has checked out later does not matter. An open PR
-        is always eligible; a merged or closed one only above the repository's
-        high-water mark, so a PR opened and merged between two passes still
-        wakes its owner while an upgraded install never replays history. Lists
-        GitHub at most once per discovery interval.
+        is always eligible. A terminal PR must be above the repository's
+        high-water mark or awaiting attribution from an earlier eligible pass.
+        Lists GitHub at most once per discovery interval.
         """
         now = self.monotonic()
         if not force and now < self._next_discovery:
@@ -989,9 +988,19 @@ class SprintPRWatcher:
         discovered = 0
         for repository, pull_requests in by_repository.items():
             mark = self._watermark(repository)
+            retries = {
+                int(row[0])
+                for row in self.con.execute(
+                    "SELECT pr_number FROM pr_discovery_retries WHERE repository=?",
+                    (repository,),
+                )
+            }
+            misses: set[int] = set()
             for pull_request in pull_requests:
-                if pull_request.state != "OPEN" and (
-                    mark is None or pull_request.number <= mark
+                if (
+                    pull_request.state != "OPEN"
+                    and (mark is None or pull_request.number <= mark)
+                    and pull_request.number not in retries
                 ):
                     continue
                 if self.con.execute(
@@ -999,9 +1008,12 @@ class SprintPRWatcher:
                     (repository, pull_request.number),
                 ).fetchone():
                     continue
-                owner_shell_id = shells.get(
-                    self._head_shell(pull_request.head_sha) or ""
-                )
+                try:
+                    shortname = self._head_shell(pull_request.head_sha)
+                except LookupError:
+                    misses.add(pull_request.number)
+                    continue
+                owner_shell_id = shells.get(shortname or "")
                 if owner_shell_id is None:
                     continue
                 try:
@@ -1018,20 +1030,21 @@ class SprintPRWatcher:
                     )
                     continue
                 discovered += 1
+            listed_numbers = {item.number for item in pull_requests}
             self._advance_watermark(
-                repository, max(item.number for item in pull_requests)
+                repository,
+                max(listed_numbers),
+                pending=misses - retries,
+                resolved=(retries & listed_numbers) - misses,
             )
         return discovered
 
     def _head_shell(self, sha: str | None) -> str | None:
-        """Cached attribution; a commit not yet local is retried next pass."""
+        """Cache definitive answers only. Unreadable heads raise LookupError."""
         if not sha:
-            return None
+            raise LookupError("missing PR head SHA")
         if sha not in self._commit_shells:
-            try:
-                self._commit_shells[sha] = self.commit_shell(sha)
-            except LookupError:
-                return None
+            self._commit_shells[sha] = self.commit_shell(sha)
         return self._commit_shells[sha]
 
     def _watermark(self, repository: str) -> int | None:
@@ -1041,7 +1054,15 @@ class SprintPRWatcher:
         ).fetchone()
         return int(row["pr_number"]) if row is not None else None
 
-    def _advance_watermark(self, repository: str, pr_number: int) -> None:
+    def _advance_watermark(
+        self,
+        repository: str,
+        pr_number: int,
+        *,
+        pending: Iterable[int] = (),
+        resolved: Iterable[int] = (),
+    ) -> None:
+        # Never advance past an unreadable head without recording its retry.
         with db_driver.write_transaction(self.con, "pr.discovery.watermark"):
             self.con.execute(
                 "INSERT INTO pr_discovery_watermarks (repository,pr_number) "
@@ -1049,6 +1070,15 @@ class SprintPRWatcher:
                 "pr_number=MAX(pr_number,excluded.pr_number),"
                 "updated_at=datetime('now')",
                 (repository, pr_number),
+            )
+            self.con.executemany(
+                "INSERT INTO pr_discovery_retries (repository,pr_number) "
+                "VALUES (?,?) ON CONFLICT DO NOTHING",
+                ((repository, number) for number in pending),
+            )
+            self.con.executemany(
+                "DELETE FROM pr_discovery_retries WHERE repository=? AND pr_number=?",
+                ((repository, number) for number in resolved),
             )
 
     def register(

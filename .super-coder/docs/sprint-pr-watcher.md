@@ -30,12 +30,16 @@ each unsubscribed one to the shell named by the first
 `Co-Authored-By: <name> <SHORTNAME@subfloor.local>` trailer on its head commit —
 the trailer the `prepare-commit-msg` hook writes on every shell commit. What the
 shell has checked out afterwards does not matter. An open PR is always eligible.
-A merged or closed PR is eligible only above the repository's high-water mark
-(`pr_discovery_watermarks`, advanced every pass), so a PR opened and merged
-between two passes, or while the engine was down, still wakes its owner, while
-the first pass on an upgraded install never replays historic merges. A head
-commit not yet in the local object store is retried on the next pass; a PR with
-no shell trailer (an operator's own) is never subscribed. Each new subscription
+The first pass sets the repository's high-water mark without replaying historic
+merges or closures. Later passes also consider terminal PRs above that mark,
+so a PR opened and merged between passes can still wake its owner.
+
+If an eligible head is missing or unreadable locally, discovery saves that
+repository and PR number in `pr_discovery_retries` in the same transaction that
+advances `pr_discovery_watermarks`. Each time the PR appears in the listing,
+discovery retries its current head, even after a restart, merge or closure.
+A subscription or a definitive lookup clears the retry. A readable commit
+without a live shell's trailer gets no subscription. Each new subscription
 takes an immediate first observation.
 
 A Sprint's registered PRs are the same subscriptions with
