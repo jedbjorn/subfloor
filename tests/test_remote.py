@@ -379,16 +379,22 @@ class RemoteStatusTruthTests(unittest.TestCase):
 class RemoteConfigClientTests(unittest.TestCase):
     def test_invalid_transfer_operands_never_reach_the_broker(self):
         with mock.patch.object(vm, "broker_call") as call:
-            for operation in ("push", "pull"):
+            for operation, key, guest_code, remote_code in (
+                ("push", "src", "push_source_invalid", "remote_push_invalid"),
+                ("push", "dest", "push_destination_invalid", "remote_push_invalid"),
+                ("pull", "src", "pull_source_invalid", "remote_pull_invalid"),
+                ("pull", "dest", "pull_destination_invalid", "remote_pull_invalid"),
+            ):
                 for bad in ("", "  ", "bad\0path", 42):
-                    paths = (bad, "there") if operation == "push" else ("there", bad)
-                    with self.subTest(operation=operation, bad=bad):
-                        guest = vm.run_operation(operation, src=paths[0], dest=paths[1])
-                        field = "source" if operation == "push" else "destination"
-                        self.assertEqual(guest["error"]["code"], f"{operation}_{field}_invalid")
-                        named = remote.run_broker_operation(
-                            operation, "box", src=paths[0], dest=paths[1])
-                        self.assertEqual(named["error"]["code"], f"remote_{operation}_invalid")
+                    paths = {"src": "source", "dest": "destination"}
+                    paths[key] = bad
+                    with self.subTest(operation=operation, key=key, bad=bad):
+                        guest = vm.run_operation(operation, **paths)
+                        self.assertEqual(guest["error"]["code"], guest_code)
+                        named = remote.run_broker_operation(operation, "box", **paths)
+                        self.assertEqual(named["error"]["code"], remote_code)
+            missing = remote.run_broker_operation("push", "box", src="source")
+            self.assertEqual(missing["error"]["code"], "remote_push_invalid")
             with mock.patch.object(vm.project_root, "invocation_path", side_effect=RuntimeError):
                 self.assertFalse(vm.run_operation("push", src="~/x")["ok"])
                 self.assertFalse(remote.run_broker_operation(
