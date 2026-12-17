@@ -6,7 +6,7 @@ import json
 import os
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -76,8 +76,15 @@ def enqueue_conversation_turn(
     conversation_id: str,
     prompt: str,
     idempotency_key: str,
+    *,
+    wake_message_ids: Sequence[int] = (),
 ) -> str:
-    """Queue one engine-authored native turn using the wake's stable identity."""
+    """Queue one engine-authored native turn using the wake's stable identity.
+
+    ``wake_message_ids`` are the exact facts this turn carries. Their engine
+    wake receipts are bound to the turn in the same transaction that queues
+    it, so no stop between the two can leave a turn whose facts are unknown.
+    """
     prompt = prompt.strip()
     idempotency_key = idempotency_key.strip()
     if not prompt or not idempotency_key:
@@ -182,6 +189,13 @@ def enqueue_conversation_turn(
                     ),
                 )
                 created = True
+            if wake_message_ids:
+                import run_wakes
+
+                for wake_message_id in wake_message_ids:
+                    run_wakes.record_enqueue_in_transaction(
+                        con, int(wake_message_id), f"conversation-message:{message_id}"
+                    )
     finally:
         con.close()
     if created:
@@ -210,11 +224,14 @@ class SprintRuntimeService(threading.Thread):
         self.pulse_seconds = pulse_seconds
         self.activity_config = activity_config
         self.deliver = deliver or (
-            lambda conversation_id, prompt, key: enqueue_conversation_turn(
-                self.db_path,
-                conversation_id,
-                prompt,
-                key,
+            lambda conversation_id, prompt, key, wake_message_ids=(): (
+                enqueue_conversation_turn(
+                    self.db_path,
+                    conversation_id,
+                    prompt,
+                    key,
+                    wake_message_ids=wake_message_ids,
+                )
             )
         )
         self._stop_event = threading.Event()

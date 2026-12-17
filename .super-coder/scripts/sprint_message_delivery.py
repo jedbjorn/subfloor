@@ -7,6 +7,7 @@ live registry, and performs the native enqueue outside database transactions.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sqlite3
@@ -91,6 +92,18 @@ class DeliveryOutcome:
     wake_id: int
     state: str
     attempt_number: int
+
+
+def _binds_membership(deliver: Callable[..., str | None]) -> bool:
+    """Whether ``deliver`` takes the turn's exact facts (``wake_message_ids``)."""
+    try:
+        params = inspect.signature(deliver).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.name == "wake_message_ids" or param.kind is param.VAR_KEYWORD
+        for param in params
+    )
 
 
 def _stamp(value: datetime) -> str:
@@ -1544,7 +1557,7 @@ class SprintWakeDeliveryService:
                 or row["claim_owner"] != lease.claim_owner
             ):
                 raise SprintInvariantError("wake lease is no longer deliverable")
-            preserved, touched = self._settle_prior_attempt(lease, engine_ids)
+            preserved, touched = self._settle_prior_attempt(engine_ids)
             inbox_ids = wake_seat.divert_to_inbox_in_transaction(
                 self.con, [i for i in engine_ids if i not in preserved], seat
             )
@@ -1623,64 +1636,47 @@ class SprintWakeDeliveryService:
         return DeliveryOutcome(lease.wake_id, "inbox", int(row["attempt_count"]))
 
     def _settle_prior_attempt(
-        self, lease: WakeLease, engine_ids: list[int]
+        self, engine_ids: list[int]
     ) -> tuple[dict[int, tuple[int, str]], set[str]]:
         """Account for browser turns an expired lease of this wake enqueued.
 
-        A worker can stop after creating the chat, after queueing a turn, or
-        after its receipt, without completing the lease. A turn no broker has
-        claimed is withdrawn so its facts go to the inbox; a turn already
-        claimed or run is preserved (no replay) and keeps its receipt for
-        reconciliation. Returns the preserved wake message ids, mapped to
+        A worker can stop after creating the chat or after queueing a turn,
+        without completing the lease. Each queued turn holds the receipts of
+        exactly the facts it carries, bound when it was queued. A turn no
+        broker has claimed is withdrawn so its facts go to the inbox; a turn
+        already claimed or run is preserved (no replay) with its receipts left
+        for reconciliation. Returns the preserved wake message ids, mapped to
         their (conversation turn, chat), and the chats touched.
         """
-        key = lease.idempotency_key
-        prefix = f"{key}:message:"
+        marks = ",".join("?" for _ in engine_ids)
         turns = self.con.execute(
-            "SELECT m.message_id,m.conversation_id,m.idempotency_key "
-            "FROM conversation_messages m JOIN conversations c USING (conversation_id) "
-            "WHERE c.shell_id=? AND m.sender_kind='engine' "
-            "AND m.sender_ref='sprint-runtime' AND (m.idempotency_key=? "
-            "OR substr(m.idempotency_key,1,?)=?) ORDER BY m.message_id",
-            (lease.receiver_shell_id, key, len(prefix), prefix),
+            "SELECT DISTINCT e.conversation_message_id,cm.conversation_id "
+            "FROM engine_wake_receipts e JOIN conversation_messages cm "
+            "ON cm.message_id=e.conversation_message_id "
+            "WHERE e.settled_at IS NULL AND e.message_id IN (" + marks + ") "
+            "ORDER BY e.conversation_message_id",
+            engine_ids,
         ).fetchall()
-        groups = {
-            (key if index == len(lease.turn_message_ids) - 1 else f"{prefix}{ids[0]}"): ids
-            for index, ids in enumerate(lease.turn_message_ids)
-        }
         preserved: dict[int, tuple[int, str]] = {}
         touched: set[str] = set()
         for turn in turns:
-            touched.add(str(turn["conversation_id"]))
-            if wake_seat.withdraw_engine_turn_in_transaction(
-                self.con, int(turn["message_id"])
-            ):
+            turn_id = int(turn["conversation_message_id"])
+            chat = str(turn["conversation_id"])
+            touched.add(chat)
+            if wake_seat.withdraw_engine_turn_in_transaction(self.con, turn_id):
                 continue
-            owned = [
-                int(r[0])
-                for r in self.con.execute(
-                    "SELECT message_id FROM engine_wake_receipts "
-                    "WHERE conversation_message_id=?",
-                    (turn["message_id"],),
-                )
-            ] or list(groups.get(str(turn["idempotency_key"]), ()))
-            for message_id in owned:
-                if message_id in engine_ids:
-                    preserved[message_id] = (
-                        int(turn["message_id"]),
-                        str(turn["conversation_id"]),
-                    )
+            for found in self.con.execute(
+                "SELECT message_id FROM engine_wake_receipts "
+                "WHERE conversation_message_id=? AND settled_at IS NULL "
+                "AND message_id IN (" + marks + ")",
+                (turn_id, *engine_ids),
+            ):
+                preserved[int(found[0])] = (turn_id, chat)
         if preserved:
-            import run_wakes
-
-            for message_id, (turn_id, _chat) in preserved.items():
-                run_wakes.record_enqueue_in_transaction(
-                    self.con, message_id, f"conversation-message:{turn_id}"
-                )
-            marks = ",".join("?" for _ in preserved)
+            held = ",".join("?" for _ in preserved)
             self.con.execute(
                 "UPDATE wake_message SET delivered_at=COALESCE(delivered_at,"
-                "datetime('now')) WHERE message_id IN (" + marks + ")",
+                "datetime('now')) WHERE message_id IN (" + held + ")",
                 tuple(preserved),
             )
         return preserved, touched
@@ -1703,15 +1699,22 @@ class SprintWakeDeliveryService:
             # health, which resolve the wake by that key and its run ref,
             # track the final queued turn.
             last = len(lease.prompts) - 1
+            binds = _binds_membership(deliver)
             for index, (turn_ids, prompt) in enumerate(
                 zip(lease.turn_message_ids, lease.prompts, strict=True)
             ):
-                native_run_ref = deliver(
-                    target_conversation_id,
-                    prompt,
+                key = (
                     lease.idempotency_key
                     if index == last
-                    else f"{lease.idempotency_key}:message:{turn_ids[0]}",
+                    else f"{lease.idempotency_key}:message:{turn_ids[0]}"
+                )
+                # The engine's own enqueue binds the turn's exact facts to it
+                # in the transaction that queues it.
+                native_run_ref = (
+                    deliver(target_conversation_id, prompt, key,
+                            wake_message_ids=turn_ids)
+                    if binds
+                    else deliver(target_conversation_id, prompt, key)
                 )
                 import run_wakes
                 for message_id in turn_ids:

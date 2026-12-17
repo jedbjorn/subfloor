@@ -166,6 +166,8 @@ def reconcile(con, *, now=None, process_seats=None):
             with db_driver.write_transaction(con, "wake.receipt_blocked"):
                 _block_receipt(con, row, _reconcile_error(exc), now)
 
+    _restore_operator_turns(con, process_seats)
+
     # Enqueue can notify the broker; no external work inside a DB transaction.
     db_path = con.execute("PRAGMA database_list").fetchone()[2]
     replayed = set()
@@ -257,6 +259,69 @@ def _route_cli_turn(con, row, process_seats, now):
     if released or withdrawn:
         conversation_events.notify(str(row["conversation_id"]))
     return True
+
+
+# A chat whose latest run is a pre-dispatch CLI wake refusal (no process,
+# never started), whose refused wake is settled, and which still holds an
+# operator turn queued behind it, with no engine wake turn left to send.
+_REFUSED_CHAT_HOLDING_OPERATOR_TURN = (
+    "SELECT c.conversation_id,s.shortname FROM conversations c "
+    "JOIN shells s ON s.shell_id=c.shell_id "
+    "JOIN conversation_runs r ON r.run_id=(SELECT MAX(run_id) FROM conversation_runs "
+    "WHERE conversation_id=c.conversation_id) "
+    "WHERE c.state='error' AND r.state='failed' AND r.error_code=? "
+    "AND r.process_pid IS NULL AND r.started_at IS NULL "
+    "AND NOT EXISTS (SELECT 1 FROM engine_wake_receipts e "
+    "WHERE e.conversation_message_id=r.trigger_message_id AND e.settled_at IS NULL) "
+    "AND EXISTS (SELECT 1 FROM conversation_outbox o JOIN conversation_messages m "
+    "USING (message_id) WHERE o.conversation_id=c.conversation_id "
+    "AND o.state='pending' AND m.state='queued' AND m.sender_kind='user') "
+    "AND NOT EXISTS (SELECT 1 FROM conversation_outbox o JOIN conversation_messages m "
+    "USING (message_id) WHERE o.conversation_id=c.conversation_id "
+    "AND o.state IN ('pending','claimed') AND m.sender_kind='engine') "
+)
+
+
+def _restore_operator_turns(con, process_seats):
+    """Make an operator's prompt dispatchable again once a CLI wake refusal
+    that stood in front of it is settled and no terminal holds the shell.
+
+    The refusal put the chat in ``error`` only because an engine wake met a
+    CLI seat before any process started; the operator's own prompt queued
+    behind it did not fail. While a marked terminal is live the chat stays
+    as it is (no browser turn contends with the terminal); a later pulse
+    restores it after the terminal exits. Any other error, a Stop, or a run
+    that started is never touched.
+    """
+    candidates = con.execute(
+        _REFUSED_CHAT_HOLDING_OPERATOR_TURN, (wake_seat.LAUNCH_REFUSAL,)
+    ).fetchall()
+    restored = []
+    for candidate in candidates:
+        seats = (process_seats or wake_seat.live_process_seats)(
+            str(candidate["shortname"])
+        )
+        if wake_seat.TUI in seats:
+            continue
+        chat = str(candidate["conversation_id"])
+        with db_driver.write_transaction(con, "wake.cli_refusal.restore_operator_turn"):
+            if con.execute(
+                _REFUSED_CHAT_HOLDING_OPERATOR_TURN + "AND c.conversation_id=?",
+                (wake_seat.LAUNCH_REFUSAL, chat),
+            ).fetchone() is None:
+                continue
+            con.execute(
+                "UPDATE conversations SET state='queued',last_activity_at=datetime('now'),"
+                "version=version+1 WHERE conversation_id=? AND state='error'",
+                (chat,),
+            )
+        restored.append(chat)
+    if restored:
+        import conversation_broker
+
+        for chat in restored:
+            conversation_events.notify(chat)
+        conversation_broker.notify_commit()
 
 
 def _reconcile_error(exc):

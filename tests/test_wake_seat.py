@@ -311,10 +311,20 @@ def _fact(con, key="engine-pr", body="PR fact", receiver=1):
     )
 
 
+def _engine_enqueue(path):
+    """The runtime's own deliver: binds each turn's facts as it queues it."""
+    return lambda *args, **kw: sprint_runtime.enqueue_conversation_turn(
+        path, *args, **kw)
+
+
+class WorkerStopped(BaseException):
+    """The delivery worker dies mid-delivery; its lease stays held."""
+
+
 def _deliver_to_browser(path, con):
     """GUI-time delivery: the engine opens a wake chat and queues the turn."""
     outcome = delivery.SprintWakeDeliveryService(con).deliver_once(
-        "worker", lambda *args: sprint_runtime.enqueue_conversation_turn(path, *args)
+        "worker", _engine_enqueue(path)
     )
     assert outcome.state == "delivered"
     return BrokerStore(path)
@@ -547,22 +557,35 @@ def test_later_engine_turns_route_with_the_refused_one(wake_db, user_turn):
         assert not run_mod.browser_conversation_active(con, 1)
 
 
-def _crash_after(path, con, stage, now):
-    """A worker that stops at ``stage`` of a GUI-time delivery, lease held."""
+def _crash_after(path, con, stage, now, *, turns=1, resolve_hook=None):
+    """A worker that stops at ``stage`` of a GUI-time delivery, lease held.
+
+    The real ``deliver_once`` runs; the worker dies before queueing a turn
+    (``chat``) or right after the engine's own enqueue of its last turn.
+    """
     service = delivery.SprintWakeDeliveryService(con, now=lambda: now)
-    lease = service.claim_next("before-crash")
-    chat = service._resolve_conversation(lease)
-    if stage in {"enqueued", "receipt", "claimed"}:
-        ref = sprint_runtime.enqueue_conversation_turn(
-            path, chat, lease.prompts[0], lease.idempotency_key)
-        if stage == "receipt":
-            run_wakes.record_enqueue(con, lease.message_ids[0], ref)
-        if stage == "claimed":
-            assert BrokerStore(path).claim_next("broker") is not None
-    return chat
+    if resolve_hook is not None:
+        resolve = service._resolve_conversation
+        service._resolve_conversation = lambda lease: (resolve_hook(lease),
+                                                       resolve(lease))[1]
+    queued = []
+
+    def deliver(*args, **kw):
+        if stage == "chat":
+            raise WorkerStopped
+        queued.append(_engine_enqueue(path)(*args, **kw))
+        if len(queued) == turns:
+            raise WorkerStopped
+        return queued[-1]
+
+    with pytest.raises(WorkerStopped):
+        service.deliver_once("before-crash", deliver)
+    if stage == "claimed":
+        assert BrokerStore(path).claim_next("broker") is not None
+    return con.execute("SELECT conversation_id FROM conversations").fetchone()[0]
 
 
-@pytest.mark.parametrize("stage", ["chat", "enqueued", "receipt"])
+@pytest.mark.parametrize("stage", ["chat", "enqueued"])
 def test_lease_recovery_to_cli_withdraws_what_never_dispatched(wake_db, stage):
     from datetime import datetime, timedelta, timezone
 
@@ -624,7 +647,7 @@ def test_lease_recovery_for_gui_recipient_reuses_the_queued_turn(wake_db):
     path, con, seats = wake_db
     _fact(con)
     now = datetime.now(timezone.utc)
-    chat = _crash_after(path, con, "receipt", now)
+    chat = _crash_after(path, con, "enqueued", now)
     seats["DEV"] = ["gui"]
     recovery = delivery.SprintWakeDeliveryService(
         con, now=lambda: now + timedelta(seconds=61))
@@ -637,6 +660,169 @@ def test_lease_recovery_for_gui_recipient_reuses_the_queued_turn(wake_db):
     assert _count(con, "SELECT count(*) FROM shell_messages") == 0
     assert _count(con, "SELECT count(*) FROM conversation_messages") == 1
     assert BrokerStore(path).claim_next("broker").conversation_id == chat
+
+
+def test_enqueue_binds_the_turns_facts_atomically(wake_db):
+    path, con, _ = wake_db
+    fact = _fact(con)
+    service = delivery.SprintWakeDeliveryService(con)
+    lease = service.claim_next("w")
+    chat = service._resolve_conversation(lease)
+
+    ref = sprint_runtime.enqueue_conversation_turn(
+        path, chat, lease.prompts[0], lease.idempotency_key,
+        wake_message_ids=lease.turn_message_ids[0])
+
+    assert [tuple(r) for r in con.execute(
+        "SELECT message_id,conversation_message_id FROM engine_wake_receipts")] == [
+        (fact.message_id, int(ref.split(":")[1]))]
+    # One transaction: a turn whose facts can't all be bound is not queued,
+    # and no fact is bound to a turn that was not queued.
+    late = _fact(con, key="late", body="Late fact")
+    with pytest.raises(Exception):
+        sprint_runtime.enqueue_conversation_turn(
+            path, chat, "prompt", "late-key",
+            wake_message_ids=(late.message_id, 999999))
+    assert _count(con, "SELECT count(*) FROM conversation_messages "
+                  "WHERE idempotency_key='late-key'") == 0
+    assert _count(con, "SELECT count(*) FROM engine_wake_receipts "
+                  "WHERE message_id=?", late.message_id) == 0
+
+
+def test_recovery_keeps_the_facts_a_finished_turn_carried(wake_db, tmp_path):
+    """A turn that already ran keeps exactly its own fact; a newer fact
+    claimed into the recovered lease goes to the inbox, not the other way."""
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    import active_chat_registry
+    from conversation_adapters import NativeTurn
+
+    path, con, seats = wake_db
+    _fact(con, key="pr-red", body="First PR is red")
+    now = datetime.now(timezone.utc)
+    _crash_after(path, con, "enqueued", now)
+    broker = BrokerStore(path)
+    turn = broker.claim_next("broker")
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text(json.dumps({"type": "user", "message": turn.body}) + "\n")
+    broker.mark_starting(turn.run_id, "broker")
+    broker.mark_native_started(turn.run_id, "broker", NativeTurn(
+        turn.harness, "session", "run", turn.worktree,
+        metadata={"transcript_path": str(transcript), "transcript_offset": 0}))
+    assert broker.finish_run(turn.run_id, "succeeded", event_type="run.completed")
+    with db_driver.write_transaction(con, "test.close_idle_browser"):
+        assert active_chat_registry.close_active(con, 1)
+    seats["DEV"] = ["tui"]
+    _fact(con, key="pr-merged", body="Second PR was merged")
+    recovery = delivery.SprintWakeDeliveryService(
+        con, now=lambda: now + timedelta(seconds=61))
+
+    assert recovery.deliver_once(
+        "after-crash", lambda *_a, **_k: pytest.fail("replayed")).state == "inbox"
+    run_wakes.reconcile(con)
+
+    assert recovery.deliver_once(
+        "after-crash", lambda *_a, **_k: pytest.fail("replayed")) is None
+    assert [r[0] for r in con.execute("SELECT body FROM shell_messages")] == [
+        "Second PR was merged"]
+    assert _count(con, "SELECT count(*) FROM engine_wake_receipts "
+                  "WHERE settled_at IS NULL") == 0
+    assert _count(con, "SELECT count(*) FROM conversation_messages") == 1
+
+
+def test_refusal_carries_to_a_turn_queued_by_a_stopped_worker(wake_db):
+    from datetime import datetime, timedelta, timezone
+
+    path, con, seats = wake_db
+    _fact(con, key="pr-red", body="First PR is red")
+    _fact(con, key="pr-merged", body="Second PR was merged")
+    now = datetime.now(timezone.utc)
+    _crash_after(path, con, "enqueued", now, turns=2,
+                 resolve_hook=lambda _lease: seats.__setitem__("DEV", ["tui"]))
+    broker = BrokerStore(path)
+    assert _refuse(path, broker).code == wake_seat.LAUNCH_REFUSAL
+    seats.clear()  # the terminal exits before reconciliation
+    run_wakes.reconcile(con)
+    recovery = delivery.SprintWakeDeliveryService(
+        con, now=lambda: now + timedelta(seconds=61))
+    recovery.deliver_once("after-crash", _engine_enqueue(path))
+    run_wakes.reconcile(con)
+
+    assert [r[0] for r in con.execute("SELECT body FROM shell_messages "
+                                      "ORDER BY message_id")] == [
+        "First PR is red", "Second PR was merged"]
+    assert broker.claim_next("broker") is None
+    assert not run_mod.browser_conversation_active(con, 1)
+
+
+def _operator_prompt_behind_refusal(path, con, seats, *, error_code=None):
+    import conversation_routes
+
+    _fact(con)
+    worker = delivery.SprintWakeDeliveryService(con)
+    resolve = worker._resolve_conversation
+    worker._resolve_conversation = lambda lease: (
+        seats.__setitem__("DEV", ["tui"]), resolve(lease))[1]
+    assert worker.deliver_once("worker", _engine_enqueue(path)).state == "delivered"
+    chat = con.execute("SELECT chat_id FROM active_shell_chats").fetchone()[0]
+    conversation_routes._create_message(
+        con, {"user_id": 1}, chat, {"Idempotency-Key": "manual"},
+        {"text": "Finish the audit"})
+    broker = BrokerStore(path)
+    if error_code is None:
+        assert _refuse(path, broker).code == wake_seat.LAUNCH_REFUSAL
+    else:
+        run = broker.claim_next("broker")
+        broker.finish_run(run.run_id, "failed", error_code=error_code,
+                          event_type="run.failed")
+    return broker, chat
+
+
+def _manual_state(con):
+    return tuple(con.execute(
+        "SELECT c.state,m.state,o.state FROM conversations c "
+        "JOIN conversation_messages m USING (conversation_id) "
+        "JOIN conversation_outbox o USING (message_id) "
+        "WHERE m.body='Finish the audit'").fetchone())
+
+
+def test_operator_prompt_behind_cli_refusal_dispatches_once_the_terminal_exits(
+        wake_db):
+    path, con, seats = wake_db
+    broker, _chat = _operator_prompt_behind_refusal(path, con, seats)
+
+    run_wakes.reconcile(con)  # the terminal is still live: no contention
+    assert [r[0] for r in con.execute("SELECT body FROM shell_messages")] == ["PR fact"]
+    assert _manual_state(con) == ("error", "queued", "pending")
+    assert broker.claim_next("broker") is None
+
+    seats.clear()  # the terminal exits; a later pulse restores dispatch
+    run_wakes.reconcile(con)
+    manual = broker.claim_next("broker")
+    assert manual is not None and manual.body == "Finish the audit"
+    assert _count(con, "SELECT count(*) FROM shell_messages") == 1
+
+
+@pytest.mark.parametrize("control", ["other_error", "stopped"])
+def test_operator_prompt_restore_leaves_other_errors_and_stops_alone(
+        wake_db, control):
+    path, con, seats = wake_db
+    broker, chat = _operator_prompt_behind_refusal(
+        path, con, seats,
+        error_code="HARNESS_ROUTE_MISMATCH" if control == "other_error" else None)
+    if control == "stopped":
+        # The operator withdrew their prompt (Stop): nothing is to dispatch.
+        con.execute("UPDATE conversation_outbox SET state='cancelled',claim_owner=NULL,"
+                    "claimed_at=NULL,lease_expires_at=NULL WHERE state='pending'")
+        con.execute("UPDATE conversation_messages SET state='cancelled',"
+                    "completed_at=datetime('now') WHERE state='queued'")
+        con.commit()
+    seats.clear()
+    run_wakes.reconcile(con)
+    assert con.execute("SELECT state FROM conversations WHERE conversation_id=?",
+                       (chat,)).fetchone()[0] == "error"
+    assert broker.claim_next("broker") is None
 
 
 from test_sprint_message_delivery import SprintMessageCase  # noqa: E402
