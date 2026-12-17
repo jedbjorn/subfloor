@@ -110,6 +110,15 @@ def _binds_membership(deliver: Callable[..., str | None]) -> bool:
     )
 
 
+def _route_identity(messages) -> tuple[int | None, int | None]:
+    """The (Sprint, participant) a claim over ``messages`` routes to, as
+    claim_next picks it: an armed Sprint message first, else a shell route."""
+    for message in messages:
+        if message["sprint_id"] is not None and message["lifecycle"] == "armed":
+            return int(message["sprint_id"]), message["to_participant_id"]
+    return None, None
+
+
 def _stamp(value: datetime) -> str:
     return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -1204,15 +1213,33 @@ class SprintWakeDeliveryService:
                 "m.receiver_shell_id) "
                 "THEN 'new' ELSE m.declared_type END AS declared_type,"
                 "m.body,s.lifecycle,p.role,"
-                "m.idempotency_key GLOB ? AS run_outcome "
+                "m.idempotency_key GLOB ? AS run_outcome,"
+                "EXISTS (SELECT 1 FROM sprint_wake_messages own "
+                "WHERE own.message_id=m.message_id AND own.wake_id=?) AS own "
                 "FROM wake_message m LEFT JOIN sprints s "
                 "ON s.sprint_id=m.sprint_id LEFT JOIN sprint_participants p "
                 "ON p.sprint_id=m.sprint_id "
                 "AND p.participant_id=m.to_participant_id "
                 "WHERE m.receiver_shell_id=? AND m.delivered_at IS NULL "
                 "ORDER BY m.message_id",
-                (RUN_OUTCOME_KEY_GLOB, row["receiver_shell_id"]),
+                (RUN_OUTCOME_KEY_GLOB, row["wake_id"], row["receiver_shell_id"]),
             ).fetchall()
+            # A reclaimed wake whose engine facts an earlier attempt already
+            # bound to a turn keeps its committed membership when later
+            # arrivals would change its route: they stay on their own wake,
+            # so this wake keeps the route that earlier attempt used, however
+            # often it crashes between claim and finalization.
+            own = [message for message in messages if message["own"]]
+            if _route_identity(own) != _route_identity(messages) and (
+                self._bound_to_prior_turn(
+                    [
+                        int(message["message_id"])
+                        for message in own
+                        if message["sprint_id"] is None
+                    ]
+                )
+            ):
+                messages = own
             if not messages:
                 raise SprintInvariantError("claimed wake has no undelivered messages")
             route = next(

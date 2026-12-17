@@ -1255,3 +1255,106 @@ class MixedSprintRouteRecoveryTest(SprintMessageCase):
                     _run_turn(path, temp, consumed=True)
                     _run_turn(path, temp, consumed=True)
                     self.assertIsNone(BrokerStore(path).claim_next("broker"))
+
+
+class ShellTurnOwnershipAcrossRouteChangeTest(SprintMessageCase):
+    """An armed Sprint developer's shell-only PR fact was queued (receipt bound)
+    before its worker died; a scoped actionable Sprint message then arrives.
+    Recovery keeps the PR fact with its earlier turn, whether that turn is
+    still queued or already consumed, and gives the scoped message one turn
+    of its own, even when recovery itself crashes between claim and finish."""
+
+    def scenario(self, *, owner: str, crash_in_recovery: bool):
+        import json
+        import tempfile
+
+        from conversation_adapters import NativeTurn
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "wake.db"
+        con = db_driver.connect(path)
+        self.addCleanup(con.close)
+        self.con.backup(con)
+        store = delivery.SprintMessageStore(con)
+        store.send_to_shell(1, message_kind="notification",
+                            idempotency_key="direct-pr", body="First PR green")
+        runtime = sprint_runtime.SprintRuntimeService(path)
+        enqueue = sprint_runtime.enqueue_conversation_turn
+
+        def enqueue_then_die(*args, **kwargs):
+            enqueue(*args, **kwargs)
+            raise WorkerStopped
+
+        with mock.patch.object(sprint_runtime, "enqueue_conversation_turn",
+                               enqueue_then_die):
+            with self.assertRaises(WorkerStopped):
+                runtime._deliver_wakes(con)
+        broker = BrokerStore(path)
+        if owner == "consumed":
+            turn = broker.claim_next("broker")
+            transcript = Path(temp.name) / "transcript.jsonl"
+            transcript.write_text(json.dumps({"type": "user", "message": turn.body}) + "\n")
+            broker.mark_starting(turn.run_id, "broker")
+            broker.mark_native_started(turn.run_id, "broker", NativeTurn(
+                turn.harness, "session", "run", turn.worktree,
+                metadata={"transcript_path": str(transcript), "transcript_offset": 0}))
+            self.assertTrue(broker.finish_run(turn.run_id, "succeeded",
+                                              event_type="run.completed"))
+            run_wakes.reconcile(con)
+        store.send(self.sprint_id, to_participant_id=self.developer_id,
+                   from_participant_id=self.planner_id, work_unit_id=self.unit_id,
+                   message_kind="notification", body="Scoped action", actionable=True,
+                   declared_type="re-enter", idempotency_key="late-scoped-action")
+
+        def expire():
+            with db_driver.write_transaction(con, "test.elapsed"):
+                con.execute("UPDATE sprint_wake_outbox SET lease_expires_at="
+                            "datetime('now','-1 second') WHERE state='delivering'")
+
+        expire()
+        if crash_in_recovery:
+            with mock.patch.object(delivery.SprintWakeDeliveryService,
+                                   "_route_cli_recipient", side_effect=WorkerStopped):
+                with self.assertRaises(WorkerStopped):
+                    runtime._deliver_wakes(con)
+            expire()
+        self.assertTrue(runtime._deliver_wakes(con))
+        return path, con, broker
+
+    def test_shell_fact_keeps_its_turn_when_a_scoped_message_arrives(self):
+        for owner in ("queued", "consumed"):
+            for crash_in_recovery in (False, True):
+                with self.subTest(owner=owner, crash_in_recovery=crash_in_recovery):
+                    path, con, broker = self.scenario(
+                        owner=owner, crash_in_recovery=crash_in_recovery)
+
+                    def turns(text):
+                        return con.execute(
+                            "SELECT count(*) FROM conversation_messages WHERE body LIKE ?",
+                            (f"%{text}%",)).fetchone()[0]
+
+                    self.assertEqual(1, turns("First PR green"))
+                    self.assertEqual(1, turns("Scoped action"))
+                    self.assertEqual(0, con.execute(
+                        "SELECT count(*) FROM wake_message WHERE delivered_at IS NULL"
+                    ).fetchone()[0])
+                    self.assertEqual(0, con.execute(
+                        "SELECT count(*) FROM sprint_wake_outbox "
+                        "WHERE state IN ('pending','delivering')").fetchone()[0])
+                    bodies = []
+                    while (claimed := broker.claim_next("broker")) is not None:
+                        bodies.append(claimed.body)
+                        broker.finish_run(claimed.run_id, "failed",
+                                          error_code="TEST_DONE", event_type="run.failed")
+                        con.execute("UPDATE conversations SET state='queued' WHERE "
+                                    "state='error' AND conversation_id IN (SELECT "
+                                    "conversation_id FROM conversation_outbox "
+                                    "WHERE state='pending')")
+                        con.commit()
+                    expected = (["First PR green", "Scoped action"]
+                                if owner == "queued" else ["Scoped action"])
+                    self.assertEqual(len(expected), len(bodies))
+                    for text, body in zip(expected, bodies):
+                        self.assertIn(text, body)
+                    self.assertFalse(any("First PR green" in b for b in bodies[1:]))
