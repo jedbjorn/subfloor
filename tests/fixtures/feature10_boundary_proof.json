@@ -69,7 +69,7 @@
       "id": "V09",
       "claim": "Cartographer retains repository-map authority without engine-state authority.",
       "anchors": [
-        "tests/test_fresh_install_shell_contract.py#test_cartographer_targets_canonical_local_map_state",
+        "tests/test_fresh_install_shell_contract.py#test_map_guidance_targets_canonical_local_map_state",
         "tests/test_map_repo.py#test_declared_work_repo_is_the_map_target"
       ]
     },

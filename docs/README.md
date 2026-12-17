@@ -47,9 +47,9 @@ value: 5
 label: Coding harnesses
 description: Claude · Codex · OpenCode · Vibe · Kimi
 :::class3
-value: 6
+value: 5
 label: Shell flavors
-description: planner · reviewer · dev · cartographer · admin · devops
+description: planner · reviewer · dev · admin · devops
 :::class2
 value: 10
 label: Review-GUI tabs
@@ -90,7 +90,7 @@ engine memory and the application's own database.
 
 Follow the [quick start](quick-start.md#install-from-your-host-terminal) from
 an existing Git repository. Use a host terminal for installation. The
-installer seeds ten shells after asking for your operator
+installer seeds nine shells after asking for your operator
 username. Commit the install before entering a shell worktree.
 
 Use Python 3.14.x with `sqlite3`, Git and curl on Arch Linux (including CachyOS),
@@ -113,7 +113,7 @@ session on the Mac. Harness processes have the launch account's host access.
 ### Installer internals
 
 > [!class2]
-> **UI** Shells · Scripts · **Shells** seeds the starting team — 2×planner · 4×dev · 2×reviewer · admin · cartographer
+> **UI** Shells · Scripts · **Shells** seeds the starting team — 2×planner · 4×dev · 2×reviewer · admin
 
 subfloor installs **alongside** your code — it renders to `_sc` dirs, so it
 never collides with your repo's own `/docs`, `/specs`, or skills. A fork
@@ -168,13 +168,13 @@ subfloor's own per-instance content** (a fork inherits the *system* — schema +
 skill catalogue + render chain — never the memory or roadmap), builds the system
 DB, seeds your fork's **starting team** (your user + a planner-flavor *primary*
 carrying the CC Lineage Seed and its own genesis seed, plus a second `planner`,
-four `dev`, two `reviewer` shells, the `admin` that owns `main`, and the singleton
-**Cartographer** repo-map owner), and renders. So after install
+four `dev`, two `reviewer` shells and the `admin` that owns `main`), wires the
+repo-map hooks, and renders. So after install
 your git surfaces show only your project — the engine no longer appears in
 `git status`. It refuses to run in the subfloor source repo or on an
 already-installed fork (guarding against content loss).
 
-Interactive installation prompts for your **operator username**. The ten-shell
+Interactive installation prompts for your **operator username**. The nine-shell
 roster is seeded automatically; optional flags customize the primary shell. `--flavor` picks
 which roster slot is your primary (default `planner`):
 
@@ -303,15 +303,14 @@ Map :::class2 -> Spec :::class1 -> Build :::class1 -> Review :::class2 -> Author
 
 | Role | Owns |
 |---|---|
-| Cartographer | Repository catalogue and map quality |
 | Planner | Scope, specifications, fork-local skills, Sprint preparation and shipped documentation |
 | Developer | Task implementation, affected tests, PRs and fixes |
 | Reviewer | Independent review and Sprint conformance judgments |
 | Admin | Host engine maintenance, private-state recovery and worktree hygiene |
 | DevOps | Declared application runtime and deployment work |
 
-1. Let the Cartographer orient the repository. Other shells consult the map
-   or source as their work requires.
+1. Installation maps the repository and git hooks keep the catalogue current.
+   Shells consult the map or source as their work requires.
 2. Work with a Planner on a feature and a specification with clear scope and
    acceptance criteria. Review it before assigning implementation.
 3. Have the Planner send the exact task to a Developer. Enter an available
@@ -329,8 +328,8 @@ Map :::class2 -> Spec :::class1 -> Build :::class1 -> Review :::class2 -> Author
    owning Developer merges its registered PR only after live
    `sc sprint authorize-merge` approval.
 7. The Planner freezes the shipped spec and writes the feature document.
-   Cleared flags close, worktrees reconcile, and the Cartographer refreshes
-   the affected catalogue.
+   Cleared flags close, worktrees reconcile, and the map hooks refresh the
+   affected catalogue.
 
 Every-session procedures belong to each shell's boot context. Conditional
 procedures belong to skills; exact command syntax belongs to help. These docs
@@ -450,7 +449,7 @@ not the normal successful close. See `sc sprint --help` for exact syntax and
 ## Harnesses & models
 
 > [!class2]
-> **UI** Shells (flavor model defaults) · **Shells** all six flavors
+> **UI** Shells (flavor model defaults) · **Shells** all five flavors
 
 ### Accounts, surfaces and model selection
 
@@ -546,8 +545,8 @@ multi-fork case and why the regression was invisible:
 > [!class2]
 > **UI** Shells · Worktrees · **Shells** all flavors; admin is the only one on `main`
 
-A fork boots a **ten-shell team** out of the box — 2×`planner` · 4×`dev` · 2×`reviewer`
-· `admin` · `cartographer` — and you add or retire shells from the GUI as
+A fork boots a **nine-shell team** out of the box — 2×`planner` · 4×`dev` · 2×`reviewer`
+· `admin` — and you add or retire shells from the GUI as
 needed. They all work the same repo without clobbering each other:
 
 - **Every shell boots into its own git worktree** at
@@ -597,13 +596,27 @@ way that survives an amend. This is set per **boot**, so your `git log` and any
 CI that keys on author identity see one identity per shell; rename a shell and
 its later commits carry the new name.
 
+### Repo map upkeep
+
+No shell owns the `dr_*` catalogue. Installation runs `./sc map-setup`, the git
+hooks refresh it after pulls, checkouts and rebases, and the hourly job covers
+uncommitted restructuring where the stack runs. Tune skipped paths and roles in
+the main checkout's `.sc-state/local/map/config.json` (`skip_dirs`,
+`skip_files`, `role_overrides`). Sections and one-line file descriptions are the
+authored layer: any shell you ask can edit them with `sc map-sql-rw`, and they
+persist through the GUI Snapshot action or Admin's `sc snapshot`. A good
+description is one line (soft 200-character bound) naming the responsibility
+the file owns, its mechanism, principal input and observable output; it never
+merely repeats the filename.
+`sc map finalize` refreshes the map and reports what still needs action.
+
 ### Map extractors
 
 `sc map` fills the generic 80% of the catalogue — files, languages, roles,
 dependencies, env vars. The semantic per-repo dimensions it cannot know
 generically — HTTP **endpoints**, the app **DB schema**, UI **routes** — come
-from an *extractor*: a small Python module the Cartographer authors for your
-repo and installs with `sc map-extractor install <file>`, which validates it and
+from an *extractor*: a small Python module a shell authors in its worktree for
+your repo and installs with `sc map-extractor install <file>`, which validates it and
 writes a SHA-256 receipt. That is why `dr_endpoint` (and the app-table and
 route tables) can be **empty on a fork that has never installed one** — empty
 means "no extractor wired", never "this repo has no endpoints".
@@ -611,8 +624,8 @@ means "no extractor wired", never "this repo has no endpoints".
 The engine ships reference plug-ins to adapt, not to run as-is —
 `fastapi_endpoints.py`, `sqlite_schema.py` and `sveltekit_routes.py` under
 [`.super-coder/templates/map_extractors/`](../.super-coder/templates/map_extractors/README.md),
-whose README carries the contract. If you want those columns populated, that is
-a Cartographer task.
+whose README carries the contract. If you want those columns populated, assign
+it to a Developer like any other task.
 
 ## Browser conversations
 
@@ -1239,7 +1252,7 @@ silently operating on a substitute — run them from the repo root, or through
   refuses while live owners are running.
 - `sc clean-db` — delete the rebuilt `.db` (plus its `-wal`/`-shm`), leaving the
   text serializations intact. The follow-up is always `sc rebuild`.
-- `sc init` — seed a fresh fork's operator and ten-shell roster. Runs once,
+- `sc init` — seed a fresh fork's operator and nine-shell roster. Runs once,
   right after a rebuild on an empty fork, and refuses the moment any shell
   exists.
 

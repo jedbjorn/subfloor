@@ -2,13 +2,13 @@
 --
 -- This is the schema for the MAP DB (`.sc-state/map.db`), a SEPARATE sqlite file
 -- from the engine memory DB (`shell_db.db`). The map is a derived cache of the
--- host repo, owned by the cartographer and re-mappable any time; keeping it in
+-- host repo, refreshed automatically and re-mappable any time; keeping it in
 -- its own file means an engine memory-schema migration or rebuild never touches
--- it, and the cartographer can extend the map's schema locally without colliding
+-- it, and an extractor can extend the map's schema locally without colliding
 -- with the engine's. Populated by scripts/map_repo.py (`./sc map`).
 --
 -- Two layers live here: DERIVED (files/deps/env/repo — wiped + repopulated each
--- map) and AUTHORED (dr_section + dr_filepath.desc — cartographer-curated).
+-- map) and AUTHORED (dr_section + dr_filepath.desc — curated with map-sql-rw).
 -- The authored layer is serialized to `.sc-state/map_content.sql` by snapshot.py
 -- and reloaded on a fresh map DB; the derived layer is just re-mapped.
 
@@ -31,14 +31,14 @@ CREATE TABLE IF NOT EXISTS dr_filepath (
     role     TEXT,                    -- code / doc / config / test / asset / env
     bytes    INTEGER,
     lines    INTEGER,
-    desc     TEXT                     -- ≤100 chars, cartographer-authored; NULL until described.
+    desc     TEXT                     -- ≤100 chars, authored; NULL until described.
 );                                    -- PRESERVED across the auto-remap (map_repo UPSERT keeps it).
 
 -- Sectioned navigation over the file map (B5). Authored, stable, small (~10-20
 -- rows) — NOT wiped by the remap. Files join to a section by path-prefix at
 -- query/render time (no file ids stored), so a wiped+repopulated dr_filepath
 -- never needs re-stitching and a new file auto-falls into its section. Seeded
--- from top-level dirs on first map; the cartographer renames / merges / curates.
+-- from top-level dirs on first map; authored rows rename / merge / curate them.
 CREATE TABLE IF NOT EXISTS dr_section (
     section_id   INTEGER PRIMARY KEY AUTOINCREMENT,
     name         TEXT NOT NULL,          -- "API", "UI", "Docs", "Schema", …
@@ -72,8 +72,8 @@ CREATE INDEX IF NOT EXISTS idx_dr_dependency_mgr ON dr_dependency(manager);
 -- endpoints, the app's DB schema, and UI routes/components. They are DERIVED and
 -- fork-specific: the COLUMNS are standardized here (so skills + the boot render
 -- can rely on a stable shape across forks), but they stay EMPTY until the
--- cartographer wires an extractor for this repo's stack (see the `cartographer`
--- skill — `.sc-state/map_extractors/`). Each extractor owns its table: it
+-- an extractor is installed for this repo's stack (`sc map-extractor install`;
+-- references in `.super-coder/templates/map_extractors/`). Each extractor owns its table: it
 -- DELETEs then repopulates on every map, exactly like dr_dependency/dr_env.
 -- Static extraction is best-effort ("most common, not 100%") — dynamically
 -- registered routes etc. are expected to be missed; an extractor logs what it

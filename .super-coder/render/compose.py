@@ -21,25 +21,6 @@ sys.path.insert(0, str(ENGINE / "scripts"))
 import artifact_policy  # noqa: E402
 import run_seat
 
-# Rendered into ORIENTATION for every shell EXCEPT the cartographer (who owns the
-# map and heals discrepancies directly — telling it to report them to itself is
-# nonsense). Mirrors the cartographer skill's "shape:" notice contract, but for a
-# map that is *wrong* rather than newly-grown. Substituted into the
-# `{{map_discrepancy}}` slot in boot.md; stripped clean for the cartographer.
-MAP_DISCREPANCY_BLOCK = (
-    "**If the map is wrong, report it — you don't map.** Open any blocking "
-    "map-quality flag first and retain its numeric ID + display name, tell "
-    "the FnB to boot the Cartographer, and send "
-    "`cartographer` one notice in exactly this shape "
-    "(`sc mem message send cartographer \"…\"`):\n\n"
-    "```text\n"
-    "shape: <what is wrong> — paths: <region/>; ref: <feature/doc/PR>\n"
-    "flags: <numeric_id>=<SC-name>[, <numeric_id>=<SC-name>] | none\n"
-    "curate; verify and close each flag; mark this notice read last.\n"
-    "```\n\n"
-    "Pass = the Cartographer's scoped map checks pass + every named flag is "
-    "resolved + the notice is read. Keep working from what the map does show."
-)
 # PROJECT vs ENGINE renders by repo position (`{{project_vs_engine}}` slot).
 # A fork consumes the engine as a gitignored dependency; the SOURCE repo
 # (origin basename in install.SOURCE_REPO_NAMES — the dogfood repo whose
@@ -413,7 +394,7 @@ def render_connections(con) -> str:
              "structure, `sc map-sql` for data) is abbreviated source documentation "
              "— one option beside grep, direct reads, and repository docs."]
     if con is None:
-        return "\n".join(lines + ["", "_Repo not mapped yet — the cartographer maps it._"])
+        return "\n".join(lines + ["", "_Repo not mapped yet — `sc map` builds it._"])
     repo = con.execute(
         "SELECT root, default_branch, mapped_at FROM dr_repo WHERE repo_id=1").fetchone()
     if repo and repo["root"]:
@@ -445,7 +426,7 @@ def render_connections(con) -> str:
             desc = f" — {s['description']}" if s["description"] else ""
             lines.append(f"- **{s['name']}** · `{s['path_prefix']}` · {s['n']} files{desc}")
         if unsectioned:
-            lines.append(f"- _other / unsectioned_ · {unsectioned} files — cartographer worklist")
+            lines.append(f"- _other / unsectioned_ · {unsectioned} files — no section covers them yet")
 
     return "\n".join(lines)
 
@@ -665,22 +646,17 @@ def compose_boot(con: sqlite3.Connection, shell, user, session_id: str,
     # mapped? Drives the FIRST RUN prompt + the map-status line.
     bootstrapped = con.execute(
         "SELECT bootstrapped FROM shells WHERE shell_id=?", (shell_id,)).fetchone()[0]
-    # Map-discrepancy protocol: every working shell reports a wrong map (it never
-    # maps); the cartographer owns the fix, so the block is stripped from its boot.
-    if flavor == "cartographer":
-        template = template.replace("\n{{map_discrepancy}}\n", "")
-    else:
-        template = template.replace("{{map_discrepancy}}", MAP_DISCREPANCY_BLOCK)
     # The repo catalogue lives in its own db now; open it read-only for the
     # CONNECTIONS block + map status. None when the repo isn't mapped yet.
     map_con = open_map_ro()
     map_count = map_con.execute("SELECT COUNT(*) FROM dr_filepath").fetchone()[0] if map_con else 0
     mapped_at_row = (map_con.execute("SELECT mapped_at FROM dr_repo WHERE repo_id=1").fetchone()
                      if map_con else None)
-    # Working shells never map — an unmapped repo is the cartographer's to fix.
+    # The remap hooks and hourly refresh keep the map current; `sc map` builds
+    # it on demand when an install has not mapped yet.
     map_status = (f"{map_count} files, mapped {mapped_at_row[0]}"
                   if map_count and mapped_at_row and mapped_at_row[0]
-                  else "not mapped — cartographer: `./sc map-setup`")
+                  else "not mapped — `sc map` builds it")
 
     # Ingest status: INGESTABLE host-repo docs vs how many are in the DB. The
     # denominator is narrowed (B5) so the ratio stops reading as a false backlog:
@@ -704,25 +680,15 @@ def compose_boot(con: sqlite3.Connection, shell, user, session_id: str,
 
     first_run = []
     if not bootstrapped:
-        if flavor == "cartographer":
-            prompt = (
-                "You own the repo map and haven't completed setup. Run FIRST "
-                "BOOT AND HEAL from your system prompt now: inspect with "
-                "`sc map-schema`, configure the local map, wire hooks with "
-                "`sc map-setup`, install worktree-authored extractors through "
-                "`sc map-extractor install`, and act on every `sc map finalize` "
-                "row. Pass = finalization exits 0; then `sc mem state \"…\"` and "
-                "`sc mem oriented`.")
-        else:
-            prompt = (
-                "You have not oriented in this repo yet. Before other work: "
-                "(1) read the repo — the CONNECTIONS sections below, one query "
-                "deep with `sc map-sql` where you need it (you don't map; the "
-                "cartographer keeps the map fresh); (2) read yourself — seed, "
-                "mandate, and role above; (3) skim the plan — `sc mem get roadmap` "
-                "and `sc mem get flags`; (4) replace the install placeholder with "
-                "`sc mem state \"…\"`, then mark yourself oriented with "
-                "`sc mem oriented`.")
+        prompt = (
+            "You have not oriented in this repo yet. Before other work: "
+            "(1) read the repo — the CONNECTIONS sections below, one query "
+            "deep with `sc map-sql` where you need it (automated hooks keep "
+            "the map fresh); (2) read yourself — seed, mandate, and role "
+            "above; (3) skim the plan — `sc mem get roadmap` and "
+            "`sc mem get flags`; (4) replace the install placeholder with "
+            "`sc mem state \"…\"`, then mark yourself oriented with "
+            "`sc mem oriented`.")
         first_run = ["## FIRST RUN", "", prompt, "", "---", ""]
 
     active_session = [

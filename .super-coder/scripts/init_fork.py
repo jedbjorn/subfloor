@@ -6,9 +6,10 @@ catalogue, the render chain) but **no per-instance content** — a fork inherits
 the system, never super-coder's memory or roadmap. So a just-installed fork has
 no users and no shells, and `./sc launch` has nothing to authenticate or boot.
 This provisions the local user, then seeds the starting team via the shared
-shell factory: two `planner`, four `dev`, two `reviewer` shells, an `admin`, the
-singleton `cartographer` — a ten-shell roster out of the box. One planner is
-your primary by default.
+shell factory: two `planner`, four `dev`, two `reviewer` shells and an `admin`
+— a nine-shell roster out of the box. One planner is your primary by default.
+The repository map needs no shell of its own: `./sc map-setup` (run by install)
+wires the automated remap.
 
 Run ONCE, right after `./sc rebuild`, on a fresh fork. Refuses if a shell already
 exists. After it runs: `./sc snapshot`, then `./sc launch`. More shells (or
@@ -37,9 +38,9 @@ import instance_state  # noqa: E402
 
 DB_PATH = instance_state.active_database_path(ENGINE)
 
-# The starting team seeded at install, besides the singleton cartographer (added
-# separately below). Your interviewed primary shell — default planner — fills one
-# of these slots; the rest use the canonical out-of-the-box identities.
+# The starting team seeded at install. Your interviewed primary shell — default
+# planner — fills one of these slots; the rest use the canonical out-of-the-box
+# identities.
 TEAM_ROSTER = [
     ("admin", "Admin", "ADM1"),
     ("planner", "Planner-01", "PLN1"),
@@ -151,15 +152,6 @@ def main(argv: list[str]) -> int:
                 repo=repo,
             )
             team.append((fl, sid))
-        # The singleton Cartographer owns the repo map so no working shell ever
-        # maps; configured + wired by `./sc map-setup` (install runs it). Skip if
-        # your primary already is the cartographer.
-        cart_id = None
-        if flavor != "cartographer":
-            cart_id = create_shell(
-                con, flavor="cartographer", name="Cartographer",
-                shortname="CART1" if a.shortname is None else None,
-                partner=a.partner or username, repo=repo)
         con.commit()
 
         def _sn(sid):
@@ -173,10 +165,7 @@ def main(argv: list[str]) -> int:
               f"for user '{username}' — your primary, {n} skills, lineage + genesis seed.")
         for fl, sid in team:
             print(f"init_fork: created '{_sn(sid)}' ({fl}, shell_id={sid}).")
-        if cart_id:
-            print(f"init_fork: created '{_sn(cart_id)}' (cartographer, shell_id={cart_id}) "
-                  "— owns the repo map.")
-        total = 1 + len(team) + (1 if cart_id else 0)
+        total = 1 + len(team)
         print(f"init_fork: seeded a {total}-shell team. "
               "next -> `./sc snapshot` (serialize), then `./sc launch`.")
     finally:

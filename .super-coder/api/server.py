@@ -1053,8 +1053,9 @@ def set_flavor_default(con, body) -> tuple[bool, dict | None]:
             f"harness '{harness}' has no interactive launch surface and "
             "cannot be the flavor default",
         )
-    known_flavors = {t.get("flavor") for t in shell_factory.flavors()} | {
+    known_flavors = ({t.get("flavor") for t in shell_factory.flavors()} | {
         r[0] for r in con.execute("SELECT DISTINCT flavor FROM flavor_defaults")}
+    ) - shell_factory.RETIRED_FLAVORS
     if flavor not in known_flavors:
         return False, _flavor_default_error(
             "validation_error", f"unknown flavor '{flavor}'")
@@ -2499,12 +2500,12 @@ def set_grant(con, sid, skill_id, granted) -> tuple[bool, str | None]:
 
 
 def _known_flavors(con) -> set[str]:
-    return {t["flavor"] for t in shell_factory.flavors()} | {
+    return ({t["flavor"] for t in shell_factory.flavors()} | {
         r[0] for r in con.execute(
             "SELECT DISTINCT flavor FROM shells WHERE flavor IS NOT NULL")
     } | {
         r[0] for r in con.execute("SELECT DISTINCT flavor FROM flavor_skills")
-    }
+    }) - shell_factory.RETIRED_FLAVORS
 
 
 def set_flavor_grant(con, flavor, skill_id, granted) -> tuple[bool, str | None]:
@@ -5409,20 +5410,6 @@ class Handler(BaseHTTPRequestHandler):
                     r = con.execute(
                         "SELECT shell_id FROM shells WHERE LOWER(shortname)=LOWER(?) "
                         "AND COALESCE(is_deleted,0)=0", (body["to"],)).fetchone()
-                    if r is None and body["to"].strip().lower() == "cartographer":
-                        # Role alias (#369–#372): boot docs and skills address the
-                        # map-keeper by role, but forks mint shortnames like CART1
-                        # — five seats across two forks followed the docs into a
-                        # 404. An exact shortname always wins (checked above); the
-                        # flavor's singleton trigger guarantees at most one row.
-                        r = con.execute(
-                            "SELECT shell_id FROM shells WHERE flavor='cartographer' "
-                            "AND COALESCE(is_deleted,0)=0").fetchone()
-                        if r is None:
-                            return self._send(404, {"error": (
-                                "no cartographer shell in this fork — create one "
-                                "(flavor 'cartographer'), or address a shortname "
-                                "from `sc mem get shells`")})
                     if r is None:
                         return self._send(404, {"error": f"recipient shortname '{body['to']}' unknown"})
                     to_sid = r[0]
@@ -6649,7 +6636,7 @@ class Handler(BaseHTTPRequestHandler):
         # DELETE /api/shells/{id} — soft-delete a shell (flip is_deleted=1).
         # Matches the house pattern (skill.py): every read path filters on
         # COALESCE(is_deleted,0)=0, so this hides the shell everywhere without
-        # touching its child rows, and frees the cartographer singleton slot.
+        # touching its child rows, and frees the admin singleton slot.
         path = urlparse(self.path).path
         con = db()
         try:

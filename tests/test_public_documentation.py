@@ -90,8 +90,8 @@ class PublicDocumentationTest(unittest.TestCase):
                           for target in node.targets))
         self.assertEqual(Counter(row[0] for row in roster),
                          {'admin': 1, 'planner': 2, 'dev': 4, 'reviewer': 2})
-        self.assertEqual(len(roster) + 1, 10)  # singleton Cartographer is separate
-        self.assertIn('ten-shell team', guide)
+        self.assertEqual(len(roster), 9)  # no separately seeded map owner
+        self.assertIn('nine-shell team', guide)
         tabs = re.findall(r'<button data-tab="[^"]+"[^>]*>([^<]+)</button>',
                           (ENGINE / 'ui/index.html').read_text())
         self.assertIn(f'value: {len(tabs)}\nlabel: Review-GUI tabs', guide)
@@ -105,11 +105,12 @@ class PublicDocumentationTest(unittest.TestCase):
 
     def test_current_docs_do_not_restore_retired_contracts(self):
         # Historical migration documents are deliberately outside this scan.
-        forbidden = [r'four harness(?:es)?', r'five flavors', r'nine (?:GUI[- ]?)?tabs',
+        forbidden = [r'four harness(?:es)?', r'six flavors', r'nine (?:GUI[- ]?)?tabs',
                      r'six-shell (?:team|roster)', r'enter-dev\b', r'shell/dev\b',
                      r'\./sc enter dev\b', r'\.sc-worktrees/dev\b',
                      r'\.super-coder/memory\.db', r'/api/interface/(?:bootstrap|lease)',
-                     r'conductor shell']
+                     r'conductor shell', r'ten-shell (?:team|roster)',
+                     r'ten shells', r'cartographer']
         for path in CURRENT_DOCS:
             for pattern in forbidden:
                 with self.subTest(document=str(path.relative_to(ROOT)), pattern=pattern):

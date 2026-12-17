@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -79,12 +80,6 @@ class MapFinalizeTest(unittest.TestCase):
     def connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.db)
 
-    @staticmethod
-    def empty_api(path: str) -> dict:
-        if path == "/_sc/mem/messages":
-            return {"messages": []}
-        raise AssertionError(f"unexpected API read: {path}")
-
     def install_target_and_receipt(
         self,
         worktree: Path,
@@ -114,7 +109,7 @@ class MapFinalizeTest(unittest.TestCase):
         commands = (
             ["git", "init", "-q", "-b", "main"],
             ["git", "config", "user.email", "cart@example.invalid"],
-            ["git", "config", "user.name", "Cartographer"],
+            ["git", "config", "user.name", "Dev"],
             ["git", "add", ".sc-state/map_extractors/routes.py"],
             ["git", "commit", "-qm", "add extractor"],
         )
@@ -140,10 +135,10 @@ class MapFinalizeTest(unittest.TestCase):
         before_db = self.db.read_bytes()
         before_snapshot = self.snapshot.read_bytes()
 
-        rows = map_finalize.build_report(self.refresh, None, self.empty_api)
+        rows = map_finalize.build_report(self.refresh, None)
 
         self.assertEqual(
-            ["PASS", "PASS", "N/A", "N/A", "N/A", "PASS", "N/A"],
+            ["PASS", "PASS", "N/A", "N/A", "N/A"],
             [row.status for row in rows],
         )
         self.assertEqual(("PASS", 0), map_finalize.report_exit(rows))
@@ -234,55 +229,21 @@ class MapFinalizeTest(unittest.TestCase):
         self.assertEqual("PASS", map_finalize.check_extractor_source(records, names).status)
         self.assertEqual("PASS", map_finalize.check_admin_handoff(records, names).status)
 
-    def test_unread_notice_and_flags_are_independent_and_fail_closed(self):
-        body = (
-            "shape: API changed — paths: src/; ref: PR #1\n"
-            "flags: 9=SC-009\n"
-            "curate; verify and close each flag; mark this notice read last."
+    def test_report_needs_no_owner_inbox_or_api_identity(self):
+        # The Cartographer and its shape-notice inbox are retired: finalize
+        # evaluates only the map's own lanes, so any shell (or the operator,
+        # with no API token at all) gets a complete report.
+        with mock.patch.dict(os.environ, {}, clear=True):
+            rows = map_finalize.build_report(self.refresh, None)
+        self.assertEqual(
+            ["live_map", "authored_sections", "extractor_install",
+             "extractor_source", "admin_handoff"],
+            [row.key for row in rows],
         )
-
-        def open_api(path: str) -> dict:
-            if path == "/_sc/mem/messages":
-                return {"messages": [{"message_id": 12, "body": body, "read_at": None}]}
-            if path == "/_sc/mem/flags/9":
-                return {"flag": {"flag_id": 9, "display_name": "SC-009", "resolved": 0}}
-            raise AssertionError(path)
-
-        notices, flags = map_finalize.check_notices(open_api)
-        self.assertEqual("PENDING", notices.status)
-        self.assertEqual("PENDING", flags.status)
-        self.assertIn("sc mem flag close 9", flags.next_actions[0])
-
-        def resolved_api(path: str) -> dict:
-            if path == "/_sc/mem/messages":
-                return {"messages": [{"message_id": 12, "body": body, "read_at": None}]}
-            return {"flag": {
-                "flag_id": 9,
-                "display_name": "SC-009",
-                "resolved": 1,
-                "resolution_notes": "Verified src/ descriptions and section",
-            }}
-
-        notices, flags = map_finalize.check_notices(resolved_api)
-        self.assertEqual("PENDING", notices.status)
-        self.assertEqual("PASS", flags.status)
-
-        malformed = lambda path: {"messages": [{
-            "message_id": 13,
-            "body": body.replace("flags: 9=SC-009\n", ""),
-            "read_at": None,
-        }]}
-        notices, flags = map_finalize.check_notices(malformed)
-        self.assertEqual("PENDING", notices.status)
-        self.assertEqual("PENDING", flags.status)
-
-    def test_missing_api_identity_is_pending_not_a_false_green(self):
-        notices, flags = map_finalize.check_notices(
-            lambda path: (_ for _ in ()).throw(map_finalize.ApiUnavailable("missing identity"))
-        )
-        self.assertEqual("PENDING", notices.status)
-        self.assertEqual("PENDING", flags.status)
-        self.assertTrue(notices.next_actions)
+        self.assertFalse(hasattr(map_finalize, "check_notices"))
+        human = map_finalize.render_human(rows)
+        self.assertNotIn("Cartographer", human)
+        self.assertNotIn("notice", human.lower())
 
     def test_exit_precedence_is_fail_then_pending_then_green(self):
         passing = map_finalize.CheckRow("a", "A", "PASS", (), ())
@@ -292,17 +253,6 @@ class MapFinalizeTest(unittest.TestCase):
         self.assertEqual(("PASS", 0), map_finalize.report_exit([passing, not_applicable]))
         self.assertEqual(("PENDING", 2), map_finalize.report_exit([passing, pending]))
         self.assertEqual(("FAIL", 1), map_finalize.report_exit([pending, failed]))
-
-    def test_notice_evaluator_exception_still_produces_exact_seven_rows(self):
-        rows = map_finalize.build_report(
-            self.refresh,
-            None,
-            lambda path: [],
-        )
-
-        self.assertEqual(7, len(rows))
-        self.assertEqual("FAIL", rows[-2].status)
-        self.assertEqual("FAIL", rows[-1].status)
 
     def test_dispatcher_preserves_plain_map_and_routes_finalize(self):
         dispatch = (ENGINE / "scripts" / "dispatch.sh").read_text()

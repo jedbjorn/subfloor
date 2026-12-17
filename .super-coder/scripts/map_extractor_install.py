@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Validate and install one Cartographer-authored map extractor."""
+"""Validate and install one worktree-authored map extractor.
+
+Any launched shell may install: the map has no owning shell. The source must
+be a tracked file in the installing shell's own worktree, and `sc map finalize`
+holds the installed digest to that source reaching the remote default branch.
+"""
 from __future__ import annotations
 
 import ast
@@ -117,14 +122,12 @@ def validate_candidate(
     environ: Mapping[str, str] | None = None,
 ) -> Candidate:
     env = environ if environ is not None else os.environ
-    flavor = env.get("SC_SHELL_FLAVOR", "")
+    shell_id = env.get("SC_SHELL_ID", "")
     raw_worktree = env.get("SC_SHELL_WORKTREE", "")
-    if not flavor or not raw_worktree:
+    if not shell_id or not raw_worktree:
         raise ExtractorInstallError(
-            "missing launched-shell identity (SC_SHELL_FLAVOR and SC_SHELL_WORKTREE required)"
+            "missing launched-shell identity (SC_SHELL_ID and SC_SHELL_WORKTREE required)"
         )
-    if flavor != "cartographer":
-        raise ExtractorInstallError("only a launched Cartographer may install map extractors")
     try:
         worktree = Path(raw_worktree).resolve(strict=True)
     except OSError as exc:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wire the auto-remap automation, then map — the cartographer's one-shot.
+"""Wire the auto-remap automation, then map — the map's one-shot setup.
 
 The repo map (dr_* catalogue) is kept fresh by tracked git hooks that re-run
 `./sc map` on pull / branch-switch / rebase. The hooks live in
@@ -14,8 +14,8 @@ the declared project. This:
     3. ensures the hook scripts are executable
     4. runs an initial map
 
-Run by `./sc install` and `./sc update` (so every fork is wired), and by the
-cartographer shell on first boot / when healing. Re-running is safe.
+Run by `./sc install` and `./sc update` (so every fork is wired), and by hand
+to re-wire a clone whose hooks drifted. Re-running is safe.
 
 Usage:
     ./sc map-setup
@@ -56,7 +56,7 @@ def run_update_compat() -> None:
     where newly materialized code can finish that first adoption run.
 
     The bridge reconciles owner-private engine state and host registrations.
-    Cartographer shells only need hook wiring and mapping. Whether the caller
+    Other shells only need hook wiring and mapping. Whether the caller
     maintains the instance is resolved from its bearer token by
     ``engine_identity`` (the check engine SQL and serialization share):
     install, update and the host operator carry no shell token and run the

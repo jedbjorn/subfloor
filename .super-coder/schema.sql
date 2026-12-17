@@ -48,7 +48,7 @@ CREATE TABLE shells (
     workspace         TEXT,                          -- RETIRED (B5): superseded by connections (itself since retired); unrendered, unauthored, kept to avoid a table rebuild
 
     lineage_seed      TEXT,
-    flavor            TEXT,                          -- dev / planner / reviewer / cartographer (NULL = bespoke, e.g. maintainer); launch defaults in flavor_defaults
+    flavor            TEXT,                          -- admin / planner / dev / reviewer / devops (NULL = bespoke, e.g. maintainer); launch defaults in flavor_defaults
     has_identity      INTEGER NOT NULL DEFAULT 0,
     bootstrapped      INTEGER NOT NULL DEFAULT 0,   -- 1 once the shell has run first-run orientation
 
@@ -57,21 +57,6 @@ CREATE TABLE shells (
     is_shared         INTEGER NOT NULL DEFAULT 0,
     is_deleted        INTEGER NOT NULL DEFAULT 0
 );
-
--- Singleton guard: a fork has exactly one cartographer — it owns the repo map
--- and no other shell maps, so a second one is incoherent. Mirrors the seed/L&S
--- cap triggers (RAISE(ABORT) below the line). is_deleted=0 so a deleted
--- cartographer frees the slot. shell_factory pre-checks for a friendly error;
--- this is the DB backstop that also catches direct writes / the API path.
-CREATE TRIGGER trg_singleton_cartographer
-BEFORE INSERT ON shells
-WHEN NEW.flavor = 'cartographer' AND (
-  SELECT COUNT(*) FROM shells
-  WHERE flavor = 'cartographer' AND is_deleted = 0
-) >= 1
-BEGIN
-  SELECT RAISE(ABORT, 'cartographer is a singleton — this fork already has one');
-END;
 
 -- Per-flavor launch defaults: the harness + model a shell of this flavor boots
 -- with. ADVISORY ONLY — overridable per launch (--harness / -m / the picker);
@@ -390,14 +375,14 @@ CREATE TABLE dr_filepath (
     role     TEXT,                    -- code / doc / config / test / asset / env
     bytes    INTEGER,
     lines    INTEGER,
-    desc     TEXT                     -- ≤100 chars, cartographer-authored; NULL until described.
+    desc     TEXT                     -- ≤100 chars, authored; NULL until described.
 );                                    -- PRESERVED across the auto-remap (map_repo UPSERT keeps it).
 
 -- Sectioned navigation over the file map (B5). Authored, stable, small (~10-20
 -- rows) — NOT wiped by the remap. Files join to a section by path-prefix at
 -- query/render time (no file ids stored), so a wiped+repopulated dr_filepath
 -- never needs re-stitching and a new file auto-falls into its section. Seeded
--- from top-level dirs on first map; the cartographer renames / merges / curates.
+-- from top-level dirs on first map; authored rows rename / merge / curate them.
 CREATE TABLE dr_section (
     section_id   INTEGER PRIMARY KEY AUTOINCREMENT,
     name         TEXT NOT NULL,          -- "API", "UI", "Docs", "Schema", …

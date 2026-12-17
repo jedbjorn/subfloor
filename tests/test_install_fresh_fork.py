@@ -449,7 +449,6 @@ class FreshForkInstallTest(unittest.TestCase):
                     ).fetchall(),
                     [
                         ("admin", 1),
-                        ("cartographer", 1),
                         ("dev", 4),
                         ("planner", 2),
                         ("reviewer", 2),
@@ -468,12 +467,11 @@ class FreshForkInstallTest(unittest.TestCase):
                                   host=base.removeprefix("http://"))
                 signed = browser.headers(origin=False)
                 shells = self.fetch_json(f"{base}/api/shells", signed)["shells"]
-                self.assertEqual(len(shells), 10)
+                self.assertEqual(len(shells), 9)
                 self.assertEqual(
                     {shell["shortname"] for shell in shells},
                     {
                         "ADM1",
-                        "CART1",
                         "DEV1",
                         "DEV2",
                         "DEV3",

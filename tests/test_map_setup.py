@@ -79,7 +79,7 @@ class UpdateBridgeSeatTest(unittest.TestCase):
         )
 
     def test_host_shell_skips_owner_bridge_and_says_why(self):
-        for flavor in ("cartographer", "dev", None):
+        for flavor in ("planner", "dev", None):
             with self.subTest(flavor=flavor), \
                     mock.patch.dict(os.environ, {"SC_API_TOKEN": "shell-token"}, clear=True), \
                     self._flavor(flavor), \
@@ -101,7 +101,7 @@ class UpdateBridgeSeatTest(unittest.TestCase):
     def test_self_declared_admin_flag_does_not_run_the_bridge(self):
         with mock.patch.dict(os.environ, {
             "SC_API_TOKEN": "shell-token", "SC_ADMIN": "1",
-        }, clear=True), self._flavor("cartographer"), \
+        }, clear=True), self._flavor("dev"), \
                 mock.patch.object(map_setup.subprocess, "run") as run:
             map_setup.run_update_compat()
         run.assert_not_called()

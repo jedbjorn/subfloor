@@ -1871,8 +1871,9 @@ def test_shell_rail_hides_labels_but_retains_ordered_flavor_dividers():
     interface = APP[APP.index("async function renderInterface"):
                     APP.index("// ── Tabs + boot")]
     assert (
-        '"cartographer", "admin", "planner", "dev", "reviewer", "devops"'
+        '"admin", "planner", "dev", "reviewer", "devops"'
     ) in APP
+    assert '"cartographer"' not in APP
     assert "const shells = allShells;" in interface
     assert "const orderedShells = orderedFlavors.flatMap" in interface
     assert "for (const item of orderedShells)" in interface

@@ -16,8 +16,8 @@ from "engine present" to "a team you can launch":
                  SYSTEM (schema + skill catalogue + render chain), never the memory.
     5. Build   — the system DB (schema + migrations; no per-instance content yet).
     6. Seed    — the fork's first user + starting TEAM (delegates to init_fork:
-                 two planners, four dev, two reviewers, an admin, and the singleton
-                 cartographer). The designated primary alone receives CC lineage +
+                 two planners, four dev, two reviewers and an admin). The
+                 designated primary alone receives CC lineage +
                  a genesis seed; roster/operational shells are role-only. Shells
                  ship pre-named, so install asks only for a username; no shell-naming
                  interview.
@@ -287,6 +287,11 @@ def already_installed() -> bool:
         return False
 
 
+# init_fork.TEAM_ROSTER's length; duplicated because install.py also runs as a
+# standalone copy without the engine's scripts on its path.
+STARTING_TEAM_SIZE = 9
+
+
 def starting_team_exists() -> bool:
     """Whether a prior install persisted the complete starting team."""
     db = instance_state.active_database_path(ENGINE)
@@ -304,7 +309,9 @@ def starting_team_exists() -> bool:
             shells = con.execute(
                 "SELECT COUNT(*) FROM shells WHERE COALESCE(is_deleted,0)=0"
             ).fetchone()[0]
-            return users == 1 and shells == 10
+            # init_fork's nine-shell roster; a primary whose flavor has no
+            # roster slot (devops) adds itself on top.
+            return users == 1 and shells in (STARTING_TEAM_SIZE, STARTING_TEAM_SIZE + 1)
     except sqlite3.Error:
         return False
     finally:
@@ -1408,13 +1415,14 @@ def main(argv: list[str]) -> int:
     if not starting_team_exists():
         sys.exit(
             "install: starting team is incomplete — expected one active user "
-            "and ten active shells; repair the seed failure, then retry: ./sc install"
+            f"and {STARTING_TEAM_SIZE} active shells; repair the seed failure, then "
+            "retry: ./sc install"
         )
 
     # 7. Wire the auto-remap hooks + map the host repo --------------------------
     # map-setup points core.hooksPath at the tracked hooks so the dr_* catalogue
-    # stays fresh on every pull/checkout/rebase, then runs the initial map. The
-    # Cartographer shell (seeded above) tunes map.config.json + heals later.
+    # stays fresh on every pull/checkout/rebase, then runs the initial map. No
+    # shell owns the map; the hooks and the hourly refresh keep it current.
     # install maintains the instance itself: its children run as the engine,
     # not as a launched shell whose token the installing terminal may carry
     # (the same child environment update gives map-setup).

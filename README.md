@@ -27,9 +27,10 @@ with a standing team from the terminal or local browser UI.
 
 ## What you get
 
-- **A standing team.** A fresh installation seeds ten shells: two Planners,
-  four Developers, two Reviewers, one Admin and one Cartographer. Their memory
-  and decisions survive sessions. Six flavors are available, including DevOps.
+- **A standing team.** A fresh installation seeds nine shells: two Planners,
+  four Developers, two Reviewers and one Admin. Their memory and decisions
+  survive sessions. Five flavors are available, including DevOps. Git hooks
+  keep the repository map current without a dedicated shell.
 - **Durable browser conversations.** Chats keeps message history, queues,
   exact session resume, Stop/Close controls and read-only Diff review.
   [Continue a conversation](docs/README.md#browser-conversations).
@@ -91,7 +92,7 @@ installation has already activated the branch guard. Subsequent shell work
 uses feature branches.
 
 Follow the **[quick start](docs/quick-start.md)** for harness sign-in, the first
-Cartographer and Planner sessions, and your first reviewed PR. Use
+Planner session, and your first reviewed PR. Use
 `subfloor admin` from the host checkout for maintenance.
 
 For the optional per-user installation inventory, run `./sc manager install` from

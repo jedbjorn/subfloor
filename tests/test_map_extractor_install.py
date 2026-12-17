@@ -44,7 +44,8 @@ class ExtractorInstallTest(unittest.TestCase):
         self.addCleanup(self.map_root_patch.stop)
         self.addCleanup(self.local_patch.stop)
         self.env = {
-            "SC_SHELL_FLAVOR": "cartographer",
+            "SC_SHELL_ID": "4",
+            "SC_SHELL_FLAVOR": "dev",
             "SC_SHELL_WORKTREE": str(self.worktree),
         }
 
@@ -64,7 +65,7 @@ class ExtractorInstallTest(unittest.TestCase):
         commands = (
             ["git", "init", "-q"],
             ["git", "config", "user.email", "cart@example.invalid"],
-            ["git", "config", "user.name", "Cartographer"],
+            ["git", "config", "user.name", "Dev"],
             ["git", "add", source.relative_to(self.worktree).as_posix()],
             ["git", "commit", "-qm", "add extractor"],
         )
@@ -146,10 +147,10 @@ class ExtractorInstallTest(unittest.TestCase):
         cases: list[tuple[str, Path, dict[str, str], str]] = []
         cases.append(("missing identity", valid, {}, "missing launched-shell identity"))
         cases.append((
-            "wrong flavor",
+            "no shell id",
             valid,
-            {**self.env, "SC_SHELL_FLAVOR": "dev"},
-            "only a launched Cartographer",
+            {"SC_SHELL_WORKTREE": str(self.worktree)},
+            "missing launched-shell identity",
         ))
         outside = self.root / "outside.py"
         outside.write_bytes(VALID_V1)
@@ -181,6 +182,17 @@ class ExtractorInstallTest(unittest.TestCase):
                 ):
                     map_extractor_install.validate_candidate(str(path), env)
 
+    def test_any_launched_shell_may_install_without_a_map_owner(self):
+        # The Cartographer flavor is retired: no role owns extractors, so every
+        # launched identity — standard or Bespoke (empty flavor) — validates.
+        source = self.write_candidate()
+        for flavor in ("dev", "planner", "admin", ""):
+            with self.subTest(flavor=flavor or "bespoke"):
+                env = {**self.env, "SC_SHELL_FLAVOR": flavor}
+                candidate = map_extractor_install.validate_candidate(str(source), env)
+                self.assertEqual(candidate.name, "routes.py")
+        self.assertFalse(self.local.exists())
+
         self.assertFalse((self.live / ".sc-state").exists())
         self.assertFalse(self.local.exists())
 
@@ -193,7 +205,8 @@ class ExtractorInstallTest(unittest.TestCase):
             source_dir=other_source_dir,
         )
         second_env = {
-            "SC_SHELL_FLAVOR": "cartographer",
+            "SC_SHELL_ID": "5",
+            "SC_SHELL_FLAVOR": "reviewer",
             "SC_SHELL_WORKTREE": str(other_worktree),
         }
         candidates = (

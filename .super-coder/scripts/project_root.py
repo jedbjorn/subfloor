@@ -3,8 +3,8 @@
 Every checkout of an install dispatches the LIVE engine floor, so a script's
 own location (``ENGINE.parent``) is the main checkout even when the operator
 typed the command in a shell's linked worktree. A command whose subject is the
-shell's PROJECT — its dev-kit hooks, its visual-QA app, the tree the
-Cartographer maps, a body file the operator names — must therefore resolve from
+shell's PROJECT — its dev-kit hooks, its visual-QA app, a map extractor's
+source worktree, a body file the operator names — must therefore resolve from
 the checkout that invoked ``sc`` instead. The dispatcher classifies each verb
 and, for project-subject verbs only, exports three variables for the one
 command it runs:

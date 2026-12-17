@@ -1784,11 +1784,11 @@ def regrant() -> int:
         # Bespoke shell. Opt-ins stay exactly where the operator assigned them.
         template_flavors = {
             p.stem for p in (ENGINE / "templates" / "shells").glob("*.json")
-        }
+        } - shell_factory.RETIRED_FLAVORS
         live_flavors = {
             r[0] for r in con.execute(
                 "SELECT DISTINCT flavor FROM shells WHERE flavor IS NOT NULL")
-        }
+        } - shell_factory.RETIRED_FLAVORS
         added = 0
         for flavor in sorted(template_flavors | live_flavors):
             if flavor in template_flavors:
@@ -1922,6 +1922,19 @@ def reconcile_database() -> None:
     """Reconcile the catalogue and projections where the DB lease is held."""
     import shell_factory
 
+    con = db_driver.connect(DB_PATH)
+    try:
+        retired = shell_factory.retire_flavors(con)
+        con.commit()
+    finally:
+        con.close()
+    if any(retired.values()):
+        print(
+            "→ retired flavors converged "
+            f"({retired['shells']} shell(s) soft-deleted as history; "
+            f"{retired['flavor_defaults']} launch default(s), "
+            f"{retired['flavor_skills']} pack grant(s) removed)"
+        )
     print("→ sync skills catalogue (id-stable)")
     sync_skills()
     print("→ re-grant catalogue skills to all shells")

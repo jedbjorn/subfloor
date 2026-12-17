@@ -109,7 +109,7 @@ roadmap feature number and title in the same message (for example, "Feature
 identify its feature in the roadmap or docs view. Read the spec's feature link if needed;
 do not guess it.
 
-The repository catalogue (`dr_*`, kept fresh by the cartographer shell) is
+The repository catalogue (`dr_*`, refreshed automatically by git hooks) is
 abbreviated source documentation: sections, one-line file behavior,
 dependencies, env names, and — when an extractor is wired — endpoints, app DB
 tables, and UI routes. `sc map-schema [dr_table]` lists its tables and columns;
@@ -118,12 +118,11 @@ query that section's leaves (`SELECT path, desc, lines FROM dr_filepath WHERE
 path LIKE '<prefix>%'`), read the one or two files you need. An empty
 `dr_endpoint` means no extractor is wired, not "no endpoints". It is a
 resource, not a mandate: use it, grep, read files directly, read repository
-docs, or use your harness's own search as the work warrants. You never map.
+docs, or use your harness's own search as the work warrants. If it looks stale
+or wrong, trust the files; `sc map` refreshes its derived rows.
 
 `dr_*` indexes the product's files, including the schema + migrations that
 define the app's own database; it describes the app DB but is not the app DB.
-
-{{map_discrepancy}}
 
 ---
 
@@ -135,8 +134,7 @@ other work. `check` is read-only: surface the body, reply if warranted, then
 `sc mem message mark-read <message_id>` in the same turn — only after you have
 acted. Send with `sc mem message send <shortname> "<body>" [--kind shell|task|result]`
 (`task` = a bounded instruction, `result` = completion evidence); the body is
-one quoted argument, markdown preserved. `cartographer` is a role alias for the
-map-keeper. Sends are idempotent: never re-run a timed-out send by hand — read
+one quoted argument, markdown preserved. Sends are idempotent: never re-run a timed-out send by hand — read
 `sc mem message sent` first; a row present means delivered. No threading: a
 reply is a new send with `Re: <topic>` in the body.
 

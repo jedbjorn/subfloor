@@ -23,7 +23,7 @@ PACKS = ENGINE / "templates" / "shells"
 RESEED = ENGINE / "migrations" / "0287_seed_delegation_skill.sql"
 SEAT_RESEED = ENGINE / "migrations" / "0291_skill_seat.sql"
 REVIEW_RESEED = ENGINE / "migrations" / "0298_review_materiality.sql"
-NON_ADMIN = {"planner", "dev", "reviewer", "devops", "cartographer"}
+NON_ADMIN = {"planner", "dev", "reviewer", "devops"}
 sys.path.insert(0, str(ENGINE / "scripts"))
 sys.path.insert(0, str(ENGINE / "render"))
 
@@ -124,7 +124,8 @@ class DelegationSkillTest(unittest.TestCase):
         delegated = con.execute(
             "SELECT flavor FROM flavor_skills fs JOIN skills s USING(skill_id) "
             "WHERE s.name='delegation'").fetchall()
-        self.assertEqual({row[0] for row in delegated}, NON_ADMIN)
+        # 0287 predates the Cartographer's retirement (0300 drops that pack).
+        self.assertEqual({row[0] for row in delegated}, NON_ADMIN | {"cartographer"})
 
     def test_it_renders_for_a_non_admin_shell_and_not_for_admin(self):
         dev, admin = self.shell("dev"), self.shell("admin")

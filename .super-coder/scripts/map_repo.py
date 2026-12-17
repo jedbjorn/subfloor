@@ -16,7 +16,7 @@ zero files refuses to write — an unreadable root would otherwise prune every
 authored row.
 
 Idempotent. dr_repo / dr_dependency / dr_env are wiped + repopulated; dr_filepath
-is UPSERTed by path so cartographer-authored `desc` survives the auto-remap hook,
+is UPSERTed by path so authored `desc` survives the auto-remap hook,
 with vanished paths pruned. dr_section (authored) is left untouched, and seeded
 from top-level dirs only when empty. v1 maps files / deps / env; per-file
 descriptions + sections are the B5 navigation layer.
@@ -53,8 +53,7 @@ def _resolve_map_root() -> Path:
 
 
 MAP_ROOT = _resolve_map_root()
-# Per-fork map tuning, authored by the cartographer (see the `cartographer`
-# skill). Tracked fork-owned state, kept OUTSIDE the gitignored engine dir (B7)
+# Per-fork map tuning (skip_dirs / skip_files / role_overrides). Fork-owned state, kept OUTSIDE the gitignored engine dir (B7)
 # so a wholesale engine refresh never touches it. Absent → built-in defaults
 # only. The legacy in-engine path is read as a one-release fallback.
 CONFIG_PATH = artifact_policy.map_config_path()
@@ -306,12 +305,12 @@ ENV_RE = re.compile(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=")
 
 def seed_sections(con: sqlite3.Connection) -> None:
     """Seed dr_section from the repo's top-level directories — ONLY when the table
-    is empty, so the cartographer's curated sections (and any loaded from the
+    is empty, so curated sections (and any loaded from the
     snapshot on rebuild) are never overwritten. Each top-level dir becomes one
     section (`name=dir`, `path_prefix=dir/`, description NULL-until-curated).
     Root-level files match no prefix and surface in the synthetic Repository Root
     group at render time.
-    The cartographer renames / merges / splits / describes from here."""
+    Authored rows rename / merge / split / describe from here."""
     if con.execute("SELECT COUNT(*) FROM dr_section").fetchone()[0]:
         return
     dirs = [r[0] for r in con.execute(
@@ -330,10 +329,10 @@ def run_extractors(con: sqlite3.Connection, repo_root: Path, cfg: dict) -> list[
     dimensions — HTTP endpoints, the app DB schema, UI routes — vary by stack, so
     a fork owns them as modules in `.sc-state/map_extractors/*.py` (kept outside
     the gitignored engine dir, so `./sc update` never clobbers them). They are
-    authored in the Cartographer's assigned worktree and land here only through
-    `sc map-extractor install` (map_extractor_install.py), never a hand copy. The
-    cartographer adopts the right one for this repo's stack (reference extractors
-    ship in the engine's `templates/map_extractors/`).
+    authored in a launched shell's worktree and land here only through
+    `sc map-extractor install` (map_extractor_install.py), never a hand copy.
+    Reference extractors for common stacks ship in the engine's
+    `templates/map_extractors/`.
 
     Contract: each module defines `extract(con, repo_root, cfg) -> str`. `con` is
     the live MAP db (dr_filepath is already populated + committed, so an extractor
@@ -389,7 +388,7 @@ def refresh() -> MapRefreshResult:
         # Derived tables with no authored content — wiped + repopulated each run.
         for t in ("dr_repo", "dr_dependency", "dr_env"):
             con.execute(f"DELETE FROM {t}")
-        # dr_filepath carries cartographer-authored `desc`, so it is NEVER blind-
+        # dr_filepath carries authored `desc`, so it is NEVER blind-
         # wiped (a post-checkout hook on a working shell would otherwise destroy
         # it). Track the paths seen this run; UPSERT keeps `desc` for surviving
         # paths, and we prune only the paths that vanished from the repo.

@@ -1610,7 +1610,7 @@ case "$cmd" in
   # General engine SQL is an Admin maintenance capability. The helper resolves
   # the bearer token through the API, with a canonical-DB fallback solely for
   # API-down host Admin diagnosis; caller-set flavor/path strings never grant it.
-  # Repository-map SQL is separate and retains its Cartographer authority.
+  # Repository-map SQL is separate: the map DB is a local derived cache, not engine state.
   sql)          exec "$PY" "$S/engine_sql.py" read-only "$@" ;;
   map-sql)      exec sqlite3 -readonly "$(sc_mapdb)" "$@" ;;
   sql-rw)       exec "$PY" "$S/engine_sql.py" read-write "$@" ;;
@@ -1640,7 +1640,7 @@ case "$cmd" in
   # it refreshes only when the hook fires in the live root, and is a silent
   # no-op in a linked worktree, whose branch switches are not the index's.
   map)          case "${1:-}" in
-                  -h|--help) echo "usage: ./sc map [--auto | finalize [--json]] — refresh the dr_* catalogue of the main checkout (or declared work repo), or report Cartographer completion"
+                  -h|--help) echo "usage: ./sc map [--auto | finalize [--json]] — refresh the dr_* catalogue of the main checkout (or declared work repo), or report map completion"
                              echo "  --auto  the auto-remap hooks' form: refresh from the main checkout; a silent no-op in a linked worktree"
                              exit 0 ;;
                   finalize)  shift
@@ -2326,7 +2326,7 @@ Subfloor — forkable shell substrate — full command reference (./sc help for 
   ./sc visual-qa <mode>    screenshot QA: ci/run capture routes or states · publish posts inline evidence · init/setup-ci configure
   sc map-sql "<query>"     read-only query of the repository catalogue (`dr_*`)
   sc map-schema [dr_table] list live dr_* objects or stable column/index metadata — read-only, no arbitrary SQL
-  sc map-sql-rw            Cartographer-only catalogue authoring when its skill names the exact procedure
+  sc map-sql-rw            author catalogue rows (dr_section, dr_filepath.desc); derived rows are rewritten by sc map
   ./sc skill <cmd>         skill catalogue surface: list · put --file <SKILL.md> · grant <name> <shell>... ·
                              revoke <name> <shell>... · rm <name> · retire <name> · unretire <name>
                              put creates/updates a DB-canonical LOCAL skill; shells by id or shortname
@@ -2341,10 +2341,10 @@ Subfloor — forkable shell substrate — full command reference (./sc help for 
                              Also runs at boot and behind the GUI Analytics tab
   ./sc map [--auto]        scan the main checkout (or declared work repo) into the dr_* catalogue (re-runnable); --auto = hooks form, no-op in a worktree
   ./sc map finalize [--json]
-                           refresh + report live/snapshot/install/source/Admin/notice/flag evidence; never owns those actions
+                           refresh + report live/snapshot/install/source/Admin evidence; never owns those actions
   ./sc map-extractor install <worktree-file>
-                           validate + atomically install one Cartographer-authored extractor and write its SHA-256 receipt
-  ./sc map-setup           wire the auto-remap git hooks (core.hooksPath) + map — the cartographer's one-shot
+                           validate + atomically install one extractor authored in your worktree and write its SHA-256 receipt
+  ./sc map-setup           wire the auto-remap git hooks (core.hooksPath) + map (install and update run it)
   ./sc seed-skills         upsert assets/skills/ into the live DB (+ regenerate the seed migration — source repo only)
   ./sc search "<query>" [--max N] [--depth basic|advanced] [--json]
                            web search via the engine API (Tavily; key set in GUI → Scripts → Web Search)

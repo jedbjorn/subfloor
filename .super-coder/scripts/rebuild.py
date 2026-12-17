@@ -27,6 +27,7 @@ import artifact_policy  # noqa: E402
 import backfill_shell_api_keys  # noqa: E402  (re-provision api_keys post-rebuild)
 import db_backup as db_backup_mod  # noqa: E402
 import db_driver  # noqa: E402
+import flavor_retirement  # noqa: E402  (retired flavors after snapshot load)
 import instance_state  # noqa: E402
 import state_relocation  # noqa: E402
 import map_repo  # noqa: E402
@@ -369,8 +370,15 @@ def _main_under_lease(no_backup: bool) -> int:
             reconciled = seed_skills.reconcile_tombstoned_skills(con)
             flipped = seed_skills.apply_retired(con)
             pack_changes = seed_skills.reconcile_standard_flavor_packs(con)
+            # An older snapshot can reload shells and role configuration of a
+            # flavor retired after it was written (migration 0300 already ran
+            # on the empty candidate). Re-apply the same soft retirement.
+            retired = flavor_retirement.retire_flavors(con)
+            con.commit()
         finally:
             con.close()
+        if any(retired.values()):
+            print(f"rebuild: retired flavors converged ({retired})")
         if reconciled.changed_names:
             print(
                 "rebuild: tombstoned skills removed "

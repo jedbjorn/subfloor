@@ -825,7 +825,7 @@ def render(p: dict) -> str:
         if m["semantic_empty"]:
             out.append("  empty semantic tables: " + ", ".join(m["semantic_empty"]))
     else:
-        out.append("  repo map: not mapped yet (the cartographer maps it)")
+        out.append("  repo map: not mapped yet (`sc map` builds it)")
     out.append("  " + " · ".join(r["map_commands"]) + f" — {r['map_note']}")
     hooks = r["dev_hooks"]
     where = f" [declared in {hooks['checkout']}]" if hooks.get("checkout") else ""

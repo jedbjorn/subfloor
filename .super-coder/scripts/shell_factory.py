@@ -34,6 +34,7 @@ sys.path.insert(0, str(ENGINE / "scripts"))
 import db_driver  # noqa: E402
 from seed_dogfood import LINEAGE_SEED  # noqa: E402  (canonical lineage, single source)
 from run import open_session  # noqa: E402
+from flavor_retirement import RETIRED_FLAVORS, retire_flavors  # noqa: E402,F401
 
 GENESIS_TMPL = (
     "Born as the {role_lc} of {repo}, a shell forked from super-coder — carrying "
@@ -52,7 +53,7 @@ BESPOKE_TEMPLATE = {
     "focus": (
         "You are a bespoke shell. Treat your granted skills and the operator's "
         "direction as your scope; do not infer a standard planner, dev, reviewer, "
-        "admin, devops, or cartographer role."
+        "admin, or devops role."
     ),
 }
 
@@ -88,12 +89,18 @@ def flavors() -> list[dict]:
     if SHELL_TEMPLATES.exists():
         for p in sorted(SHELL_TEMPLATES.glob("*.json")):
             tpl = json.loads(p.read_text())
+            if tpl.get("flavor", p.stem) in RETIRED_FLAVORS:
+                continue  # a stale template beside a retired flavor stays hidden
             ov = _overlay_for(tpl.get("flavor", p.stem))
             out.append(_apply_overlay(tpl, ov) if ov else tpl)
     return out
 
 
 def load_flavor(flavor: str) -> dict:
+    if flavor in RETIRED_FLAVORS:
+        raise ValueError(
+            f"flavor '{flavor}' is retired — its shells are kept as history "
+            f"only (have: {', '.join(f['flavor'] for f in flavors())})")
     p = SHELL_TEMPLATES / f"{flavor}.json"
     if not p.exists():
         raise ValueError(f"unknown flavor '{flavor}' "
@@ -180,6 +187,8 @@ def refresh_standard_prompts(con, *, repo: str | None = None) -> int:
     ).fetchall()
     for row in rows:
         flavor = row[4]
+        if flavor in RETIRED_FLAVORS:
+            continue  # history only; retire_flavors() soft-deletes it
         template = load_flavor(flavor)
         role = row[2] or template["role"]
         mandate = row[3] or template["mandate"].replace("{{repo}}", repo)
@@ -206,9 +215,9 @@ def create_shell(con, *, flavor: str | None, name: str,
     normal factory/API calls intentionally create role-only shells. Returns the
     new shell_id. Caller commits."""
     tpl = load_flavor(flavor) if flavor else BESPOKE_TEMPLATE
-    # Singleton flavors get a friendly factory error before their DB backstop.
+    # Admin is a singleton: a friendly factory error before its DB backstop.
     # Soft-deleted identities remain historical and do not occupy the slot.
-    if flavor in {"admin", "cartographer"} and con.execute(
+    if flavor == "admin" and con.execute(
             "SELECT COUNT(*) FROM shells WHERE flavor=? AND is_deleted=0",
             (flavor,),
     ).fetchone()[0] >= 1:

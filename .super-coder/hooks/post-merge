@@ -1,7 +1,7 @@
 #!/bin/sh
 # Subfloor auto-remap — keep the dr_* catalogue fresh after a pull/merge.
-# Tracked hook, fired via core.hooksPath (wired by `./sc map-setup`). Owned by
-# the cartographer; no working shell maps. Best-effort: a map failure must never
+# Tracked hook, fired via core.hooksPath (wired by `./sc map-setup`); the map
+# needs no owning shell. Best-effort: a map failure must never
 # block the git operation.
 root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
 [ -x "$root/sc" ] || exit 0

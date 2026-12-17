@@ -693,7 +693,7 @@ class CatalogueSubjectTest(CallerRootFixture):
         installed = self.main / ".sc-state" / "map_extractors" / "rootprobe.py"
         self.addCleanup(installed.unlink, missing_ok=True)
         done = self.sc(self.wt, "map-extractor", "install", "rootprobe.py",
-                       cwd=source_dir, SC_SHELL_FLAVOR="cartographer",
+                       cwd=source_dir, SC_SHELL_ID="7",
                        SC_SHELL_WORKTREE=str(self.wt))
         self.assert_ok(done)
         self.assertTrue(installed.is_file())

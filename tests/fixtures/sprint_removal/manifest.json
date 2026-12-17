@@ -203,6 +203,7 @@
     ".super-coder/migrations/0297_reseed_broker_host_policy_skills.sql",
     ".super-coder/migrations/0298_review_materiality.sql",
     ".super-coder/migrations/0299_pr_discovery_retries.sql",
+    ".super-coder/migrations/0300_retire_cartographer.sql",
     ".super-coder/scripts/wake_seat.py",
     "tests/test_wake_seat.py"
   ],

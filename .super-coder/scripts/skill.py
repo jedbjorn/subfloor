@@ -195,6 +195,7 @@ def known_flavors(con) -> list[str]:
         "SELECT DISTINCT flavor FROM shells WHERE flavor IS NOT NULL"))
     names.update(r[0] for r in con.execute(
         "SELECT DISTINCT flavor FROM flavor_skills"))
+    names -= shell_factory.RETIRED_FLAVORS
     return sorted(name for name in names if name)
 
 

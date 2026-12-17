@@ -1037,19 +1037,19 @@ class GuidanceTest(unittest.TestCase):
         self.assertIn("not a mandate", text)
         self.assertIn("sc map-schema", text)
         self.assertIn("sc map-sql", text)
-        self.assertIn("Keep working from what the map does show", compose.MAP_DISCREPANCY_BLOCK)
+        # The Cartographer's report-a-wrong-map notice is retired with the role.
+        self.assertNotIn("{{map_discrepancy}}", text)
+        self.assertFalse(hasattr(compose, "MAP_DISCREPANCY_BLOCK"))
+        self.assertIn("trust the files; `sc map` refreshes its derived rows", text)
+        self.assertNotIn("You never map", text)
 
-    def test_cartographer_description_standard_is_behavioral_and_incremental(self):
-        text = " ".join(
-            (ENGINE / "templates" / "shells" / "cartographer.md").read_text().split()
-        )
-        for needed in ("responsibility the file owns", "mechanism it uses",
+    def test_map_description_standard_is_behavioral(self):
+        # The standard outlived the retired Cartographer procedure in the guide.
+        text = " ".join((ENGINE.parent / "docs" / "README.md").read_text().split())
+        for needed in ("responsibility the file owns", "mechanism",
                        "principal input", "observable output", "200-character",
-                       "| Test | the contract, boundary, or failure mode it proves |",
-                       "| Migration |", "| Entrypoint |", "need no bulk rewrite",
-                       "never merely repeat the filename"):
+                       "never merely repeats the filename"):
             self.assertIn(needed, text)
-        self.assertNotIn("<=100 chars", text)
 
     def test_assignment_wake_carries_the_literal_command_only(self):
         body = sprint_domain.assignment_body(

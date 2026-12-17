@@ -5129,7 +5129,7 @@ const CHAT_HARNESSES_FROM_SERVER = (defaults) => defaults.harness_status
     .map(([harness]) => harness)
   : LEGACY_CHAT_HARNESSES;
 const CHAT_FLAVOR_ORDER = [
-  "cartographer", "admin", "planner", "dev", "reviewer", "devops",
+  "admin", "planner", "dev", "reviewer", "devops",
 ];
 const CHAT_CONFIGURE_ROUTE = "configure";
 const CHAT_HARNESS_DEFAULT_VALUE = "__sc_harness_default__";

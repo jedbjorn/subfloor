@@ -1,21 +1,16 @@
 #!/usr/bin/env python3
-"""Refresh the repo map, then report every Cartographer completion lane."""
+"""Refresh the repo map, then report every map completion lane."""
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sqlite3
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
-from typing import Callable, Mapping
 
 import artifact_policy
-import map_notices
 import map_repo
 from engine_paths import is_generated_install_path
 
@@ -42,10 +37,6 @@ class ExtractorRecord:
     installed_digest: str
     receipt: Path
     payload: dict[str, object]
-
-
-class ApiUnavailable(RuntimeError):
-    pass
 
 
 def _row(
@@ -89,26 +80,6 @@ def _git_bytes(
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return subprocess.CompletedProcess(args, 127, b"", str(exc).encode())
-
-
-def _api_get(path: str, environ: Mapping[str, str] | None = None) -> dict:
-    env = environ if environ is not None else os.environ
-    base = env.get("SC_API_BASE", "")
-    token = env.get("SC_API_TOKEN", "")
-    if not base or not token:
-        raise ApiUnavailable("missing SC_API_BASE or SC_API_TOKEN")
-    request = urllib.request.Request(
-        base.rstrip("/") + path,
-        method="GET",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            return json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        raise ApiUnavailable(f"GET {path} returned HTTP {exc.code}") from exc
-    except Exception as exc:
-        raise ApiUnavailable(f"GET {path} failed: {exc}") from exc
 
 
 def _open_map() -> sqlite3.Connection:
@@ -463,7 +434,7 @@ def _source_state(record: ExtractorRecord) -> tuple[bool, list[str], list[str]]:
     top = _git(worktree, "rev-parse", "--show-toplevel")
     if top.returncode != 0 or Path(top.stdout.strip()).resolve() != worktree:
         return False, [f"{record.name}: source worktree is not an exact Git root"], [
-            f"place {source_path} in the Cartographer Git worktree, then reinstall"
+            f"place {source_path} in the installing shell's Git worktree, then reinstall"
         ]
     tracked = _git(worktree, "ls-files", "--error-unmatch", "--", source_path)
     status = _git(
@@ -598,112 +569,9 @@ def check_admin_handoff(
     )
 
 
-def check_notices(
-    api_get: Callable[[str], dict],
-) -> tuple[CheckRow, CheckRow]:
-    try:
-        payload = api_get("/_sc/mem/messages")
-    except Exception as exc:
-        evidence = [f"memory API status unknown: {exc}"]
-        actions = ["boot the Cartographer via ./sc enter, then run sc map finalize"]
-        return (
-            _row("shape_notices", "Shape notices", PENDING, evidence, actions),
-            _row("notice_flags", "Notice flags", PENDING, evidence, actions),
-        )
-    messages = payload.get("messages")
-    if not isinstance(messages, list):
-        evidence = ["memory API returned no message list"]
-        actions = ["sc mem message check"]
-        return (
-            _row("shape_notices", "Shape notices", FAIL, evidence, actions),
-            _row("notice_flags", "Notice flags", FAIL, evidence, actions),
-        )
-    valid_messages = [message for message in messages if isinstance(message, dict)]
-    unread = [
-        message for message in valid_messages
-        if not message.get("read_at") and str(message.get("body", "")).startswith("shape:")
-    ]
-    unread_count = sum(not message.get("read_at") for message in valid_messages)
-    bound_unknown = len(messages) == 50 and unread_count == 50
-    if not unread and not bound_unknown:
-        return (
-            _row("shape_notices", "Shape notices", PASS, ["no unread shape notice"]),
-            _row("notice_flags", "Notice flags", NOT_APPLICABLE, ["no unread shape notice"]),
-        )
-    notice_evidence: list[str] = []
-    notice_actions: list[str] = ["sc mem message check"]
-    flag_evidence: list[str] = []
-    flag_actions: list[str] = []
-    flags_pass = True
-    if bound_unknown:
-        notice_evidence.append("inbox reached the 50-unread-row API bound")
-        flag_evidence.append("older unread shape notices cannot be ruled out")
-        flags_pass = False
-    for message in unread:
-        message_id = message.get("message_id")
-        try:
-            notice = map_notices.parse_shape_notice(str(message.get("body", "")))
-        except map_notices.ShapeNoticeError as exc:
-            notice_evidence.append(f"message #{message_id}: malformed ({exc})")
-            flag_evidence.append(f"message #{message_id}: flag identities unknown")
-            flag_actions.append(f"repair or replace malformed shape notice #{message_id}")
-            flags_pass = False
-            continue
-        notice_evidence.append(f"message #{message_id}: unread ({notice.paths})")
-        for expected in notice.flags:
-            try:
-                flag_payload = api_get(f"/_sc/mem/flags/{expected.flag_id}")
-                flag = flag_payload.get("flag") if isinstance(flag_payload, dict) else None
-            except Exception as exc:
-                flag = None
-                flag_evidence.append(
-                    f"message #{message_id}: {expected.flag_id}={expected.name} unavailable ({exc})"
-                )
-            if not isinstance(flag, dict):
-                flags_pass = False
-                flag_actions.append(f"sc mem get flags {expected.flag_id}")
-                continue
-            actual_name = flag.get("display_name")
-            if actual_name != expected.name:
-                flags_pass = False
-                flag_evidence.append(
-                    f"message #{message_id}: flag #{expected.flag_id} name mismatch "
-                    f"({actual_name!r} != {expected.name!r})"
-                )
-                flag_actions.append(f"sc mem get flags {expected.flag_id}")
-                continue
-            resolved = bool(flag.get("resolved"))
-            notes = str(flag.get("resolution_notes") or "").strip()
-            if not resolved or not notes:
-                flags_pass = False
-                state = "open" if not resolved else "resolved without notes"
-                flag_evidence.append(
-                    f"message #{message_id}: {expected.flag_id}={expected.name} is {state}"
-                )
-                flag_actions.append(
-                    f"sc mem flag close {expected.flag_id} --notes \"<verified map result>\""
-                )
-                continue
-            flag_evidence.append(
-                f"message #{message_id}: {expected.flag_id}={expected.name} resolved with notes"
-            )
-    notices = _row(
-        "shape_notices", "Shape notices", PENDING,
-        notice_evidence or ["unread shape notice state is bounded/unknown"],
-        notice_actions,
-    )
-    flags = _row(
-        "notice_flags", "Notice flags", PASS if flags_pass else PENDING,
-        flag_evidence or ["unread notices reference flags: none"],
-        flag_actions,
-    )
-    return notices, flags
-
-
 def build_report(
     refresh_result: map_repo.MapRefreshResult | None,
     refresh_error: str | None,
-    api_get: Callable[[str], dict] = _api_get,
 ) -> list[CheckRow]:
     try:
         live_row = check_live_map(refresh_result, refresh_error)
@@ -755,21 +623,12 @@ def build_report(
                 [f"Admin-handoff evaluator failed: {exc}"],
                 ["verify origin/default-branch access, then run sc map finalize"],
             )
-    try:
-        notices, flags = check_notices(api_get)
-    except Exception as exc:
-        evidence = [f"notice evaluator failed: {exc}"]
-        actions = ["sc mem message check"]
-        notices = _row("shape_notices", "Shape notices", FAIL, evidence, actions)
-        flags = _row("notice_flags", "Notice flags", FAIL, evidence, actions)
     return [
         live_row,
         authored_row,
         install_row,
         source_row,
         admin_row,
-        notices,
-        flags,
     ]
 
 

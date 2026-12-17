@@ -1,7 +1,7 @@
 #!/bin/sh
 # Subfloor auto-remap — keep the dr_* catalogue fresh after a branch switch.
-# Tracked hook, fired via core.hooksPath (wired by `./sc map-setup`). Owned by
-# the cartographer; no working shell maps. Best-effort: never block the checkout.
+# Tracked hook, fired via core.hooksPath (wired by `./sc map-setup`); the map
+# needs no owning shell. Best-effort: never block the checkout.
 #
 # Args: $1 prev HEAD, $2 new HEAD, $3 branch-checkout flag (1=branch, 0=file).
 # Only remap on a real branch switch — skip per-file checkouts (`git checkout -- f`).

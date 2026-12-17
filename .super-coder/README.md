@@ -52,7 +52,7 @@ memory nor the application's database.
 
 | Source | Responsibility |
 |---|---|
-| `scripts/install.py`, `scripts/init_fork.py` | Install the selected runtime and seed the ten-shell roster |
+| `scripts/install.py`, `scripts/init_fork.py` | Install the selected runtime and seed the nine-shell roster |
 | `scripts/update.py`, `scripts/state_relocation.py` | Materialize the engine, reconcile migrations and handle guarded relocation |
 | `scripts/rollback.py` | Restore a compatible engine and DB pair |
 | `scripts/remove.py`, `scripts/eject.py` | Guarded removal or deliberate ownership of engine source |
