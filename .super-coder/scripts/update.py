@@ -1705,6 +1705,14 @@ def migrate_with_service_cutover(*, backup: bool = True, reconcile=None) -> None
             migrate_or_rebuild(backup=backup)
             if reconcile is not None:
                 reconcile()
+    except rebuild_mod.PreupdateBackupMismatch as exc:
+        sys.exit(
+            f"update: {exc}\n"
+            "  The runtime remains stopped. The database migration has not started.\n"
+            "  Inspect backup timestamps and ordering. The newest modification time "
+            "wins, with ties broken by filename.\n"
+            "  Preserve all backups and resolve the ordering issue before retrying ./sc update."
+        )
     except (
         state_relocation.RelocationError,
         instance_state.InstanceStateError,

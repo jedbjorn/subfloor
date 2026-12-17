@@ -223,9 +223,50 @@ class UpdateRestorePointTests(RelocationFixture):
         stale = self.create_database(self.state.backups / "shell_db.preupdate.old.db", "old")
         future = stale.stat().st_mtime + 3600
         os.utime(stale, (future, future))
-        with self.assertRaisesRegex(SystemExit, "rollback would not select"):
+        self.assertEqual(rollback.latest_db_restore_point(), stale)
+        with self.assertRaisesRegex(SystemExit, "rollback would not select") as refused:
             update.migrate_with_service_cutover()
         self.migrate.assert_not_called()
+        update.restart_review_servers.assert_not_called()
+        self.assertEqual(rollback.latest_db_restore_point(), stale)
+        (new,) = set(self.state.backups.glob("shell_db.preupdate.*.db")) - {stale}
+        for path, expected in ((stale, "old"), (new, "current")):
+            with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                self.assertEqual(db.execute("SELECT value FROM payload").fetchone(), (expected,))
+        message = str(refused.exception)
+        self.assertNotIn("./sc rollback", message)
+        self.assertIn(f"new backup: {new}", message)
+        self.assertIn(f"selected backup: {stale}", message)
+        self.assertIn("runtime remains stopped", message)
+        self.assertIn("database migration has not started", message)
+        self.assertIn("Inspect backup timestamps", message)
+        self.assertIn("./sc update", message)
+
+    def test_retention_cannot_remove_a_shadowing_backup_to_pass_the_check(self):
+        self.create_database(self.state.database, "current")
+        stale = self.create_database(self.state.backups / "shell_db.preupdate.0000.db", "old")
+        future = stale.stat().st_mtime + 3600
+        os.utime(stale, (future, future))
+        with mock.patch.object(rebuild, "KEEP_BACKUPS", 1), self.assertRaisesRegex(
+            SystemExit, "rollback would not select"
+        ):
+            update.migrate_with_service_cutover()
+        self.assertEqual(rollback.latest_db_restore_point(), stale)
+        self.migrate.assert_not_called()
+        update.restart_review_servers.assert_not_called()
+
+    def test_missing_preupdate_selection_reports_none_without_rollback_hint(self):
+        self.create_database(self.state.database, "current")
+        with mock.patch.object(rebuild, "latest_preupdate_backup", return_value=None), \
+                self.assertRaises(SystemExit) as refused:
+            update.migrate_with_service_cutover()
+        self.migrate.assert_not_called()
+        update.restart_review_servers.assert_not_called()
+        (new,) = self.state.backups.glob("shell_db.preupdate.*.db")
+        message = str(refused.exception)
+        self.assertIn(f"new backup: {new}", message)
+        self.assertIn("selected backup: none", message)
+        self.assertNotIn("./sc rollback", message)
 
 
 class SandboxMaintenanceTests(RelocationFixture):
