@@ -44,6 +44,7 @@ class RelocationResult:
     state: instance_state.InstanceState
     relocated: bool
     recovered: bool
+    preupdate_backup: Path | None = None
 
 
 def _utc_now() -> str:
@@ -447,6 +448,27 @@ def _write_receipt(state: instance_state.InstanceState, payload: dict) -> None:
     _atomic_write_json(state.relocation_receipt, payload)
 
 
+def _recovered_backup(state: instance_state.InstanceState, receipt: dict) -> Path | None:
+    """Only reuse the published DB's own, still intact restore point."""
+    name = receipt.get("backup")
+    if not isinstance(name, str):
+        return None
+    backup = Path(name)
+    if backup.parent != state.backups or not backup.match("shell_db.preupdate.*.db"):
+        return None
+    try:
+        _ensure_private_directory(state.backups, create=False)
+        # Rollback copies the main file alone. A WAL must not supply any rows.
+        wal = Path(str(backup) + "-wal")
+        if wal.exists() and wal.stat().st_size:
+            return None
+        if database_fingerprint(backup) == receipt["database"]:
+            return backup
+    except (OSError, sqlite3.Error, RelocationError):
+        pass  # Update will take its ordinary backup before migration.
+    return None
+
+
 def _recover_publishing(
     legacy: Path,
     state: instance_state.InstanceState,
@@ -574,7 +596,12 @@ def relocate_legacy_state(
                 _relocate_auxiliary_state(repo_root, resolved)
                 _remove_legacy_database(legacy)
             ensure_database_generation(resolved)
-            return RelocationResult(resolved.database, resolved, True, recovered)
+            # A private receipt can outlive many updates and ordinary writes.
+            # Only publishing recovery checked this DB against the receipt.
+            return RelocationResult(
+                resolved.database, resolved, True, recovered,
+                preupdate_backup=_recovered_backup(resolved, receipt) if recovered else None,
+            )
 
         if legacy.exists() and resolved.database.exists():
             raise RelocationError(
@@ -616,7 +643,9 @@ def relocate_legacy_state(
         _write_receipt(resolved, receipt)
         _relocate_auxiliary_state(repo_root, resolved)
         _remove_legacy_database(legacy)
-        return RelocationResult(resolved.database, resolved, True, False)
+        return RelocationResult(
+            resolved.database, resolved, True, False, preupdate_backup=backup
+        )
 
 
 def restore_legacy_for_old_floor(

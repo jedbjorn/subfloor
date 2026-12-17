@@ -38,7 +38,13 @@ DB_PATH = instance_state.maintenance_database_path(ENGINE)
 # Compatibility/readability constant: the historical preferred location.
 # Writes resolve dynamically through backup_dir() so a restricted host seat can
 # fall through to SC_DB_BACKUP_DIR or the repo-local gitignored destination.
-BACKUP_DIR = db_backup_mod.preferred_home_dir(REPO_ROOT)
+try:
+    BACKUP_DIR = db_backup_mod.preferred_home_dir(REPO_ROOT)
+except instance_state.MaintenanceCutoverRequired:
+    # Update imports rebuild before it can recover a publishing receipt.
+    BACKUP_DIR = instance_state.resolve(
+        instance_config=ENGINE / "instance.json", create=False
+    ).backups
 # Recovery-safe equivalent of ``artifact_policy.content_path()``. Importing
 # update during ``publishing`` must not invoke the ordinary selector early.
 SNAPSHOT = instance_state.maintenance_snapshot_path(REPO_ROOT)
@@ -49,6 +55,10 @@ def bind_state_targets(*, database: Path, snapshot: Path) -> None:
     global DB_PATH, SNAPSHOT
     DB_PATH = Path(database)
     SNAPSHOT = Path(snapshot)
+
+
+def latest_preupdate_backup(repo_root: Path) -> Path | None:
+    return db_backup_mod.latest_backup(repo_root, "shell_db.preupdate.*.db")
 
 
 def _promote_legacy_update_restore_point(target: Path) -> None:
@@ -62,7 +72,7 @@ def _promote_legacy_update_restore_point(target: Path) -> None:
     engine_ref_prev = REPO_ROOT / ".sc-state" / "engine.ref.prev"
     if not engine_ref_prev.exists():
         return
-    if db_backup_mod.latest_backup(REPO_ROOT, "shell_db.preupdate.*.db"):
+    if latest_preupdate_backup(REPO_ROOT):
         return
     legacy = db_backup_mod.latest_backup(REPO_ROOT, "shell_db.prerebuild.*.db")
     if legacy is None:
@@ -209,10 +219,16 @@ def backup_existing(prefix: str = "prerebuild") -> Path | None:
     target = backup_dir()
     if prefix == "prerebuild":
         _promote_legacy_update_restore_point(target)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    # Recovery may have just rejected a damaged backup from this same second.
+    stamp = "%Y%m%d_%H%M%S_%f" if prefix == "preupdate" else "%Y%m%d_%H%M%S"
+    ts = datetime.now().strftime(stamp)
     dst = target / f"shell_db.{prefix}.{ts}.db"
     backup_db(dst)
     prune_backups(f"shell_db.{prefix}", target)
+    if prefix == "preupdate" and latest_preupdate_backup(REPO_ROOT) != dst:
+        raise state_relocation.RelocationError(
+            "rollback would not select the new pre-update database backup"
+        )
     print(f"rebuild: backed up existing DB -> {dst}")
     return dst
 
