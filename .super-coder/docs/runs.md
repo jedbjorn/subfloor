@@ -334,12 +334,22 @@ directory of that form with no run in the ledger is labelled as such.
 
 ## Dev-kit receipts
 
-GUI-seat shell `sc test`, `sc lint` and `sc typecheck` calls return a registered
-`devkit` job id. The hook reuses that run, attaches its receipt before terminal
-completion and produces one owner wake. TUI, Admin and `deps` calls stay
-foreground without a completion wake. A nested hook consumes no outer run
-marker and receives its own foreground run; a separate nesting marker prevents
-GUI wrapping and preserves the nested exit status. Foreground registration sets
+Direct GUI-seat shell `sc test`, `sc lint` and `sc typecheck` calls each register
+one `devkit` job. The caller waits up to five seconds after launch and prints the
+id. A finished hook returns its actual status. A `pending` message and exit 75
+mean the result is still outstanding. End the turn and check `sc job status <id>`
+and `sc job tail <id>` on wake. The hook attaches its receipt before completion
+and produces one owner wake even when it finishes during the wait.
+
+For a chain that must wait for every hook, use
+`sc job start -- sh -c './sc test && ./sc lint'`. The hooks run in the
+foreground with their own receipts and real exit statuses. Only the parent
+job wakes the owner. Nested hooks also get fresh foreground runs. The runner
+strips the job and wrapper markers before invoking fork code and uses a
+separate nesting marker. TUI, Admin and `deps` calls stay foreground without
+a completion wake.
+
+Foreground registration sets
 `foreground: true` (devkit only). This immutable registration attribute makes
 terminal submission and reconciliation retain `wake_state=none`; terminal
 callers cannot suppress a wrapped job wake.

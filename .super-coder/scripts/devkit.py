@@ -735,7 +735,10 @@ def _run_compact(
                 env=child_environment,
                 stdout=subprocess.PIPE if full else log,
                 stderr=subprocess.PIPE if full else subprocess.STDOUT,
-                start_new_session=bool(run and run.meta),
+                # Keep hooks inside the enclosing job's cancellable group.
+                start_new_session=bool(run and run.meta
+                                       and not run.environment.get("SC_JOB_EVIDENCE")
+                                       and not run.environment.get("SC_DEVKIT_NESTED")),
             )
         except OSError:
             running.unlink(missing_ok=True)
