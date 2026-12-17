@@ -25,6 +25,7 @@ routed to the inbox, never recorded as a chat delivery.
 """
 from __future__ import annotations
 
+import struct
 from collections.abc import Callable, Iterable, Sequence
 
 ADMIN = "admin"
@@ -37,15 +38,57 @@ LAUNCH_REFUSAL = "CLI_SEAT_WAKE"
 ProcessSeats = Callable[[str], Iterable["str | None"]]
 
 
+_SEAT_MARKERS = ((b"SC_SEAT=tui", "tui"), (b"SC_SEAT=gui", "gui"))
+
+
+def _process_seat(pid: int, ticks: int) -> str | None:
+    """The SC_SEAT marker of one process incarnation; None when unmarked.
+
+    Membership is asked through ``process_identity.environ_has``, which reads
+    ``/proc/<pid>/environ`` on Linux and ``KERN_PROCARGS2`` on Darwin, so no
+    environment content is kept. The start ticks are checked before and after
+    the read: a pid that exited or was recycled mid-read answers nothing.
+    Raises OSError when the process cannot be read.
+    """
+    import process_identity
+    import shell_liveness
+
+    if shell_liveness._start_ticks(pid) != ticks:
+        raise ProcessLookupError(pid)
+    marker = None
+    for raw, seat in _SEAT_MARKERS:
+        if process_identity.environ_has(pid, raw):
+            marker = seat
+            break
+    if shell_liveness._start_ticks(pid) != ticks:
+        raise ProcessLookupError(pid)
+    return marker
+
+
 def live_process_seats(shortname: str, snapshot: dict | None = None) -> list[str | None]:
-    """SC_SEAT of each live harness process holding one shell's worktree."""
-    import run_seat
+    """SC_SEAT of each incarnation-checked live harness process of one shell.
+
+    The liveness scan scopes processes to this instance's worktrees and
+    same-user readable processes. A process without ticks, gone, recycled or
+    unreadable mid-read is skipped; an unmarked one counts as None.
+    """
     import shell_liveness
 
     snapshot = shell_liveness.compute() if snapshot is None else snapshot
     if not snapshot.get("supported"):
         return []
-    return run_seat._shell_process_seats(shortname, snapshot)
+    seats: list[str | None] = []
+    for process in snapshot.get("processes", []):
+        if (process.get("shortname") or "").lower() != shortname.lower():
+            continue
+        ticks = process.get("start_ticks")
+        if ticks is None:
+            continue
+        try:
+            seats.append(_process_seat(int(process["pid"]), ticks))
+        except (OSError, ValueError, IndexError, struct.error):
+            continue
+    return seats
 
 
 def seat_of(flavor: str | None, shortname: str | None,
