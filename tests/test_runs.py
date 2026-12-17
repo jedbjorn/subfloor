@@ -35,6 +35,7 @@ import job
 import run_wakes
 import runs
 import server
+import shell_liveness
 import sprint_message_delivery as delivery
 import sprint_runtime
 import test_sprint_work_dispatch as sprint_fixture
@@ -575,6 +576,7 @@ class RunLedgerTest(ApiFixture, unittest.TestCase):
                 f"SELECT body FROM {table} WHERE message_id=?", (lost[key],)
             ).fetchone()[0]
             self.assertIn(f"When the run was marked lost: {note}", body)
+        return note
 
     def test_supervisor_loss_stops_command_group_before_delayed_write(self):
         for kind in ("job", "devkit"):
@@ -635,8 +637,10 @@ class RunLedgerTest(ApiFixture, unittest.TestCase):
 
     def orphan_command(self, *argv, key="test"):
         row = self.register(registration_key=key)
-        child = subprocess.Popen(argv, cwd=self.root, stdout=subprocess.PIPE, start_new_session=True,
+        child = subprocess.Popen(argv, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 start_new_session=True,
                                  env={"SC_JOB_EVIDENCE": row["evidence_path"]})
+        self.addCleanup(child.stdin.close)
         self.addCleanup(child.stdout.close)
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
@@ -644,6 +648,33 @@ class RunLedgerTest(ApiFixture, unittest.TestCase):
             pid=child.pid, start_ticks=job._start_ticks(child.pid), boot_id=runs.boot_id(),
             supervisor_pid=os.getpid(), supervisor_start_ticks=1))
         return row, child
+
+    def individual_pidfds_only(self):
+        real_send = signal.pidfd_send_signal
+
+        def individual_only(fd, sig, siginfo=None, flags=0):
+            if flags:
+                self.assertEqual(flags, runs._PIDFD_SIGNAL_PROCESS_GROUP)
+                raise OSError(errno.EINVAL, "group signal unsupported")
+            return real_send(fd, sig, siginfo, flags)
+
+        return mock.patch.object(signal, "pidfd_send_signal", side_effect=individual_only)
+
+    def assert_individual_warning(self, note):
+        self.assertIn("individually", note)
+        self.assertIn("Children may have started", note)
+        self.assertIn("The command or its children may still be running", note)
+        self.assertNotIn("sent a stop signal to command group", note)
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
+    def test_native_group_signal_keeps_group_outcome(self):
+        row, leader = self.orphan_command("sleep", "60")
+        # Simulate native success even on hosts without the group flag.
+        with mock.patch.object(signal, "pidfd_send_signal") as send:
+            self.store.reconcile()
+            send.assert_called_once_with(mock.ANY, signal.SIGKILL, None, runs._PIDFD_SIGNAL_PROCESS_GROUP)
+        note = self.assert_lost_note(row, f"sent a stop signal to command group {leader.pid}")
+        self.assertNotIn("may still be running", note)
 
     @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
     def test_unsupported_group_flag_stops_only_owned_command_and_children(self):
@@ -655,15 +686,7 @@ class RunLedgerTest(ApiFixture, unittest.TestCase):
         other = subprocess.Popen(["sleep", "60"], cwd=self.root, start_new_session=True)
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
-        real_send = signal.pidfd_send_signal
-
-        def individual_only(fd, sig, siginfo=None, flags=0):
-            if flags:
-                self.assertEqual(flags, runs._PIDFD_SIGNAL_PROCESS_GROUP)
-                raise OSError(errno.EINVAL, "group signal unsupported")
-            return real_send(fd, sig, siginfo, flags)
-
-        with mock.patch.object(signal, "pidfd_send_signal", side_effect=individual_only) as send, \
+        with self.individual_pidfds_only() as send, \
                 mock.patch.object(os, "kill") as numeric, mock.patch.object(os, "killpg") as group:
             self.store.reconcile()
             numeric.assert_not_called()
@@ -674,7 +697,53 @@ class RunLedgerTest(ApiFixture, unittest.TestCase):
         self.assertIsNotNone(leader.poll())
         self.assertIs(runs.process_alive(member, ticks, runs.boot_id()), False)
         self.assertIsNone(other.poll())
-        self.assert_lost_note(row, "sent a stop signal")
+        self.assert_individual_warning(self.assert_lost_note(row, "verified members"))
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
+    def test_child_started_after_group_scan_still_requires_a_lost_warning(self):
+        row, leader = self.orphan_command("sh", "-c", "read go; sleep 30 & echo $!; wait")
+        scan = shell_liveness._group_members
+        child_fd = None
+
+        def scan_then_spawn(fd, pid, known):
+            nonlocal child_fd
+            members = scan(fd, pid, known)
+            if child_fd is None:
+                # The first snapshot is complete. Start exactly one child
+                # before the engine signals the still-pinned leader.
+                leader.stdin.write(b"go\n")
+                leader.stdin.flush()
+                late = int(leader.stdout.readline())
+                child_fd = os.pidfd_open(late)
+                self.addCleanup(os.close, child_fd)
+                self.addCleanup(shell_liveness._send, child_fd, signal.SIGKILL)
+                self.assertEqual(os.getpgid(late), leader.pid)
+            return members
+
+        with self.individual_pidfds_only(), \
+                mock.patch.object(shell_liveness, "_group_members", side_effect=scan_then_spawn):
+            self.store.reconcile()
+        self.assertIsNotNone(child_fd)
+        self.assert_individual_warning(self.assert_lost_note(row, "verified members"))
+        self.assertEqual(leader.wait(timeout=3), -signal.SIGKILL)
+        self.assertEqual(shell_liveness._wait_exit([child_fd], 3), [])
+        self.store.reconcile()
+        self.assertEqual(self.con.execute("SELECT count(*) FROM wake_message").fetchone()[0], 1)
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
+    def test_blocked_command_keeps_individual_warning_after_leader_exits(self):
+        row, child = self.orphan_command("sleep", "60")
+        self.con.execute("UPDATE runs SET wake_state='blocked', last_error='reconciliation blocked' "
+                         "WHERE run_id=?", (row["run_id"],))
+        self.con.commit()
+        with self.individual_pidfds_only():
+            self.store.reconcile()
+        child.wait(timeout=3)
+        error = self.store.get(row["run_id"])["last_error"]
+        self.assert_individual_warning(error)
+        self.store.reconcile()
+        after = self.store.get(row["run_id"])
+        self.assertEqual((after["wake_state"], after["last_error"]), ("blocked", error))
 
     @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
     def test_unavailable_group_signal_reports_uncertainty_without_numeric_fallback(self):
@@ -699,7 +768,7 @@ class RunLedgerTest(ApiFixture, unittest.TestCase):
         self.store.reconcile()
         child.wait(timeout=3)
         stopped = self.store.get(row["run_id"])["last_error"]
-        self.assertIn("sent a stop signal", stopped)
+        self.assertIn(f"command group {child.pid}", stopped)
         self.store.reconcile()
         self.assertEqual(self.store.get(row["run_id"])["last_error"], stopped)
 
