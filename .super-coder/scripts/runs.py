@@ -6,6 +6,7 @@ paths; an absent supervisor never supplies an inferred command exit code.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -64,6 +65,7 @@ ORPHAN_NOTES = {
                "still be running",
 }
 COMMAND_ORPHAN_NOTES = {
+    "not_started": "the ledger held no supervisor check-in before reconciliation",
     "stopped": "the engine sent a stop signal to command group {pid} after supervisor loss",
     "unverified": "process {pid} could not be tied to this run, so the engine left it alone",
     "denied": "the engine lacked permission to stop command group {pid}",
@@ -147,6 +149,29 @@ def process_alive(pid, ticks, boot) -> bool | None:
         return False
     except (OSError, ValueError, IndexError):
         return None
+
+
+def _kill_command_group(leader_fd: int, pid: int) -> None:
+    try:
+        signal.pidfd_send_signal(leader_fd, signal.SIGKILL, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EINVAL:
+            raise
+
+    # Older Linux kernels support individual pidfds only. Keep the original
+    # leader pinned while shell_liveness verifies each member against it.
+    import shell_liveness
+
+    members = shell_liveness._group_members(leader_fd, pid, {pid})
+    try:
+        # A reaped leader must report loss of identity, even with no members.
+        signal.pidfd_send_signal(leader_fd, signal.SIGKILL)
+        for fd in members:
+            shell_liveness._send(fd, signal.SIGKILL)
+    finally:
+        for fd in members:
+            os.close(fd)
 
 
 def terminal_payload(meta: dict) -> dict:
@@ -1202,7 +1227,7 @@ class RunStore:
                     [(row["pid"], row["start_ticks"])], term_grace=0, kill_grace=0.25)
                 return "denied" if pending else "stopped"
             if fd is not None:
-                signal.pidfd_send_signal(fd, signal.SIGKILL, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+                _kill_command_group(fd, row["pid"])
             else:
                 os.killpg(int(row["pid"]), signal.SIGKILL)
         except ProcessLookupError:
@@ -1225,7 +1250,7 @@ class RunStore:
             note = ORPHAN_NOTES.get(outcome)
             return note.format(pid=row.get("pid")) if note else None
         note = COMMAND_ORPHAN_NOTES.get(outcome, COMMAND_ORPHAN_NOTES["unknown"])
-        if outcome != "stopped":
+        if outcome not in {"stopped", "not_started"}:
             note += ". The command or its children may still be running"
         return note.format(pid=row.get("pid"))
 
@@ -1248,13 +1273,18 @@ class RunStore:
                 row.get("supervisor_pid"), row.get("supervisor_start_ticks"), row.get("boot_id")
             ) is not False:
                 continue
-            note = self._orphan_note(self._stop_orphan(row), row)
-            if note and note not in (row["last_error"] or ""):
+            outcome = self._stop_orphan(row)
+            error = row["last_error"] or ""
+            if (outcome == "gone" and row["kind"] != "agent"
+                    and COMMAND_ORPHAN_NOTES["stopped"].format(pid=row["pid"]) in error):
+                continue
+            note = self._orphan_note(outcome, row)
+            if note and note not in error:
                 with db_driver.write_transaction(self.con, "runs.blocked_orphan"):
                     self.con.execute(
                         "UPDATE runs SET last_error=? WHERE run_id=? "
                         "AND state IN ('registered','running')",
-                        (((row["last_error"] or "") + "; " + note)[:1024], row["run_id"]),
+                        ((error + "; " + note)[:1024], row["run_id"]),
                     )
 
     def reconcile(self) -> None:
