@@ -756,6 +756,124 @@ def test_refusal_carries_to_a_turn_queued_by_a_stopped_worker(wake_db):
     assert not run_mod.browser_conversation_active(con, 1)
 
 
+def _run_turn(path, tmp_path, *, consumed):
+    """The broker runs the queued wake turn to its end."""
+    import json
+
+    from conversation_adapters import NativeTurn
+
+    broker = BrokerStore(path)
+    turn = broker.claim_next("broker")
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text(
+        json.dumps({"type": "user", "message": turn.body}) + "\n" if consumed else "")
+    broker.mark_starting(turn.run_id, "broker")
+    broker.mark_native_started(turn.run_id, "broker", NativeTurn(
+        turn.harness, "session", "run", turn.worktree,
+        metadata={"transcript_path": str(transcript), "transcript_offset": 0}))
+    if consumed:
+        assert broker.finish_run(turn.run_id, "succeeded", event_type="run.completed")
+    else:
+        assert broker.finish_run(turn.run_id, "failed", error_code="HARNESS_EXITED",
+                                 event_type="run.failed")
+
+
+@pytest.mark.parametrize("outcome", ["consumed", "blocked"])
+@pytest.mark.parametrize("seat", ["tui", "gui"])
+def test_fact_settled_by_a_stopped_workers_turn_is_never_sent_again(
+        wake_db, tmp_path, outcome, seat):
+    """Reconcile settles the turn's receipt before the expired lease is
+    recovered; recovery (CLI or GUI) treats the fact as delivered, and the
+    next wake after the terminal exits carries only the new fact."""
+    from datetime import datetime, timedelta, timezone
+
+    import active_chat_registry
+
+    path, con, seats = wake_db
+    first = _fact(con, key="pr-red", body="First PR is red")
+    now = datetime.now(timezone.utc)
+    _crash_after(path, con, "enqueued", now)
+    _run_turn(path, tmp_path, consumed=outcome == "consumed")
+    run_wakes.reconcile(con)  # the pulse reconciles before it recovers leases
+    receipt = con.execute("SELECT settled_at,blocked_reason FROM engine_wake_receipts "
+                          "WHERE message_id=?", (first.message_id,)).fetchone()
+    assert receipt["settled_at"]
+    assert (receipt["blocked_reason"] is None) is (outcome == "consumed")
+    with db_driver.write_transaction(con, "test.close_idle_browser"):
+        active_chat_registry.close_active(con, 1)
+    seats["DEV"] = [seat]
+    if seat == "gui":  # the new fact joins the recovered lease itself
+        _fact(con, key="pr-merged", body="Second PR was merged")
+    recovery = delivery.SprintWakeDeliveryService(
+        con, now=lambda: now + timedelta(seconds=61))
+
+    # The runtime drains every claimable wake in one pulse.
+    states = []
+    while (result := recovery.deliver_once("after-crash", _engine_enqueue(path))):
+        states.append(result.state)
+    assert states == (["inbox"] if seat == "tui" else ["delivered", "delivered"])
+    if seat == "tui":
+        assert _count(con, "SELECT count(*) FROM shell_messages") == 0
+        seats.clear()  # back in the browser
+        _fact(con, key="pr-merged", body="Second PR was merged")
+        assert recovery.deliver_once("worker", _engine_enqueue(path)).state == "delivered"
+
+    queued = [r[0] for r in con.execute(
+        "SELECT body FROM conversation_messages WHERE state='queued'")]
+    assert len(queued) == 1 and "Second PR was merged" in queued[0]
+    assert "First PR is red" not in queued[0]
+    assert con.execute("SELECT delivered_at IS NOT NULL FROM wake_message "
+                       "WHERE message_id=?", (first.message_id,)).fetchone()[0] == 1
+    assert tuple(con.execute("SELECT settled_at,blocked_reason FROM engine_wake_receipts "
+                             "WHERE message_id=?", (first.message_id,)).fetchone()) \
+        == tuple(receipt)  # consumed vs blocked evidence is kept
+    assert _count(con, "SELECT count(*) FROM shell_messages") == 0
+    assert recovery.deliver_once("again", _engine_enqueue(path)) is None
+
+
+@pytest.mark.parametrize("seat", ["tui", "gui"])
+def test_busy_retry_queued_by_a_dead_worker(wake_db, monkeypatch, seat):
+    """The retry turn and the move of its receipts commit together; a proven
+    live terminal withdraws the unclaimed retry and inboxes the fact once,
+    while a GUI recipient keeps its legitimate retry."""
+    from datetime import datetime, timedelta, timezone
+
+    path, con, seats = wake_db
+    fact = _fact(con, key="pr-green", body="PR green")
+    broker = _deliver_to_browser(path, con)
+    run = broker.claim_next("broker")
+    broker.finish_run(run.run_id, "failed", error_code="SHELL_BUSY",
+                      event_type="run.failed")
+    now = datetime.now(timezone.utc)
+    run_wakes.reconcile(con, now=now)
+    enqueue = sprint_runtime.enqueue_conversation_turn
+
+    def enqueue_then_die(*args, **kwargs):
+        enqueue(*args, **kwargs)
+        raise WorkerStopped
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sprint_runtime, "enqueue_conversation_turn", enqueue_then_die)
+        with pytest.raises(WorkerStopped):
+            run_wakes.reconcile(con, now=now + timedelta(seconds=16))
+    retry = con.execute("SELECT max(message_id) FROM conversation_messages").fetchone()[0]
+    assert tuple(con.execute(
+        "SELECT conversation_message_id,retry_at,busy_attempts FROM engine_wake_receipts "
+        "WHERE message_id=?", (fact.message_id,)).fetchone()) == (retry, None, 1)
+    seats["DEV"] = [seat]
+    run_wakes.reconcile(con, now=now + timedelta(seconds=17))
+    run_wakes.reconcile(con, now=now + timedelta(seconds=18))
+    seats.clear()
+
+    if seat == "tui":
+        assert [r[0] for r in con.execute("SELECT body FROM shell_messages")] == [
+            "PR green"]
+        assert broker.claim_next("broker") is None
+    else:
+        assert _count(con, "SELECT count(*) FROM shell_messages") == 0
+        assert broker.claim_next("broker").message_id == retry
+
+
 def _operator_prompt_behind_refusal(path, con, seats, *, error_code=None):
     import conversation_routes
 

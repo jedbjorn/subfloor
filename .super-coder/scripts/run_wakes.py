@@ -40,10 +40,14 @@ def record_enqueue_in_transaction(con, message_id, native_ref):
     ).fetchone()
     if message["sprint_id"] is not None or message["declared_type"] != "re-enter":
         return
+    # Binding a fact to a turn (first delivery or a busy retry) also clears
+    # the retry schedule that belonged to the previous turn; the busy counters
+    # stay with the fact.
     con.execute(
         "INSERT INTO engine_wake_receipts(message_id,conversation_message_id) "
         "VALUES(?,?) ON CONFLICT(message_id) DO UPDATE SET "
-        "conversation_message_id=excluded.conversation_message_id",
+        "conversation_message_id=excluded.conversation_message_id,"
+        "retry_at=NULL,last_error=NULL",
         (message_id, int(native_ref.split(":")[1])),
     )
 
@@ -218,7 +222,12 @@ def _route_cli_turn(con, row, process_seats, now):
         row["run_state"] == "failed"
         and row["error_code"] == "SHELL_BUSY"
         and row["last_run_id"] != row["run_id"]
-    ) or (row["retry_at"] is not None and row["retry_at"] <= _stamp(now))
+    ) or (row["retry_at"] is not None and row["retry_at"] <= _stamp(now)) or (
+        # A busy retry already queued but not yet claimed by a broker.
+        row["busy_attempts"] > 0
+        and row["message_state"] == "queued"
+        and row["run_id"] is None
+    )
     if not refused and not contended:
         return False
     seat = wake_seat.cli_seat(
@@ -251,6 +260,11 @@ def _route_cli_turn(con, row, process_seats, now):
             for found in siblings
             if wake_seat.withdraw_engine_turn_in_transaction(con, int(found[1]))
         }
+        # The turn itself, when it is a busy retry no broker has claimed.
+        if wake_seat.withdraw_engine_turn_in_transaction(
+            con, int(row["conversation_message_id"])
+        ):
+            withdrawn.add(int(row["conversation_message_id"]))
         shared.extend(int(found[0]) for found in siblings if int(found[1]) in withdrawn)
         wake_seat.divert_to_inbox_in_transaction(con, shared, seat or "cli")
         released = wake_seat.release_unused_wake_chat_in_transaction(
@@ -444,18 +458,24 @@ def _retry_receipt(con, db_path, row):
         "SELECT body,idempotency_key FROM conversation_messages WHERE message_id=?",
         (row["conversation_message_id"],),
     ).fetchone()
-    native_ref = enqueue_conversation_turn(
+    # The retry carries exactly the facts still open on the busy turn; their
+    # receipts move to it in the transaction that queues it, so no stop in
+    # between can leave a retry turn that nothing accounts for.
+    batch = tuple(
+        int(found[0])
+        for found in con.execute(
+            "SELECT message_id FROM engine_wake_receipts "
+            "WHERE conversation_message_id=? AND settled_at IS NULL ORDER BY message_id",
+            (row["conversation_message_id"],),
+        )
+    )
+    enqueue_conversation_turn(
         db_path,
         row["conversation_id"],
         original["body"],
         f"engine-wake:{row['message_id']}:busy:{row['busy_attempts']}",
+        wake_message_ids=batch,
     )
-    with db_driver.write_transaction(con, "wake.busy_retry"):
-        con.execute(
-            "UPDATE engine_wake_receipts SET conversation_message_id=?,retry_at=NULL,last_error=NULL "
-            "WHERE conversation_message_id=?",
-            (int(native_ref.split(":")[1]), row["conversation_message_id"]),
-        )
 
 
 def _codex_prompts(run, adapter, turn):

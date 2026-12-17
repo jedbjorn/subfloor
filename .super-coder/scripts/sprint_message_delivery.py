@@ -1256,7 +1256,7 @@ class SprintWakeDeliveryService:
                     and message["lifecycle"] == "paused"
                 ]
                 if held:
-                    self._hold_paused_backlog(row, held)
+                    self._hold_on_pending_wake(row, held, "paused-hold")
                     messages = [
                         message
                         for message in messages
@@ -1272,9 +1272,32 @@ class SprintWakeDeliveryService:
                     owner,
                 ),
             )
+            # A prior attempt's turn already carried these engine-wide facts
+            # to its end (receipt consumed or blocked): never sent again.
+            handled = self._handled_by_prior_turn(
+                [int(m["message_id"]) for m in messages if m["sprint_id"] is None]
+            )
+            sendable = [
+                message for message in messages
+                if int(message["message_id"]) not in handled
+            ]
+            if sendable and len(sendable) < len(messages):
+                # A recovered lease whose earlier turn already carried some
+                # facts settles just those; newer facts move to a fresh wake
+                # of their own, never re-sent under this wake's turn keys.
+                self._hold_on_pending_wake(
+                    row,
+                    [int(message["message_id"]) for message in sendable],
+                    "after-handled",
+                )
+                messages = [
+                    message for message in messages
+                    if int(message["message_id"]) in handled
+                ]
+                sendable = []
             message_ids = tuple(int(message["message_id"]) for message in messages)
             turns: list[list[sqlite3.Row]] = []
-            for message in messages:
+            for message in sendable:
                 if turns and message["run_outcome"] and turns[-1][-1]["run_outcome"]:
                     turns[-1].append(message)
                 else:
@@ -1301,7 +1324,7 @@ class SprintWakeDeliveryService:
                 receiver_shell_id=int(row["receiver_shell_id"]),
                 message_ids=message_ids,
                 declared_types=tuple(
-                    str(message["declared_type"]) for message in messages
+                    str(message["declared_type"]) for message in sendable
                 ),
                 prompts=tuple(
                     self._delivery_prompt(route_sprint_id, route_role, turn)
@@ -1316,12 +1339,29 @@ class SprintWakeDeliveryService:
                 claim_owner=owner,
             )
 
-    def _hold_paused_backlog(self, lease_row: sqlite3.Row, held: list[int]) -> None:
-        """Move paused Sprint backlog off a claimed shell-route wake.
+    def _handled_by_prior_turn(self, engine_ids: list[int]) -> set[int]:
+        """Engine-wide facts whose receipt is settled (consumed or blocked)."""
+        if not engine_ids:
+            return set()
+        marks = ",".join("?" for _ in engine_ids)
+        return {
+            int(row[0])
+            for row in self.con.execute(
+                "SELECT message_id FROM engine_wake_receipts WHERE settled_at "
+                "IS NOT NULL AND message_id IN (" + marks + ")",
+                engine_ids,
+            )
+        }
+
+    def _hold_on_pending_wake(
+        self, lease_row: sqlite3.Row, held: list[int], purpose: str
+    ) -> None:
+        """Move messages off a claimed wake onto a pending one.
 
         Inside the claim transaction: the messages join the receiver's other
-        pending wake, or a new pending wake keyed by the claimed one. Neither
-        is claimable while every message on it belongs to a paused Sprint.
+        pending wake, or a new pending wake keyed by the claimed one. Paused
+        Sprint backlog held this way is not claimable until its Sprint
+        resumes; other messages are claimable on the next claim.
         """
         receiver = int(lease_row["receiver_shell_id"])
         pending = self.con.execute(
@@ -1332,7 +1372,7 @@ class SprintWakeDeliveryService:
         if pending is not None:
             target = int(pending["wake_id"])
         else:
-            key = f"paused-hold:{int(lease_row['wake_id'])}"
+            key = f"{purpose}:{int(lease_row['wake_id'])}"
             existing = self.con.execute(
                 "SELECT wake_id,state FROM sprint_wake_outbox WHERE idempotency_key=?",
                 (key,),
@@ -1644,17 +1684,19 @@ class SprintWakeDeliveryService:
         without completing the lease. Each queued turn holds the receipts of
         exactly the facts it carries, bound when it was queued. A turn no
         broker has claimed is withdrawn so its facts go to the inbox; a turn
-        already claimed or run is preserved (no replay) with its receipts left
-        for reconciliation. Returns the preserved wake message ids, mapped to
+        already claimed or run is preserved (no replay), its open receipts
+        left for reconciliation and its settled ones (consumed or blocked)
+        as they are; either way its facts are delivered. Returns the preserved wake message ids, mapped to
         their (conversation turn, chat), and the chats touched.
         """
         marks = ",".join("?" for _ in engine_ids)
         turns = self.con.execute(
-            "SELECT DISTINCT e.conversation_message_id,cm.conversation_id "
+            "SELECT e.conversation_message_id,cm.conversation_id,"
+            "MAX(e.settled_at IS NULL) AS open "
             "FROM engine_wake_receipts e JOIN conversation_messages cm "
             "ON cm.message_id=e.conversation_message_id "
-            "WHERE e.settled_at IS NULL AND e.message_id IN (" + marks + ") "
-            "ORDER BY e.conversation_message_id",
+            "WHERE e.message_id IN (" + marks + ") "
+            "GROUP BY e.conversation_message_id ORDER BY e.conversation_message_id",
             engine_ids,
         ).fetchall()
         preserved: dict[int, tuple[int, str]] = {}
@@ -1663,12 +1705,15 @@ class SprintWakeDeliveryService:
             turn_id = int(turn["conversation_message_id"])
             chat = str(turn["conversation_id"])
             touched.add(chat)
-            if wake_seat.withdraw_engine_turn_in_transaction(self.con, turn_id):
+            # Only a turn still holding an open receipt can be undispatched;
+            # one whose receipts are settled was consumed or blocked already.
+            if turn["open"] and wake_seat.withdraw_engine_turn_in_transaction(
+                self.con, turn_id
+            ):
                 continue
             for found in self.con.execute(
                 "SELECT message_id FROM engine_wake_receipts "
-                "WHERE conversation_message_id=? AND settled_at IS NULL "
-                "AND message_id IN (" + marks + ")",
+                "WHERE conversation_message_id=? AND message_id IN (" + marks + ")",
                 (turn_id, *engine_ids),
             ):
                 preserved[int(found[0])] = (turn_id, chat)
@@ -1693,8 +1738,12 @@ class SprintWakeDeliveryService:
         if inboxed is not None:
             return inboxed
         target_conversation_id = None
+        native_run_ref = None
         try:
-            target_conversation_id = self._resolve_conversation(lease)
+            # A recovered lease whose facts a prior attempt's turn already
+            # carried to the end has nothing to send and opens no chat.
+            if lease.prompts:
+                target_conversation_id = self._resolve_conversation(lease)
             # The last turn carries the wake's own key so turn evidence and
             # health, which resolve the wake by that key and its run ref,
             # track the final queued turn.
