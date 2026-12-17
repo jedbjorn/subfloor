@@ -1065,10 +1065,14 @@ def _register_watch(args, *, argv, cmd, every, timeout, label, extra) -> int:
     if not (SC_API_TOKEN and SC_API_BASE):
         die('authenticated shell API is required; no watch started')
     cwd = str(project_root.invocation_cwd())
+    # Same hint as `sc job start`; the ledger's answer (which also covers
+    # Admin) decides what is reported below.
+    inbox_only = os.environ.get('SC_SEAT') == 'tui'
     try:
         registered = _api('POST', '/_sc/runs', {
             'registration_key': uuid.uuid4().hex, 'kind': 'probe', 'label': label,
-            'argv': argv, 'cwd': cwd, 'commit': None, 'timeout_seconds': timeout})
+            'argv': argv, 'cwd': cwd, 'commit': None, 'timeout_seconds': timeout,
+            'inbox_only': inbox_only})
     except (urllib.error.URLError, OSError, ValueError) as exc:
         die(f'refused ({_refused(exc)}); no watch started')
     job_id = str(registered['run_id'])
@@ -1080,14 +1084,17 @@ def _register_watch(args, *, argv, cmd, every, timeout, label, extra) -> int:
         'label': label, 'cmd': cmd, 'cwd': cwd, 'every': every, 'timeout': timeout,
         'started_at': _now(), 'log': str(jobdir / 'log'), **extra})
     sup = _detach_supervisor(jobdir)
+    delivery = ('Its result goes to your inbox once (sc mem message check)'
+                if registered.get('inbox_only', inbox_only)
+                else 'End your turn; it wakes you once')
     if not _await_supervisor(jobdir, job_id, sup, 'probe_ready'):
         print(f"job: {job_id} registered — {watch_form(registered)[1]}; its supervisor "
               f"(pid {sup.pid}) is running but had not reported its start after "
-              f"{START_WAIT}s. End your turn; it wakes you once. This watch grants no "
+              f"{START_WAIT}s. {delivery}. This watch grants no "
               f"merge authority. `sc job status {job_id}`")
         return 0
     print(f"job: {job_id} watching — {watch_form(registered)[1]}; ends within {timeout}s. "
-          f"End your turn; it wakes you once. This watch grants no merge authority. "
+          f"{delivery}. This watch grants no merge authority. "
           f"`sc job status {job_id}`")
     return 0
 

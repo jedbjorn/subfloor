@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -261,3 +262,296 @@ class DarwinDefaultProbeEndToEndTest(DarwinFixture, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── Review follow-ups (#1919): lasting coverage for the reviewer's probes ──
+
+import pytest  # noqa: E402
+
+import db_driver  # noqa: E402
+import run as run_mod  # noqa: E402
+import run_wakes  # noqa: E402
+import sprint_message_delivery as delivery  # noqa: E402
+import sprint_runtime  # noqa: E402
+from conversation_broker import BrokerStore  # noqa: E402
+from conversation_launch import (  # noqa: E402
+    ConversationLaunchError,
+    ConversationLaunchPreparer,
+)
+
+
+@pytest.fixture
+def wake_db(tmp_path, monkeypatch):
+    from test_conversation_launch import apply_schema
+
+    path = tmp_path / "wake.db"
+    con = db_driver.connect(path)
+    apply_schema(con)
+    con.execute("INSERT INTO users(user_id,username) VALUES(1,'local')")
+    con.executemany(
+        "INSERT INTO shells(shell_id,display_name,shortname,flavor,system_prompt,"
+        "user_id) VALUES(?,?,?,?,'',1)",
+        [(1, "Dev", "DEV", "dev"), (2, "Admin", "ADM", "admin")],
+    )
+    con.commit()
+    monkeypatch.setattr(run_mod, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(run_mod, "_configured_harness", lambda: "codex")
+    seats: dict[str, list[str]] = {}
+    monkeypatch.setattr(
+        wake_seat, "live_process_seats",
+        lambda name, snapshot=None: list(seats.get(name, [])),
+    )
+    yield path, con, seats
+    con.close()
+
+
+def _fact(con, key="engine-pr", body="PR fact", receiver=1):
+    return delivery.SprintMessageStore(con).send_to_shell(
+        receiver, message_kind="notification", idempotency_key=key, body=body
+    )
+
+
+def _deliver_to_browser(path, con):
+    """GUI-time delivery: the engine opens a wake chat and queues the turn."""
+    outcome = delivery.SprintWakeDeliveryService(con).deliver_once(
+        "worker", lambda *args: sprint_runtime.enqueue_conversation_turn(path, *args)
+    )
+    assert outcome.state == "delivered"
+    return BrokerStore(path)
+
+
+def _preparer(path, prepare=None):
+    return ConversationLaunchPreparer(
+        path,
+        prepare_launch=prepare or (lambda **_: pytest.fail("native launch prepared")),
+        liveness=lambda: {"supported": True, "processes": []},
+        liveness_retries=0,
+    )
+
+
+def _refuse(path, broker, prepare=None):
+    run = broker.claim_next("broker")
+    with pytest.raises(ConversationLaunchError) as refusal:
+        _preparer(path, prepare)(run)
+    broker.finish_run(run.run_id, "failed", error_code=refusal.value.code,
+                      event_type="run.failed")
+    return refusal.value
+
+
+def _count(con, sql, *args):
+    return con.execute(sql, args).fetchone()[0]
+
+
+def test_cli_after_delivery_releases_only_the_unused_wake_chat(wake_db):
+    path, con, seats = wake_db
+    _fact(con)
+    broker = _deliver_to_browser(path, con)
+    seats["DEV"] = ["tui"]  # a terminal opened after the seat check
+
+    refusal = _refuse(path, broker)
+    assert refusal.code == wake_seat.LAUNCH_REFUSAL
+    assert run_mod.browser_conversation_active(con, 1)
+    run_wakes.reconcile(con)
+
+    assert not run_mod.browser_conversation_active(con, 1)  # next `enter` is free
+    assert _count(con, "SELECT count(*) FROM active_shell_chats") == 0
+    assert [tuple(r) for r in con.execute("SELECT to_shell_id,body FROM shell_messages")] \
+        == [(1, "PR fact")]
+    assert _count(con, "SELECT count(*) FROM conversation_events WHERE "
+                  "event_type='conversation.closed'") == 1
+
+
+@pytest.mark.parametrize("taint", ["user_message", "preexisting_chat", "ran"])
+def test_wake_chat_with_any_use_is_kept_open(wake_db, taint):
+    path, con, seats = wake_db
+    if taint == "preexisting_chat":
+        con.execute(
+            "INSERT INTO conversations (conversation_id,shell_id,owner_user_id,"
+            "harness,worktree,state,creation_idempotency_key,creation_request_hash) "
+            "VALUES ('cv_' || hex(randomblob(16)),1,1,'codex','/w','idle','user-chat','h')")
+        con.execute("INSERT INTO active_shell_chats (shell_id,chat_id) SELECT 1,"
+                    "conversation_id FROM conversations WHERE creation_idempotency_key='user-chat'")
+        con.commit()
+    _fact(con)
+    broker = _deliver_to_browser(path, con)
+    chat = con.execute("SELECT chat_id FROM active_shell_chats").fetchone()[0]
+    if taint == "user_message":
+        con.execute(
+            "INSERT INTO conversation_messages (conversation_id,sender_kind,sender_ref,"
+            "message_kind,body,idempotency_key,request_hash,state,completed_at) "
+            "VALUES (?,'user','1','prompt','mine','u1','hu1','completed',"
+            "datetime('now'))", (chat,))
+        con.commit()
+    seats["DEV"] = ["tui"]
+    _refuse(path, broker)
+    if taint == "ran":
+        # A run that reached a harness process is use, whatever its outcome.
+        con.execute("UPDATE conversation_runs SET started_at=datetime('now')")
+        con.commit()
+    run_wakes.reconcile(con)
+
+    assert _count(con, "SELECT count(*) FROM shell_messages") == 1  # still inboxed
+    assert _count(con, "SELECT count(*) FROM conversations WHERE conversation_id=? "
+                  "AND state<>'closed'", chat) == 1
+
+
+def test_terminal_opened_during_preparation_is_refused_at_dispatch(wake_db):
+    from datetime import datetime, timedelta, timezone
+
+    path, con, seats = wake_db
+    _fact(con)
+    broker = _deliver_to_browser(path, con)
+    run = broker.claim_next("broker")
+    worktree = run.worktree
+
+    def prepare(**_):
+        seats["DEV"] = ["tui"]
+        return SimpleNamespace(cwd=worktree, archive_id=1)
+
+    with pytest.raises(ConversationLaunchError) as refusal:
+        _preparer(path, prepare)(run)
+    assert refusal.value.code == wake_seat.LAUNCH_REFUSAL  # not SHELL_BUSY
+    assert "at dispatch" in refusal.value.detail
+    broker.finish_run(run.run_id, "failed", error_code=refusal.value.code,
+                      event_type="run.failed")
+    seats.clear()  # the terminal exits: still no replay
+    now = datetime.now(timezone.utc)
+    for later in (0, 16, 900):
+        run_wakes.reconcile(con, now=now + timedelta(seconds=later))
+    assert _count(con, "SELECT count(*) FROM conversation_messages") == 1
+    assert _count(con, "SELECT count(*) FROM shell_messages") == 1
+
+
+def test_shared_batch_routing_is_decided_once(wake_db):
+    from datetime import datetime, timedelta, timezone
+
+    path, con, seats = wake_db
+    _fact(con, key="run-101-terminal", body="First result")
+    _fact(con, key="run-102-terminal", body="Second result")
+    broker = _deliver_to_browser(path, con)
+    run = broker.claim_next("broker")
+    broker.finish_run(run.run_id, "failed", error_code="SHELL_BUSY", event_type="run.failed")
+    now = datetime.now(timezone.utc)
+    probes = []
+    run_wakes.reconcile(con, now=now, process_seats=lambda n: probes.append(n) or [])
+    assert len(probes) == 1  # one probe for the whole turn
+    answers = iter([["tui"], []])
+    run_wakes.reconcile(con, now=now + timedelta(seconds=16),
+                        process_seats=lambda _n: next(answers))
+    assert next(answers) == []  # the second answer was never asked for
+    assert _count(con, "SELECT count(*) FROM conversation_messages") == 1
+    assert sorted(r[0] for r in con.execute("SELECT body FROM shell_messages")) == [
+        "First result", "Second result"]
+    assert _count(con, "SELECT count(*) FROM engine_wake_receipts "
+                  "WHERE settled_at IS NULL") == 0
+
+
+def test_inbox_handoff_ignores_a_client_row_with_a_matching_key(wake_db):
+    _, con, _ = wake_db
+    con.execute("INSERT INTO shell_messages (from_shell_id,to_shell_id,kind,body,"
+                "dedupe_key) VALUES (1,1,'shell','unrelated','wake-inbox:engine-pr')")
+    con.commit()
+    fact = _fact(con, receiver=2)
+    outcome = delivery.SprintWakeDeliveryService(con).deliver_once(
+        "worker", lambda *_: pytest.fail("browser queued"))
+    assert outcome.state == "inbox"
+    assert [tuple(r) for r in con.execute(
+        "SELECT to_shell_id,body FROM shell_messages ORDER BY message_id")] == [
+        (1, "unrelated"), (2, "PR fact")]
+    with db_driver.write_transaction(con, "test.repeat"):
+        assert wake_seat.divert_to_inbox_in_transaction(
+            con, [fact.message_id], "admin") == []  # exactly once
+    assert _count(con, "SELECT count(*) FROM shell_messages") == 2
+
+
+@pytest.mark.parametrize(
+    ("shell_id", "seat", "inboxed"),
+    [(1, "tui", True), (2, None, True), (1, "gui", False), (1, None, False)],
+)
+def test_named_watch_uses_ledger_routing(wake_db, monkeypatch, capsys, shell_id,
+                                          seat, inboxed):
+    import job
+    import runs
+
+    path, con, _ = wake_db
+    store = runs.RunStore(con, path.parent)
+    rows = []
+    monkeypatch.setattr(job, "SC_API_TOKEN", "token")
+    monkeypatch.setattr(job, "SC_API_BASE", "test-double")
+    monkeypatch.setattr(job.project_root, "invocation_cwd", lambda: path.parent)
+    monkeypatch.setattr(job, "_api", lambda _m, _e, data: rows.append(
+        store.register(shell_id, data)) or rows[-1])
+    monkeypatch.setattr(job, "_detach_supervisor", lambda *_: SimpleNamespace(pid=0))
+    monkeypatch.setattr(job, "_await_supervisor", lambda *_: True)
+    if seat:
+        monkeypatch.setenv("SC_SEAT", seat)
+    else:
+        monkeypatch.delenv("SC_SEAT", raising=False)
+
+    job.cmd_watch(SimpleNamespace(form="timer", after=30, label=None))
+    out = capsys.readouterr().out
+    done = store.terminal(rows[0]["run_id"], shell_id, {
+        "state": "done", "exit_code": 0, "finished_at": "2026-10-04T10:00:00Z"})
+
+    assert bool(rows[0]["inbox_only"]) is inboxed
+    assert (done["message_id"] is None) is inboxed
+    assert done["inbox_message_id"]
+    assert ("goes to your inbox" in out) is inboxed
+    assert ("it wakes you once" in out) is (not inboxed)
+
+
+from test_sprint_message_delivery import SprintMessageCase  # noqa: E402
+
+
+class MixedScopeCliLeaseTest(SprintMessageCase):
+    """A CLI reviewer's wake holding paused Sprint backlog plus an engine fact."""
+
+    def service(self):
+        return delivery.SprintWakeDeliveryService(
+            self.con, process_seats=lambda name: ["tui"] if name == "REV1" else []
+        )
+
+    def test_paused_backlog_stays_pending_and_fact_goes_to_inbox_once(self):
+        scoped = self.send("review-backlog", to_participant_id=self.reviewer_id)
+        self.con.execute("UPDATE sprints SET lifecycle='paused' WHERE sprint_id=?",
+                         (self.sprint_id,))
+        self.con.commit()
+        fact = _fact(self.con, receiver=2)
+        self.assertEqual(fact.wake_id, scoped.wake_id)
+        sent = []
+
+        outcome = self.service().deliver_once("w", lambda *a: sent.append(a))
+
+        self.assertEqual("inbox", outcome.state)
+        self.assertEqual([], sent)
+        self.assertEqual(["PR fact"], [r[0] for r in self.con.execute(
+            "SELECT body FROM shell_messages WHERE to_shell_id=2")])
+        self.assertEqual(("pending", None), tuple(self.con.execute(
+            "SELECT w.state,m.delivered_at FROM wake_message m JOIN "
+            "sprint_wake_messages j USING(message_id) JOIN sprint_wake_outbox w "
+            "USING(wake_id) WHERE m.message_id=?", (scoped.message_id,)).fetchone()))
+        # Paused: nothing claimable, nothing retried, nothing re-inboxed.
+        self.assertIsNone(self.service().deliver_once("w", lambda *a: sent.append(a)))
+
+        self.con.execute("UPDATE sprints SET lifecycle='armed' WHERE sprint_id=?",
+                         (self.sprint_id,))
+        self.con.commit()
+        resumed = self.service().deliver_once(
+            "w", lambda chat, prompt, _k: sent.append(prompt) or "native")
+        self.assertEqual("delivered", resumed.state)
+        self.assertEqual(1, len(sent))
+        self.assertIn("body for review-backlog", sent[0])
+        self.assertNotIn("PR fact", sent[0])
+        self.assertEqual(1, self.con.execute(
+            "SELECT count(*) FROM shell_messages WHERE to_shell_id=2").fetchone()[0])
+
+    def test_armed_sprint_route_keeps_sprint_delivery(self):
+        self.send("armed-review", to_participant_id=self.reviewer_id)
+        _fact(self.con, receiver=2)
+        sent = []
+        outcome = self.service().deliver_once(
+            "w", lambda chat, prompt, _k: sent.append(prompt) or "native")
+        self.assertEqual("delivered", outcome.state)
+        self.assertTrue(sent)
+        self.assertEqual(0, self.con.execute(
+            "SELECT count(*) FROM shell_messages WHERE to_shell_id=2").fetchone()[0])

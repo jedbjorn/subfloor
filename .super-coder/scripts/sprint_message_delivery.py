@@ -1453,19 +1453,23 @@ class SprintWakeDeliveryService:
         """Settle an engine-wide wake for a CLI recipient through its inbox.
 
         Decision #424: no browser chat is opened, re-entered or queued, so no
-        harness process starts in the recipient's worktree. The messages are
-        handed to the inbox once and the wake is closed, so nothing retries
-        or boots a browser turn later. A Sprint route keeps Sprint delivery.
+        harness process starts in the recipient's worktree. The engine-wide
+        facts are handed to the inbox once and nothing retries or boots a
+        browser turn later. An armed Sprint route keeps Sprint delivery.
+        Scoped backlog of a paused Sprint riding in the same wake stays
+        undelivered on a pending wake, which becomes claimable on resume.
         """
         if lease.sprint_id is not None:
             return None
-        scoped = self.con.execute(
-            "SELECT 1 FROM wake_message WHERE message_id IN ("
-            + ",".join("?" for _ in lease.message_ids)
-            + ") AND sprint_id IS NOT NULL LIMIT 1",
+        marks = ",".join("?" for _ in lease.message_ids)
+        rows = self.con.execute(
+            "SELECT message_id,sprint_id FROM wake_message "
+            "WHERE message_id IN (" + marks + ") ORDER BY message_id",
             lease.message_ids,
-        ).fetchone()
-        if scoped is not None:
+        ).fetchall()
+        engine_ids = [int(r["message_id"]) for r in rows if r["sprint_id"] is None]
+        scoped_ids = [int(r["message_id"]) for r in rows if r["sprint_id"] is not None]
+        if not engine_ids:
             return None
         seat = wake_seat.cli_seat(
             self.con, lease.receiver_shell_id, process_seats=self.process_seats
@@ -1485,18 +1489,41 @@ class SprintWakeDeliveryService:
             ):
                 raise SprintInvariantError("wake lease is no longer deliverable")
             inbox_ids = wake_seat.divert_to_inbox_in_transaction(
-                self.con, lease.message_ids, seat
+                self.con, engine_ids, seat
             )
-            self.con.execute(
-                "UPDATE sprint_wake_outbox SET state='cancelled',claim_owner=NULL,"
-                "claimed_at=NULL,lease_expires_at=NULL,quiet_since=NULL,"
-                "last_error=? WHERE wake_id=?",
-                (
-                    f"{wake_seat.INBOX_NOTE} ({seat} seat): shell_messages "
-                    + ",".join(f"#{i}" for i in inbox_ids),
-                    lease.wake_id,
-                ),
+            note = (
+                f"{wake_seat.INBOX_NOTE} ({seat} seat): shell_messages "
+                + ",".join(f"#{i}" for i in inbox_ids)
             )
+            keeper = lease.wake_id
+            if scoped_ids:
+                followup = self.con.execute(
+                    "SELECT wake_id FROM sprint_wake_outbox WHERE receiver_shell_id=? "
+                    "AND state='pending' AND wake_id<>? ORDER BY wake_id LIMIT 1",
+                    (lease.receiver_shell_id, lease.wake_id),
+                ).fetchone()
+                if followup is not None:
+                    keeper = int(followup["wake_id"])
+                    self.con.execute(
+                        "UPDATE sprint_wake_messages SET wake_id=? WHERE message_id IN ("
+                        + ",".join("?" for _ in scoped_ids) + ")",
+                        (keeper, *scoped_ids),
+                    )
+            if keeper == lease.wake_id and scoped_ids:
+                # The paused backlog keeps this wake, pending for resume.
+                self.con.execute(
+                    "UPDATE sprint_wake_outbox SET state='pending',claim_owner=NULL,"
+                    "claimed_at=NULL,lease_expires_at=NULL,quiet_since=NULL,"
+                    "last_error=? WHERE wake_id=?",
+                    (note, lease.wake_id),
+                )
+            else:
+                self.con.execute(
+                    "UPDATE sprint_wake_outbox SET state='cancelled',claim_owner=NULL,"
+                    "claimed_at=NULL,lease_expires_at=NULL,quiet_since=NULL,"
+                    "last_error=? WHERE wake_id=?",
+                    (note, lease.wake_id),
+                )
         return DeliveryOutcome(lease.wake_id, "inbox", int(row["attempt_count"]))
 
     def deliver_once(

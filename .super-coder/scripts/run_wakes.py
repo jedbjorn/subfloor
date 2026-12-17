@@ -12,6 +12,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import conversation_events
 import db_driver
 import wake_seat
 from sprint_participant_chats import SprintConversationError
@@ -144,9 +145,16 @@ def reconcile(con, *, now=None, process_seats=None):
         "WHERE cr.trigger_message_id=cm.message_id) WHERE e.settled_at IS NULL"
     ).fetchall()
     retries = []
+    # Batched run outcomes share one turn: its CLI routing is decided once,
+    # for every receipt of that turn, so a batch is never split between the
+    # inbox and a browser replay.
+    routed: dict[int, bool] = {}
     for row in rows:
+        turn = int(row["conversation_message_id"])
         try:
-            if _route_cli_receipt(con, row, process_seats, now):
+            if turn not in routed:
+                routed[turn] = _route_cli_turn(con, row, process_seats, now)
+            if routed[turn]:
                 continue
             if _reconcile_receipt(con, row, now):
                 retries.append(row)
@@ -158,8 +166,11 @@ def reconcile(con, *, now=None, process_seats=None):
     db_path = con.execute("PRAGMA database_list").fetchone()[2]
     replayed = set()
     for row in retries:
-        # Batched run outcomes share one turn; replay it once for all of them.
-        if row["conversation_message_id"] in replayed:
+        # Batched run outcomes share one turn; replay it once for all of them,
+        # and never a turn whose wakes went to the CLI inbox.
+        if row["conversation_message_id"] in replayed or routed.get(
+            int(row["conversation_message_id"])
+        ):
             continue
         replayed.add(row["conversation_message_id"])
         try:
@@ -183,7 +194,7 @@ def reconcile(con, *, now=None, process_seats=None):
                         _block_receipt(con, shared, _reconcile_error(exc), now)
 
 
-def _route_cli_receipt(con, row, process_seats, now):
+def _route_cli_turn(con, row, process_seats, now):
     """Settle a contended wake turn for a CLI recipient through its inbox.
 
     A browser launch that refused the turn for a CLI seat, or a turn that met
@@ -191,6 +202,8 @@ def _route_cli_receipt(con, row, process_seats, now):
     browser chat for a CLI recipient (decision #424): no retry ladder and no
     later surprise boot. A launch refusal already proved the CLI seat, so it
     routes to the inbox even when the terminal session has since exited.
+    Every unsettled receipt of the turn moves in one transaction, and the
+    engine-created wake chat is released when it is proven unused.
     """
     refused = row["error_code"] == wake_seat.LAUNCH_REFUSAL
     # Probe only at a decision point: a newly observed SHELL_BUSY, or a due
@@ -208,9 +221,21 @@ def _route_cli_receipt(con, row, process_seats, now):
     if seat is None and not refused:
         return False
     with db_driver.write_transaction(con, "wake.cli_inbox_receipt"):
-        wake_seat.divert_to_inbox_in_transaction(
-            con, [int(row["message_id"])], seat or "cli"
+        shared = [
+            int(found[0])
+            for found in con.execute(
+                "SELECT message_id FROM engine_wake_receipts "
+                "WHERE conversation_message_id=? AND settled_at IS NULL "
+                "ORDER BY message_id",
+                (row["conversation_message_id"],),
+            )
+        ]
+        wake_seat.divert_to_inbox_in_transaction(con, shared, seat or "cli")
+        released = wake_seat.release_unused_wake_chat_in_transaction(
+            con, str(row["conversation_id"])
         )
+    if released:
+        conversation_events.notify(str(row["conversation_id"]))
     return True
 
 

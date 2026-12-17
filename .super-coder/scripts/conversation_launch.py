@@ -84,15 +84,18 @@ class ConversationLaunchPreparer:
             con.close()
         return "sprint" if row is not None and row["is_sprint"] else "browser"
 
-    def _engine_wake_turn(self, broker_run) -> bool:
-        """True for an engine-authored wake turn outside a Sprint chat."""
+    def _engine_wake_turn(self, broker_run, surface: str) -> bool:
+        """True for an engine-authored wake turn outside a Sprint chat.
+
+        A Sprint chat keeps Sprint delivery, so its trigger is never read.
+        """
+        if surface == "sprint":
+            return False
         con = db_driver.connect(self.db_path)
         try:
             row = con.execute(
-                "SELECT m.sender_kind,m.sender_ref,EXISTS(SELECT 1 FROM "
-                "sprint_participant_conversations s WHERE s.conversation_id="
-                "m.conversation_id) AS is_sprint FROM conversation_messages m "
-                "WHERE m.message_id=?",
+                "SELECT sender_kind,sender_ref FROM conversation_messages "
+                "WHERE message_id=?",
                 (broker_run.message_id,),
             ).fetchone()
         finally:
@@ -101,8 +104,24 @@ class ConversationLaunchPreparer:
             row is not None
             and row["sender_kind"] == "engine"
             and row["sender_ref"] == "sprint-runtime"
-            and not row["is_sprint"]
         )
+
+    def _refuse_cli_wake(self, shortname: str, flavor: str | None, when: str) -> None:
+        """Decision #424: an engine wake never becomes a browser turn for a CLI
+        recipient (Admin, or a shell with a live terminal session).
+        Reconciliation routes the refused wake to the recipient's inbox."""
+        seat = wake_seat.seat_of(
+            flavor,
+            shortname,
+            lambda name: wake_seat.live_process_seats(name, self.liveness()),
+        )
+        if seat is not None:
+            raise ConversationLaunchError(
+                wake_seat.LAUNCH_REFUSAL,
+                f"shell {shortname!r} is a CLI recipient ({seat} seat) {when}; "
+                "an engine wake is not started as a browser turn and goes to "
+                "the shell's inbox instead",
+            )
 
     def recovery(self, broker_run) -> ConversationContext:
         """Rebuild canonical identity and environment for crash recovery."""
@@ -166,6 +185,8 @@ class ConversationLaunchPreparer:
 
     def __call__(self, broker_run) -> tuple[ConversationContext, int]:
         shortname, flavor = self._shell(broker_run.shell_id)
+        surface = self._conversation_surface(broker_run.conversation_id)
+        engine_wake = self._engine_wake_turn(broker_run, surface)
         binding = None
         binding_digest = None
         if broker_run.route_contract_version in {
@@ -268,23 +289,9 @@ class ConversationLaunchPreparer:
                 f"{tail}",
             )
 
-        # Decision #424: an engine wake never becomes a browser turn for a CLI
-        # recipient (Admin, or a shell with a live terminal session). Refuse
-        # before any process starts; reconciliation routes the wake to the
-        # recipient's inbox instead of retrying it into this chat.
-        if self._engine_wake_turn(broker_run):
-            seat = wake_seat.seat_of(
-                flavor,
-                shortname,
-                lambda name: wake_seat.live_process_seats(name, self.liveness()),
-            )
-            if seat is not None:
-                raise ConversationLaunchError(
-                    wake_seat.LAUNCH_REFUSAL,
-                    f"shell {shortname!r} is a CLI recipient ({seat} seat); an "
-                    "engine wake is not started as a browser turn and goes to "
-                    "the shell's inbox instead",
-                )
+        # Refuse before any process starts.
+        if engine_wake:
+            self._refuse_cli_wake(shortname, flavor, "before preparation")
 
         # Native harnesses can emit their terminal result just before their
         # process disappears from /proc. Give that browser-owned teardown a
@@ -333,6 +340,11 @@ class ConversationLaunchPreparer:
                 str(exc),
             ) from exc
 
+        # A terminal session that opened during preparation is a CLI seat, not
+        # a busy slot to retry into later: the wake goes to the inbox.
+        if engine_wake:
+            self._refuse_cli_wake(shortname, flavor, "at dispatch")
+
         # Preparation renders and may create/sync the worktree. Recheck at the
         # dispatch edge so a CLI launch that raced that work is still refused
         # before the adapter can send the prompt.
@@ -364,9 +376,7 @@ class ConversationLaunchPreparer:
             )
 
         prepared_env = dict(plan.env)
-        prepared_env["SC_CONVERSATION_SURFACE"] = self._conversation_surface(
-            broker_run.conversation_id
-        )
+        prepared_env["SC_CONVERSATION_SURFACE"] = surface
         return (
             ConversationContext(
                 worktree=actual,
