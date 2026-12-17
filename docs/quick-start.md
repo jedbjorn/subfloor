@@ -49,11 +49,15 @@ memory and generated context do not enter Git.
 
 ## Launch and sign in
 
-Open a new terminal to load the installed `subfloor` shell function, then run:
+Open a new bash, fish or macOS zsh session to load the installed `subfloor`
+function, then launch from the repo root.
 
 ```bash
 subfloor launch
 ```
+
+In other shells, including Linux zsh, replace `subfloor` with `./sc` throughout
+this guide. From the repo root, run `./sc launch` now and `./sc enter` after sign-in.
 
 Launch prints the local Review GUI URL; `subfloor url` recalls it. Under the
 sandbox runtime, launch builds the image and starts the container. Under the
