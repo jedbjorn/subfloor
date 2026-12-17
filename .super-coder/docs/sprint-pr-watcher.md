@@ -54,8 +54,8 @@ and the review loop on top.
 
 Each pulse polls only subscriptions whose latest transition is not `merged` or
 `closed`, and groups them by repository: two or more in one repo take a single
-`gh pr list`, a lone one takes `gh pr view`, and a listed PR missing a base SHA
-falls back to the exact read.
+`gh pr list` and a lone one takes `gh pr view`. A missing base SHA or a new
+green Sprint observation requires an exact read even in a batch.
 
 ## CI rollup truth
 
@@ -83,11 +83,16 @@ So "green" means *proven green at this head SHA*; an unproven rollup is pending.
 
 ## What becomes a wake, and to whom
 
-An observation is recorded only when `(normalized_state, head_sha)` differs from
+An owner transition is recorded only when `(normalized_state, head_sha)` differs from
 the latest transition, so a steady PR is silent. A recorded transition gets a
 chained `transition_key` (a hash over subscription, parent key, state and head),
 a row in `pr_subscription_transitions`, a mirrored `sprint_pr_transitions` row
 when the PR is registered, and a `pr.transition` Sprint event.
+
+If discovery observes a PR before registration, the first successful read
+after linking supplies the Sprint evidence. When state and head still match,
+the Sprint row and event reuse the existing transition identity without
+another owner wake. Earlier states are never copied into the Sprint.
 
 Four states message the **owning shell** — and only that shell —
 as a `notification` with `declared_type: "re-enter"` and an idempotency key of

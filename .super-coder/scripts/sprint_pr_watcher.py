@@ -1165,6 +1165,13 @@ class SprintPRWatcher:
             (subscription_id,),
         ).fetchone()
 
+    def _latest_sprint_transition(self, registered_pr_id: int) -> sqlite3.Row | None:
+        return self.con.execute(
+            "SELECT normalized_state,observed_head_sha FROM sprint_pr_transitions "
+            "WHERE registered_pr_id=? ORDER BY transition_id DESC LIMIT 1",
+            (registered_pr_id,),
+        ).fetchone()
+
     def _observe_rows(
         self,
         rows: Iterable[sqlite3.Row],
@@ -1202,6 +1209,18 @@ class SprintPRWatcher:
                     if pull_request is None or pull_request.base_sha is None:
                         self._read_exact(reader, row, trigger)
                         continue
+                    # Only get() cross-checks workflows before publishing a
+                    # new green head to the Sprint review gate.
+                    linked = row["sprint_registered_pr_id"]
+                    if linked is not None and normalize_state(pull_request) == "green":
+                        latest = self._latest_sprint_transition(linked)
+                        if (
+                            latest is None
+                            or latest["normalized_state"] != "green"
+                            or latest["observed_head_sha"] != pull_request.head_sha
+                        ):
+                            self._read_exact(reader, row, trigger)
+                            continue
                     self._observe(row, pull_request, trigger)
             finally:
                 subscriptions_scanned += len(repo_rows)
@@ -1235,6 +1254,7 @@ class SprintPRWatcher:
                 int(registered["subscription_id"]),
                 pull_request,
                 trigger=trigger,
+                read_subscription=registered,
                 pause_receipts=pause_receipts,
             )
         lifecycle = SprintLifecycleStore(self.con)
@@ -1249,20 +1269,13 @@ class SprintPRWatcher:
         pull_request: PullRequest,
         *,
         trigger: str,
+        read_subscription: sqlite3.Row | None = None,
         dispatch: bool = True,
         pause_receipts: list[PauseReceipt] | None = None,
     ) -> TransitionReceipt | None:
         """Apply a pre-read observation inside an owner reconciliation commit."""
         if not self.con.in_transaction:
             raise RuntimeError("PR observation requires an active transaction")
-        subscription = self.con.execute(
-            "SELECT * FROM pr_subscriptions WHERE subscription_id=?",
-            (subscription_id,),
-        ).fetchone()
-        if subscription is None:
-            raise KeyError(f"unknown active PR subscription: {subscription_id}")
-        if pull_request.number != int(subscription["pr_number"]):
-            raise GitHubReadError("GitHub returned a different PR identity")
         state = normalize_state(pull_request)
         evidence = {
             "base_ref": pull_request.base_ref,
@@ -1289,6 +1302,15 @@ class SprintPRWatcher:
         ).fetchone()
         if current is None:
             raise KeyError(f"unknown active PR subscription: {subscription_id}")
+        if pull_request.number != int(current["pr_number"]):
+            raise GitHubReadError("GitHub returned a different PR identity")
+        registered_pr_id = current["sprint_registered_pr_id"]
+        if (
+            read_subscription is not None
+            and read_subscription["sprint_registered_pr_id"] != registered_pr_id
+        ):
+            # Registration raced the read. Wait for a post-link observation.
+            return None
         latest_failure = self.con.execute(
             "SELECT last_seen_at FROM pr_subscription_poll_failures "
             "WHERE subscription_id=? ORDER BY failure_id DESC LIMIT 1",
@@ -1305,36 +1327,54 @@ class SprintPRWatcher:
             (_next_db_stamp(self.con, success_floor), subscription_id),
         )
         latest = self.con.execute(
-            "SELECT transition_key,normalized_state,observed_head_sha "
+            "SELECT transition_id,transition_key,normalized_state,observed_head_sha "
             "FROM pr_subscription_transitions WHERE subscription_id=? "
             "ORDER BY transition_id DESC LIMIT 1",
             (subscription_id,),
         ).fetchone()
         if (
             latest is not None
+            and latest["normalized_state"] in {"merged", "closed"}
+            and state != latest["normalized_state"]
+            and (latest["normalized_state"] == "merged" or trigger in {"pulse", "startup"})
+        ):
+            # A poll already in flight cannot reactivate a terminal subscription.
+            return None
+        if (
+            latest is not None
             and latest["normalized_state"] == state
             and latest["observed_head_sha"] == pull_request.head_sha
         ):
-            return None
-        parent_key = latest["transition_key"] if latest is not None else "root"
-        transition_key = hashlib.sha256(
-            f"{subscription_id}:{parent_key}:{state}:{pull_request.head_sha}".encode()
-        ).hexdigest()
-        transition_id = int(
-            self.con.execute(
-                "INSERT INTO pr_subscription_transitions "
-                "(subscription_id,normalized_state,transition_key,"
-                "observed_head_sha,evidence) VALUES (?,?,?,?,?)",
-                (
-                    subscription_id,
-                    state,
-                    transition_key,
-                    pull_request.head_sha,
-                    json.dumps(evidence, sort_keys=True),
-                ),
-            ).lastrowid
-        )
-        registered_pr_id = current["sprint_registered_pr_id"]
+            if (
+                registered_pr_id is None
+                or self._latest_sprint_transition(registered_pr_id) is not None
+            ):
+                return None
+            # Discovery already notified the owner. Mirror only this confirmed
+            # fact, with the current read's evidence and the original identity.
+            transition_id = int(latest["transition_id"])
+            transition_key = latest["transition_key"]
+            notify_owner = False
+        else:
+            notify_owner = True
+            parent_key = latest["transition_key"] if latest is not None else "root"
+            transition_key = hashlib.sha256(
+                f"{subscription_id}:{parent_key}:{state}:{pull_request.head_sha}".encode()
+            ).hexdigest()
+            transition_id = int(
+                self.con.execute(
+                    "INSERT INTO pr_subscription_transitions "
+                    "(subscription_id,normalized_state,transition_key,"
+                    "observed_head_sha,evidence) VALUES (?,?,?,?,?)",
+                    (
+                        subscription_id,
+                        state,
+                        transition_key,
+                        pull_request.head_sha,
+                        json.dumps(evidence, sort_keys=True),
+                    ),
+                ).lastrowid
+            )
         if registered_pr_id is not None:
             self.con.execute(
                 "INSERT INTO sprint_pr_transitions "
@@ -1353,9 +1393,7 @@ class SprintPRWatcher:
             transition_key,
             state,
             pull_request,
-            previous_state=(
-                str(latest["normalized_state"]) if latest is not None else None
-            ),
+            notify_owner=notify_owner,
         )
         if state == "merged" and registered_pr_id is not None:
             self.review_loop.observe_merge_in_transaction(
@@ -1417,7 +1455,8 @@ class SprintPRWatcher:
         transition_key: str,
         state: str,
         pull_request: PullRequest,
-        previous_state: str | None,
+        *,
+        notify_owner: bool,
     ) -> tuple[int, ...]:
         registered_pr_id = registered["sprint_registered_pr_id"]
         unit_rows = self.con.execute(
@@ -1450,6 +1489,8 @@ class SprintPRWatcher:
                     "registered_pr.merged_grant_bypassed",
                 )
             )
+        if not notify_owner:
+            return resolved_review_message_ids
         lifecycle = registered["lifecycle"]
         if lifecycle in {"armed", "paused"}:
             instructions = {

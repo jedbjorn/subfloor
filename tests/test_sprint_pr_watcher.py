@@ -179,6 +179,7 @@ class SprintPRWatcherCase(SprintMessageCase):
             repo_root=ROOT,
             reader_factory=reader_factory,
             monotonic=lambda: self.clock[0],
+            commit_shell=lambda _sha: None,
         )
 
     def register(self, *, number: int = 42):
@@ -2370,6 +2371,125 @@ class TrailerDiscoveryTest(SprintPRWatcherCase):
         # Already subscribed: the next pass changes nothing.
         self.assertEqual(0, self.watcher.discover_once(force=True))
         self.assertEqual([(1, "acme/repo", 7)], self._subscriptions())
+
+    def _discover_green(self) -> PullRequest:
+        pr = pull_request(checks="SUCCESS", checks_failed=False)
+        self.authors = {"a" * 40: "dev1"}
+        self._list(pr)
+        self.assertEqual(1, self.watcher.discover_once(force=True))
+        self.assertTrue(self.watcher.poll_once())
+        self.assertEqual([], self._states())
+        return pr
+
+    def _request_review(self, registered_pr_id: int):
+        return self.watcher.review_loop.request_review(
+            self.sprint_id, registered_pr_id, 1,
+            intent="submit", idempotency_key="after-discovery",
+        )
+
+    def test_link_confirms_discovered_green_once_without_another_owner_wake(self):
+        green = self._discover_green()
+        self._list(replace(green, base_sha="d" * 40))
+        registration = self.register()
+        self.assertTrue(self.watcher.poll_once())
+        self.assertTrue(self.watcher.poll_once())
+
+        self.assertEqual(["green"], self._states())
+        [generic] = self.con.execute("SELECT * FROM pr_subscription_transitions")
+        [linked] = self.con.execute("SELECT * FROM sprint_pr_transitions")
+        self.assertEqual(generic["transition_key"], linked["transition_key"])
+        self.assertEqual(green.head_sha, linked["observed_head_sha"])
+        self.assertEqual(green.base_sha, json.loads(generic["evidence"])["base_sha"])
+        self.assertEqual("d" * 40, json.loads(linked["evidence"])["base_sha"])
+        [event] = self.con.execute(
+            "SELECT payload FROM sprint_events WHERE event_type='pr.transition'"
+        )
+        self.assertEqual(generic["transition_id"], json.loads(event[0])["transition_id"])
+        self.assertTrue(self._request_review(registration.registered_pr_id).created)
+        self.assertEqual([1], [receiver for receiver, _ in self._wakes()])
+
+    def test_link_waits_for_successful_poll_after_registration_read_failure(self):
+        green = self._discover_green()
+        self.reader.current = GitHubReadError("offline")
+        registration = self.register()
+        self.assertEqual([], self._states())
+        with self.assertRaisesRegex(sprint_domain.SprintInvariantError, "no observation"):
+            self._request_review(registration.registered_pr_id)
+
+        self.reader.current = green
+        self.clock[0] = 60.0
+        self.watcher.poll_once()
+        self.watcher.poll_once()
+        self.assertEqual(["green"], self._states())
+        self.assertEqual(1, len(self._wakes()))
+
+    def test_link_during_generic_read_waits_for_a_post_link_observation(self):
+        green = self._discover_green()
+
+        def link_while_reading(number):
+            self.watcher.registration.register(
+                self.sprint_id, owner_shell_id=1, repository="acme/repo",
+                pr_number=number, work_unit_ids=(self.unit_id,), notify_service=False,
+            )
+            return green
+
+        with mock.patch.object(self.reader, "get", side_effect=link_while_reading):
+            self.watcher.poll_once()
+        self.assertEqual([], self._states())
+        self._list(replace(green, checks="PENDING"))
+        self.watcher.poll_once()
+        self.assertEqual(["pending"], self._states())
+
+    def test_link_batch_rechecks_listed_green_before_first_sprint_observation(self):
+        green = self._discover_green()
+        self.reader.current = GitHubReadError("offline")
+        registration = self.register()
+        self.clock[0] = 60.0
+        self.reader.current = green
+        other = pull_request(number=43)
+        self._list(green, other)
+        self.reader.by_number[42] = replace(green, checks="PENDING")
+        self.watcher.subscribe(owner_shell_id=1, repository="acme/repo", pr_number=43)
+
+        self.watcher.poll_once()
+        self.watcher.poll_once()
+        self.assertEqual(["pending"], self._states())
+        with self.assertRaisesRegex(sprint_domain.SprintInvariantError, "pending"):
+            self._request_review(registration.registered_pr_id)
+
+    def test_link_records_only_the_new_red_head_and_review_stays_gated(self):
+        self._discover_green()
+        self._list(pull_request(head_sha="d" * 40))
+        registration = self.register()
+        self.watcher.poll_once()
+        self.assertEqual(["red"], self._states())
+        with self.assertRaisesRegex(sprint_domain.SprintInvariantError, "red @ ddddddd"):
+            self._request_review(registration.registered_pr_id)
+        self.assertEqual(2, len(self._wakes()))
+        self.assertIn("event=red", self._wakes()[-1][1])
+
+    def test_link_after_closure_stays_terminal_without_replaying_green(self):
+        green = self._discover_green()
+        self._list(replace(green, state="CLOSED"))
+        self.watcher.poll_once()
+        registration = self.register()
+        self.assertFalse(self.watcher.poll_once())
+        self.assertEqual(["closed"], self._states())
+        self.assertEqual(2, len(self._wakes()))
+        with self.assertRaisesRegex(sprint_domain.SprintInvariantError, "closed"):
+            self._request_review(registration.registered_pr_id)
+
+    def test_link_cannot_revive_a_merged_subscription_with_stale_green(self):
+        green = self._discover_green()
+        self._list(replace(green, state="MERGED", merge_sha="b" * 40))
+        self.watcher.poll_once()
+        self._list(green)
+        registration = self.register()
+        self.assertFalse(self.watcher.poll_once())
+        self.assertEqual([], self._states())
+        self.assertEqual(2, len(self._wakes()))
+        with self.assertRaisesRegex(sprint_domain.SprintInvariantError, "no observation"):
+            self._request_review(registration.registered_pr_id)
 
     def test_any_shell_flavor_owns_the_pr_it_authored(self):
         self.authors = {"e" * 40: "pln1"}
