@@ -223,7 +223,7 @@ class SkillConvergenceReleaseGateTest(unittest.TestCase):
 
     @contextmanager
     def patched_rebuild(self, fixture):
-        with mock.patch.multiple(
+        with mock.patch.dict("os.environ", SC_SANDBOX=""), mock.patch.multiple(
             rebuild,
             ENGINE=fixture.engine,
             REPO_ROOT=fixture.root,

@@ -402,6 +402,10 @@ def _main_under_lease(no_backup: bool) -> int:
 
 def main(argv: list[str], *, lease_held: bool = False) -> int:
     no_backup = parse_args(argv)
+    try:
+        state_relocation.require_bound_sandbox_state(ENGINE, creating=True)
+    except state_relocation.RelocationError as exc:
+        sys.exit(f"rebuild: {exc}")
     # Rebuild is not relocation recovery: it must never publish a third DB
     # while a verified relocation candidate awaits adoption.
     instance_state.active_database_path(ENGINE)

@@ -213,6 +213,7 @@ class RebuildInvalidArgumentTest(unittest.TestCase):
             self.assertNotIn("'--second'", err)
 
 
+@mock.patch.dict("os.environ", SC_SANDBOX="")
 class RebuildActionFormTest(unittest.TestCase):
     """The positive control plus the two valid forms' meaning.
 

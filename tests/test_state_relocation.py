@@ -18,6 +18,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / ".super-coder" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import install
 import instance_state
 import migrate
 import rebuild
@@ -225,6 +226,83 @@ class UpdateRestorePointTests(RelocationFixture):
         with self.assertRaisesRegex(SystemExit, "rollback would not select"):
             update.migrate_with_service_cutover()
         self.migrate.assert_not_called()
+
+
+class SandboxMaintenanceTests(RelocationFixture):
+    def setUp(self):
+        super().setUp()
+        os.environ.update(SC_SANDBOX="1", XDG_STATE_HOME=str(self.state_home))
+        self.mountinfo = self.base / "mountinfo"
+        self.enterContext(mock.patch.object(
+            state_relocation, "_MOUNTINFO", self.mountinfo
+        ))
+        self.enterContext(mock.patch.object(sys, "platform", "linux"))
+        self.enterContext(mock.patch.object(os.path, "ismount", return_value=False))
+
+    def mount(self, path):
+        if isinstance(path, Path):
+            path = path.resolve()
+        self.mountinfo.write_text(f"99 42 8:1 /source {path} rw shared:1 - ext4 /dev/test rw\n")
+
+    def test_same_filesystem_bind_with_escaped_path(self):
+        home = self.base / "a b\tc\nd\\040"
+        state = instance_state.resolve(instance_config=self.config, state_home=home)
+        escaped = str(self.base.resolve()) + r"/a\040b\011c\012d\134040/" + str(state.root.relative_to(home))
+        self.mount(escaped)
+        self.create_database()
+        state_relocation.require_bound_sandbox_state(self.engine, state=state)
+
+    def test_only_exact_mount_target_counts(self):
+        self.create_database()
+        root = self.state.root
+        for target in (root.parent, str(root) + "-other", root / "child"):
+            with self.subTest(target=target):
+                self.mount(target)
+                with self.assertRaises(state_relocation.RelocationError):
+                    state_relocation.require_bound_sandbox_state(self.engine)
+        for record in (
+            f"99 42 8:1 {root} /other rw - ext4 /dev/test rw\n",
+            f"99 42 8:1 /source {root} rw\n",
+            f"invalid mount record /source {root} rw - ext4 /dev/test rw\n",
+        ):
+            self.mountinfo.write_text(record)
+            with self.assertRaises(state_relocation.RelocationError):
+                state_relocation.require_bound_sandbox_state(self.engine)
+
+    def test_bound_sandbox_allows_force_install_without_legacy(self):
+        self.mount(self.state.root)
+        with mock.patch.multiple(
+            install, ENGINE=self.engine, REPO_ROOT=self.repo,
+            report_host_runtime=mock.Mock(), is_source_repo=mock.Mock(return_value=False),
+        ), mock.patch.object(install.ports_mod, "CONFIG", self.config), mock.patch(
+            "sc_wrapper.check_install", side_effect=RuntimeError("reached wrapper")
+        ), self.assertRaisesRegex(RuntimeError, "reached wrapper"):
+            install.main(["--force"])
+
+    def test_unbound_rebuild_refuses_before_lease_or_mutation(self):
+        for legacy, held in ((False, False), (False, True), (True, False)):
+            with self.subTest(legacy=legacy, lease_held=held):
+                if legacy:
+                    self.create_database()
+                with mock.patch.multiple(
+                    rebuild, ENGINE=self.engine, REPO_ROOT=self.repo,
+                    DB_PATH=self.legacy if legacy else self.state.database,
+                ), mock.patch.object(rebuild, "_main_under_lease") as run, self.assertRaisesRegex(
+                    SystemExit, "rebuild: .*host"
+                ):
+                    rebuild.main(["--no-backup"], lease_held=held)
+                run.assert_not_called()
+                self.assertFalse(self.state.maintenance_lock.exists())
+                self.assertFalse(self.state.database.exists())
+                self.assertEqual(self.legacy.exists(), legacy)
+
+    def test_bound_sandbox_allows_rebuild_without_legacy(self):
+        self.mount(self.state.root)
+        with mock.patch.multiple(
+            rebuild, ENGINE=self.engine, REPO_ROOT=self.repo, DB_PATH=self.state.database,
+        ), mock.patch.object(rebuild, "_main_under_lease", return_value=0) as run:
+            self.assertEqual(rebuild.main([]), 0)
+        run.assert_called_once_with(False)
 
 
 class StateRelocationTests(RelocationFixture):

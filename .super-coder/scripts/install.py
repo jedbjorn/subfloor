@@ -1253,8 +1253,13 @@ def main(argv: list[str]) -> int:
     # harness/doctor exits so minimal maintenance fixtures and older engines
     # can run those independent commands without the newly added module.
     import sc_wrapper
+    import state_relocation
 
     # 1. Guards ---------------------------------------------------------------
+    try:
+        state_relocation.require_bound_sandbox_state(ENGINE, creating=True)
+    except state_relocation.RelocationError as exc:
+        sys.exit(f"install: {exc}")
     if is_source_repo() and not force:
         sys.exit("install: this is the Subfloor SOURCE repo — the installer is "
                  "for forks. (Run it in a host repo that pulled the engine.) "

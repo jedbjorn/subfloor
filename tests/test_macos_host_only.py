@@ -119,6 +119,7 @@ class DarwinRuntimeSelectionTest(DarwinInstanceFixture):
                 self.assertIn("unsupported runtime", str(code))
 
 
+@mock.patch.dict(os.environ, SC_SANDBOX="")
 class DarwinInstallTest(unittest.TestCase):
     def guards(self, **overrides):
         self.seams = seams = {
@@ -327,6 +328,7 @@ class LeftoverSandboxStateTest(DarwinInstanceFixture):
                 check.assert_called_once()
                 reached.assert_called_once()
 
+    @mock.patch.dict(os.environ, SC_SANDBOX="")
     def test_reinstall_is_refused_before_identity_or_writes(self) -> None:
         self.write_config(runtime="sandbox", installed_at="2026-12-01")
         resolve = mock.Mock(side_effect=AssertionError("identity written"))
