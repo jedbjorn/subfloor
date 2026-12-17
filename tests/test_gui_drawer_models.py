@@ -1204,7 +1204,7 @@ const finished = (op, code, startedAt) => ({op, state: "finished", cli: HOST[op]
 const running = (op, startedAt) => ({...finished(op, null, startedAt), state: "running",
   finished_at: null, ok: null});
 const server = {
-  health: true, route: true, serviceUp: true, post: null,
+  health: true, route: true, serviceUp: true, post: null, defaults: null,
   discovery: {port: 8857, url: SERVICE, up: true, up_source: "probe", runtime: "host",
     ops: HOST, recovery_cli: "./sc launch", start_cli: "./sc launch"},
   status: {ok: true, service: "engine-ops", runtime: "host", ops: HOST, recovery_cli: "./sc launch",
@@ -1226,7 +1226,11 @@ async function loadModelCatalogue() {
   return {verification: {harnesses: {claude: {observed_version: "2.1.0"}}}};
 }
 engineConfirm = async (op, label, facts, view) => { confirms.push(op); return confirmAnswer; };
-globalThis.setTimeout = (fn) => { ticks += 1; if (onTick) onTick(ticks); Promise.resolve().then(fn); };
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms) => {
+  if (ms !== ENGINE_FOLLOW_MS) return realSetTimeout(fn, ms);
+  ticks += 1; if (onTick) onTick(ticks); Promise.resolve().then(fn);
+};
 const json = (status, data) => {
   const response = {ok: status >= 200 && status < 300, status,
     statusText: String(status), json: async () => data};
@@ -1251,6 +1255,7 @@ globalThis.fetch = async (url, init = {}) => {
   if (url === "/api/engine-ops")
     return server.route ? json(200, server.discovery) : json(404, {error: "not found"});
   if (url === "/api/engine-ops/update-check") return json(200, {state: "unknown"});
+  if (url === "/api/flavor-defaults" && server.defaults) return server.defaults();
   if (url === "/api/flavor-defaults") return json(200, {harness_status: {
     claude: {installed: true, enabled: true, healthy: true},
     kimi: {installed: false, enabled: false, healthy: false}}});
@@ -1290,7 +1295,7 @@ def test_engine_section_shows_facts_and_enables_controls_when_the_service_answer
     result = run_js(script)
     view = result["view"]
     assert view["facts"] == ["Engine ref", "abc123", "Runtime", "host"]
-    assert view["harnesses"] == ["claude", "2.1.0 · ready", "kimi", "version unknown · not installed"]
+    assert view["harnesses"] == ["claude", "version unknown · ready", "kimi", "version unknown · not installed"]
     assert view["banner"] == "" and view["tone"] == "engine-banner"
     assert re.sub(LOCAL_TIME, "", view["last"]) == "update-harnesses — finished, exit 0"
     assert view["log"] == {"open": False, "summary": "Log tail", "text": "old log"}
@@ -1445,6 +1450,123 @@ const seen = [];
 
 
 @needs_node
+@pytest.mark.parametrize("accepted", [True, False])
+def test_same_second_harness_follow_refreshes_after_partial_failure_and_ignores_stale_status(accepted):
+    script = ENGINE_HARNESS + r"""
+const accepted = __ACCEPTED__;
+const stamp = "2026-01-01T00:00:00Z"; // same as the prior completed operation
+let oldRead;
+let reads = 0;
+server.defaults = () => {
+  reads += 1;
+  if (reads === 1) return new Promise((resolve) => { oldRead = resolve; });
+  return json(200, {harness_status: {claude: {installed: true, enabled: true,
+    healthy: false, unavailable_reason: "needs attention", conversion: {version: "stale"}}}});
+};
+server.post = () => {
+  server.status = {...server.status, running: true, operation: running("update-harnesses", stamp)};
+  return json(202, accepted ? {started: true, operation: server.status.operation} : {started: true});
+};
+(async () => {
+  const mount = await open();
+  onTick = (tick) => {
+    if (tick === 2) server.status = {...server.status, running: false,
+      operation: finished("update-harnesses", 1, stamp)};
+  };
+  press(mount, "Update harnesses");
+  press(mount, "Update harnesses"); // stale DOM handler also sees the in-flight guard
+  await settle();
+  const after = snap(mount);
+  oldRead(json(200, {harness_status: {claude: {installed: true, enabled: true, healthy: true}}}));
+  await settle();
+  finish({after, final: snap(mount), reads, ticks, posts: serviceRequests.filter((r) => r.method === "POST").length});
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+    result = run_js(script.replace("__ACCEPTED__", json.dumps(accepted)))
+    assert result["posts"] == 1 and result["ticks"] == 2 and result["reads"] == 2
+    assert result["after"]["banner"] == "update-harnesses did not complete (failed, exit 1)."
+    assert result["final"]["harnesses"] == ["claude", "version unknown · needs attention"]
+
+
+@needs_node
+@pytest.mark.parametrize("op,label", [("update", "Update engine"),
+                                      ("update-harnesses", "Update harnesses")])
+def test_lost_update_post_reply_follows_without_replay_even_during_review_downtime(op, label):
+    script = ENGINE_HARNESS + r"""
+const op = __OP__, label = __LABEL__;
+server.post = () => {
+  server.status = {...server.status, running: true, operation: running(op, "2026-06-06T00:00:00Z")};
+  throw new TypeError("reply lost");
+};
+(async () => {
+  const mount = await open();
+  const seen = [];
+  onTick = (tick) => {
+    seen.push(snap(mount).banner);
+    if (tick === 1) server.health = false;
+    if (tick === 3) { server.health = true; server.status = {...server.status, running: false,
+      operation: finished(op, 0, "2026-06-06T00:00:00Z")}; }
+  };
+  press(mount, label);
+  await settle();
+  finish({view: snap(mount), seen, posts: serviceRequests.filter((r) => r.method === "POST").length,
+    ticks});
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+    result = run_js(script.replace("__OP__", json.dumps(op))
+                    .replace("__LABEL__", json.dumps(label)))
+    assert result["posts"] == 1 and result["ticks"] == 3
+    assert result["view"]["banner"] == f"{op} finished."
+    assert not any("did not start" in banner for banner in result["seen"])
+
+
+@needs_node
+def test_docker_harness_update_completion_says_activation_waits_for_restart():
+    script = ENGINE_HARNESS + r"""
+const docker = __DOCKER__;
+server.status = {...server.status, runtime: "docker", ops: docker};
+server.discovery = {...server.discovery, runtime: "docker", ops: docker};
+server.post = () => {
+  server.status = {...server.status, running: true,
+    operation: running("update-harnesses", "2026-07-07T00:00:00Z")};
+  return json(202, {started: true, operation: server.status.operation});
+};
+(async () => {
+  const mount = await open();
+  onTick = () => { server.status = {...server.status, running: false,
+    operation: finished("update-harnesses", 0, "2026-07-07T00:00:00Z")}; };
+  press(mount, "Update harnesses"); await settle();
+  finish({banner: snap(mount).banner, runtime: snap(mount).facts[3]});
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+    result = run_js(script.replace("__DOCKER__", json.dumps(DOCKER_OPS)))
+    assert result == {"banner": "update-harnesses finished. It takes effect at the next restart.",
+                      "runtime": "docker"}
+
+
+@needs_node
+def test_hung_harness_post_is_bounded_and_does_not_repeat_the_operation():
+    script = ENGINE_HARNESS + r"""
+const timer = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms) => ms === ENGINE_REQUEST_MS
+  ? setImmediate(fn) : timer(fn, ms);
+server.post = () => new Promise(() => {});
+(async () => {
+  const mount = await open();
+  press(mount, "Update harnesses");
+  await settle();
+  finish({view: snap(mount), posts: serviceRequests.filter((r) => r.method === "POST").length,
+    ticks});
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+    result = run_js(script)
+    assert result["posts"] == 1 and result["ticks"] == 5
+    assert result["view"]["banner"] == (
+        "Could not confirm whether update-harnesses started. "
+        "Check the operation status before trying again.")
+
+
+@needs_node
 def test_refused_or_unanswered_requests_are_reported_in_place():
     script = ENGINE_HARNESS + r"""
 (async () => {
@@ -1456,7 +1578,7 @@ def test_refused_or_unanswered_requests_are_reported_in_place():
   server.post = () => json(500, {error: {code: "engine_op_start_failed", message: "no runner", details: {}}});
   await press(mount, "Update engine"); await settle();
   out.startFailed = snap(mount).banner;
-  // No answer for an operation that does not stop the engine is a real failure.
+  // No answer leaves acceptance uncertain for either operation.
   server.post = () => { throw new TypeError("Failed to fetch"); };
   await press(mount, "Update harnesses"); await settle();
   out.unanswered = snap(mount).banner;
@@ -1472,15 +1594,15 @@ def test_refused_or_unanswered_requests_are_reported_in_place():
     assert result["out"] == {
         "refused": "restart was not started: same_origin_required: origin refused",
         "startFailed": "update was not started: engine_op_start_failed: no runner",
-        "unanswered": "update-harnesses was not started: the engine-ops service did not answer.",
+        "unanswered": "Could not confirm whether update-harnesses started. Check the operation status before trying again.",
         "enabled": [False, False, False],
         "cancelledRequests": 0,
     }
-    assert result["ticks"] == 0 and result["notices"] == []
+    assert result["ticks"] == 5 and result["notices"] == []
 
 
 @needs_node
-def test_a_lost_request_that_never_started_and_a_stuck_engine_both_stop_waiting():
+def test_a_lost_request_is_uncertain_and_active_engine_keeps_waiting():
     script = ENGINE_HARNESS + r"""
 (async () => {
   const mount = await open();
@@ -1488,19 +1610,22 @@ def test_a_lost_request_that_never_started_and_a_stuck_engine_both_stop_waiting(
   press(mount, "Restart engine"); await settle();
   const neverStarted = {banner: snap(mount).banner, ticks};
   ticks = 0;
+  const close = renderDrawerEngine(mount);
+  await settle();
   server.post = () => {
     server.status = {...server.status, running: true, operation: running("restart", "2026-04-04T00:00:00Z")};
     return json(202, {started: true, operation: server.status.operation});
   };
+  onTick = (tick) => { if (tick === 155) close(); };
   press(mount, "Restart engine"); await settle();
   finish({neverStarted, stuck: {banner: snap(mount).banner, tone: snap(mount).tone, ticks},
-    limit: ENGINE_FOLLOW_LIMIT});
+    limit: 150});
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 """
     result = run_js(script)
-    assert result["neverStarted"] == {"banner": "restart did not start. Try again.", "ticks": 5}
-    assert result["stuck"] == {"banner": "Still waiting on the engine. Check it from the CLI.",
-                               "tone": "engine-banner warn", "ticks": result["limit"]}
+    assert result["neverStarted"] == {"banner": "Could not confirm whether restart started. Check the operation status before trying again.", "ticks": 5}
+    assert result["stuck"] == {"banner": "Engine restarting…",
+                               "tone": "engine-banner busy", "ticks": 155}
     assert result["limit"] == 150
 
 

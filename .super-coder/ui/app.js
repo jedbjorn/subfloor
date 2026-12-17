@@ -3795,8 +3795,18 @@ const ENGINE_CLI_FALLBACK = {
   update: "./sc update", restart: "./sc restart", "update-harnesses": "./sc update-harnesses",
 };
 const ENGINE_FOLLOW_MS = 2000;
-const ENGINE_FOLLOW_LIMIT = 150;   // five minutes, then stop and say so
+const ENGINE_REQUEST_MS = 12000;
 const ENGINE_NOT_STARTED_AFTER = 5;
+
+// Bound each read independently. An unreachable review server must not hold
+// the follower forever; a late answer is ignored by the caller.
+function engineWithin(promise) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("request timed out")), ENGINE_REQUEST_MS);
+    Promise.resolve(promise).then((value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); });
+  });
+}
 
 // The host authority (the engine-ops service) is reached directly, on the
 // hostname this page was loaded from: the session cookie is bound to that
@@ -3983,12 +3993,33 @@ function renderDrawerEngine(mount) {
   let waitTimer = null, wake = null;
   const alive = () => !closed;
   let following = false;
+  let starting = false;
   let updateCheck = null;
+  let checkRead = 0;
   let painted = null;   // the last paint's arguments, to repaint the badge
-  const checkForUpdate = () => api("/engine-ops/update-check").then((check) => {
+  const checkForUpdate = () => { const read = ++checkRead; return api("/engine-ops/update-check").then((check) => {
+    if (read !== checkRead || !alive()) return;
     updateCheck = check;
     if (alive() && painted && !following) paint(...painted);
-  }, () => { /* no badge: the check is advisory */ });
+  }, () => { /* no badge: the check is advisory */ }); };
+  let harnessRead = 0;
+  const refreshHarnesses = () => {
+    const read = ++harnessRead;
+    // The catalogue is a cached verification, not the installed version.
+    // /flavor-defaults describes the current surface but has no version.
+    api("/flavor-defaults").then((defaults) => {
+      const rows = Object.entries(defaults.harness_status || {}).flatMap(([name, status]) => {
+        const health = !status.installed ? "not installed" : !status.enabled ? "disabled"
+          : status.healthy ? "ready" : status.unavailable_reason || "unavailable";
+        return [el("span", { className: "engine-k" }, name),
+          el("span", { className: "engine-v" }, `version unknown · ${health}`)];
+      });
+      if (alive() && read === harnessRead) harnesses.replaceChildren(...rows);
+    }, () => {
+      if (alive() && read === harnessRead) harnesses.replaceChildren(
+        el("div", { className: "drawer-note" }, "Harness status unavailable."));
+    });
+  };
 
   const paint = (state, note = null) => {
     if (closed) return;
@@ -4018,7 +4049,7 @@ function renderDrawerEngine(mount) {
         el("pre", {}, view.logTail)));
     }
     last.replaceChildren(...tail);
-    const busy = following || view.running;
+    const busy = starting || following || view.running;
     controls.replaceChildren(...ENGINE_OPS.map(([op, label]) => {
       const button = el("button", {
         className: "act", type: "button", textContent: label,
@@ -4037,34 +4068,67 @@ function renderDrawerEngine(mount) {
   // Wait for an operation to end and for the engine to answer again. The
   // review API is expected to disappear when the engine stops, and the
   // service too on a restart, so a failed read here is a tick, not an error.
-  const follow = async (state, op, previous) => {
+  const follow = async (state, op, previous, accepted = null, uncertain = false) => {
     following = true;
     const stops = Boolean(engineView(state).ops[op]?.stops_engine);
     const waiting = { text: stops ? "Engine restarting…" : `${op} running…`, tone: "busy" };
     paint(state, waiting);
-    let outcome = { text: "Still waiting on the engine. Check it from the CLI.", tone: "warn" };
-    for (let tick = 1; tick <= ENGINE_FOLLOW_LIMIT && alive(); tick += 1) {
+    let outcome = null;
+    let idle = 0;
+    let offline = 0;
+    let seen = false;
+    let legacyStart = null;
+    while (alive()) {
       await new Promise((resolve) => {
         wake = resolve;
         waitTimer = setTimeout(resolve, ENGINE_FOLLOW_MS);
       });
       if (!alive()) break;
-      const healthy = await api("/health").then(() => true, () => false);
-      const next = healthy ? await engineOpsLoad() : {
+      const healthy = await engineWithin(api("/health")).then(() => true, () => false);
+      let next = healthy ? await engineWithin(engineOpsLoad()).catch(() => null) : {
         discovery: state.discovery, base: state.base, auth: state.auth, refusal: null,
         status: state.base
-          ? await engineOpsRequest(state.base, "/status")
+          ? await engineWithin(engineOpsRequest(state.base, "/status"))
             .then((answer) => answer.ok ? answer.data : null, () => null)
           : null,
       };
+      if (!alive()) break;
+      if (!next) next = { discovery: state.discovery, base: state.base,
+        auth: state.auth, status: null, refusal: null };
       state = { ...next, discovery: next.discovery || state.discovery, base: next.base || state.base };
+      if (!next.status) {
+        if (++offline >= ENGINE_NOT_STARTED_AFTER) paint(state, {
+          text: `Still waiting for ${op} status. Check it from the CLI.`
+            + (engineView(state).recoveryCli ? ` Recover with ${engineView(state).recoveryCli} if the engine stopped.` : ""),
+          tone: "warn",
+        });
+        continue;
+      }
+      offline = 0;
       const operation = next.status?.operation;
-      if (!next.status || next.status.running) continue;
-      const fresh = operation && operation.op === op
-        && operation.started_at !== previous?.started_at;
-      if (!fresh) {
-        if (healthy && tick >= ENGINE_NOT_STARTED_AFTER) {
-          outcome = { text: `${op} did not start. Try again.`, tone: "warn" };
+      if (next.status?.running && operation && operation.op !== op) {
+        outcome = { text: `${operation.op} is now active. Check its status before trying again.`, tone: "warn" };
+        break;
+      }
+      const match = operation && operation.op === op && (
+        accepted?.started_at ? operation.started_at === accepted.started_at
+          : legacyStart ? operation.started_at === legacyStart
+            : seen || operation.state === "starting" || operation.state === "running"
+              || operation.started_at !== previous?.started_at);
+      if (match) {
+        seen = true;
+        if (!accepted?.started_at && operation.started_at) legacyStart = operation.started_at;
+      }
+      if (next.status?.running || operation?.state === "starting" || operation?.state === "running") {
+        idle = 0;
+        paint(state, waiting);
+        continue;
+      }
+      if (!match) {
+        if (healthy && next.status && ++idle >= ENGINE_NOT_STARTED_AFTER) {
+          outcome = { text: uncertain
+            ? `Could not confirm whether ${op} started. Check the operation status before trying again.`
+            : `${op} was accepted, but its result is unavailable. Check the operation status.`, tone: "warn" };
           break;
         }
         continue;
@@ -4079,7 +4143,7 @@ function renderDrawerEngine(mount) {
         };
         break;
       }
-      if (!healthy) continue;   // finished cleanly; the engine is still coming up
+      if (!healthy) { paint(state, waiting); continue; } // engine is still coming up
       outcome = {
         text: `${op} finished.` + (engineView(state).ops[op]?.takes_effect === "next_restart"
           ? " It takes effect at the next restart." : ""),
@@ -4089,39 +4153,49 @@ function renderDrawerEngine(mount) {
     }
     following = false;
     if (!alive()) return;
-    paint(state, outcome);
-    if (op === "update" && outcome.tone === "ok") checkForUpdate();
+    if (outcome) paint(state, outcome);
+    if (outcome && (op === "update" || op === "update-harnesses")) {
+      if (op === "update") checkForUpdate();
+      refreshHarnesses();
+    }
   };
 
   // Closing the drawer withdraws a confirmation that has not been sent yet:
   // after every wait between the confirm button and the POST, a closed
   // section stops, so nothing is posted from a drawer the operator has left.
   const request = async (op, label, view) => {
-    if (!await engineConfirm(op, label, view.ops[op], view) || closed) return;
-    const state = await engineOpsLoad();
+    if (starting || following || closed) return;
+    starting = true;
+    if (!await engineConfirm(op, label, view.ops[op], view) || closed) {
+      starting = false; return;
+    }
+    const state = await engineWithin(engineOpsLoad()).catch(() => null);
     if (closed) return;
+    if (!state) { starting = false; paint(painted?.[0] || {},
+      { text: "Could not reach the engine-ops service. Check its status before trying again.", tone: "warn" }); return; }
     const url = state.base;
-    if (!state.status || !url) { paint(state); return; }
+    if (!state.status || !url) { starting = false; paint(state); return; }
     const previous = state.status.operation;
     following = true;
     paint(state, { text: `Starting ${op}…`, tone: "busy" });
     let answer = null;
-    try { answer = await engineOpsRequest(url, "/ops/" + op, "POST"); }
+    try { answer = await engineWithin(engineOpsRequest(url, "/ops/" + op, "POST")); }
     catch { /* no answer: handled below */ }
+    starting = false;
+    if (closed) return;
     following = false;
-    if (answer?.status === 202) return follow(state, op, previous);
+    if (answer?.status === 202) return follow(state, op, previous, answer.data.operation || null);
     if (answer?.status === 409 && answer.data.operation) {
       // Someone else's operation is in flight: show it and wait on it.
       const running = answer.data.operation;
       state.status = { ...state.status, running: true, operation: running };
-      return follow(state, running.op, null);
+      return follow(state, running.op, null, running);
     }
-    if (!answer && view.ops[op].stops_engine)
-      return follow(state, op, previous);   // the engine going down can cut the answer off
+    if (!answer) return follow(state, op, previous, null, true);
     const problem = answer?.data?.error;
     const fix = problem?.code === "gui_origin_unpinned"
       ? ` On the host, run ${problem.details?.pin_cli || ENGINE_PIN_CLI}.` : "";
-    paint(await engineOpsLoad(), {
+    paint(await engineWithin(engineOpsLoad()).catch(() => state), {
       text: `${op} was not started: ` + (problem
         ? [problem.code, problem.message].filter(Boolean).join(": ") + fix
         : "the engine-ops service did not answer."),
@@ -4137,28 +4211,7 @@ function renderDrawerEngine(mount) {
     else paint(state);
   });
   checkForUpdate();
-  // Harness versions: the browser-surface status the Configure form already
-  // reads, plus the version the model catalogue last verified, when it has one.
-  Promise.all([
-    api("/flavor-defaults"),
-    loadModelCatalogue().catch(() => null),
-  ]).then(([defaults, catalog]) => {
-    const verified = catalog?.verification?.harnesses || {};
-    const rows = Object.entries(defaults.harness_status || {}).flatMap(([name, status]) => {
-      const version = status.version || verified[name]?.observed_version
-        || verified[name]?.version || status.conversion?.version;
-      const health = !status.installed ? "not installed" : !status.enabled ? "disabled"
-        : status.healthy ? "ready" : status.unavailable_reason || "unavailable";
-      return [
-        el("span", { className: "engine-k" }, name),
-        el("span", { className: "engine-v" }, `${version || "version unknown"} · ${health}`),
-      ];
-    });
-    if (alive()) harnesses.replaceChildren(...rows);
-  }, () => {
-    if (alive()) harnesses.replaceChildren(
-      el("div", { className: "drawer-note" }, "Harness status unavailable."));
-  });
+  refreshHarnesses();
   return () => {
     closed = true;
     clearTimeout(waitTimer);
