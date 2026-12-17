@@ -292,6 +292,11 @@ candidate `vm` block passed in the body.
 | `POST` | `/remote/<name>/pull` `{src, dest}` | scp into the repo or `.sc-state/local/` |
 | `POST` | `/validate/<check>` `{vm}` | run one check (`domain`, `ssh`, `snapshot`, `toolchain`) against the CANDIDATE block in the body, before it is saved; an unknown check name is a 404 |
 
+For both `./sc vm` and `./sc remote`, relative local paths (push source or
+pull destination) start in the directory where you invoked the command,
+including subdirectories of linked worktrees. The broker still enforces the
+same roots and exclusions.
+
 Guest-mutating routes share one mutation lock; a busy broker answers before
 attempting the operation. Push sources must resolve inside the repo or
 `.sc-state/local/`; pull destinations inside the repo or `.sc-state/local/`. An
@@ -354,7 +359,7 @@ Act on the code.
 | `adopt_baseline_failed` | the baseline snapshot was not taken (usually the guest did not shut down within the budget) |
 | `adopt_sandboxed` | `adopt` is host-only; it needs `virsh`, `ssh-keygen`, `scp` and the operator's TTY |
 | `push_failed`, `pull_failed` | `scp` itself failed; the message carries its output |
-| `pull_source_invalid`, `pull_destination_invalid`, `push_source_invalid` | a transfer path was empty |
+| `pull_source_invalid`, `pull_destination_invalid`, `push_source_invalid`, `push_destination_invalid` | a transfer path was empty or invalid |
 | `scp_unsupported` | this host's `scp` rejects `-s` (force SFTP) — OpenSSH 8.7 or newer is the floor |
 | `bake_config_write_failed` | the snapshot was baked but the `vm` block could not be updated to name it as the baseline |
 | `<operation>_timeout` | generated per verb (`exec_timeout`, `push_timeout`, `bake_timeout`, …): the broker call exceeded that verb's client budget. The operation may still be running — read `status` before retrying |

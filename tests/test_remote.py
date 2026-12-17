@@ -377,6 +377,32 @@ class RemoteStatusTruthTests(unittest.TestCase):
 
 
 class RemoteConfigClientTests(unittest.TestCase):
+    def test_invalid_transfer_operands_never_reach_the_broker(self):
+        with mock.patch.object(vm, "broker_call") as call:
+            for operation in ("push", "pull"):
+                for bad in ("", "  ", "bad\0path", 42):
+                    paths = (bad, "there") if operation == "push" else ("there", bad)
+                    with self.subTest(operation=operation, bad=bad):
+                        guest = vm.run_operation(operation, src=paths[0], dest=paths[1])
+                        field = "source" if operation == "push" else "destination"
+                        self.assertEqual(guest["error"]["code"], f"{operation}_{field}_invalid")
+                        named = remote.run_broker_operation(
+                            operation, "box", src=paths[0], dest=paths[1])
+                        self.assertEqual(named["error"]["code"], f"remote_{operation}_invalid")
+            with mock.patch.object(vm.project_root, "invocation_path", side_effect=RuntimeError):
+                self.assertFalse(vm.run_operation("push", src="~/x")["ok"])
+                self.assertFalse(remote.run_broker_operation(
+                    "pull", "box", src="there", dest="~/x")["ok"])
+            call.assert_not_called()
+
+    def test_absolute_local_paths_and_optional_guest_destination(self):
+        local = "/repo/Δ with spaces"
+        with mock.patch.object(vm, "broker_call", return_value={"ok": False}) as call:
+            vm.run_operation("push", src=local)
+            self.assertEqual(call.call_args.args[2], {"src": local, "dest": None})
+            remote.run_broker_operation("pull", "box", src="~/a b", dest=local)
+            self.assertEqual(call.call_args.args[2], {"src": "~/a b", "dest": local})
+
     def test_add_remove_and_list_preserve_public_boundaries(self):
         entry = {
             "host": "remote.example",

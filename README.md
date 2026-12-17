@@ -76,7 +76,9 @@ git fetch super-coder
 git checkout super-coder/main -- .super-coder sc
 ./sc install
 git add -A && git commit --no-verify -m "chore: install subfloor"
-# Open a new terminal so the installed subfloor shell function is available.
+# Open a new bash, fish or macOS zsh session to load the subfloor function.
+# In other shells (including Linux zsh), use ./sc launch and ./sc enter
+# from the repo root.
 subfloor launch
 # Sign in to your chosen harness on the host before entering.
 subfloor enter
