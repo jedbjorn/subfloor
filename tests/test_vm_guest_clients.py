@@ -319,7 +319,7 @@ class PushClientTests(unittest.TestCase):
             "POST",
             "/push",
             {
-                "src": "artifacts/Δ build.zip",
+                "src": str(Path.cwd() / "artifacts/Δ build.zip"),
                 "dest": "C:\\SubfloorTest\\Δ build.zip",
             },
             timeout=vm.TRANSFER_CLIENT_TIMEOUT,
@@ -357,7 +357,7 @@ class PushClientTests(unittest.TestCase):
             "/pull",
             {
                 "src": "C:\\SubfloorTest\\Δ report.txt",
-                "dest": ".sc-state/local/Δ report.txt",
+                "dest": str(Path.cwd() / ".sc-state/local/Δ report.txt"),
             },
             timeout=vm.TRANSFER_CLIENT_TIMEOUT,
         )
