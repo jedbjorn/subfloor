@@ -293,6 +293,8 @@ def supervise(jobdir: Path, notify=send_completion) -> int:
     log = open(jobdir / "log", "ab", buffering=0)
     child_environment = project_root.scrubbed()
     child_environment.pop('SC_DEVKIT_RUN_ID', None)
+    if meta.get('run_id'):
+        child_environment['SC_JOB_EVIDENCE'] = str(jobdir / 'log')
     if meta.get('kind') == 'devkit':
         child_environment['SC_DEVKIT_RUN_ID'] = str(meta['run_id'])
     try:
@@ -317,7 +319,7 @@ def supervise(jobdir: Path, notify=send_completion) -> int:
                 k: meta.get(k) for k in ('pid', 'start_ticks', 'supervisor_pid',
                                         'supervisor_start_ticks', 'boot_id', 'started_at')})
         except (urllib.error.URLError, OSError):
-            pass  # local identity is durable; the runtime pulse recovers it
+            pass  # Without a child check-in, orphan cleanup must fail closed.
 
     timeout = meta.get("timeout")
     deadline = time.monotonic() + timeout if timeout else None

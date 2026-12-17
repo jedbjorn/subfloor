@@ -16,6 +16,16 @@ five-second runtime pulses it reattaches a surviving supervisor incarnation or
 records `lost` when it is proven gone without terminal evidence. `lost` means
 unknown, never success. Unverifiable process identities are not signalled.
 
+For a lost command or wrapped dev-kit job, the engine attempts to stop the
+command group. The ledger must hold the checked-in child PID, start ticks
+and boot ID. The kernel must confirm that the child leads its own session
+and group and carries this run's engine-assigned evidence path. A shared
+checkout or a PID in `meta.json` cannot establish ownership. Linux uses a
+pidfd group signal and Darwin uses process identities. If safe signalling
+is unavailable or the leader is gone, children may still be running.
+The terminal `spawn_error`, inbox result and wake report what happened.
+Check for unfinished work before starting another command.
+
 The supervisor writes its local terminal record before submitting it through
 the owner-authenticated terminal route. API outages retry with exponential
 backoff capped at five minutes; local attempt time and error remain in the
