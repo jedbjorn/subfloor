@@ -500,6 +500,145 @@ def test_named_watch_uses_ledger_routing(wake_db, monkeypatch, capsys, shell_id,
     assert ("it wakes you once" in out) is (not inboxed)
 
 
+def _queue_user_turn(con, chat, body="mine"):
+    message = con.execute(
+        "INSERT INTO conversation_messages (conversation_id,sender_kind,sender_ref,"
+        "message_kind,body,idempotency_key,request_hash,state) "
+        "VALUES (?,'user','1','prompt',?,'u-queued','hq','queued')", (chat, body)
+    ).lastrowid
+    con.execute("INSERT INTO conversation_outbox (conversation_id,message_id) "
+                "VALUES (?,?)", (chat, message))
+    con.commit()
+
+
+@pytest.mark.parametrize("user_turn", [False, True])
+def test_later_engine_turns_route_with_the_refused_one(wake_db, user_turn):
+    """Every undispatched engine fact queued in the chat goes to the inbox
+    once with the refused turn; a user's queued turn is never touched."""
+    path, con, seats = wake_db
+    _fact(con, key="pr-first", body="First PR fact")
+    _fact(con, key="pr-second", body="Second PR fact")
+    broker = _deliver_to_browser(path, con)
+    chat = con.execute("SELECT chat_id FROM active_shell_chats").fetchone()[0]
+    assert _count(con, "SELECT count(*) FROM conversation_messages") == 2
+    if user_turn:
+        _queue_user_turn(con, chat)
+    seats["DEV"] = ["tui"]
+
+    assert _refuse(path, broker).code == wake_seat.LAUNCH_REFUSAL
+    run_wakes.reconcile(con)
+    run_wakes.reconcile(con)
+
+    assert sorted(r[0] for r in con.execute("SELECT body FROM shell_messages")) == [
+        "First PR fact", "Second PR fact"]
+    assert _count(con, "SELECT count(*) FROM engine_wake_receipts "
+                  "WHERE settled_at IS NULL") == 0
+    assert con.execute("SELECT state FROM conversation_messages WHERE body LIKE "
+                       "'%Second PR fact%'").fetchone()[0] == "cancelled"
+    if user_turn:
+        # The FnB's own message stays queued in a chat that stays open.
+        assert run_mod.browser_conversation_active(con, 1)
+        assert tuple(con.execute(
+            "SELECT m.state,o.state FROM conversation_messages m JOIN "
+            "conversation_outbox o USING (message_id) WHERE m.body='mine'"
+        ).fetchone()) == ("queued", "pending")
+    else:
+        assert broker.claim_next("broker") is None
+        assert not run_mod.browser_conversation_active(con, 1)
+
+
+def _crash_after(path, con, stage, now):
+    """A worker that stops at ``stage`` of a GUI-time delivery, lease held."""
+    service = delivery.SprintWakeDeliveryService(con, now=lambda: now)
+    lease = service.claim_next("before-crash")
+    chat = service._resolve_conversation(lease)
+    if stage in {"enqueued", "receipt", "claimed"}:
+        ref = sprint_runtime.enqueue_conversation_turn(
+            path, chat, lease.prompts[0], lease.idempotency_key)
+        if stage == "receipt":
+            run_wakes.record_enqueue(con, lease.message_ids[0], ref)
+        if stage == "claimed":
+            assert BrokerStore(path).claim_next("broker") is not None
+    return chat
+
+
+@pytest.mark.parametrize("stage", ["chat", "enqueued", "receipt"])
+def test_lease_recovery_to_cli_withdraws_what_never_dispatched(wake_db, stage):
+    from datetime import datetime, timedelta, timezone
+
+    path, con, seats = wake_db
+    _fact(con)
+    now = datetime.now(timezone.utc)
+    chat = _crash_after(path, con, stage, now)
+    seats["DEV"] = ["tui"]
+    recovery = delivery.SprintWakeDeliveryService(
+        con, now=lambda: now + timedelta(seconds=61))
+
+    outcome = recovery.deliver_once("after-crash", lambda *_: pytest.fail("enqueued"))
+
+    assert outcome.state == "inbox"
+    assert [r[0] for r in con.execute("SELECT body FROM shell_messages")] == ["PR fact"]
+    assert BrokerStore(path).claim_next("broker") is None
+    run_wakes.reconcile(con)
+    assert _count(con, "SELECT count(*) FROM shell_messages") == 1
+    assert _count(con, "SELECT count(*) FROM conversation_messages "
+                  "WHERE state<>'cancelled'") == 0
+    assert con.execute("SELECT state FROM conversations WHERE conversation_id=?",
+                       (chat,)).fetchone()[0] == "closed"
+    assert not run_mod.browser_conversation_active(con, 1)
+    assert recovery.claim_next("again") is None
+
+
+def test_lease_recovery_to_cli_preserves_a_claimed_turn(wake_db):
+    """A broker already holds the turn: that delivery stands, nothing is
+    replayed or inboxed twice, and its receipt is left for reconciliation."""
+    from datetime import datetime, timedelta, timezone
+
+    path, con, seats = wake_db
+    fact = _fact(con)
+    now = datetime.now(timezone.utc)
+    chat = _crash_after(path, con, "claimed", now)
+    seats["DEV"] = ["tui"]
+    recovery = delivery.SprintWakeDeliveryService(
+        con, now=lambda: now + timedelta(seconds=61))
+
+    recovery.deliver_once("after-crash", lambda *_: pytest.fail("enqueued"))
+
+    assert _count(con, "SELECT count(*) FROM shell_messages") == 0
+    assert con.execute("SELECT state FROM conversation_outbox").fetchone()[0] == "dispatched"
+    assert con.execute("SELECT state FROM conversation_messages").fetchone()[0] != "cancelled"
+    assert con.execute("SELECT settled_at IS NULL FROM engine_wake_receipts "
+                       "WHERE message_id=?", (fact.message_id,)).fetchone()[0] == 1
+    assert con.execute("SELECT delivered_at IS NOT NULL FROM wake_message "
+                       "WHERE message_id=?", (fact.message_id,)).fetchone()[0] == 1
+    assert con.execute("SELECT state FROM sprint_wake_outbox WHERE wake_id=?",
+                       (fact.wake_id,)).fetchone()[0] == "delivered"
+    assert con.execute("SELECT state FROM conversations WHERE conversation_id=?",
+                       (chat,)).fetchone()[0] != "closed"
+    assert recovery.claim_next("again") is None
+
+
+def test_lease_recovery_for_gui_recipient_reuses_the_queued_turn(wake_db):
+    from datetime import datetime, timedelta, timezone
+
+    path, con, seats = wake_db
+    _fact(con)
+    now = datetime.now(timezone.utc)
+    chat = _crash_after(path, con, "receipt", now)
+    seats["DEV"] = ["gui"]
+    recovery = delivery.SprintWakeDeliveryService(
+        con, now=lambda: now + timedelta(seconds=61))
+
+    outcome = recovery.deliver_once(
+        "after-crash",
+        lambda *args: sprint_runtime.enqueue_conversation_turn(path, *args))
+
+    assert outcome.state == "delivered"
+    assert _count(con, "SELECT count(*) FROM shell_messages") == 0
+    assert _count(con, "SELECT count(*) FROM conversation_messages") == 1
+    assert BrokerStore(path).claim_next("broker").conversation_id == chat
+
+
 from test_sprint_message_delivery import SprintMessageCase  # noqa: E402
 
 
@@ -544,6 +683,33 @@ class MixedScopeCliLeaseTest(SprintMessageCase):
         self.assertNotIn("PR fact", sent[0])
         self.assertEqual(1, self.con.execute(
             "SELECT count(*) FROM shell_messages WHERE to_shell_id=2").fetchone()[0])
+
+    def test_gui_shell_route_holds_paused_backlog_until_resume(self):
+        scoped = self.send("review-backlog", to_participant_id=self.reviewer_id)
+        self.con.execute("UPDATE sprints SET lifecycle='paused' WHERE sprint_id=?",
+                         (self.sprint_id,))
+        self.con.commit()
+        _fact(self.con, receiver=2)
+        sent = []
+        gui = delivery.SprintWakeDeliveryService(self.con, process_seats=lambda _n: [])
+
+        outcome = gui.deliver_once(
+            "w", lambda chat, prompt, _k: sent.append(prompt) or "native")
+
+        self.assertEqual("delivered", outcome.state)
+        self.assertEqual(1, len(sent))
+        self.assertIn("PR fact", sent[0])
+        self.assertNotIn("review-backlog", sent[0])
+        self.assertIsNone(self.con.execute(
+            "SELECT delivered_at FROM wake_message WHERE message_id=?",
+            (scoped.message_id,)).fetchone()[0])
+        self.assertIsNone(gui.claim_next("still-paused"))
+        self.con.execute("UPDATE sprints SET lifecycle='armed' WHERE sprint_id=?",
+                         (self.sprint_id,))
+        self.con.commit()
+        resumed = gui.claim_next("resumed")
+        self.assertEqual((scoped.message_id,), resumed.message_ids)
+        self.assertEqual(self.sprint_id, resumed.sprint_id)
 
     def test_armed_sprint_route_keeps_sprint_delivery(self):
         self.send("armed-review", to_participant_id=self.reviewer_id)

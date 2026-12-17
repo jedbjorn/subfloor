@@ -1231,6 +1231,24 @@ class SprintWakeDeliveryService:
                 raise SprintInvariantError(
                     "Sprint wake message has no participant routing identity"
                 )
+            if route_sprint_id is None:
+                # A shell route carries engine-wide facts only. Backlog of a
+                # paused Sprint is held on a pending wake, which becomes
+                # claimable again when that Sprint resumes, instead of riding
+                # into a shell chat while its Sprint is paused.
+                held = [
+                    int(message["message_id"])
+                    for message in messages
+                    if message["sprint_id"] is not None
+                    and message["lifecycle"] == "paused"
+                ]
+                if held:
+                    self._hold_paused_backlog(row, held)
+                    messages = [
+                        message
+                        for message in messages
+                        if int(message["message_id"]) not in held
+                    ]
             self.con.execute(
                 "UPDATE sprint_wake_outbox SET sprint_id=?,participant_id=? "
                 "WHERE wake_id=? AND state='delivering' AND claim_owner=?",
@@ -1284,6 +1302,44 @@ class SprintWakeDeliveryService:
                 attempt_number=int(row["attempt_count"]) + 1,
                 claim_owner=owner,
             )
+
+    def _hold_paused_backlog(self, lease_row: sqlite3.Row, held: list[int]) -> None:
+        """Move paused Sprint backlog off a claimed shell-route wake.
+
+        Inside the claim transaction: the messages join the receiver's other
+        pending wake, or a new pending wake keyed by the claimed one. Neither
+        is claimable while every message on it belongs to a paused Sprint.
+        """
+        receiver = int(lease_row["receiver_shell_id"])
+        pending = self.con.execute(
+            "SELECT wake_id FROM sprint_wake_outbox WHERE receiver_shell_id=? "
+            "AND state='pending' AND wake_id<>? ORDER BY wake_id LIMIT 1",
+            (receiver, lease_row["wake_id"]),
+        ).fetchone()
+        if pending is not None:
+            target = int(pending["wake_id"])
+        else:
+            key = f"paused-hold:{int(lease_row['wake_id'])}"
+            existing = self.con.execute(
+                "SELECT wake_id,state FROM sprint_wake_outbox WHERE idempotency_key=?",
+                (key,),
+            ).fetchone()
+            if existing is not None:
+                # A reclaim of the same wake: its earlier hold was consumed
+                # already, so key this one by the newest held message.
+                key = f"{key}:{max(held)}"
+            target = int(
+                self.con.execute(
+                    "INSERT INTO sprint_wake_outbox (receiver_shell_id,idempotency_key) "
+                    "VALUES (?,?)",
+                    (receiver, key),
+                ).lastrowid
+            )
+        marks = ",".join("?" for _ in held)
+        self.con.execute(
+            "UPDATE sprint_wake_messages SET wake_id=? WHERE message_id IN (" + marks + ")",
+            (target, *held),
+        )
 
     @staticmethod
     def _delivery_prompt(
@@ -1488,9 +1544,24 @@ class SprintWakeDeliveryService:
                 or row["claim_owner"] != lease.claim_owner
             ):
                 raise SprintInvariantError("wake lease is no longer deliverable")
+            preserved, touched = self._settle_prior_attempt(lease, engine_ids)
             inbox_ids = wake_seat.divert_to_inbox_in_transaction(
-                self.con, engine_ids, seat
+                self.con, [i for i in engine_ids if i not in preserved], seat
             )
+            # The chat this wake opened, possibly before its worker stopped.
+            touched.update(
+                str(chat[0])
+                for chat in self.con.execute(
+                    "SELECT conversation_id FROM conversations WHERE shell_id=? "
+                    "AND creation_idempotency_key=?",
+                    (
+                        lease.receiver_shell_id,
+                        f"shell:{lease.receiver_shell_id}:wake:{lease.wake_id}",
+                    ),
+                )
+            )
+            for chat_id in touched:
+                wake_seat.release_unused_wake_chat_in_transaction(self.con, chat_id)
             note = (
                 f"{wake_seat.INBOX_NOTE} ({seat} seat): shell_messages "
                 + ",".join(f"#{i}" for i in inbox_ids)
@@ -1517,6 +1588,29 @@ class SprintWakeDeliveryService:
                     "last_error=? WHERE wake_id=?",
                     (note, lease.wake_id),
                 )
+            elif preserved:
+                preserved_turn = max(preserved.values())
+                # A prior attempt already handed part of this wake to the
+                # browser; that delivery stands and is not replayed.
+                attempt = int(row["attempt_count"]) + 1
+                self.con.execute(
+                    "INSERT INTO sprint_wake_attempts "
+                    "(wake_id,attempt_number,target_conversation_id,native_run_ref,"
+                    "outcome) VALUES (?,?,?,?,'delivered')",
+                    (
+                        lease.wake_id,
+                        attempt,
+                        preserved_turn[1],
+                        f"conversation-message:{preserved_turn[0]}",
+                    ),
+                )
+                self.con.execute(
+                    "UPDATE sprint_wake_outbox SET state='delivered',attempt_count=?,"
+                    "delivered_at=datetime('now'),claim_owner=NULL,claimed_at=NULL,"
+                    "lease_expires_at=NULL,last_error=NULL,quiet_since=NULL "
+                    "WHERE wake_id=?",
+                    (attempt, lease.wake_id),
+                )
             else:
                 self.con.execute(
                     "UPDATE sprint_wake_outbox SET state='cancelled',claim_owner=NULL,"
@@ -1524,7 +1618,72 @@ class SprintWakeDeliveryService:
                     "last_error=? WHERE wake_id=?",
                     (note, lease.wake_id),
                 )
+        for chat_id in sorted(touched):
+            conversation_events.notify(chat_id)
         return DeliveryOutcome(lease.wake_id, "inbox", int(row["attempt_count"]))
+
+    def _settle_prior_attempt(
+        self, lease: WakeLease, engine_ids: list[int]
+    ) -> tuple[dict[int, tuple[int, str]], set[str]]:
+        """Account for browser turns an expired lease of this wake enqueued.
+
+        A worker can stop after creating the chat, after queueing a turn, or
+        after its receipt, without completing the lease. A turn no broker has
+        claimed is withdrawn so its facts go to the inbox; a turn already
+        claimed or run is preserved (no replay) and keeps its receipt for
+        reconciliation. Returns the preserved wake message ids, mapped to
+        their (conversation turn, chat), and the chats touched.
+        """
+        key = lease.idempotency_key
+        prefix = f"{key}:message:"
+        turns = self.con.execute(
+            "SELECT m.message_id,m.conversation_id,m.idempotency_key "
+            "FROM conversation_messages m JOIN conversations c USING (conversation_id) "
+            "WHERE c.shell_id=? AND m.sender_kind='engine' "
+            "AND m.sender_ref='sprint-runtime' AND (m.idempotency_key=? "
+            "OR substr(m.idempotency_key,1,?)=?) ORDER BY m.message_id",
+            (lease.receiver_shell_id, key, len(prefix), prefix),
+        ).fetchall()
+        groups = {
+            (key if index == len(lease.turn_message_ids) - 1 else f"{prefix}{ids[0]}"): ids
+            for index, ids in enumerate(lease.turn_message_ids)
+        }
+        preserved: dict[int, tuple[int, str]] = {}
+        touched: set[str] = set()
+        for turn in turns:
+            touched.add(str(turn["conversation_id"]))
+            if wake_seat.withdraw_engine_turn_in_transaction(
+                self.con, int(turn["message_id"])
+            ):
+                continue
+            owned = [
+                int(r[0])
+                for r in self.con.execute(
+                    "SELECT message_id FROM engine_wake_receipts "
+                    "WHERE conversation_message_id=?",
+                    (turn["message_id"],),
+                )
+            ] or list(groups.get(str(turn["idempotency_key"]), ()))
+            for message_id in owned:
+                if message_id in engine_ids:
+                    preserved[message_id] = (
+                        int(turn["message_id"]),
+                        str(turn["conversation_id"]),
+                    )
+        if preserved:
+            import run_wakes
+
+            for message_id, (turn_id, _chat) in preserved.items():
+                run_wakes.record_enqueue_in_transaction(
+                    self.con, message_id, f"conversation-message:{turn_id}"
+                )
+            marks = ",".join("?" for _ in preserved)
+            self.con.execute(
+                "UPDATE wake_message SET delivered_at=COALESCE(delivered_at,"
+                "datetime('now')) WHERE message_id IN (" + marks + ")",
+                tuple(preserved),
+            )
+        return preserved, touched
 
     def deliver_once(
         self,

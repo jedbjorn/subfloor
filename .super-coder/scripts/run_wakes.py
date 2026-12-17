@@ -29,19 +29,23 @@ def record_enqueue(con, message_id, native_ref):
         "conversation-message:"
     ):
         return
+    with db_driver.write_transaction(con, "wake.receipt"):
+        record_enqueue_in_transaction(con, message_id, native_ref)
+
+
+def record_enqueue_in_transaction(con, message_id, native_ref):
     message = con.execute(
         "SELECT sprint_id,declared_type FROM wake_message WHERE message_id=?",
         (message_id,),
     ).fetchone()
     if message["sprint_id"] is not None or message["declared_type"] != "re-enter":
         return
-    with db_driver.write_transaction(con, "wake.receipt"):
-        con.execute(
-            "INSERT INTO engine_wake_receipts(message_id,conversation_message_id) "
-            "VALUES(?,?) ON CONFLICT(message_id) DO UPDATE SET "
-            "conversation_message_id=excluded.conversation_message_id",
-            (message_id, int(native_ref.split(":")[1])),
-        )
+    con.execute(
+        "INSERT INTO engine_wake_receipts(message_id,conversation_message_id) "
+        "VALUES(?,?) ON CONFLICT(message_id) DO UPDATE SET "
+        "conversation_message_id=excluded.conversation_message_id",
+        (message_id, int(native_ref.split(":")[1])),
+    )
 
 
 def record_transport_failure(con, lease, exc, now):
@@ -230,11 +234,27 @@ def _route_cli_turn(con, row, process_seats, now):
                 (row["conversation_message_id"],),
             )
         ]
+        # Later engine wake turns queued behind this one in the same chat
+        # would meet the same CLI seat; withdraw the undispatched ones and
+        # route their facts once, instead of stranding them behind the error.
+        siblings = con.execute(
+            "SELECT e.message_id,e.conversation_message_id FROM engine_wake_receipts e "
+            "JOIN conversation_messages m ON m.message_id=e.conversation_message_id "
+            "WHERE m.conversation_id=? AND e.conversation_message_id<>? "
+            "AND e.settled_at IS NULL ORDER BY e.message_id",
+            (row["conversation_id"], row["conversation_message_id"]),
+        ).fetchall()
+        withdrawn = {
+            int(found[1])
+            for found in siblings
+            if wake_seat.withdraw_engine_turn_in_transaction(con, int(found[1]))
+        }
+        shared.extend(int(found[0]) for found in siblings if int(found[1]) in withdrawn)
         wake_seat.divert_to_inbox_in_transaction(con, shared, seat or "cli")
         released = wake_seat.release_unused_wake_chat_in_transaction(
             con, str(row["conversation_id"])
         )
-    if released:
+    if released or withdrawn:
         conversation_events.notify(str(row["conversation_id"]))
     return True
 

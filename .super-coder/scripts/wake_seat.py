@@ -192,6 +192,55 @@ def divert_to_inbox_in_transaction(con, message_ids: Sequence[int], seat: str) -
     return inbox_ids
 
 
+def withdraw_engine_turn_in_transaction(con, conversation_message_id: int) -> str | None:
+    """Cancel one engine wake turn that no broker has claimed yet.
+
+    Only a queued engine wake prompt whose outbox row is still ``pending`` is
+    withdrawn; a claimed, dispatched or finished turn is work already handed
+    to the browser and is preserved. A chat left ``queued`` with nothing else
+    to send returns to ``idle``. Returns the chat id when withdrawn.
+    """
+    if not con.in_transaction:
+        raise RuntimeError("withdraw_engine_turn_in_transaction requires a transaction")
+    turn = con.execute(
+        "SELECT m.conversation_id,m.sender_kind,m.sender_ref,m.state,"
+        "o.state AS outbox_state FROM conversation_messages m "
+        "JOIN conversation_outbox o ON o.message_id=m.message_id "
+        "WHERE m.message_id=?",
+        (conversation_message_id,),
+    ).fetchone()
+    if (
+        turn is None
+        or turn["sender_kind"] != "engine"
+        or turn["sender_ref"] != "sprint-runtime"
+        or turn["state"] != "queued"
+        or turn["outbox_state"] != "pending"
+    ):
+        return None
+    if con.execute(
+        "UPDATE conversation_outbox SET state='cancelled' "
+        "WHERE message_id=? AND state='pending'",
+        (conversation_message_id,),
+    ).rowcount != 1:
+        return None
+    con.execute(
+        "UPDATE conversation_messages SET state='cancelled',completed_at=datetime('now') "
+        "WHERE message_id=? AND state='queued'",
+        (conversation_message_id,),
+    )
+    chat = str(turn["conversation_id"])
+    con.execute(
+        "UPDATE conversations SET state='idle',last_activity_at=datetime('now'),"
+        "version=version+1 WHERE conversation_id=? AND state='queued' "
+        "AND NOT EXISTS (SELECT 1 FROM conversation_outbox WHERE conversation_id=? "
+        "AND state IN ('pending','claimed')) "
+        "AND NOT EXISTS (SELECT 1 FROM conversation_runs WHERE conversation_id=? "
+        "AND state IN ('leased','starting','running'))",
+        (chat, chat, chat),
+    )
+    return chat
+
+
 # Pre-dispatch refusals: the turn never reached a harness process.
 _UNSTARTED_ERRORS = (LAUNCH_REFUSAL, "SHELL_BUSY")
 
@@ -225,12 +274,14 @@ def release_unused_wake_chat_in_transaction(con, conversation_id: str) -> bool:
         (conversation_id,),
     ).fetchone():
         return False
+    # A withdrawn engine turn (cancelled, never dispatched) may lack a
+    # receipt: the worker can stop between its enqueue and its receipt.
     foreign = con.execute(
         "SELECT 1 FROM conversation_messages m WHERE m.conversation_id=? AND ("
         "m.sender_kind<>'engine' OR m.sender_ref<>'sprint-runtime' "
-        "OR m.state IN ('queued','running') OR NOT EXISTS ("
+        "OR m.state IN ('queued','running') OR (m.state<>'cancelled' AND NOT EXISTS ("
         "SELECT 1 FROM engine_wake_receipts e WHERE e.conversation_message_id="
-        "m.message_id) OR EXISTS (SELECT 1 FROM engine_wake_receipts e "
+        "m.message_id)) OR EXISTS (SELECT 1 FROM engine_wake_receipts e "
         "WHERE e.conversation_message_id=m.message_id AND e.settled_at IS NULL)) "
         "LIMIT 1",
         (conversation_id,),

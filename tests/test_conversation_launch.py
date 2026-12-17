@@ -685,6 +685,57 @@ def test_engine_wake_turn_for_cli_recipient_is_refused_before_any_process(
 
 
 @pytest.mark.parametrize(
+    ("sender_kind", "sender_ref", "code"),
+    [
+        ("engine", "sprint-runtime", "CLI_SEAT_WAKE"),
+        # Normal dispatch is unchanged: the FnB's turn still meets SHELL_BUSY.
+        ("user", "1", "SHELL_BUSY"),
+    ],
+)
+def test_terminal_seen_by_the_generic_slot_wait_refuses_an_engine_wake(
+    launch_case, monkeypatch, sender_kind, sender_ref, code
+):
+    """A terminal that opens while the slot wait drains is judged on the very
+    snapshot that shows it: an engine wake is a seat refusal (inbox), never a
+    SHELL_BUSY retry that would boot a browser turn once the terminal exits."""
+    import shell_liveness
+
+    db_path, worktree = launch_case
+    _queue_turn(db_path, sender_kind=sender_kind, sender_ref=sender_ref)
+    live: dict[str, str] = {}
+    seats, wake_seat = _marked_liveness(live)
+    monkeypatch.setattr(wake_seat, "live_process_seats", seats)
+    monkeypatch.setattr(
+        shell_liveness, "session_state", lambda _name, snap: snap["state"]
+    )
+    snapshots = []
+
+    def liveness():
+        snapshots.append(
+            {"supported": True, "processes": [],
+             "state": "busy" if live else "orphan"}
+        )
+        return snapshots[-1]
+
+    called: list = []
+    preparer = ConversationLaunchPreparer(
+        db_path,
+        prepare_launch=_recording_prepare(worktree, called),
+        liveness=liveness,
+        liveness_retries=1,
+        # The terminal opens between two scans of the generic wait.
+        sleep=lambda _delay: live.setdefault("dev", "tui"),
+    )
+
+    with pytest.raises(ConversationLaunchError) as refused:
+        preparer(make_run(worktree))
+
+    assert refused.value.code == code
+    assert len(snapshots) == 2
+    assert called == []
+
+
+@pytest.mark.parametrize(
     ("sender_kind", "sender_ref", "live_seats"),
     [
         # GUI positive control: the same engine wake for a GUI-seat dev.

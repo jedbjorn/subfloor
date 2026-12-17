@@ -106,14 +106,18 @@ class ConversationLaunchPreparer:
             and row["sender_ref"] == "sprint-runtime"
         )
 
-    def _refuse_cli_wake(self, shortname: str, flavor: str | None, when: str) -> None:
+    @staticmethod
+    def _refuse_cli_wake(
+        shortname: str, flavor: str | None, when: str, snapshot: dict
+    ) -> None:
         """Decision #424: an engine wake never becomes a browser turn for a CLI
         recipient (Admin, or a shell with a live terminal session).
-        Reconciliation routes the refused wake to the recipient's inbox."""
+        Reconciliation routes the refused wake to the recipient's inbox.
+        The seat is read from the very slot snapshot the caller acts on."""
         seat = wake_seat.seat_of(
             flavor,
             shortname,
-            lambda name: wake_seat.live_process_seats(name, self.liveness()),
+            lambda name: wake_seat.live_process_seats(name, snapshot),
         )
         if seat is not None:
             raise ConversationLaunchError(
@@ -229,14 +233,18 @@ class ConversationLaunchPreparer:
                 "unsupported stored conversation route contract",
             )
 
-        def occupying_state() -> tuple[str | None, dict | None]:
+        def occupying_state(phase: str) -> tuple[str | None, dict | None]:
             """The slot verdict, plus the foreign browser session that holds it.
 
             A browser-owned process of THIS conversation is this chat's own
             lingering turn: the broker owns continuation and queueing, so it
             never refuses its own follow-up.  Any other holder is named.
+            An engine wake turn is refused as soon as any snapshot shows a
+            CLI seat, so a terminal is never a busy slot to retry into later.
             """
             snapshot = self.liveness()
+            if engine_wake:
+                self._refuse_cli_wake(shortname, flavor, phase, snapshot)
             if flavor == "admin" and snapshot.get("admin_root_pids"):
                 return "busy", None
             state = shell_liveness.session_state(shortname, snapshot)
@@ -257,13 +265,13 @@ class ConversationLaunchPreparer:
             # follow-up waits for exit or Stop; it never dispatches over it.
             return "lingering", sessions[0]
 
-        def wait_for_free_slot() -> tuple[str | None, dict | None]:
-            state, session = occupying_state()
+        def wait_for_free_slot(phase: str) -> tuple[str | None, dict | None]:
+            state, session = occupying_state(phase)
             for _ in range(self.liveness_retries):
                 if state is None:
                     return None, None
                 self.sleep(self.liveness_delay)
-                state, session = occupying_state()
+                state, session = occupying_state(phase)
             return state, session
 
         def refusal(
@@ -289,14 +297,10 @@ class ConversationLaunchPreparer:
                 f"{tail}",
             )
 
-        # Refuse before any process starts.
-        if engine_wake:
-            self._refuse_cli_wake(shortname, flavor, "before preparation")
-
         # Native harnesses can emit their terminal result just before their
         # process disappears from /proc. Give that browser-owned teardown a
         # short drain window; a genuinely occupied CLI slot remains a refusal.
-        state, session = wait_for_free_slot()
+        state, session = wait_for_free_slot("before preparation")
         if state is not None:
             raise refusal(
                 state,
@@ -340,15 +344,10 @@ class ConversationLaunchPreparer:
                 str(exc),
             ) from exc
 
-        # A terminal session that opened during preparation is a CLI seat, not
-        # a busy slot to retry into later: the wake goes to the inbox.
-        if engine_wake:
-            self._refuse_cli_wake(shortname, flavor, "at dispatch")
-
         # Preparation renders and may create/sync the worktree. Recheck at the
         # dispatch edge so a CLI launch that raced that work is still refused
         # before the adapter can send the prompt.
-        state, session = wait_for_free_slot()
+        state, session = wait_for_free_slot("at dispatch")
         if state is not None:
             raise refusal(
                 state,
