@@ -2213,6 +2213,25 @@ class ReviewApiDiscoveryTest(unittest.TestCase):
             self.assertEqual(out["error"]["code"], "fnb_operator_required")
         check.assert_called_once_with()
 
+    def test_drawer_harness_versions_are_fresh_operator_only_fixed_probes(self):
+        observed = {name: None for name in server.model_catalog.harness_versions.HARNESSES}
+        observed["claude"] = "claude 9.9.9"
+        with mock.patch.object(server.model_catalog.harness_versions, "probe",
+                               side_effect=observed.__getitem__) as probe:
+            status, _headers, out = server.dispatch_http(
+                "GET", "/api/engine-ops/harness-versions",
+                "Host: 127.0.0.1:8800\r\nContent-Length: 0", b"")
+            self.assertIn(status, (401, 403), out)
+            probe.assert_not_called()
+            status, out = self.get("/api/engine-ops/harness-versions", token="shell-token")
+            self.assertEqual(status, 403, out)
+            probe.assert_not_called()
+            status, out = self.get("/api/engine-ops/harness-versions")
+            self.assertEqual(status, 200, out)
+            self.assertEqual(out["versions"], observed)
+            self.assertEqual(out["runtime"], "host")
+            self.assertCountEqual([call.args[0] for call in probe.call_args_list], observed)
+
     def test_review_api_runs_no_engine_operation(self):
         for method, path in (("POST", "/api/engine/ops/update"),
                              ("POST", "/api/engine-ops/update"),

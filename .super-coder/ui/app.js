@@ -4005,20 +4005,32 @@ function renderDrawerEngine(mount) {
   let harnessRead = 0;
   const refreshHarnesses = () => {
     const read = ++harnessRead;
-    // The catalogue is a cached verification, not the installed version.
-    // /flavor-defaults describes the current surface but has no version.
-    api("/flavor-defaults").then((defaults) => {
+    let defaults = null, observed = {};
+    const show = () => {
+      if (!alive() || read !== harnessRead || !defaults) return;
       const rows = Object.entries(defaults.harness_status || {}).flatMap(([name, status]) => {
+        // The probe observes the running review runtime. A future surface
+        // may also supply its own version; conversion/catalogue data cannot.
+        const version = observed[name] || status.version || "version unknown";
         const health = !status.installed ? "not installed" : !status.enabled ? "disabled"
           : status.healthy ? "ready" : status.unavailable_reason || "unavailable";
         return [el("span", { className: "engine-k" }, name),
-          el("span", { className: "engine-v" }, `version unknown · ${health}`)];
+          el("span", { className: "engine-v" }, `${version} · ${health}`)];
       });
-      if (alive() && read === harnessRead) harnesses.replaceChildren(...rows);
+      harnesses.replaceChildren(...rows);
+    };
+    api("/flavor-defaults").then((answer) => {
+      defaults = answer;
+      show();
     }, () => {
       if (alive() && read === harnessRead) harnesses.replaceChildren(
         el("div", { className: "drawer-note" }, "Harness status unavailable."));
     });
+    // Independent read: slow version commands never delay controls or status.
+    engineWithin(api("/engine-ops/harness-versions")).then((answer) => {
+      observed = answer.versions || {};
+      show();
+    }, () => { /* older review API or an unavailable probe */ });
   };
 
   const paint = (state, note = null) => {
@@ -4040,11 +4052,12 @@ function renderDrawerEngine(mount) {
       : !view.up ? "The engine-ops service is not running."
         + (view.startCli ? ` Start it with ${view.startCli}.` : "")
       : "";
+    const logWasOpen = last.children.some((node) => node.tagName === "DETAILS" && node.open);
     const tail = [];
     if (view.up) {
       tail.push(el("div", { className: "drawer-note" }, engineOperationLine(view.operation)));
       if (view.logTail) tail.push(el("details", {
-        className: "engine-log", open: note?.tone === "warn" },
+        className: "engine-log", open: logWasOpen || note?.tone === "warn" },
         el("summary", {}, view.logTruncated ? "Log tail (truncated)" : "Log tail"),
         el("pre", {}, view.logTail)));
     }
@@ -4076,6 +4089,7 @@ function renderDrawerEngine(mount) {
     let outcome = null;
     let idle = 0;
     let offline = 0;
+    let reviewDown = 0;
     let seen = false;
     let legacyStart = null;
     while (alive()) {
@@ -4107,8 +4121,7 @@ function renderDrawerEngine(mount) {
       offline = 0;
       const operation = next.status?.operation;
       if (next.status?.running && operation && operation.op !== op) {
-        outcome = { text: `${operation.op} is now active. Check its status before trying again.`, tone: "warn" };
-        break;
+        return follow(state, operation.op, null, operation);
       }
       const match = operation && operation.op === op && (
         accepted?.started_at ? operation.started_at === accepted.started_at
@@ -4143,7 +4156,14 @@ function renderDrawerEngine(mount) {
         };
         break;
       }
-      if (!healthy) { paint(state, waiting); continue; } // engine is still coming up
+      if (!healthy) {
+        if (++reviewDown >= ENGINE_NOT_STARTED_AFTER) paint(state, {
+          text: `${op} finished; waiting for the review API to return. Check the engine from the CLI.`,
+          tone: "warn",
+        });
+        else paint(state, waiting);
+        continue;
+      }
       outcome = {
         text: `${op} finished.` + (engineView(state).ops[op]?.takes_effect === "next_restart"
           ? " It takes effect at the next restart." : ""),
@@ -4154,7 +4174,7 @@ function renderDrawerEngine(mount) {
     following = false;
     if (!alive()) return;
     if (outcome) paint(state, outcome);
-    if (outcome && (op === "update" || op === "update-harnesses")) {
+    if (outcome) {
       if (op === "update") checkForUpdate();
       refreshHarnesses();
     }
@@ -4167,7 +4187,9 @@ function renderDrawerEngine(mount) {
     if (starting || following || closed) return;
     starting = true;
     if (!await engineConfirm(op, label, view.ops[op], view) || closed) {
-      starting = false; return;
+      starting = false;
+      if (!closed && painted) paint(...painted);
+      return;
     }
     const state = await engineWithin(engineOpsLoad()).catch(() => null);
     if (closed) return;
@@ -4204,11 +4226,15 @@ function renderDrawerEngine(mount) {
   };
 
   paint({ discovery: null, status: null }, { text: "Loading…" });
-  engineOpsLoad().then((state) => {
+  engineWithin(engineOpsLoad()).then((state) => {
     if (!alive()) return;
     if (state.status?.running && state.status.operation)
       follow(state, state.status.operation.op, null);
     else paint(state);
+  }, () => {
+    if (alive()) paint({ discovery: null, status: null }, {
+      text: "Engine status did not answer. Check the engine-ops service and reopen this drawer.", tone: "warn",
+    });
   });
   checkForUpdate();
   refreshHarnesses();

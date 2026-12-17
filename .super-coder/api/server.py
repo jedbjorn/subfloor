@@ -34,6 +34,7 @@ import subprocess
 import sys
 import threading
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -6077,6 +6078,19 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._require_browser_operator(con, "engine operations"):
                     return
                 return self._send(200, engine_update.check())
+            if path == "/api/engine-ops/harness-versions":
+                # Drawer demand only. The fixed, bounded probes observe this
+                # review runtime, including the still-running Docker image.
+                if not self._require_browser_operator(con, "engine operations"):
+                    return
+                version_probe = model_catalog.harness_versions
+                with ThreadPoolExecutor(max_workers=len(version_probe.HARNESSES)) as pool:
+                    observed = dict(zip(version_probe.HARNESSES,
+                                        pool.map(version_probe.probe, version_probe.HARNESSES)))
+                return self._send(200, {
+                    "versions": observed,
+                    "runtime": model_catalog.harness_versions.runtime_scope()["runtime"],
+                })
             if path == "/api/web-search":
                 # Status only — configured / provider / last-four hint / when.
                 # The key itself never crosses this boundary (doc #215).
