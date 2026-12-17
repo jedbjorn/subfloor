@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import io
 import json
 import os
@@ -632,23 +633,85 @@ class RunLedgerTest(ApiFixture, unittest.TestCase):
                 self.assertIsNone(other.poll())
                 self.assert_lost_note(row, "may still be running")
 
-    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
-    def test_unavailable_group_signal_reports_uncertainty_without_numeric_fallback(self):
-        row = self.register()
-        child = subprocess.Popen(["sleep", "60"], start_new_session=True,
+    def orphan_command(self, *argv, key="test"):
+        row = self.register(registration_key=key)
+        child = subprocess.Popen(argv, cwd=self.root, stdout=subprocess.PIPE, start_new_session=True,
                                  env={"SC_JOB_EVIDENCE": row["evidence_path"]})
+        self.addCleanup(child.stdout.close)
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
         self.store.running(row["run_id"], 1, dict(
             pid=child.pid, start_ticks=job._start_ticks(child.pid), boot_id=runs.boot_id(),
             supervisor_pid=os.getpid(), supervisor_start_ticks=1))
-        with mock.patch.object(signal, "pidfd_send_signal", side_effect=OSError) as send, \
-                mock.patch.object(os, "killpg") as numeric:
+        return row, child
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
+    def test_unsupported_group_flag_stops_only_owned_command_and_children(self):
+        row, leader = self.orphan_command(
+            "sh", "-c", "trap '' TERM; (sleep 1; touch late) & echo $!; wait")
+        member = int(leader.stdout.readline())
+        ticks = job._start_ticks(member)
+        self.assertIsNotNone(ticks)
+        other = subprocess.Popen(["sleep", "60"], cwd=self.root, start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        real_send = signal.pidfd_send_signal
+
+        def individual_only(fd, sig, siginfo=None, flags=0):
+            if flags:
+                self.assertEqual(flags, runs._PIDFD_SIGNAL_PROCESS_GROUP)
+                raise OSError(errno.EINVAL, "group signal unsupported")
+            return real_send(fd, sig, siginfo, flags)
+
+        with mock.patch.object(signal, "pidfd_send_signal", side_effect=individual_only) as send, \
+                mock.patch.object(os, "kill") as numeric, mock.patch.object(os, "killpg") as group:
             self.store.reconcile()
-            send.assert_called_once()
             numeric.assert_not_called()
-        self.assertIsNone(child.poll())
-        self.assert_lost_note(row, "may still be running")
+            group.assert_not_called()
+            self.assertEqual(send.call_args_list[0].args[3], runs._PIDFD_SIGNAL_PROCESS_GROUP)
+        time.sleep(1.1)
+        self.assertFalse((self.root / "late").exists())
+        self.assertIsNotNone(leader.poll())
+        self.assertIs(runs.process_alive(member, ticks, runs.boot_id()), False)
+        self.assertIsNone(other.poll())
+        self.assert_lost_note(row, "sent a stop signal")
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
+    def test_unavailable_group_signal_reports_uncertainty_without_numeric_fallback(self):
+        for errors in ([OSError(errno.EIO, "failed")],
+                       [OSError(errno.EINVAL, "group signal unsupported"), PermissionError()]):
+            with self.subTest(errors=errors):
+                row, child = self.orphan_command("sleep", "60", key=str(errors[0].errno))
+                with mock.patch.object(signal, "pidfd_send_signal", side_effect=errors) as send, \
+                        mock.patch.object(os, "kill") as numeric, mock.patch.object(os, "killpg") as group:
+                    self.store.reconcile()
+                    self.assertEqual(send.call_count, len(errors))
+                    numeric.assert_not_called()
+                    group.assert_not_called()
+                self.assertIsNone(child.poll())
+                self.assert_lost_note(row, "may still be running")
+
+    def test_blocked_command_retains_stop_note_on_later_pulses(self):
+        row, child = self.orphan_command("sleep", "60")
+        self.con.execute("UPDATE runs SET wake_state='blocked', last_error='reconciliation blocked' "
+                         "WHERE run_id=?", (row["run_id"],))
+        self.con.commit()
+        self.store.reconcile()
+        child.wait(timeout=3)
+        stopped = self.store.get(row["run_id"])["last_error"]
+        self.assertIn("sent a stop signal", stopped)
+        self.store.reconcile()
+        self.assertEqual(self.store.get(row["run_id"])["last_error"], stopped)
+
+    def test_no_supervisor_check_in_does_not_imply_a_command_is_running(self):
+        row = self.register()
+        self.con.execute("UPDATE runs SET created_at=datetime('now','-60 seconds') WHERE run_id=?",
+                         (row["run_id"],))
+        self.con.commit()
+        self.store.reconcile()
+        self.assert_lost_note(row, "no supervisor check-in")
+        note = json.loads(self.store.get(row["run_id"])["terminal_json"])["spawn_error"]
+        self.assertNotIn("may still be running", note)
 
     def test_terminal_write_during_liveness_check_wins_over_orphan_stop(self):
         row = self.register()

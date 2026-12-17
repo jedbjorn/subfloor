@@ -21,8 +21,10 @@ command group. The ledger must hold the checked-in child PID, start ticks
 and boot ID. The kernel must confirm that the child leads its own session
 and group and carries this run's engine-assigned evidence path. A shared
 checkout or a PID in `meta.json` cannot establish ownership. Linux uses a
-pidfd group signal and Darwin uses process identities. If safe signalling
-is unavailable or the leader is gone, children may still be running.
+pidfd group signal. On kernels that reject the group flag, it signals the
+leader and verified group members through individual pidfds. Darwin uses
+process identities. If safe signalling is unavailable or the leader is gone,
+children may still be running.
 The terminal `spawn_error`, inbox result and wake report what happened.
 Check for unfinished work before starting another command.
 
