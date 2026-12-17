@@ -251,7 +251,8 @@ def release_unused_wake_chat_in_transaction(con, conversation_id: str) -> bool:
 
     Released only when every fact proves it unused: the engine created it for
     a wake (``shell:<id>:wake:<n>``), it is no Sprint chat, every message in
-    it is an engine wake turn whose wake is settled, every run was refused
+    it is an engine wake turn whose wake is settled (or a turn withdrawn or
+    superseded by its busy retry), every run was refused
     before dispatch and named no process, nothing is queued, running or
     registered as live, and the chat is idle or in error. Anything else (a
     pre-existing or user chat, user messages, a turn that ran) is kept.
@@ -274,14 +275,21 @@ def release_unused_wake_chat_in_transaction(con, conversation_id: str) -> bool:
         (conversation_id,),
     ).fetchone():
         return False
-    # A withdrawn engine turn (cancelled, never dispatched) may lack a
-    # receipt: the worker can stop between its enqueue and its receipt.
+    # An engine turn without a receipt is unused when it was withdrawn
+    # (cancelled, never dispatched) or superseded by a later busy retry of the
+    # same prompt, which took over its receipt; the run checks below prove it
+    # never reached a process.
     foreign = con.execute(
         "SELECT 1 FROM conversation_messages m WHERE m.conversation_id=? AND ("
         "m.sender_kind<>'engine' OR m.sender_ref<>'sprint-runtime' "
         "OR m.state IN ('queued','running') OR (m.state<>'cancelled' AND NOT EXISTS ("
         "SELECT 1 FROM engine_wake_receipts e WHERE e.conversation_message_id="
-        "m.message_id)) OR EXISTS (SELECT 1 FROM engine_wake_receipts e "
+        "m.message_id) AND NOT EXISTS (SELECT 1 FROM conversation_messages retry "
+        "WHERE retry.conversation_id=m.conversation_id "
+        "AND retry.message_id>m.message_id AND retry.sender_kind='engine' "
+        "AND retry.sender_ref='sprint-runtime' AND retry.body=m.body "
+        "AND retry.idempotency_key GLOB 'engine-wake:*:busy:*')) "
+        "OR EXISTS (SELECT 1 FROM engine_wake_receipts e "
         "WHERE e.conversation_message_id=m.message_id AND e.settled_at IS NULL)) "
         "LIMIT 1",
         (conversation_id,),

@@ -1276,10 +1276,16 @@ class SprintWakeDeliveryService:
                     owner,
                 ),
             )
-            # An engine receipt (open or settled) names the turn that owns a
-            # fact: only facts no turn owns yet are ever enqueued again.
-            bound = self._bound_to_prior_turn(
-                [int(m["message_id"]) for m in messages if m["sprint_id"] is None]
+            # On a shell route an engine receipt (open or settled) names the
+            # turn that owns a fact: only facts no turn owns yet are enqueued
+            # again. A Sprint route keeps its own turn identities and prompts,
+            # re-enqueued idempotently under the same keys.
+            bound = (
+                self._bound_to_prior_turn(
+                    [int(m["message_id"]) for m in messages if m["sprint_id"] is None]
+                )
+                if route_sprint_id is None
+                else set()
             )
             sendable = [
                 message for message in messages

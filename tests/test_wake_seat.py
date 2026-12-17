@@ -982,6 +982,49 @@ def test_receipt_owner_only_moves_forward_while_open(wake_db):
     assert bind(turns[1]) == turns[2]  # a settled owner never changes
 
 
+@pytest.mark.parametrize("retries", [1, 2])
+@pytest.mark.parametrize("taint", [None, "user_message", "started"])
+def test_chat_whose_busy_turns_were_superseded_is_released(wake_db, retries, taint):
+    """Each SHELL_BUSY turn that never reached a process hands its receipt to
+    a retry of the same prompt. When a terminal then takes the shell, the
+    retry is withdrawn, the fact inboxed once, and the unused chat released,
+    unless anything shows real use."""
+    from datetime import datetime, timedelta, timezone
+
+    path, con, seats = wake_db
+    _fact(con, key="pr-green", body="PR green")
+    broker = _deliver_to_browser(path, con)
+    now = datetime.now(timezone.utc)
+    clock = 0
+    for _attempt in range(retries):
+        run = broker.claim_next("broker")
+        broker.finish_run(run.run_id, "failed", error_code="SHELL_BUSY",
+                          event_type="run.failed")
+        run_wakes.reconcile(con, now=now + timedelta(seconds=clock))
+        clock += 400  # past any rung of the busy ladder: the retry is queued
+        run_wakes.reconcile(con, now=now + timedelta(seconds=clock))
+    assert _count(con, "SELECT count(*) FROM conversation_messages") == retries + 1
+    chat = con.execute("SELECT chat_id FROM active_shell_chats").fetchone()[0]
+    if taint == "user_message":
+        con.execute(
+            "INSERT INTO conversation_messages (conversation_id,sender_kind,sender_ref,"
+            "message_kind,body,idempotency_key,request_hash,state,completed_at) "
+            "VALUES (?,'user','1','prompt','mine','u1','hu1','completed',"
+            "datetime('now'))", (chat,))
+    if taint == "started":
+        con.execute("UPDATE conversation_runs SET started_at=datetime('now') "
+                    "WHERE run_id=(SELECT min(run_id) FROM conversation_runs)")
+    con.commit()
+    seats["DEV"] = ["tui"]
+
+    run_wakes.reconcile(con, now=now + timedelta(seconds=clock + 1))
+    seats.clear()
+
+    assert [r[0] for r in con.execute("SELECT body FROM shell_messages")] == ["PR green"]
+    assert broker.claim_next("broker") is None
+    assert run_mod.browser_conversation_active(con, 1) is (taint is not None)
+
+
 def _operator_prompt_behind_refusal(path, con, seats, *, error_code=None):
     import conversation_routes
 
@@ -1133,3 +1176,82 @@ class MixedScopeCliLeaseTest(SprintMessageCase):
         self.assertTrue(sent)
         self.assertEqual(0, self.con.execute(
             "SELECT count(*) FROM shell_messages WHERE to_shell_id=2").fetchone()[0])
+
+
+class MixedSprintRouteRecoveryTest(SprintMessageCase):
+    """An armed Sprint developer's wake holds a scoped actionable notification
+    and an engine job result; the worker dies after queueing a turn. Recovery
+    keeps the Sprint route's own turn keys and prompts (idempotent enqueue),
+    so no fact is queued twice, whichever arrived first."""
+
+    def recover(self, *, job_first: bool, stop_after: int):
+        import tempfile
+
+        from runs import RunStore
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "wake.db"
+        con = db_driver.connect(path)
+        self.addCleanup(con.close)
+        self.con.backup(con)
+        store = RunStore(con, engine=Path(temp.name) / "engine")
+
+        def job():
+            run = store.register(1, {"kind": "job", "registration_key": "gui-job",
+                                     "argv": ["true"], "cwd": temp.name,
+                                     "label": "Job completion"})
+            store.terminal(run["run_id"], 1, {"state": "done", "exit_code": 0,
+                                              "finished_at": "2026-12-17T10:00:00Z"})
+
+        def scoped():
+            delivery.SprintMessageStore(con).send(
+                self.sprint_id, to_participant_id=self.developer_id,
+                from_participant_id=self.planner_id, work_unit_id=self.unit_id,
+                message_kind="notification", body="body for scoped-action",
+                actionable=True, declared_type="re-enter",
+                idempotency_key="scoped-action")
+
+        for send in ((job, scoped) if job_first else (scoped, job)):
+            send()
+        runtime = sprint_runtime.SprintRuntimeService(path)
+        enqueue = sprint_runtime.enqueue_conversation_turn
+        calls = []
+
+        def die_after(*args, **kwargs):
+            ref = enqueue(*args, **kwargs)
+            calls.append(ref)
+            if len(calls) == stop_after:
+                raise WorkerStopped
+            return ref
+
+        with mock.patch.object(sprint_runtime, "enqueue_conversation_turn", die_after):
+            with self.assertRaises(WorkerStopped):
+                runtime._deliver_wakes(con)
+        before = {tuple(r) for r in con.execute(
+            "SELECT idempotency_key,body FROM conversation_messages")}
+        with db_driver.write_transaction(con, "test.elapsed"):
+            con.execute("UPDATE sprint_wake_outbox SET lease_expires_at="
+                        "datetime('now','-1 second') WHERE state='delivering'")
+        self.assertTrue(runtime._deliver_wakes(con))
+        after = {tuple(r) for r in con.execute(
+            "SELECT idempotency_key,body FROM conversation_messages")}
+        return path, con, before, after
+
+    def test_recovered_sprint_route_queues_each_turn_once(self):
+        for job_first in (False, True):
+            for stop_after in (1, 2):
+                with self.subTest(job_first=job_first, stop_after=stop_after):
+                    path, con, before, after = self.recover(
+                        job_first=job_first, stop_after=stop_after)
+                    self.assertEqual(stop_after, len(before))
+                    self.assertLessEqual(before, after)  # same keys, same prompts
+                    self.assertEqual(2, len(after))
+                    self.assertEqual(1, sum("body for scoped-action" in body
+                                            for _key, body in after))
+                    self.assertEqual(1, sum("Job completion" in body
+                                            for _key, body in after))
+                    temp = Path(str(path)).parent
+                    _run_turn(path, temp, consumed=True)
+                    _run_turn(path, temp, consumed=True)
+                    self.assertIsNone(BrokerStore(path).claim_next("broker"))
