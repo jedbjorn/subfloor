@@ -3079,7 +3079,12 @@ def client_transfer_body(operation: str, src: str | None, dest: str | None,
         value = body[key]
         if key == "dest" and operation == "push" and not remote and value is None:
             continue  # The guest workspace default is broker-owned.
-        code = f"remote_{operation}_invalid" if remote else f"{operation}_{field}_invalid"
+        if remote:
+            code = "remote_push_invalid" if operation == "push" else "remote_pull_invalid"
+        elif operation == "push":
+            code = "push_source_invalid" if key == "src" else "push_destination_invalid"
+        else:
+            code = "pull_source_invalid" if key == "src" else "pull_destination_invalid"
         if not isinstance(value, str) or not value.strip():
             return {}, operation_error(operation, code, f"the {operation} {field} is empty")
         if "\0" in value:
