@@ -162,7 +162,26 @@ class StateError(Exception):
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _next_started_at(previous: dict | None) -> str:
+    """Disambiguate a clock tick without moving a new start into the future."""
+    stamp = _now()
+    prior = previous.get("started_at") if previous else None
+    try:
+        now = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        old = datetime.fromisoformat(prior.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        return stamp
+    if old.tzinfo is None:
+        return stamp
+    if now == old and prior.startswith(stamp[:-1]) and prior.endswith("Z"):
+        # Extra trailing fractional zeroes represent the same instant. They
+        # give repeated starts distinct string keys without making a slow
+        # runner's `starting` claim appear to lie in the future.
+        return prior[:-1] + "0Z"
+    return stamp
 
 
 def command(op: str) -> list[str]:
@@ -717,11 +736,13 @@ def operation_pids(record: dict | None) -> list[int]:
 
 def _age_seconds(stamp) -> float | None:
     try:
-        then = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(
-            tzinfo=timezone.utc)
-    except (TypeError, ValueError):
+        then = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
         return None
-    return (datetime.now(timezone.utc) - then).total_seconds()
+    try:
+        return (datetime.now(timezone.utc) - then).total_seconds()
+    except TypeError:
+        return None
 
 
 def effective_state(record: dict | None) -> str | None:
@@ -1155,7 +1176,7 @@ def start(op: str, origin: str | None, signed_in=None) -> dict:
         current = read_status(path)
         if is_running(current):
             raise Busy(public_record(current))
-        started_at = _now()
+        started_at = _next_started_at(current)
         base = {
             "op": op, "state": "starting", "pid": None, "pid_start_ticks": None,
             "cmd_pid": None, "cmd_start_ticks": None, "cgroup": None,

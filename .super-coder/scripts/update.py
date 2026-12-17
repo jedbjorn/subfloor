@@ -64,6 +64,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 ENGINE = Path(__file__).resolve().parents[1]
@@ -1629,6 +1630,33 @@ def restart_review_servers(
         ) from exc
 
 
+@contextmanager
+def _maintenance_after_shutdown(state, *, host_stopped: bool):
+    """Allow a stopped host server's child time to release its shared lease.
+
+    The exclusive gate itself remains authoritative. A competing maintainer
+    still wins the lease and this update fails after the bounded wait.
+    """
+    deadline = time.monotonic() + 75 if host_stopped else None
+    announced = False
+    with ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(
+                    state_relocation.exclusive_maintenance(state, command="update")
+                )
+                break
+            except state_relocation.MaintenanceLeaseContended:
+                if deadline is None or time.monotonic() >= deadline:
+                    raise
+                if not announced:
+                    print("→ waiting for host runtime maintenance lease to clear "
+                          "after shutdown (up to 75s)", flush=True)
+                    announced = True
+                time.sleep(0.25)
+        yield
+
+
 def migrate_with_service_cutover(*, backup: bool = True, reconcile=None) -> None:
     """Run all update reconciliation under one stopped-runtime lease."""
     state = instance_state.resolve(instance_config=ENGINE / "instance.json")
@@ -1653,7 +1681,7 @@ def migrate_with_service_cutover(*, backup: bool = True, reconcile=None) -> None
         _write_runtime_intent(state, runtime_intent)
     legacy_was_present = instance_state.legacy_database_path(ENGINE).exists()
     try:
-        with state_relocation.exclusive_maintenance(state, command="update"):
+        with _maintenance_after_shutdown(state, host_stopped=host_service is not None):
             relocation = state_relocation.relocate_legacy_state(
                 ENGINE,
                 state=state,

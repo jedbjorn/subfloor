@@ -904,6 +904,46 @@ class CorsTest(ServiceFixture):
 
 
 class StatusTest(ServiceFixture):
+    def test_consecutive_same_verb_has_distinct_subsecond_start_identity(self):
+        frozen = "2026-12-17T10:00:00.123456Z"
+        with mock.patch.object(engine_ops, "_now", return_value=frozen), \
+             mock.patch.dict(engine_ops.VERBS, {"update": ("noop",)}):
+            code, _headers, first = self.post("update")
+            self.assertEqual(code, 202, first)
+            self.finished()
+            code, _headers, second = self.post("update")
+            self.assertEqual(code, 202, second)
+            self.assertNotEqual(first["operation"]["started_at"],
+                                second["operation"]["started_at"])
+            self.assertIn(".", second["operation"]["started_at"])
+            self.finished()
+            code, _headers, third = self.post("update")
+            self.assertEqual(code, 202, third)
+            self.assertEqual(len({record["operation"]["started_at"]
+                                  for record in (first, second, third)}), 3)
+
+    def test_clock_rollback_keeps_new_starting_claim_current(self):
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        current = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        future = (now + timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        with mock.patch.object(engine_ops, "_now", return_value=current):
+            started = engine_ops._next_started_at({"started_at": future})
+        self.assertEqual(started, current)
+        self.assertEqual(engine_ops.effective_state({
+            "op": "update", "state": "starting", "boot_id": engine_ops.boot_id(),
+            "started_at": started,
+        }), "starting")
+
+    def test_subsecond_starting_claim_expires(self):
+        engine_ops.write_private(self.status_file, {
+            "op": "update", "state": "starting", "pid": None,
+            "started_at": "2026-01-01T00:00:00.123456Z",
+        })
+        self.assertEqual(engine_ops.effective_state(
+            engine_ops.read_status(self.status_file)), "interrupted")
+
     def test_health(self):
         status, _headers, out = self.call("GET", "/health")
         self.assertEqual(status, 200)
