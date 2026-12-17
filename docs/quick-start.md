@@ -92,8 +92,9 @@ available. Ask it to orient and map the repository. The **Repo Map** tab display
 the resulting catalogue; other shells can read it without becoming map owners.
 
 Alternatively, use **Chats → ＋ Chat** for a shell and a supported browser
-route. Browser and terminal sessions cannot own the same shell at once. Close
-a browser conversation before entering that shell from the terminal.
+route. Even an idle chat holds the shell. To switch to the terminal, select
+the shell's ordinary chat in **Chats** and choose **Close**. Sprint-managed
+chats do not offer **Close**.
 
 ## Plan one bounded change
 
