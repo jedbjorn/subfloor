@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""The retired Cartographer flavor: fresh parity, upgrade, rebuild, usability.
+"""The Cartographer flavor is gone; the repository map keeps working.
 
-The engine no longer ships a Cartographer. Fresh installs never create one,
-existing ones are soft-deleted (rows and history kept), nothing can create,
-select, launch or address one, and the repository map keeps working with no
-owning shell.
+Fresh installs never create one, migration 0300 deletes existing ones and
+strips their flavor, nothing can create, select or grant to the flavor, and
+the map refreshes with no owning shell.
 """
 from __future__ import annotations
 
@@ -29,12 +28,9 @@ for sub in ("scripts", "render"):
 
 import artifact_policy  # noqa: E402
 import compose  # noqa: E402
-import flavor_retirement  # noqa: E402
 import map_db  # noqa: E402
 import map_finalize  # noqa: E402
 import map_repo  # noqa: E402
-import migrate  # noqa: E402
-import rebuild  # noqa: E402
 import run  # noqa: E402
 import shell_factory  # noqa: E402
 import skill as skill_mod  # noqa: E402
@@ -50,16 +46,16 @@ def full_build(path: Path | str = ":memory:") -> sqlite3.Connection:
     return con
 
 
-def pre_retirement_db(path: Path) -> None:
-    """An installation one release back: every migration before 0300 stamped,
-    a seeded Cartographer with history, and a map-reading Developer."""
-    con = sqlite3.connect(path)
+def install_with_cartographer() -> sqlite3.Connection:
+    """A current install one release back: every migration before 0300 and a
+    seeded Cartographer that other shells have messaged."""
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
     con.executescript(SCHEMA.read_text())
-    con.commit()
     for migration in sorted(MIGRATIONS.glob("*.sql")):
         if migration.name >= RETIREMENT:
             break
-        migrate.apply(con, migration)
+        con.executescript(migration.read_text())
     con.execute("INSERT INTO users (user_id, username, is_active) VALUES (1,'T',1)")
     con.execute(
         "INSERT INTO shells (shell_id, display_name, shortname, flavor, "
@@ -68,13 +64,10 @@ def pre_retirement_db(path: Path) -> None:
         "INSERT INTO shells (shell_id, display_name, shortname, flavor, "
         "system_prompt, user_id) VALUES (3,'Dev-01','DEV1','dev','sp',1)")
     con.execute(
-        "INSERT INTO shell_identity_entries (shell_id, kind, body) "
-        "VALUES (2,'lns','Sections curated for src/')")
-    con.execute(
         "INSERT INTO shell_messages (from_shell_id, to_shell_id, body) "
-        "VALUES (3,2,'shape: API landed — paths: src/; ref: PR #1')")
+        "VALUES (3,2,'map gap')")
     con.commit()
-    con.close()
+    return con
 
 
 class FreshParityTest(unittest.TestCase):
@@ -119,33 +112,10 @@ class FreshParityTest(unittest.TestCase):
         self.assertIn("seeded a 9-shell team", out.getvalue())
         self.assertNotIn("artographer", out.getvalue())
 
-    def test_a_stale_template_left_on_disk_never_resurfaces_the_flavor(self):
-        import seed_skills
-
+    def test_flavor_cannot_be_created_or_chosen_as_primary(self):
         con = full_build()
         self.addCleanup(con.close)
-        with tempfile.TemporaryDirectory() as raw:
-            templates = Path(raw)
-            for name in ("dev.json", "dev.md"):
-                (templates / name).write_text(
-                    (ENGINE / "templates" / "shells" / name).read_text())
-            (templates / "cartographer.json").write_text(json.dumps(
-                {"flavor": "cartographer", "abbr": "CART", "role": "r",
-                 "mandate": "m", "focus": "f", "skills": ["git"]}))
-            with mock.patch.object(shell_factory, "SHELL_TEMPLATES", templates), \
-                    mock.patch.object(seed_skills, "SHELL_TEMPLATES", templates):
-                self.assertEqual([t["flavor"] for t in shell_factory.flavors()], ["dev"])
-                seed_skills.reconcile_standard_flavor_packs(con)
-                with self.assertRaisesRegex(ValueError, "retired"):
-                    shell_factory.create_shell(con, flavor="cartographer", name="C")
-        self.assertEqual(con.execute(
-            "SELECT COUNT(*) FROM flavor_skills WHERE flavor='cartographer'"
-        ).fetchone()[0], 0)
-
-    def test_retired_flavor_cannot_be_created_or_chosen_as_primary(self):
-        con = full_build()
-        self.addCleanup(con.close)
-        with self.assertRaisesRegex(ValueError, "retired"):
+        with self.assertRaisesRegex(ValueError, "unknown flavor 'cartographer'"):
             shell_factory.create_shell(con, flavor="cartographer", name="Cart")
         self.assertEqual(con.execute(
             "SELECT COUNT(*) FROM shells WHERE flavor='cartographer'").fetchone()[0], 0)
@@ -160,169 +130,59 @@ class FreshParityTest(unittest.TestCase):
                 init_fork.main(["--username", "T", "--flavor", "cartographer"])
 
 
-class UpgradeTest(unittest.TestCase):
+class RemovalMigrationTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.db = Path(self.temp.name) / "shell_db.db"
-        pre_retirement_db(self.db)
+        self.con = install_with_cartographer()
+        self.addCleanup(self.con.close)
+        self.con.executescript((MIGRATIONS / RETIREMENT).read_text())
 
-    def connect(self) -> sqlite3.Connection:
-        con = sqlite3.connect(self.db)
-        con.row_factory = sqlite3.Row
-        self.addCleanup(con.close)
-        return con
-
-    def test_migration_soft_retires_and_keeps_history(self):
-        before = self.connect()
-        self.assertIsNotNone(before.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='trg_singleton_cartographer'"
-        ).fetchone())
-        self.assertGreater(before.execute(
-            "SELECT COUNT(*) FROM flavor_defaults WHERE flavor='cartographer'"
-        ).fetchone()[0], 0)
-        before.close()
-
-        with redirect_stdout(io.StringIO()) as out:
-            migrate.migrate(str(self.db))
-        self.assertIn(f"applied {RETIREMENT}", out.getvalue())
-
-        con = self.connect()
-        cart = con.execute("SELECT * FROM shells WHERE shell_id=2").fetchone()
-        self.assertEqual((cart["shortname"], cart["flavor"], cart["is_deleted"]),
-                         ("CART1", "cartographer", 1))
+    def test_cartographer_shell_is_deleted_and_its_flavor_is_gone(self):
+        con = self.con
+        self.assertEqual(
+            tuple(con.execute(
+                "SELECT is_deleted, flavor FROM shells WHERE shell_id=2").fetchone()),
+            (1, None))
+        self.assertEqual(
+            tuple(con.execute(
+                "SELECT is_deleted, flavor FROM shells WHERE shell_id=3").fetchone()),
+            (0, "dev"))
         self.assertEqual(con.execute(
-            "SELECT is_deleted FROM shells WHERE shell_id=3").fetchone()[0], 0)
-        self.assertEqual(con.execute(
-            "SELECT body FROM shell_identity_entries WHERE shell_id=2").fetchone()[0],
-            "Sections curated for src/")
-        self.assertEqual(con.execute(
-            "SELECT COUNT(*) FROM shell_messages WHERE to_shell_id=2").fetchone()[0], 1)
+            "SELECT COUNT(*) FROM shells WHERE flavor='cartographer'").fetchone()[0], 0)
+        for table in ("flavor_defaults", "flavor_skills"):
+            self.assertEqual(con.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE flavor='cartographer'"
+            ).fetchone()[0], 0, table)
         self.assertIsNone(con.execute(
             "SELECT 1 FROM sqlite_master WHERE name='trg_singleton_cartographer'"
         ).fetchone())
-        for table in ("flavor_defaults", "flavor_skills"):
-            self.assertEqual(con.execute(
-                f"SELECT COUNT(*) FROM {table} WHERE flavor='cartographer'"
-            ).fetchone()[0], 0, table)
-        self.assertEqual(con.execute(
-            "SELECT COUNT(*) FROM schema_migrations WHERE filename=?", (RETIREMENT,)
-        ).fetchone()[0], 1)
-        con.close()
+        self.assertEqual(con.execute("PRAGMA foreign_key_check").fetchall(), [])
 
-        # Re-running is a no-op, and replaying the file body changes nothing.
-        with redirect_stdout(io.StringIO()) as again:
-            migrate.migrate(str(self.db))
-        self.assertIn("nothing pending", again.getvalue())
-        con = self.connect()
-        snapshot = con.execute("SELECT shell_id, is_deleted FROM shells ORDER BY 1").fetchall()
-        con.executescript((MIGRATIONS / RETIREMENT).read_text())
-        self.assertEqual(
-            con.execute("SELECT shell_id, is_deleted FROM shells ORDER BY 1").fetchall(),
-            snapshot)
-
-    def test_retired_shell_is_not_selectable_launchable_or_addressable(self):
-        with redirect_stdout(io.StringIO()):
-            migrate.migrate(str(self.db))
-        con = self.connect()
-        launchable = {row["shortname"] for row in run.list_shells(con, 1)}
-        self.assertEqual(launchable, {"DEV1"})
+    def test_no_eligible_shell_or_flavor_remains(self):
+        con = self.con
+        self.assertEqual({r["shortname"] for r in run.list_shells(con, 1)}, {"DEV1"})
         with self.assertRaises(SystemExit):
             run.pick_shell(run.list_shells(con, 1), "CART1", False)
         self.assertNotIn("cartographer", skill_mod.known_flavors(con))
-        # A prompt refresh never trips over the history-only row.
+        # The update's prompt refresh no longer meets a templateless flavor.
         self.assertEqual(shell_factory.refresh_standard_prompts(con, repo="demo"), 1)
 
-    def test_update_reconcile_converges_a_reloaded_row_without_regranting(self):
+    def test_update_regrant_does_not_recreate_the_pack(self):
         import update
 
-        with redirect_stdout(io.StringIO()):
-            migrate.migrate(str(self.db))
-        con = self.connect()
-        # Simulate a stale row reintroduced after the ledger stamp.
-        con.execute("UPDATE shells SET is_deleted=0 WHERE shell_id=2")
-        con.execute(
-            "INSERT INTO flavor_defaults (flavor, harness, model, is_default) "
-            "VALUES ('cartographer','claude','m',1)")
-        con.commit()
-        con.close()
-        projections = {"written": [], "skipped": [], "checkouts": [], "complete": True}
-        with mock.patch.object(update, "DB_PATH", self.db), \
-                mock.patch.object(update, "sync_skills"), \
-                mock.patch.object(update, "reconcile_skill_projections",
-                                  return_value=projections), \
-                redirect_stdout(io.StringIO()) as out:
-            update.reconcile_database()
-        self.assertIn("retired flavors converged (1 shell(s)", out.getvalue())
-        con = self.connect()
-        self.assertEqual(con.execute(
-            "SELECT is_deleted FROM shells WHERE shell_id=2").fetchone()[0], 1)
-        for table in ("flavor_defaults", "flavor_skills"):
-            self.assertEqual(con.execute(
-                f"SELECT COUNT(*) FROM {table} WHERE flavor='cartographer'"
-            ).fetchone()[0], 0, table)
-        self.assertEqual(con.execute(
-            "SELECT COUNT(*) FROM shell_messages WHERE to_shell_id=2").fetchone()[0], 1)
-
-
-@mock.patch.dict("os.environ", SC_SANDBOX="")
-class RebuildFromOlderSnapshotTest(unittest.TestCase):
-    def test_old_snapshot_reloads_history_but_not_an_active_cartographer(self):
         with tempfile.TemporaryDirectory() as raw:
-            tmp = Path(raw)
-            outgoing = tmp / "shell_db.db"
-            snapshot = tmp / "content.sql"
-            full_build(outgoing).close()
-            snapshot.write_text(
-                "BEGIN;\n"
-                "INSERT INTO users (user_id, username, is_active) VALUES (1,'T',1);\n"
-                "INSERT INTO shells (shell_id, display_name, shortname, flavor, "
-                "system_prompt, user_id, is_deleted) VALUES "
-                "(1,'Admin','ADM1','admin','sp',1,0),"
-                "(2,'Cartographer','CART1','cartographer','sp',1,0);\n"
-                "INSERT INTO shell_messages (from_shell_id, to_shell_id, body) "
-                "VALUES (1,2,'keep me');\n"
-                "INSERT OR REPLACE INTO flavor_defaults (flavor, harness, model, is_default) "
-                "VALUES ('cartographer','claude','m',1);\n"
-                "INSERT OR IGNORE INTO flavor_skills (flavor, skill_id) "
-                "SELECT 'cartographer', skill_id FROM skills WHERE name='git';\n"
-                "COMMIT;\n"
-            )
-            with mock.patch.multiple(
-                rebuild,
-                ENGINE=tmp / ".super-coder",
-                DB_PATH=outgoing,
-                REPO_ROOT=tmp,
-                SNAPSHOT=snapshot,
-                SNAPSHOT_LEGACY=tmp / "missing-content.sql",
-            ), mock.patch.object(rebuild.map_repo, "main"), \
-                    redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(rebuild.main(["--no-backup"]), 0)
-            self.assertIn("retired flavors converged", out.getvalue())
-            con = sqlite3.connect(outgoing)
+            db = Path(raw) / "shell_db.db"
+            disk = sqlite3.connect(db)
+            self.con.backup(disk)
+            disk.close()
+            with mock.patch.object(update, "DB_PATH", db):
+                update.regrant()
+            disk = sqlite3.connect(db)
             try:
-                self.assertEqual(con.execute(
-                    "SELECT shortname, is_deleted FROM shells ORDER BY shell_id"
-                ).fetchall(), [("ADM1", 0), ("CART1", 1)])
-                self.assertEqual(con.execute(
-                    "SELECT body FROM shell_messages WHERE to_shell_id=2").fetchone()[0],
-                    "keep me")
-                for table in ("flavor_defaults", "flavor_skills"):
-                    self.assertEqual(con.execute(
-                        f"SELECT COUNT(*) FROM {table} WHERE flavor='cartographer'"
-                    ).fetchone()[0], 0, table)
+                self.assertEqual(disk.execute(
+                    "SELECT COUNT(*) FROM flavor_skills WHERE flavor='cartographer'"
+                ).fetchone()[0], 0)
             finally:
-                con.close()
-
-    def test_retire_flavors_is_idempotent_and_tolerates_an_empty_db(self):
-        empty = sqlite3.connect(":memory:")
-        self.addCleanup(empty.close)
-        self.assertEqual(flavor_retirement.retire_flavors(empty),
-                         {"shells": 0, "flavor_defaults": 0, "flavor_skills": 0})
-        con = full_build()
-        self.addCleanup(con.close)
-        self.assertEqual(flavor_retirement.retire_flavors(con),
-                         {"shells": 0, "flavor_defaults": 0, "flavor_skills": 0})
+                disk.close()
 
 
 class RenderedGuidanceTest(unittest.TestCase):

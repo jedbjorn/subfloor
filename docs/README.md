@@ -603,11 +603,12 @@ hooks refresh it after pulls, checkouts and rebases, and the hourly job covers
 uncommitted restructuring where the stack runs. Tune skipped paths and roles in
 the main checkout's `.sc-state/local/map/config.json` (`skip_dirs`,
 `skip_files`, `role_overrides`). Sections and one-line file descriptions are the
-authored layer: any shell you ask can edit them with `sc map-sql-rw`, and they
-persist through the GUI Snapshot action or Admin's `sc snapshot`. A good
-description is one line (soft 200-character bound) naming the responsibility
-the file owns, its mechanism, principal input and observable output; it never
-merely repeats the filename.
+authored layer; any shell you ask can edit them with `sc map-sql-rw`. Sections
+persist through the GUI Snapshot action or Admin's `sc snapshot` and are
+restored into a fresh map DB. Descriptions survive ordinary remaps only — a
+fresh map DB starts without them. A good description is one line (soft
+200-character bound) naming the responsibility the file owns, its mechanism,
+principal input and observable output; it never merely repeats the filename.
 `sc map finalize` refreshes the map and reports what still needs action.
 
 ### Map extractors
@@ -615,9 +616,10 @@ merely repeats the filename.
 `sc map` fills the generic 80% of the catalogue — files, languages, roles,
 dependencies, env vars. The semantic per-repo dimensions it cannot know
 generically — HTTP **endpoints**, the app **DB schema**, UI **routes** — come
-from an *extractor*: a small Python module a shell authors in its worktree for
-your repo and installs with `sc map-extractor install <file>`, which validates it and
-writes a SHA-256 receipt. That is why `dr_endpoint` (and the app-table and
+from an *extractor*: a small Python module for your repo, authored on a branch
+and merged through a reviewed PR like any other change. Admin then installs it
+in the main checkout with `sc map-extractor install <file>`, which validates it
+and writes a SHA-256 receipt; no other shell can install one. That is why `dr_endpoint` (and the app-table and
 route tables) can be **empty on a fork that has never installed one** — empty
 means "no extractor wired", never "this repo has no endpoints".
 
@@ -625,7 +627,7 @@ The engine ships reference plug-ins to adapt, not to run as-is —
 `fastapi_endpoints.py`, `sqlite_schema.py` and `sveltekit_routes.py` under
 [`.super-coder/templates/map_extractors/`](../.super-coder/templates/map_extractors/README.md),
 whose README carries the contract. If you want those columns populated, assign
-it to a Developer like any other task.
+the extractor to a Developer like any other task, then ask Admin to install it.
 
 ## Browser conversations
 
@@ -1279,6 +1281,8 @@ silently operating on a substitute — run them from the repo root, or through
   only upserts. It never retires a name that is merely absent from assets.
 
 ![Subfloor CLI picker showing the available demonstration shells](https://raw.githubusercontent.com/jedbjorn/subfloor/main/docs/images/cli-picker.png)
+
+_Recorded with an earlier roster that included a since-removed map shell; a fresh install now seeds nine shells._
 
 ### Dev kit
 

@@ -742,28 +742,15 @@ class ApiMemTest(unittest.TestCase):
         self.assertEqual((row["from_shell_id"], row["to_shell_id"]), (1, 1))
         self.assertTrue(row["dedupe_key"])  # every CLI send is stamped (#333)
 
-    # ── messaging: the retired `cartographer` role alias ────────────────────
-    # The Cartographer flavor is retired, and with it the role alias that once
-    # resolved `cartographer` to the flavor's shortname (CART1). Ordered a/b/c
-    # on the shared class DB: no alias → no flavor resolution → an ordinary
-    # shortname that happens to be the word still addresses that shell.
+    # ── messaging: no `cartographer` role alias ─────────────────────────────
+    # The Cartographer flavor and its role alias are gone: the word is only an
+    # ordinary shortname now (a → unknown, c → a shell actually named that).
     def test_message_cart_alias_a_missing_cartographer_is_a_clear_404(self):
         with self.assertRaises(SystemExit):   # _api dies on HTTP 404
             mem._api("POST", "/_sc/mem/messages",
                      {"to": "cartographer", "body": "map gap: x. heal."})
-
-    def test_message_cart_alias_b_no_longer_resolves_by_flavor(self):
-        con = sqlite3.connect(self.db)
-        con.execute(
-            "INSERT INTO shells (shell_id, display_name, shortname, flavor, "
-            "system_prompt, user_id) VALUES (7, 'Cart', 'CART9', 'cartographer', 'sp', 1)")
-        con.commit()
-        con.close()
-        with self.assertRaises(SystemExit):   # unknown recipient, not CART9
-            mem._api("POST", "/_sc/mem/messages",
-                     {"to": "cartographer", "body": "map gap: y. heal."})
         self.assertIsNone(
-            self.q("SELECT 1 FROM shell_messages WHERE body='map gap: y. heal.'"))
+            self.q("SELECT 1 FROM shell_messages WHERE body='map gap: x. heal.'"))
 
     def test_message_cart_alias_c_exact_shortname_wins(self):
         con = sqlite3.connect(self.db)
@@ -775,6 +762,50 @@ class ApiMemTest(unittest.TestCase):
         self.run_mem("message", "send", "cartographer", "map gap: z. heal.")
         row = self.q("SELECT to_shell_id FROM shell_messages WHERE body='map gap: z. heal.'")
         self.assertEqual(row["to_shell_id"], 8)
+
+    # ── messaging: a numeric recipient obeys the shortname rule ──────────────
+    def test_message_to_shell_id_refuses_missing_or_deleted_recipients(self):
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "INSERT INTO shells (shell_id, display_name, shortname, system_prompt, "
+            "user_id, is_deleted) VALUES (11, 'Gone', 'GONE11', 'sp', 1, 1)")
+        con.execute(
+            "INSERT INTO shells (shell_id, display_name, shortname, system_prompt, "
+            "user_id) VALUES (12, 'Leaving', 'LEAVE12', 'sp', 1)")
+        con.commit()
+        con.close()
+        for to_sid in (11, 9999):
+            for wake in (False, True):
+                with self.subTest(to_shell_id=to_sid, wake=wake), \
+                        self.assertRaises(SystemExit):   # HTTP 404
+                    mem._api("POST", "/_sc/mem/messages", {
+                        "to_shell_id": to_sid, "body": f"to {to_sid}",
+                        "wake": wake, "dedupe_key": f"id-{to_sid}-{wake}"})
+            self.assertIsNone(self.q(
+                "SELECT 1 FROM shell_messages WHERE to_shell_id=?", to_sid))
+            self.assertIsNone(self.q(
+                "SELECT 1 FROM wake_message WHERE receiver_shell_id=?", to_sid))
+        with self.assertRaises(SystemExit):   # HTTP 400
+            mem._api("POST", "/_sc/mem/messages",
+                     {"to_shell_id": "twelve", "body": "not an id"})
+
+        # A valid ID still delivers, and a retry of that delivery keeps
+        # answering with the original row after the recipient is deleted.
+        payload = {"to_shell_id": 12, "body": "before delete",
+                   "dedupe_key": "id-retry-1"}
+        first = mem._api("POST", "/_sc/mem/messages", payload)
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE shells SET is_deleted=1 WHERE shell_id=12")
+        con.commit()
+        con.close()
+        again = mem._api("POST", "/_sc/mem/messages", payload)
+        self.assertEqual(again["message_id"], first["message_id"])
+        self.assertTrue(again["duplicate"])
+        with self.assertRaises(SystemExit):   # a new send is refused
+            mem._api("POST", "/_sc/mem/messages", {
+                "to_shell_id": 12, "body": "after delete", "dedupe_key": "id-retry-2"})
+        self.assertEqual(self.q(
+            "SELECT COUNT(*) FROM shell_messages WHERE to_shell_id=12")[0], 1)
 
     # ── messaging: idempotent send — a repeat key never writes a twin (#333) ──
     def test_message_send_dedupe_key(self):

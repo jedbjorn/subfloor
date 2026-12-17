@@ -434,7 +434,7 @@ def _source_state(record: ExtractorRecord) -> tuple[bool, list[str], list[str]]:
     top = _git(worktree, "rev-parse", "--show-toplevel")
     if top.returncode != 0 or Path(top.stdout.strip()).resolve() != worktree:
         return False, [f"{record.name}: source worktree is not an exact Git root"], [
-            f"place {source_path} in the installing shell's Git worktree, then reinstall"
+            f"place {source_path} in the main checkout's Git root, then reinstall"
         ]
     tracked = _git(worktree, "ls-files", "--error-unmatch", "--", source_path)
     status = _git(

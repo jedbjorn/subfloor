@@ -329,7 +329,7 @@ def run_extractors(con: sqlite3.Connection, repo_root: Path, cfg: dict) -> list[
     dimensions — HTTP endpoints, the app DB schema, UI routes — vary by stack, so
     a fork owns them as modules in `.sc-state/map_extractors/*.py` (kept outside
     the gitignored engine dir, so `./sc update` never clobbers them). They are
-    authored in a launched shell's worktree and land here only through
+    authored through a reviewed PR and land here only through Admin's
     `sc map-extractor install` (map_extractor_install.py), never a hand copy.
     Reference extractors for common stacks ship in the engine's
     `templates/map_extractors/`.

@@ -34,7 +34,6 @@ sys.path.insert(0, str(ENGINE / "scripts"))
 import db_driver  # noqa: E402
 from seed_dogfood import LINEAGE_SEED  # noqa: E402  (canonical lineage, single source)
 from run import open_session  # noqa: E402
-from flavor_retirement import RETIRED_FLAVORS, retire_flavors  # noqa: E402,F401
 
 GENESIS_TMPL = (
     "Born as the {role_lc} of {repo}, a shell forked from super-coder — carrying "
@@ -89,18 +88,12 @@ def flavors() -> list[dict]:
     if SHELL_TEMPLATES.exists():
         for p in sorted(SHELL_TEMPLATES.glob("*.json")):
             tpl = json.loads(p.read_text())
-            if tpl.get("flavor", p.stem) in RETIRED_FLAVORS:
-                continue  # a stale template beside a retired flavor stays hidden
             ov = _overlay_for(tpl.get("flavor", p.stem))
             out.append(_apply_overlay(tpl, ov) if ov else tpl)
     return out
 
 
 def load_flavor(flavor: str) -> dict:
-    if flavor in RETIRED_FLAVORS:
-        raise ValueError(
-            f"flavor '{flavor}' is retired — its shells are kept as history "
-            f"only (have: {', '.join(f['flavor'] for f in flavors())})")
     p = SHELL_TEMPLATES / f"{flavor}.json"
     if not p.exists():
         raise ValueError(f"unknown flavor '{flavor}' "
@@ -187,8 +180,6 @@ def refresh_standard_prompts(con, *, repo: str | None = None) -> int:
     ).fetchall()
     for row in rows:
         flavor = row[4]
-        if flavor in RETIRED_FLAVORS:
-            continue  # history only; retire_flavors() soft-deletes it
         template = load_flavor(flavor)
         role = row[2] or template["role"]
         mandate = row[3] or template["mandate"].replace("{{repo}}", repo)

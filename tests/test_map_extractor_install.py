@@ -17,12 +17,20 @@ ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / ".super-coder"
 sys.path.insert(0, str(ENGINE / "scripts"))
 import artifact_policy  # noqa: E402
+import engine_identity  # noqa: E402
 import map_extractor_install  # noqa: E402
 import map_repo  # noqa: E402
 
 
 VALID_V1 = b"def extract(con, repo_root, cfg):\n    return 'v1'\n"
 VALID_V2 = b"def extract(con, repo_root, cfg):\n    return 'v2'\n"
+# Bearer tokens the stubbed identity resolver knows; anything else is unknown.
+TOKEN_FLAVORS = {"admin-token": "admin", "dev-token": "dev"}
+
+
+def fake_resolve(environ=None, **_kwargs):
+    token = (environ or {}).get("SC_API_TOKEN", "")
+    return engine_identity.Caller(token=token, flavor=TOKEN_FLAVORS.get(token))
 
 
 class ExtractorInstallTest(unittest.TestCase):
@@ -31,7 +39,7 @@ class ExtractorInstallTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.live = self.root / "live"
-        self.worktree = self.root / "cart-worktree"
+        self.worktree = self.root / "admin-checkout"
         self.live.mkdir()
         self.worktree.mkdir()
         self.source_dir = self.worktree / ".sc-state" / "map_extractors"
@@ -43,9 +51,11 @@ class ExtractorInstallTest(unittest.TestCase):
         self.local_patch.start()
         self.addCleanup(self.map_root_patch.stop)
         self.addCleanup(self.local_patch.stop)
+        identity = mock.patch.object(engine_identity, "resolve", side_effect=fake_resolve)
+        identity.start()
+        self.addCleanup(identity.stop)
         self.env = {
-            "SC_SHELL_ID": "4",
-            "SC_SHELL_FLAVOR": "dev",
+            "SC_API_TOKEN": "admin-token",
             "SC_SHELL_WORKTREE": str(self.worktree),
         }
 
@@ -64,8 +74,8 @@ class ExtractorInstallTest(unittest.TestCase):
     def init_git(self, source: Path) -> str:
         commands = (
             ["git", "init", "-q"],
-            ["git", "config", "user.email", "cart@example.invalid"],
-            ["git", "config", "user.name", "Dev"],
+            ["git", "config", "user.email", "admin@example.invalid"],
+            ["git", "config", "user.name", "Admin"],
             ["git", "add", source.relative_to(self.worktree).as_posix()],
             ["git", "commit", "-qm", "add extractor"],
         )
@@ -147,10 +157,22 @@ class ExtractorInstallTest(unittest.TestCase):
         cases: list[tuple[str, Path, dict[str, str], str]] = []
         cases.append(("missing identity", valid, {}, "missing launched-shell identity"))
         cases.append((
-            "no shell id",
+            "developer",
             valid,
-            {"SC_SHELL_WORKTREE": str(self.worktree)},
-            "missing launched-shell identity",
+            {**self.env, "SC_API_TOKEN": "dev-token", "SC_SHELL_FLAVOR": "dev"},
+            "only the launched Admin",
+        ))
+        cases.append((
+            "self-declared admin",
+            valid,
+            {**self.env, "SC_API_TOKEN": "", "SC_SHELL_FLAVOR": "admin", "SC_ADMIN": "1"},
+            "only the launched Admin",
+        ))
+        cases.append((
+            "unknown token",
+            valid,
+            {**self.env, "SC_API_TOKEN": "stale-token"},
+            "only the launched Admin",
         ))
         outside = self.root / "outside.py"
         outside.write_bytes(VALID_V1)
@@ -182,22 +204,11 @@ class ExtractorInstallTest(unittest.TestCase):
                 ):
                     map_extractor_install.validate_candidate(str(path), env)
 
-    def test_any_launched_shell_may_install_without_a_map_owner(self):
-        # The Cartographer flavor is retired: no role owns extractors, so every
-        # launched identity — standard or Bespoke (empty flavor) — validates.
-        source = self.write_candidate()
-        for flavor in ("dev", "planner", "admin", ""):
-            with self.subTest(flavor=flavor or "bespoke"):
-                env = {**self.env, "SC_SHELL_FLAVOR": flavor}
-                candidate = map_extractor_install.validate_candidate(str(source), env)
-                self.assertEqual(candidate.name, "routes.py")
-        self.assertFalse(self.local.exists())
-
         self.assertFalse((self.live / ".sc-state").exists())
         self.assertFalse(self.local.exists())
 
     def test_concurrent_installs_leave_matching_target_and_receipt(self):
-        other_worktree = self.root / "other-cart-worktree"
+        other_worktree = self.root / "other-admin-checkout"
         other_source_dir = other_worktree / ".sc-state" / "map_extractors"
         first_source = self.write_candidate(VALID_V1)
         second_source = self.write_candidate(
@@ -205,8 +216,7 @@ class ExtractorInstallTest(unittest.TestCase):
             source_dir=other_source_dir,
         )
         second_env = {
-            "SC_SHELL_ID": "5",
-            "SC_SHELL_FLAVOR": "reviewer",
+            "SC_API_TOKEN": "admin-token",
             "SC_SHELL_WORKTREE": str(other_worktree),
         }
         candidates = (

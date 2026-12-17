@@ -46,7 +46,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import artifact_policy
-import flavor_retirement
 import instance_state
 
 ENGINE = Path(__file__).resolve().parents[1]
@@ -212,10 +211,7 @@ def reconcile_standard_flavor_packs(
     templates = {}
     for path in sorted(SHELL_TEMPLATES.glob("*.json")):
         template = json.loads(path.read_text())
-        flavor = template.get("flavor", path.stem)
-        # A stale template left beside a retired flavor never regains a pack.
-        if flavor not in flavor_retirement.RETIRED_FLAVORS:
-            templates[flavor] = template
+        templates[template.get("flavor", path.stem)] = template
     selected = sorted(templates if flavors is None else set(flavors))
     unknown = sorted(set(selected) - set(templates))
     if unknown:

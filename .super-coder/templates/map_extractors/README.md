@@ -1,9 +1,9 @@
 # Map extractors — reference plug-ins
 
 These are **reference** extractors. They are NOT run from here. Read the closest
-reference, then author the adapted source at
-`.sc-state/map_extractors/<name>.py` in your shell's assigned worktree.
-Install it only with:
+reference, then author the adapted source at `.sc-state/map_extractors/<name>.py`
+on a branch and land it through a reviewed PR. After the merge reaches the main
+checkout, the launched Admin installs it there, only with:
 
 ```sh
 sc map-extractor install ".sc-state/map_extractors/<name>.py"
@@ -49,9 +49,9 @@ Rules:
   plug-in's writes back and preserves the core map, but `sc map finalize` keeps
   Live map failed until the module succeeds.
 - Files named `_*.py` are ignored (use for shared helpers), and `install`
-  refuses them outright. The installer also requires a launched shell
-  identity, a regular non-symlink file that is a direct child of
-  the assigned worktree's `.sc-state/map_extractors/`, valid UTF-8, exactly one
+  refuses them outright. The installer also requires the launched Admin
+  (resolved from its token), a regular non-symlink file that is a direct child
+  of its checkout's `.sc-state/map_extractors/`, valid UTF-8, exactly one
   top-level synchronous `extract(con, repo_root, cfg)` (no `*args`/`**kwargs`/
   keyword-only params), and a filename matching `[A-Za-z][A-Za-z0-9_]*.py`.
 
@@ -65,6 +65,6 @@ Rules:
 
 Adopt the one(s) matching your repo; rename the `framework` label and the file
 filter as needed. For an uncovered stack (Django URLs, Express, Spring, Rails),
-read the closest reference and author the new match in your shell's
-worktree. Run `sc map`, verify rows through `sc map-schema` + `sc map-sql`, then
+read the closest reference and author the new match on a branch. After Admin
+installs it, run `sc map`, verify rows through `sc map-schema` + `sc map-sql`, then
 run `sc map finalize`; pass = every required row is `PASS` / `N/A`.

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Validate and install one worktree-authored map extractor.
+"""Validate and install one map extractor — an Admin maintenance step.
 
-Any launched shell may install: the map has no owning shell. The source must
-be a tracked file in the installing shell's own worktree, and `sc map finalize`
-holds the installed digest to that source reaching the remote default branch.
+Extractors run on every remap of the main checkout, so only the launched Admin
+(resolved from its bearer token, not a self-declared variable) installs one,
+from a direct child of its worktree's `.sc-state/map_extractors/`. Other shells
+author extractor source through the usual branch and reviewed PR. The receipt
+records the source path, its digest and whether it was tracked and clean at
+install; `sc map finalize` then holds that digest to the remote default branch.
 """
 from __future__ import annotations
 
@@ -24,6 +27,7 @@ from pathlib import Path
 from typing import Iterator, Mapping
 
 import artifact_policy
+import engine_identity
 import map_repo
 import project_root
 
@@ -122,11 +126,15 @@ def validate_candidate(
     environ: Mapping[str, str] | None = None,
 ) -> Candidate:
     env = environ if environ is not None else os.environ
-    shell_id = env.get("SC_SHELL_ID", "")
     raw_worktree = env.get("SC_SHELL_WORKTREE", "")
-    if not shell_id or not raw_worktree:
+    if not raw_worktree:
         raise ExtractorInstallError(
-            "missing launched-shell identity (SC_SHELL_ID and SC_SHELL_WORKTREE required)"
+            "missing launched-shell identity (SC_SHELL_WORKTREE required)"
+        )
+    if not engine_identity.resolve(env).admin:
+        raise ExtractorInstallError(
+            "only the launched Admin installs map extractors, from the main "
+            "checkout; land extractor source through a reviewed PR"
         )
     try:
         worktree = Path(raw_worktree).resolve(strict=True)
@@ -348,8 +356,8 @@ def _print_result(result: InstallResult) -> None:
         print(f"source: tracked — {result.source_path}{suffix}")
     else:
         print(
-            "source: pending — commit and push "
-            f"{result.source_path}, then ask Admin to review and merge it"
+            f"source: pending — {result.source_path} is not committed in this "
+            "checkout; land it through a reviewed PR, then reinstall"
         )
 
 

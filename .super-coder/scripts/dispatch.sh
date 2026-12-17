@@ -2343,7 +2343,7 @@ Subfloor — forkable shell substrate — full command reference (./sc help for 
   ./sc map finalize [--json]
                            refresh + report live/snapshot/install/source/Admin evidence; never owns those actions
   ./sc map-extractor install <worktree-file>
-                           validate + atomically install one extractor authored in your worktree and write its SHA-256 receipt
+                           Admin: validate + atomically install one merged extractor and write its SHA-256 receipt
   ./sc map-setup           wire the auto-remap git hooks (core.hooksPath) + map (install and update run it)
   ./sc seed-skills         upsert assets/skills/ into the live DB (+ regenerate the seed migration — source repo only)
   ./sc search "<query>" [--max N] [--depth basic|advanced] [--json]

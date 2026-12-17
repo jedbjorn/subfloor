@@ -87,6 +87,7 @@ class _RecordingApi(BaseHTTPRequestHandler):
 
     requests: list[tuple[str, str, object]] = []
     context: dict = {}
+    whoami: dict = {}
 
     def _reply(self, payload: dict) -> None:
         body = json.dumps(payload).encode()
@@ -100,6 +101,8 @@ class _RecordingApi(BaseHTTPRequestHandler):
         type(self).requests.append(("GET", self.path, None))
         if urlparse(self.path).path == "/_sc/context":
             return self._reply(type(self).context)
+        if urlparse(self.path).path == "/_sc/mem/whoami":
+            return self._reply(type(self).whoami)
         return self._reply({})
 
     def do_POST(self):
@@ -221,6 +224,7 @@ class CallerRootFixture(unittest.TestCase):
     def start_api(self, context: dict | None = None) -> str:
         _RecordingApi.requests = []
         _RecordingApi.context = context or {}
+        _RecordingApi.whoami = {}
         server = ThreadingHTTPServer(("127.0.0.1", 0), _RecordingApi)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -684,19 +688,33 @@ class CatalogueSubjectTest(CallerRootFixture):
         self.assertEqual(self.mapped()[0], str(self.main))
 
     def test_map_extractor(self):
-        """The candidate path is caller-resolved; the install is the live one."""
-        source_dir = self.wt / ".sc-state" / "map_extractors"
-        write(source_dir / "rootprobe.py",
-              "def extract(con, repo_root, cfg):\n"
-              "    return 'scanned ' + str(repo_root)\n")
-        self.addCleanup(shutil.rmtree, source_dir, ignore_errors=True)
+        """Admin installs from the main checkout; the candidate path is
+        caller-resolved and the install is the live one. A worktree shell is
+        refused even when it declares itself Admin."""
+        body = ("def extract(con, repo_root, cfg):\n"
+                "    return 'scanned ' + str(repo_root)\n")
+        draft_dir = self.wt / ".sc-state" / "map_extractors"
+        write(draft_dir / "rootprobe.py", body)
+        self.addCleanup(shutil.rmtree, draft_dir, ignore_errors=True)
+        base = self.start_api()
+        _RecordingApi.whoami = {"flavor": "dev"}
+        refused = self.sc(self.wt, "map-extractor", "install", "rootprobe.py",
+                          cwd=draft_dir, SC_SHELL_FLAVOR="admin",
+                          SC_SHELL_WORKTREE=str(self.wt), SC_API_BASE=base,
+                          SC_API_TOKEN="fixture-dev-token")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("only the launched Admin", refused.stderr)
         installed = self.main / ".sc-state" / "map_extractors" / "rootprobe.py"
+        self.assertFalse(installed.exists())
+
+        write(installed, body)
         self.addCleanup(installed.unlink, missing_ok=True)
-        done = self.sc(self.wt, "map-extractor", "install", "rootprobe.py",
-                       cwd=source_dir, SC_SHELL_ID="7",
-                       SC_SHELL_WORKTREE=str(self.wt))
+        _RecordingApi.whoami = {"flavor": "admin"}
+        done = self.sc(self.main, "map-extractor", "install", "rootprobe.py",
+                       cwd=installed.parent, SC_SHELL_WORKTREE=str(self.main),
+                       SC_API_BASE=base, SC_API_TOKEN="fixture-admin-token")
         self.assert_ok(done)
-        self.assertTrue(installed.is_file())
+        self.assertIn(f"installed: {installed}", done.stdout)
         mapped = self.sc(self.main, "map")
         self.assert_ok(mapped)
         self.assertIn(f"rootprobe: scanned {self.main}", mapped.stdout)

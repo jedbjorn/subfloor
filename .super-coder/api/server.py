@@ -1053,9 +1053,8 @@ def set_flavor_default(con, body) -> tuple[bool, dict | None]:
             f"harness '{harness}' has no interactive launch surface and "
             "cannot be the flavor default",
         )
-    known_flavors = ({t.get("flavor") for t in shell_factory.flavors()} | {
+    known_flavors = {t.get("flavor") for t in shell_factory.flavors()} | {
         r[0] for r in con.execute("SELECT DISTINCT flavor FROM flavor_defaults")}
-    ) - shell_factory.RETIRED_FLAVORS
     if flavor not in known_flavors:
         return False, _flavor_default_error(
             "validation_error", f"unknown flavor '{flavor}'")
@@ -2500,12 +2499,12 @@ def set_grant(con, sid, skill_id, granted) -> tuple[bool, str | None]:
 
 
 def _known_flavors(con) -> set[str]:
-    return ({t["flavor"] for t in shell_factory.flavors()} | {
+    return {t["flavor"] for t in shell_factory.flavors()} | {
         r[0] for r in con.execute(
             "SELECT DISTINCT flavor FROM shells WHERE flavor IS NOT NULL")
     } | {
         r[0] for r in con.execute("SELECT DISTINCT flavor FROM flavor_skills")
-    }) - shell_factory.RETIRED_FLAVORS
+    }
 
 
 def set_flavor_grant(con, flavor, skill_id, granted) -> tuple[bool, str | None]:
@@ -5037,6 +5036,14 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             con.close()
 
+    @staticmethod
+    def _recipient_live(con, to_sid: int) -> bool:
+        """A new message or wake goes only to an existing, undeleted shell —
+        the same rule the shortname path applies (`to`)."""
+        return con.execute(
+            "SELECT 1 FROM shells WHERE shell_id=? AND COALESCE(is_deleted,0)=0",
+            (to_sid,)).fetchone() is not None
+
     def _send_shell_wake(self, con, sid: int, to_sid: int, msg: str,
                          kind: str, dk: "str | None"):
         """`sc mem message send --wake`: an FnB-directed wake into the
@@ -5051,6 +5058,9 @@ class Handler(BaseHTTPRequestHandler):
         repeat = con.execute(
             "SELECT 1 FROM wake_message WHERE idempotency_key=?", (key,)
         ).fetchone()
+        if repeat is None and not self._recipient_live(con, to_sid):
+            return self._send(404, {
+                "error": f"recipient shell_id {to_sid} unknown or deleted"})
         if repeat is None:
             to_name = con.execute(
                 "SELECT shortname FROM shells WHERE shell_id=?", (to_sid,)
@@ -5415,6 +5425,12 @@ class Handler(BaseHTTPRequestHandler):
                     to_sid = r[0]
                 if to_sid is None or not msg:
                     return self._send(400, {"error": "to (shortname) or to_shell_id, and body, required"})
+                if isinstance(to_sid, bool):
+                    return self._send(400, {"error": "to_shell_id must be an integer"})
+                try:
+                    to_sid = int(to_sid)
+                except (TypeError, ValueError):
+                    return self._send(400, {"error": "to_shell_id must be an integer"})
                 dk = (body.get("dedupe_key") or "").strip() or None
                 wake = body.get("wake", False)
                 if not isinstance(wake, bool):
@@ -5434,6 +5450,11 @@ class Handler(BaseHTTPRequestHandler):
                         "WHERE from_shell_id=? AND dedupe_key=?", (sid, dk)).fetchone()
                     if r is not None:
                         return self._send(200, {"message_id": r[0], "duplicate": True})
+                # Checked after the dedupe lookup so a retry of a delivered send
+                # still answers with its original row.
+                if not self._recipient_live(con, to_sid):
+                    return self._send(404, {
+                        "error": f"recipient shell_id {to_sid} unknown or deleted"})
                 try:
                     cur = con.execute(
                         "INSERT INTO shell_messages "

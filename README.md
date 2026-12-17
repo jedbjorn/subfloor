@@ -25,6 +25,8 @@ with a standing team from the terminal or local browser UI.
 
 ![Subfloor terminal demo: select a shell and harness, then enter its session](https://raw.githubusercontent.com/jedbjorn/subfloor/main/docs/demo.gif)
 
+_Recorded with an earlier roster that included a since-removed map shell; a fresh install now seeds nine shells._
+
 ## What you get
 
 - **A standing team.** A fresh installation seeds nine shells: two Planners,
