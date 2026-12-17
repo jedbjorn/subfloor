@@ -346,9 +346,10 @@ HARNESS_BIN = {
 }
 
 def _harness_installed(name: str) -> bool:
-    return bool(shutil.which(name)) or HARNESS_BIN.get(
-        name, Path("/nonexistent")
-    ).exists()
+    candidate = HARNESS_BIN.get(name)
+    return bool(shutil.which(name)) or bool(
+        candidate and candidate.is_file() and os.access(candidate, os.X_OK)
+    )
 
 
 # ── Harness epoch (sandbox harness freshness) ────────────────────────────────
@@ -453,10 +454,13 @@ def _run_harness_install(name: str, cmd: str, label: str) -> tuple[int, str, int
     # A vendor script can spawn children which inherit the output pipe. Give
     # the whole installer tree a session so a timeout can stop those children,
     # then bound the drain as well in case a child escaped that session.
-    proc = subprocess.Popen(["bash", "-o", "pipefail", "-c", cmd],
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True,
-                            start_new_session=True)
+    try:
+        proc = subprocess.Popen(["bash", "-o", "pipefail", "-c", cmd],
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, errors="replace",
+                                start_new_session=True)
+    except OSError as exc:
+        return 127, f"installer could not start: {exc}", int(time.monotonic() - t0)
     stop = threading.Event()
     spinner = None
     if tty:
@@ -475,7 +479,7 @@ def _run_harness_install(name: str, cmd: str, label: str) -> tuple[int, str, int
                 pass
             try:
                 out, _ = proc.communicate(timeout=HARNESS_INSTALL_CLEANUP_TIMEOUT)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as cleanup_exc:
                 # An unrelated process may have inherited the pipe. Closing it
                 # keeps that process from holding the refresh hostage.
                 if proc.stdout:
@@ -483,7 +487,7 @@ def _run_harness_install(name: str, cmd: str, label: str) -> tuple[int, str, int
                 if proc.poll() is None:
                     proc.kill()
                 proc.wait(timeout=HARNESS_INSTALL_CLEANUP_TIMEOUT)
-                partial = exc.output or b""
+                partial = cleanup_exc.output or exc.output or b""
                 out = partial.decode(errors="replace") if isinstance(partial, bytes) else partial
             out = (out or "") + f"\ninstaller timed out after {HARNESS_INSTALL_TIMEOUT}s"
     finally:
@@ -513,7 +517,10 @@ def _observable_harness_version(name: str) -> str | None:
     """Use the bounded runtime version probe when this PATH can resolve it."""
     import harness_versions
 
-    return harness_versions.probe(name)
+    try:
+        return harness_versions.probe(name)
+    except UnicodeError:
+        return None
 
 
 def update_harnesses() -> dict[str, str]:
@@ -543,7 +550,7 @@ def update_harnesses() -> dict[str, str]:
         elif observed:
             outcome = f"{done} ({observed})"
         else:
-            outcome = f"installer completed; version unavailable" if ok else done
+            outcome = "installer completed; version unavailable" if ok else done
         _report_install(name, ok, rc, out, elapsed, outcome, cmd)
         status[name] = done if ok else "failed"
     global_pointer.reconcile()
