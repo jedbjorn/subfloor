@@ -28,7 +28,9 @@ from test_mem import build_engine_db
 def test_explicit_launch_seat_overrides_inherited_seat(flavor, headless, expected):
     seat = run_seat.select(flavor, headless=headless)
     env = {"SC_SEAT": "tui" if headless else "gui", "SC_HARNESS": "claude"}
+    env["SC_JOB_EVIDENCE"] = "/parent/log"
     run_seat.inject(env, seat)
+    assert "SC_JOB_EVIDENCE" not in env
     assert env.get("SC_SEAT") == expected
     assert env["SC_HARNESS"] == "claude"
     block = run_seat.boot_block(flavor, seat)
@@ -41,6 +43,8 @@ def test_explicit_launch_seat_overrides_inherited_seat(flavor, headless, expecte
     if expected == "gui":
         assert block.startswith("## SEAT — GUI\n")
         assert "Run long work with `sc job start`" in block
+        assert "`pending` and exit 75" in block
+        assert "sc job status <id>" in block
         assert "Do not schedule in-session timers" in block
         assert "your own bounded monitors" not in block
 

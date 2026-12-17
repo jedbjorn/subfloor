@@ -14,6 +14,7 @@ def inject(env: dict[str, str], seat: str | None) -> None:
     # A shell session started from inside a subagent's process tree is not that
     # subagent: left set, its own subagent launches would be refused as nested.
     env.pop("SC_JOB_AGENT_RUN", None)
+    env.pop("SC_JOB_EVIDENCE", None)
     if seat is not None:
         env["SC_SEAT"] = seat
 
@@ -26,11 +27,15 @@ FnB reads your replies in the web UI, and each turn ends when you stop.
 - **Background work.** Native background tasks and subagents die when your
   turn ends. Run long work with `sc job start`, subagents with `sc job agent`
   (`delegation` skill), and bounded waits with `sc job start --until`,
-  `sc job watch pr`, or `sc job watch timer`. Dev-kit hooks are wrapped for
-  you. Do not schedule in-session timers.
+  `sc job watch pr`, or `sc job watch timer`. Do not schedule in-session timers.
+- **Dev-kit hooks.** Direct `sc test`, `sc lint` and `sc typecheck` each create
+  one job and wake you even for fast results. They return the hook status
+  within five seconds or print `pending` and exit 75. If pending, end your
+  turn and check `sc job status <id>` on wake. Inside `sc job start` hooks
+  run in the foreground, so use one job for a long chain with `&&`.
 - **Wakes.** Engine messages reach you at a turn boundary, into this idle
   chat, or as a new chat. A finished job or watch wakes you, so end your turn
-  after starting one.
+  when waiting for one.
 - **Watching.** The engine's wakes are your watcher. PR events for PRs you
   opened arrive on their own; for any other PR use one `sc job watch pr`.
   Never loop on `gh` in your turn.

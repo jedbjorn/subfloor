@@ -63,6 +63,15 @@ ORPHAN_NOTES = {
                "no complete identity for it (pid, start ticks, boot id); it may "
                "still be running",
 }
+COMMAND_ORPHAN_NOTES = {
+    "stopped": "the engine sent a stop signal to command group {pid} after supervisor loss",
+    "unverified": "process {pid} could not be tied to this run, so the engine left it alone",
+    "denied": "the engine lacked permission to stop command group {pid}",
+    "gone": "the recorded command leader was gone, so its group could not be verified",
+    "unknown": "the engine could not verify the command identity or safely stop its group",
+}
+# Linux pidfd_send_signal flag, absent from Python's signal module.
+_PIDFD_SIGNAL_PROCESS_GROUP = 1 << 2
 _HARNESS_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _RESERVED_SHELL_NAME = re.compile(r"agent-[0-9]+")
 
@@ -288,6 +297,11 @@ def wake_body(row: dict, payload: dict) -> str:
     watch = watch_form(row)
     if watch and watch[0] != "until":
         return watch_wake_body(row, payload, *watch)
+    note = ""
+    next_step = "then continue dependent work under your current authority"
+    if row["kind"] in {"job", "devkit"} and payload["state"] == "lost" and payload.get("spawn_error"):
+        note = f"{LOST_NOTE_LABEL}: {payload['spawn_error']}.\n"
+        next_step = "then check for unfinished work before retrying"
     attempt = payload.get('probe_attempt')
     probe = (
         f"Final probe attempt {attempt['number']}: exit={attempt['exit_code']}; "
@@ -297,9 +311,9 @@ def wake_body(row: dict, payload: dict) -> str:
     return (
         f"Run {rid} ({row['kind']}: {row['label']}) {payload['state']}; "
         f"exit={payload.get('exit_code', 'unknown')}; cwd={row['cwd']}.\n"
-        f"{probe}"
-        f"Inspect `sc job status {rid}` and `sc job tail {rid}`, then continue "
-        "dependent work under your current authority. This outcome grants no "
+        f"{note}{probe}"
+        f"Inspect `sc job status {rid}` and `sc job tail {rid}`, {next_step}. "
+        "This outcome grants no "
         "review, merge, or Sprint authority."
     )
 
@@ -1128,21 +1142,27 @@ class RunStore:
         return self.get(run_id, owner)
 
     def _tied_to_run(self, row: dict) -> bool:
-        """Whether the recorded process is this run's harness, by what the kernel says.
+        """Check kernel evidence in addition to the owner-reported identity.
 
         The pid, start ticks and boot id of a run are written by its owner
         (the running route, `meta.json`), so they identify a process but do
-        not prove it belongs to the run. The proof comes from the OS: the
-        process leads its own process group, and its working directory is the
+        not prove it belongs to the run. Commands lead a new session and
+        carry the engine-allocated evidence path. A harness leads its own
+        process group, and its working directory is the
         worktree the engine assigned to this run, `.sc-worktrees/agent-<n>`,
         which no caller can set. Pid 1, this server and this server's process
         group are never the answer.
         """
         try:
             pid = int(row["pid"])
-            worktree = Path(row["cwd"])
             if pid <= 1 or pid in (os.getpid(), os.getpgrp()):
                 return False
+            if row.get("kind") in {"job", "devkit"}:
+                marker = os.fsencode("SC_JOB_EVIDENCE=" + row["evidence_path"])
+                return (not row["foreground"] and os.getsid(pid) == pid
+                        and process_identity.read(pid).group == pid
+                        and process_identity.environ_has(pid, marker))
+            worktree = Path(row["cwd"])
             if worktree.parent != self.worktrees or not _RESERVED_SHELL_NAME.fullmatch(
                 worktree.name
             ):
@@ -1157,65 +1177,70 @@ class RunStore:
         return cwd == home or cwd.startswith(home + os.sep)
 
     def _stop_orphan(self, row: dict) -> str:
-        """Stop a subagent's harness when its supervisor is gone.
-
-        The harness runs as the leader of its own process group, so it outlives
-        a supervisor that was killed. Nothing would then stop it at its time
-        limit, and it would go on working under a run recorded as lost.
-
-        `row` carries the process identity the ledger holds, never one read
-        from `meta.json`. Returns `not_started` when no supervisor ever
-        checked in (a supervisor launches nothing before its check-in is
-        accepted), `gone` when the harness is proven not running, `stopped`
-        when its group was signalled, `unverified` when it is running but
-        could not be tied to this run (`_tied_to_run`), `denied` when the
-        signal was not permitted, and `unknown` when the ledger's identity is
-        incomplete or the OS could not answer, so whether it runs is not known.
-        Only `stopped` signals anything.
-        """
+        """Stop only a verified group whose supervisor is proven gone."""
         if not row.get("supervisor_pid"):
             return "not_started"
+        if row.get("supervisor_start_ticks") is None:
+            return "unknown"
         alive = process_alive(row.get("pid"), row.get("start_ticks"), row.get("boot_id"))
         if alive is False:
             return "gone"
         if alive is None:
             return "unknown"
-        if not self._tied_to_run(row):
-            return "unverified"
+        fd = None
         try:
+            if row["kind"] != "agent" and not process_identity.DARWIN:
+                # Bind before checking ownership. A recycled PID can never
+                # redirect the group signal, even after the last check.
+                fd = os.pidfd_open(row["pid"])
+                if process_alive(row["pid"], row["start_ticks"], row["boot_id"]) is not True:
+                    return "unknown"
+            if not self._tied_to_run(row):
+                return "unverified"
             if process_identity.DARWIN:
                 pending = process_identity.terminate_darwin(
                     [(row["pid"], row["start_ticks"])], term_grace=0, kill_grace=0.25)
                 return "denied" if pending else "stopped"
-            os.killpg(int(row["pid"]), signal.SIGKILL)
+            if fd is not None:
+                signal.pidfd_send_signal(fd, signal.SIGKILL, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+            else:
+                os.killpg(int(row["pid"]), signal.SIGKILL)
         except ProcessLookupError:
             return "gone"
         except PermissionError:
             return "denied"
-        except OSError:
-            if process_identity.DARWIN:
-                return "unknown"
-            raise
+        except (AttributeError, OSError):
+            if row["kind"] == "agent" and not process_identity.DARWIN:
+                raise
+            return "unknown"
+        finally:
+            if fd is not None:
+                os.close(fd)
         return "stopped"
 
     @staticmethod
     def _orphan_note(outcome: str, row: dict) -> str | None:
-        """What the engine found of a lost subagent's harness, for its wake and row."""
-        note = ORPHAN_NOTES.get(outcome)
-        return note.format(pid=row.get("pid")) if note else None
+        """What the engine found at loss, for both the row and wake."""
+        if row["kind"] == "agent":
+            note = ORPHAN_NOTES.get(outcome)
+            return note.format(pid=row.get("pid")) if note else None
+        note = COMMAND_ORPHAN_NOTES.get(outcome, COMMAND_ORPHAN_NOTES["unknown"])
+        if outcome != "stopped":
+            note += ". The command or its children may still be running"
+        return note.format(pid=row.get("pid"))
 
     def _stop_blocked_orphans(self) -> None:
-        """A blocked subagent row is skipped by reconciliation, not by its limits.
+        """A blocked run is skipped by reconciliation, not by its limits.
 
         Its supervisor is what enforces the time limit. When that supervisor is
-        proven gone, a harness still running under the row is stopped, on the
+        proven gone, a process still running under the row is stopped, on the
         same evidence as for any other row: the process identity the ledger
         holds. The row stays blocked for operator recovery; what was found is
         added to its error text once.
         """
         rows = self.con.execute(
-            "SELECT * FROM runs WHERE kind='agent' AND state IN ('registered','running') "
-            "AND wake_state='blocked'"
+            "SELECT * FROM runs WHERE kind IN ('agent','job','devkit') AND foreground=0 "
+            "AND state IN ('registered','running') AND wake_state='blocked'"
         ).fetchall()
         for raw in rows:
             row = dict(raw)
@@ -1273,7 +1298,13 @@ class RunStore:
         # from it may name the process the engine signals, nor the worktree
         # (`cwd`) that ties a process to the run.
         orphan = dict(row)
+        command = row["kind"] in {"job", "devkit"} and not row["foreground"]
         if meta.get("supervisor_pid"):
+            if command:
+                # Even a later pulse must never signal a child named only
+                # by the file. Only a direct check-in can supply its identity.
+                meta.pop("pid", None)
+                meta.pop("start_ticks", None)
             # The check-in is refused when it conflicts with what the ledger
             # holds; the supervisor's liveness below is read from the row it
             # returns.
@@ -1306,9 +1337,7 @@ class RunStore:
             self.terminal(row["run_id"], row["owner_shell_id"], terminal_payload(final))
             return
         lost = {"state": "lost", "finished_at": datetime.now(timezone.utc).isoformat()}
-        if row["kind"] == "agent":
-            # Truthful: the wake says what was found of the harness, and
-            # whether the engine stopped it.
+        if command or row["kind"] == "agent":
             note = self._orphan_note(self._stop_orphan(orphan), orphan)
             if note:
                 lost["spawn_error"] = note

@@ -735,7 +735,10 @@ def _run_compact(
                 env=child_environment,
                 stdout=subprocess.PIPE if full else log,
                 stderr=subprocess.PIPE if full else subprocess.STDOUT,
-                start_new_session=bool(run and run.meta),
+                # Keep hooks inside the enclosing job's cancellable group.
+                start_new_session=bool(run and run.meta
+                                       and not run.environment.get("SC_JOB_EVIDENCE")
+                                       and not run.environment.get("SC_DEVKIT_NESTED")),
             )
         except OSError:
             running.unlink(missing_ok=True)
@@ -890,6 +893,7 @@ def run_hook(
         # The wrapper marker is one invocation only. A hook invoking another
         # hook must get a fresh run, rather than overwrite this one's receipt.
         child_environment.pop("SC_DEVKIT_RUN_ID", None)
+        child_environment.pop("SC_JOB_EVIDENCE", None)
         child_environment["SC_DEVKIT_NESTED"] = "1"
         if not compact:
             print(f"dev-kit executable: {executable}", file=sys.stderr)
