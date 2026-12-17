@@ -200,7 +200,12 @@ def backup_dir() -> Path:
 
 def prune_backups(prefix: str, directory: Path | None = None) -> None:
     target = directory or backup_dir()
-    backups = sorted(target.glob(f"{prefix}.*.db"))
+    backups = list(target.glob(f"{prefix}.*.db"))
+    if prefix == "shell_db.preupdate":
+        # Match db_backup.latest_backup even if the clock moved backwards.
+        backups.sort(key=lambda path: (path.stat().st_mtime_ns, path.name))
+    else:
+        backups.sort()
     for old in backups[:-KEEP_BACKUPS]:
         old.unlink(missing_ok=True)
 
@@ -238,8 +243,7 @@ def backup_existing(prefix: str = "prerebuild") -> Path | None:
     ts = datetime.now().strftime(stamp)
     dst = target / f"shell_db.{prefix}.{ts}.db"
     backup_db(dst)
-    # Retention sorts by filename, while rollback uses modification time.
-    # Never prune away a conflict or migrate if pruning removed the new copy.
+    # Refuse conflicts before pruning and confirm selection before migration.
     if prefix == "preupdate":
         _require_preupdate_backup(dst)
     prune_backups(f"shell_db.{prefix}", target)
