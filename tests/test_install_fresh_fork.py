@@ -216,6 +216,7 @@ class FreshForkInstallTest(unittest.TestCase):
                 env={
                     **os.environ,
                     "HOME": str(home),
+                    "XDG_STATE_HOME": str(home / ".local/state"),
                     "PYTHONDONTWRITEBYTECODE": "1",
                     "SC_BIND": "127.0.0.1",
                 },
@@ -382,7 +383,12 @@ class FreshForkInstallTest(unittest.TestCase):
             manager_help = subprocess.run(
                 [str(repo / "sc"), "manager", "--help"],
                 cwd=repo,
-                env={**os.environ, "HOME": str(home), "SC_PYTHON": sys.executable},
+                env={
+                    **os.environ,
+                    "HOME": str(home),
+                    "XDG_STATE_HOME": str(home / ".local/state"),
+                    "SC_PYTHON": sys.executable,
+                },
                 capture_output=True,
                 text=True,
                 timeout=10,
