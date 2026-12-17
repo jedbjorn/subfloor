@@ -218,6 +218,21 @@ class UpdateRestorePointTests(RelocationFixture):
         os.utime(stale, ns=(2, 2))
         self.assert_cutover(ordinary_backup=True)
 
+    def test_preupdate_retention_keeps_current_backup_after_clock_rollback(self):
+        self.create_database(self.state.database, "current")
+        old = [
+            self.state.backups / f"shell_db.preupdate.20990101_0123{i:02d}.db"
+            for i in range(rebuild.KEEP_BACKUPS)
+        ]
+        for path in reversed(old):
+            self.create_database(path, "old")
+            os.utime(path, (10, 10))
+
+        self.assert_cutover(ordinary_backup=True)
+        retained = set(self.state.backups.glob("shell_db.preupdate.*.db"))
+        self.assertEqual(len(retained), rebuild.KEEP_BACKUPS)
+        self.assertEqual(set(old) - retained, {old[0]})
+
     def test_shadowed_new_backup_refuses_before_migration(self):
         self.create_database(self.state.database, "current")
         stale = self.create_database(self.state.backups / "shell_db.preupdate.old.db", "old")
