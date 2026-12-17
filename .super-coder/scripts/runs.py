@@ -741,6 +741,13 @@ class RunStore:
         inbox_only = data.get("inbox_only", False)
         if type(inbox_only) is not bool or (inbox_only and kind not in {"job", "probe"}):
             raise ValueError("inbox_only must be a boolean and requires a job or probe run")
+        if kind in {"job", "probe"} and not inbox_only:
+            # Admin is CLI-only (decision #424): its completion goes to the
+            # inbox, never a browser wake. Read from the owner's canonical
+            # flavor, not the caller's environment.
+            import wake_seat
+
+            inbox_only = wake_seat.is_admin(self.con, owner)
         key, cwd, label = (
             data.get("registration_key"),
             data.get("cwd"),

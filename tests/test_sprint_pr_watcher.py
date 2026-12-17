@@ -2771,3 +2771,143 @@ class CommitShellShortnameTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CliSeatOwnerWakeTest(SprintPRWatcherCase):
+    """Flag #823: PR owner facts for a CLI owner reach its inbox, never a
+    browser turn; a GUI owner keeps its browser wake (decision #424)."""
+
+    ADMIN, CLI_DEV, GUI_DEV = 9, 7, 8
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.con.executemany(
+            "INSERT INTO shells "
+            "(shell_id,display_name,shortname,flavor,system_prompt,user_id) "
+            "VALUES (?,?,?,?,'prompt',1)",
+            (
+                (self.ADMIN, "Admin", "admin", "admin"),
+                (self.CLI_DEV, "Dev Seven", "DEV7", "dev"),
+                (self.GUI_DEV, "Dev Eight", "DEV8", "dev"),
+            ),
+        )
+        self.con.commit()
+        self.seats = {"DEV7": ["tui"], "DEV8": ["gui"]}
+        self.probed: list[str] = []
+
+    def deliver(self):
+        import sprint_message_delivery as delivery
+
+        observed: list[str] = []
+
+        def probe(shortname):
+            self.probed.append(shortname)
+            return self.seats.get(shortname, [])
+
+        outcome = delivery.SprintWakeDeliveryService(
+            self.con, process_seats=probe
+        ).deliver_once(
+            "cli-seat-worker",
+            lambda conversation, _prompt, _key: (
+                observed.append(conversation) or "native-run"
+            ),
+        )
+        return outcome, observed
+
+    def inbox(self, shell_id):
+        return [
+            tuple(row)
+            for row in self.con.execute(
+                "SELECT from_shell_id,kind,body FROM shell_messages "
+                "WHERE to_shell_id=? ORDER BY message_id",
+                (shell_id,),
+            )
+        ]
+
+    def conversations(self, shell_id):
+        return self.con.execute(
+            "SELECT count(*) FROM conversations WHERE shell_id=?", (shell_id,)
+        ).fetchone()[0]
+
+    def test_admin_owner_facts_go_to_inbox_without_any_browser_chat(self):
+        with mock.patch.dict("os.environ", {"SC_SEAT": "gui"}):
+            self.watcher.subscribe(
+                owner_shell_id=self.ADMIN, repository="acme/repo", pr_number=42
+            )
+            outcome, observed = self.deliver()
+            self.reader.current = pull_request(
+                state="MERGED", checks="SUCCESS", checks_failed=False
+            )
+            self.assertTrue(self.watcher.poll_once())
+            merged, merged_observed = self.deliver()
+
+        self.assertEqual(("inbox", "inbox"), (outcome.state, merged.state))
+        self.assertEqual([], observed + merged_observed)
+        self.assertEqual([], self.probed)  # Admin is CLI by flavor alone
+        self.assertEqual(0, self.conversations(self.ADMIN))
+        self.assertIsNone(
+            self.con.execute(
+                "SELECT 1 FROM active_shell_chats WHERE shell_id=?", (self.ADMIN,)
+            ).fetchone()
+        )
+        inbox = self.inbox(self.ADMIN)
+        self.assertEqual(2, len(inbox))
+        self.assertEqual({(self.ADMIN, "shell")}, {row[:2] for row in inbox})
+        self.assertIn("event=red", inbox[0][2])
+        self.assertIn("event=merged", inbox[1][2])
+        states = self.con.execute(
+            "SELECT w.state,w.last_error,m.delivered_at FROM sprint_wake_outbox w "
+            "JOIN sprint_wake_messages j USING(wake_id) "
+            "JOIN wake_message m USING(message_id) "
+            "WHERE m.receiver_shell_id=?",
+            (self.ADMIN,),
+        ).fetchall()
+        self.assertEqual({"cancelled"}, {row[0] for row in states})
+        self.assertTrue(
+            all("CLI inbox" in row[1] and "(admin seat)" in row[1] for row in states)
+        )
+        self.assertTrue(all(row[2] for row in states))
+        self.assertEqual(
+            0,
+            self.con.execute(
+                "SELECT count(*) FROM sprint_wake_attempts a JOIN sprint_wake_outbox w "
+                "USING(wake_id) WHERE w.receiver_shell_id=?",
+                (self.ADMIN,),
+            ).fetchone()[0],
+        )
+        # Settled once: nothing left to retry or boot later.
+        self.assertIsNone(self.deliver()[0])
+
+    def test_cli_dev_owner_fact_goes_to_inbox_and_gui_dev_owner_gets_browser(self):
+        self.watcher.subscribe(
+            owner_shell_id=self.CLI_DEV, repository="acme/repo", pr_number=42
+        )
+        cli_outcome, cli_observed = self.deliver()
+        self.reader.by_number[43] = pull_request(number=43)
+        self.watcher.subscribe(
+            owner_shell_id=self.GUI_DEV, repository="acme/repo", pr_number=43
+        )
+        gui_outcome, gui_observed = self.deliver()
+
+        self.assertEqual("inbox", cli_outcome.state)
+        self.assertEqual([], cli_observed)
+        self.assertEqual(0, self.conversations(self.CLI_DEV))
+        self.assertEqual(1, len(self.inbox(self.CLI_DEV)))
+        self.assertIn("number=42", self.inbox(self.CLI_DEV)[0][2])
+
+        self.assertEqual("delivered", gui_outcome.state)
+        self.assertEqual(1, len(gui_observed))
+        self.assertEqual(1, self.conversations(self.GUI_DEV))
+        self.assertEqual([], self.inbox(self.GUI_DEV))
+        self.assertEqual(["DEV7", "DEV8"], self.probed)
+
+    def test_dormant_dev_owner_keeps_headless_browser_delivery(self):
+        self.seats = {}
+        self.watcher.subscribe(
+            owner_shell_id=self.CLI_DEV, repository="acme/repo", pr_number=42
+        )
+        outcome, observed = self.deliver()
+
+        self.assertEqual("delivered", outcome.state)
+        self.assertEqual(1, len(observed))
+        self.assertEqual([], self.inbox(self.CLI_DEV))

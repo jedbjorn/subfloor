@@ -777,6 +777,9 @@ def cmd_start(args) -> int:
     sup = _detach_supervisor(jobdir)
     if kind == 'devkit' and os.environ.get('SC_SEAT') == 'gui':
         return _devkit_result(jobdir, job_id, sup)
+    # The ledger's answer, not this process's guess: the engine routes an
+    # Admin completion to the inbox too.
+    inbox_only = bool(registered.get('inbox_only', inbox_only))
     delivery = ('completion goes to your inbox (sc mem message check)' if inbox_only
                 else 'end your turn; completion wakes you')
     # Only the supervisor writes meta after this point (no lost-update races);

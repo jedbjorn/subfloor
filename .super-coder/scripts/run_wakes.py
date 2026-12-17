@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import db_driver
+import wake_seat
 from sprint_participant_chats import SprintConversationError
 
 BACKOFF = (15, 60, 180, 300)
@@ -131,10 +132,10 @@ def _contains_prompt(path, offset, marker, body):
     return False
 
 
-def reconcile(con, *, now=None):
+def reconcile(con, *, now=None, process_seats=None):
     now = now or datetime.now(timezone.utc)
     rows = con.execute(
-        "SELECT e.*,m.body,c.conversation_id,c.state AS chat_state,r.run_id,r.state AS run_state,"
+        "SELECT e.*,m.body,m.receiver_shell_id,c.conversation_id,c.state AS chat_state,r.run_id,r.state AS run_state,"
         "r.error_code,r.error_detail,r.transcript_path,r.transcript_offset,cm.state AS message_state "
         "FROM engine_wake_receipts e JOIN wake_message m USING(message_id) "
         "JOIN conversation_messages cm ON cm.message_id=e.conversation_message_id "
@@ -145,6 +146,8 @@ def reconcile(con, *, now=None):
     retries = []
     for row in rows:
         try:
+            if _route_cli_receipt(con, row, process_seats, now):
+                continue
             if _reconcile_receipt(con, row, now):
                 retries.append(row)
         except Exception as exc:  # noqa: BLE001 - isolate untrusted per-turn evidence
@@ -178,6 +181,37 @@ def reconcile(con, *, now=None):
                 for shared in retries:
                     if shared["conversation_message_id"] == row["conversation_message_id"]:
                         _block_receipt(con, shared, _reconcile_error(exc), now)
+
+
+def _route_cli_receipt(con, row, process_seats, now):
+    """Settle a contended wake turn for a CLI recipient through its inbox.
+
+    A browser launch that refused the turn for a CLI seat, or a turn that met
+    the CLI slot (SHELL_BUSY) or awaits its retry, is never replayed into a
+    browser chat for a CLI recipient (decision #424): no retry ladder and no
+    later surprise boot. A launch refusal already proved the CLI seat, so it
+    routes to the inbox even when the terminal session has since exited.
+    """
+    refused = row["error_code"] == wake_seat.LAUNCH_REFUSAL
+    # Probe only at a decision point: a newly observed SHELL_BUSY, or a due
+    # retry about to be replayed.
+    contended = (
+        row["run_state"] == "failed"
+        and row["error_code"] == "SHELL_BUSY"
+        and row["last_run_id"] != row["run_id"]
+    ) or (row["retry_at"] is not None and row["retry_at"] <= _stamp(now))
+    if not refused and not contended:
+        return False
+    seat = wake_seat.cli_seat(
+        con, int(row["receiver_shell_id"]), process_seats=process_seats
+    )
+    if seat is None and not refused:
+        return False
+    with db_driver.write_transaction(con, "wake.cli_inbox_receipt"):
+        wake_seat.divert_to_inbox_in_transaction(
+            con, [int(row["message_id"])], seat or "cli"
+        )
+    return True
 
 
 def _reconcile_error(exc):

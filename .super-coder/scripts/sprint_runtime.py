@@ -339,6 +339,10 @@ class SprintRuntimeService(threading.Thread):
             outcome = wakes.deliver_once(self.owner, self.deliver)
             if outcome is None:
                 return delivered
+            if outcome.state == "inbox":
+                # A CLI recipient's wake was settled in its inbox; no turn.
+                delivered = True
+                continue
             if outcome.state != "delivered":
                 return True
             delivered = True

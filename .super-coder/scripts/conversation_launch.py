@@ -12,6 +12,7 @@ import db_driver
 import route_transport
 import run as run_mod
 import shell_liveness
+import wake_seat
 from conversation_adapters import ConversationContext
 from conversation_boot import BootDirective, BootSnapshotError
 
@@ -82,6 +83,26 @@ class ConversationLaunchPreparer:
         finally:
             con.close()
         return "sprint" if row is not None and row["is_sprint"] else "browser"
+
+    def _engine_wake_turn(self, broker_run) -> bool:
+        """True for an engine-authored wake turn outside a Sprint chat."""
+        con = db_driver.connect(self.db_path)
+        try:
+            row = con.execute(
+                "SELECT m.sender_kind,m.sender_ref,EXISTS(SELECT 1 FROM "
+                "sprint_participant_conversations s WHERE s.conversation_id="
+                "m.conversation_id) AS is_sprint FROM conversation_messages m "
+                "WHERE m.message_id=?",
+                (broker_run.message_id,),
+            ).fetchone()
+        finally:
+            con.close()
+        return (
+            row is not None
+            and row["sender_kind"] == "engine"
+            and row["sender_ref"] == "sprint-runtime"
+            and not row["is_sprint"]
+        )
 
     def recovery(self, broker_run) -> ConversationContext:
         """Rebuild canonical identity and environment for crash recovery."""
@@ -246,6 +267,24 @@ class ConversationLaunchPreparer:
                 f"{session.get('conversation_id')} (pid {session.get('pid')}); "
                 f"{tail}",
             )
+
+        # Decision #424: an engine wake never becomes a browser turn for a CLI
+        # recipient (Admin, or a shell with a live terminal session). Refuse
+        # before any process starts; reconciliation routes the wake to the
+        # recipient's inbox instead of retrying it into this chat.
+        if self._engine_wake_turn(broker_run):
+            seat = wake_seat.seat_of(
+                flavor,
+                shortname,
+                lambda name: wake_seat.live_process_seats(name, self.liveness()),
+            )
+            if seat is not None:
+                raise ConversationLaunchError(
+                    wake_seat.LAUNCH_REFUSAL,
+                    f"shell {shortname!r} is a CLI recipient ({seat} seat); an "
+                    "engine wake is not started as a browser turn and goes to "
+                    "the shell's inbox instead",
+                )
 
         # Native harnesses can emit their terminal result just before their
         # process disappears from /proc. Give that browser-owned teardown a

@@ -18,6 +18,7 @@ import active_chat_registry
 import conversation_events
 import db_driver
 import sprint_participant_chats
+import wake_seat
 from sprint_domain import SprintInvariantError, SprintLifecycleStore
 
 wake_prompt = sprint_participant_chats.wake_prompt
@@ -986,11 +987,13 @@ class SprintWakeDeliveryService:
         *,
         now: Callable[[], datetime] | None = None,
         force_new_quiet_seconds: int | None = None,
+        process_seats: wake_seat.ProcessSeats | None = None,
     ) -> None:
         self.con = con
         self.con.row_factory = sqlite3.Row
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.lifecycle = SprintLifecycleStore(con)
+        self.process_seats = process_seats
         if force_new_quiet_seconds is None:
             raw_quiet_seconds: str | int = os.environ.get(
                 "SC_SPRINT_FORCE_NEW_QUIET_SECONDS", "10"
@@ -1446,6 +1449,56 @@ class SprintWakeDeliveryService:
             if changed != 1:
                 raise SprintInvariantError("force-new wake deferral lost its lease")
 
+    def _route_cli_recipient(self, lease: WakeLease) -> DeliveryOutcome | None:
+        """Settle an engine-wide wake for a CLI recipient through its inbox.
+
+        Decision #424: no browser chat is opened, re-entered or queued, so no
+        harness process starts in the recipient's worktree. The messages are
+        handed to the inbox once and the wake is closed, so nothing retries
+        or boots a browser turn later. A Sprint route keeps Sprint delivery.
+        """
+        if lease.sprint_id is not None:
+            return None
+        scoped = self.con.execute(
+            "SELECT 1 FROM wake_message WHERE message_id IN ("
+            + ",".join("?" for _ in lease.message_ids)
+            + ") AND sprint_id IS NOT NULL LIMIT 1",
+            lease.message_ids,
+        ).fetchone()
+        if scoped is not None:
+            return None
+        seat = wake_seat.cli_seat(
+            self.con, lease.receiver_shell_id, process_seats=self.process_seats
+        )
+        if seat is None:
+            return None
+        with db_driver.write_transaction(self.con, "wake.cli_inbox"):
+            row = self.con.execute(
+                "SELECT state,claim_owner,attempt_count FROM sprint_wake_outbox "
+                "WHERE wake_id=?",
+                (lease.wake_id,),
+            ).fetchone()
+            if (
+                row is None
+                or row["state"] != "delivering"
+                or row["claim_owner"] != lease.claim_owner
+            ):
+                raise SprintInvariantError("wake lease is no longer deliverable")
+            inbox_ids = wake_seat.divert_to_inbox_in_transaction(
+                self.con, lease.message_ids, seat
+            )
+            self.con.execute(
+                "UPDATE sprint_wake_outbox SET state='cancelled',claim_owner=NULL,"
+                "claimed_at=NULL,lease_expires_at=NULL,quiet_since=NULL,"
+                "last_error=? WHERE wake_id=?",
+                (
+                    f"{wake_seat.INBOX_NOTE} ({seat} seat): shell_messages "
+                    + ",".join(f"#{i}" for i in inbox_ids),
+                    lease.wake_id,
+                ),
+            )
+        return DeliveryOutcome(lease.wake_id, "inbox", int(row["attempt_count"]))
+
     def deliver_once(
         self,
         owner: str,
@@ -1454,6 +1507,9 @@ class SprintWakeDeliveryService:
         lease = self.claim_next(owner)
         if lease is None:
             return None
+        inboxed = self._route_cli_recipient(lease)
+        if inboxed is not None:
+            return inboxed
         target_conversation_id = None
         try:
             target_conversation_id = self._resolve_conversation(lease)

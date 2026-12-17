@@ -613,3 +613,104 @@ def test_cli_launch_is_reserved_until_the_browser_chat_is_ended(launch_case):
         ] == [("dev", False)]
     finally:
         con.close()
+
+
+# ── Decision #424: an engine wake never becomes a browser turn for CLI ─────
+
+
+def _queue_turn(db_path: Path, *, sender_kind: str, sender_ref: str) -> None:
+    """The broker run's trigger message (message_id 8 in make_run)."""
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "INSERT INTO conversation_messages "
+        "(message_id,conversation_id,sender_kind,sender_ref,message_kind,body,"
+        "idempotency_key,request_hash,state) "
+        "VALUES (8,?,?,?,'prompt','Wake-message delivery.','turn-8','hash-8','queued')",
+        ("cv_" + "a" * 32, sender_kind, sender_ref),
+    )
+    con.commit()
+    con.close()
+
+
+def _recording_prepare(worktree: Path, called: list):
+    def prepare(**kwargs):
+        called.append(kwargs)
+        return SimpleNamespace(
+            cwd=str(worktree), archive_id=42, harness="codex", model="gpt-test",
+            effort="high", env={}, boot_content=None,
+        )
+    return prepare
+
+
+def _marked_liveness(pid_seat: dict[str, str]):
+    """A liveness snapshot whose single process carries one SC_SEAT marker."""
+    import wake_seat
+
+    def seats(shortname, snapshot=None):
+        return [pid_seat[shortname]] if shortname in pid_seat else []
+
+    return seats, wake_seat
+
+
+@pytest.mark.parametrize(
+    ("flavor", "live_seats", "seat"),
+    [("admin", {}, "admin"), ("dev", {"dev": "tui"}, "tui")],
+)
+def test_engine_wake_turn_for_cli_recipient_is_refused_before_any_process(
+    launch_case, monkeypatch, flavor, live_seats, seat
+):
+    db_path, worktree = launch_case
+    con = sqlite3.connect(db_path)
+    con.execute("UPDATE shells SET flavor=? WHERE shell_id=1", (flavor,))
+    con.commit()
+    con.close()
+    _queue_turn(db_path, sender_kind="engine", sender_ref="sprint-runtime")
+    seats, wake_seat = _marked_liveness(live_seats)
+    monkeypatch.setattr(wake_seat, "live_process_seats", seats)
+    # The service's own environment is not seat evidence.
+    monkeypatch.setenv("SC_SEAT", "gui")
+    called: list = []
+    preparer = ConversationLaunchPreparer(
+        db_path,
+        prepare_launch=_recording_prepare(worktree, called),
+        liveness=lambda: {"supported": True, "processes": []},
+    )
+
+    with pytest.raises(ConversationLaunchError) as refused:
+        preparer(make_run(worktree))
+
+    assert refused.value.code == wake_seat.LAUNCH_REFUSAL
+    assert f"({seat} seat)" in refused.value.detail
+    assert called == []  # nothing prepared, nothing launched
+
+
+@pytest.mark.parametrize(
+    ("sender_kind", "sender_ref", "live_seats"),
+    [
+        # GUI positive control: the same engine wake for a GUI-seat dev.
+        ("engine", "sprint-runtime", {"dev": "gui"}),
+        # A dormant dev (no live process) keeps genuine headless delivery.
+        ("engine", "sprint-runtime", {}),
+        # The FnB typing in the browser is never refused by the wake guard.
+        ("user", "1", {"dev": "tui"}),
+    ],
+)
+def test_wake_guard_leaves_gui_dormant_and_fnb_turns_alone(
+    launch_case, monkeypatch, sender_kind, sender_ref, live_seats
+):
+    db_path, worktree = launch_case
+    _queue_turn(db_path, sender_kind=sender_kind, sender_ref=sender_ref)
+    seats, wake_seat = _marked_liveness(live_seats)
+    monkeypatch.setattr(wake_seat, "live_process_seats", seats)
+    monkeypatch.setenv("SC_SEAT", "tui")
+    called: list = []
+    preparer = ConversationLaunchPreparer(
+        db_path,
+        prepare_launch=_recording_prepare(worktree, called),
+        liveness=lambda: {"supported": True, "processes": []},
+    )
+
+    _context, archive_id = preparer(make_run(worktree))
+
+    assert archive_id == 42
+    assert len(called) == 1
