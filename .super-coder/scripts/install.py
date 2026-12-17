@@ -39,6 +39,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -424,6 +425,8 @@ def roll_harness_epoch() -> str:
 # a pipe / CI we drop to plain "installing… / done" lines (no escape codes).
 
 _SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+HARNESS_INSTALL_TIMEOUT = 300  # one vendor must not block all later vendors
+HARNESS_INSTALL_CLEANUP_TIMEOUT = 5
 
 
 def _spin(name: str, label: str, stop: threading.Event, t0: float) -> None:
@@ -447,20 +450,49 @@ def _run_harness_install(name: str, cmd: str, label: str) -> tuple[int, str, int
     t0 = time.monotonic()
     if not tty:
         print(f"  · {name:9} {label}…  ($ {cmd})", flush=True)
-    proc = subprocess.Popen(["bash", "-o", "pipefail", "-c", cmd], stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True)
+    # A vendor script can spawn children which inherit the output pipe. Give
+    # the whole installer tree a session so a timeout can stop those children,
+    # then bound the drain as well in case a child escaped that session.
+    proc = subprocess.Popen(["bash", "-o", "pipefail", "-c", cmd],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            start_new_session=True)
     stop = threading.Event()
     spinner = None
     if tty:
         spinner = threading.Thread(target=_spin, args=(name, label, stop, t0), daemon=True)
         spinner.start()
-    out, _ = proc.communicate()
-    stop.set()
-    if spinner:
-        spinner.join()
-        sys.stdout.write("\r" + " " * 48 + "\r")  # wipe the spinner line
-        sys.stdout.flush()
-    return proc.returncode, out or "", int(time.monotonic() - t0)
+    timed_out = False
+    out = ""
+    try:
+        try:
+            out, _ = proc.communicate(timeout=HARNESS_INSTALL_TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                out, _ = proc.communicate(timeout=HARNESS_INSTALL_CLEANUP_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                # An unrelated process may have inherited the pipe. Closing it
+                # keeps that process from holding the refresh hostage.
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=HARNESS_INSTALL_CLEANUP_TIMEOUT)
+                partial = exc.output or b""
+                out = partial.decode(errors="replace") if isinstance(partial, bytes) else partial
+            out = (out or "") + f"\ninstaller timed out after {HARNESS_INSTALL_TIMEOUT}s"
+    finally:
+        stop.set()
+        if spinner:
+            spinner.join()
+            sys.stdout.write("\r" + " " * 48 + "\r")  # wipe the spinner line
+            sys.stdout.flush()
+    return (124 if timed_out else proc.returncode), out or "", int(time.monotonic() - t0)
 
 
 def _report_install(name: str, ok: bool, rc: int, out: str, elapsed: int,
@@ -477,6 +509,13 @@ def _report_install(name: str, ok: bool, rc: int, out: str, elapsed: int,
     print(f"    ↪ retry by hand: {cmd}")
 
 
+def _observable_harness_version(name: str) -> str | None:
+    """Use the bounded runtime version probe when this PATH can resolve it."""
+    import harness_versions
+
+    return harness_versions.probe(name)
+
+
 def update_harnesses() -> dict[str, str]:
     """Refresh all harness CLIs through their managed distributions.
 
@@ -491,11 +530,21 @@ def update_harnesses() -> dict[str, str]:
             status[name] = f"no-{tool}"
             continue
         present = _harness_installed(name)
+        before = _observable_harness_version(name) if present else None
         label = "updating" if present else "installing"
         done = "updated" if present else "installed"
         rc, out, elapsed = _run_harness_install(name, cmd, label)
         ok = rc == 0 and _harness_installed(name)
-        _report_install(name, ok, rc, out, elapsed, done, cmd)
+        observed = _observable_harness_version(name) if ok else None
+        if observed and before == observed:
+            outcome = f"installer completed; version unchanged ({observed})"
+        elif observed and before:
+            outcome = f"updated ({before} → {observed})"
+        elif observed:
+            outcome = f"{done} ({observed})"
+        else:
+            outcome = f"installer completed; version unavailable" if ok else done
+        _report_install(name, ok, rc, out, elapsed, outcome, cmd)
         status[name] = done if ok else "failed"
     global_pointer.reconcile()
     return status
