@@ -1604,13 +1604,13 @@ def test_no_wait_separates_a_confirmation_from_its_post_without_a_closed_check()
     # re-check `closed` after each one.
     request = ENGINE[ENGINE.index("  const request = async (op, label, view) => {"):
                      ENGINE.index("  paint({ discovery: null, status: null }")]
-    before_post = request[:request.index("    try { answer = await engineWithin(engineOpsRequest(url")]
+    before_post = request[:request.index("    try { answer = await engineWithin((signal) => engineOpsRequest(url")]
     waits = [line for line in before_post.splitlines() if "await " in line]
     assert waits == [
         "    if (!await engineConfirm(op, label, view.ops[op], view) || closed) {",
-        "    const state = await engineWithin(engineOpsLoad()).catch(() => null);",
+        "    const state = await engineWithin((signal) => engineOpsLoad(signal)).catch(() => null);",
     ]
-    assert "    const state = await engineWithin(engineOpsLoad()).catch(() => null);\n    if (closed) return;" in before_post
+    assert "    const state = await engineWithin((signal) => engineOpsLoad(signal)).catch(() => null);\n    if (closed) return;" in before_post
     account = function_source("renderDrawerAccount")
     assert "if (!await accountConfirmRevoke(session) || closed) return;" in account
     sign_out = account[account.index("signOut.onclick = async () => {"):account.index("const others =")]

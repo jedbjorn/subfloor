@@ -278,6 +278,19 @@ a failure), so a finished update is re-checked at once. This check runs in the
 review API, not the engine-ops service: it reads checkout files a sandbox can
 write, which the service never decides from.
 
+The Engine drawer also reads current harness versions on demand:
+
+    GET /api/engine-ops/harness-versions   (browser operator)
+
+    {"versions": {"claude": "2.1.322 (Claude Code)", "codex": null, ...},
+     "runtime": "host"}
+
+The review runtime probes only its fixed supported harness commands with
+bounded `--version` reads. This route is separate from `/api/flavor-defaults`:
+routine status reads do not start probes. A Docker harness update takes effect
+at the next restart, so versions observed in the running sandbox can still be
+the previous ones until then.
+
 ## Routes
 
 On the service, all JSON:
@@ -389,9 +402,15 @@ after a restart the GUI is talking to a new service process reading the same
 status file. A failed `update` leaves the review server down by design; the
 service stays up and reports the failure, and `./sc launch` recovers.
 
-A client should expect its connection to drop after a `202` for `restart`,
-poll the review API's `/api/health` until it answers, re-read
-`/api/engine-ops`, then read `/status`.
+A client should expect its connection to drop after a `202` for `restart`.
+The drawer follows the accepted `operation.op` and `operation.started_at` from
+that reply (or observes `/status` for an older reply without an operation),
+polls `/api/health`, re-reads `/api/engine-ops` and `/status`, and keeps
+following while work remains active. A lost POST reply is uncertain: the drawer
+checks status without sending the POST again or claiming the verb did not
+start. Each read has a deadline that aborts its pending transport and body.
+An authoritative unpinned or refused answer gives pin/refusal guidance instead
+of generic offline recovery advice.
 
 ## Running it (on the HOST — never in the sandbox)
 

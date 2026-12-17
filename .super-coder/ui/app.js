@@ -73,15 +73,18 @@ function addCopyButton(pre) {
   pre.append(btn);
 }
 
-async function api(path, method = "GET", body, extraHeaders = {}) {
+async function api(path, method = "GET", body, extraHeaders = {}, signal) {
   const r = await sessionFetch("/api" + path, {
-    method, headers: {
+    method, signal, headers: {
       ...(body ? { "Content-Type": "application/json" } : {}),
       ...extraHeaders,
     },
     body: body ? JSON.stringify(body) : undefined,
   });
-  const data = await r.json().catch(() => ({}));
+  const data = await r.json().catch((error) => {
+    if (signal?.aborted) throw error;
+    return {};
+  });
   // maintenance scripts report failure as {ok:false, output:<step trace>} with no
   // `error` key — the trace names the refusing guard and the remedy, so it is
   // the message, not statusText.
@@ -3800,10 +3803,18 @@ const ENGINE_NOT_STARTED_AFTER = 5;
 
 // Bound each read independently. An unreachable review server must not hold
 // the follower forever; a late answer is ignored by the caller.
-function engineWithin(promise) {
+function engineWithin(request) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("request timed out")), ENGINE_REQUEST_MS);
-    Promise.resolve(promise).then((value) => { clearTimeout(timer); resolve(value); },
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error("request timed out"));
+    }, ENGINE_REQUEST_MS);
+    Promise.resolve().then(() => {
+      if (controller.signal.aborted) throw new DOMException("request timed out", "AbortError");
+      return request(controller.signal);
+    }).then(
+      (value) => { clearTimeout(timer); resolve(value); },
       (error) => { clearTimeout(timer); reject(error); });
   });
 }
@@ -3825,14 +3836,17 @@ function authorityBase(url) {
 // cookie and never an Authorization header; a POST carries a JSON object
 // (the authority reads no field of it for /ops/). sign_in_required is
 // handled by sessionFetch.
-async function engineOpsRequest(base, path, method = "GET", body = {}) {
-  const init = { method, credentials: "include" };
+async function engineOpsRequest(base, path, method = "GET", body = {}, signal) {
+  const init = { method, credentials: "include", signal };
   if (method === "POST") {
     init.headers = { "Content-Type": "application/json" };
     init.body = JSON.stringify(body);
   }
   const response = await sessionFetch(base + path, init);
-  const data = await response.json().catch(() => ({}));
+  const data = await response.json().catch((error) => {
+    if (signal?.aborted) throw error;
+    return {};
+  });
   return { status: response.status, ok: response.ok, data };
 }
 
@@ -3842,14 +3856,15 @@ const ENGINE_PIN_CLI = "./sc auth origin";
 // status: /status, which needs the session. refusal: the error the service
 // gave instead of an answer (for example this page's origin is not the
 // pinned one).
-async function engineOpsLoad() {
+async function engineOpsLoad(signal) {
   let discovery = null;
-  try { discovery = await api("/engine-ops"); } catch { /* no route, or the engine is down */ }
+  try { discovery = await api("/engine-ops", "GET", undefined, {}, signal); }
+  catch { /* no route, or the engine is down */ }
   const base = authorityBase(discovery?.url);
   let auth = null, status = null, refusal = null;
   if (base) {
     try {
-      const answer = await engineOpsRequest(base, "/auth/status");
+      const answer = await engineOpsRequest(base, "/auth/status", "GET", {}, signal);
       if (answer.ok) auth = answer.data;
       else refusal = answer.data.error || null;
       if (auth && auth.pinned !== false) {
@@ -3857,8 +3872,9 @@ async function engineOpsLoad() {
           goToSignIn();
           return new Promise(() => {});
         }
-        const read = await engineOpsRequest(base, "/status");
+        const read = await engineOpsRequest(base, "/status", "GET", {}, signal);
         if (read.ok && read.data.pinned !== false) status = read.data;
+        else if (read.ok && read.data.pinned === false) auth = read.data;
         else if (!read.ok) refusal = read.data.error || null;
       }
     } catch { /* the service is not running */ }
@@ -4027,7 +4043,7 @@ function renderDrawerEngine(mount) {
         el("div", { className: "drawer-note" }, "Harness status unavailable."));
     });
     // Independent read: slow version commands never delay controls or status.
-    engineWithin(api("/engine-ops/harness-versions")).then((answer) => {
+    engineWithin((signal) => api("/engine-ops/harness-versions", "GET", undefined, {}, signal)).then((answer) => {
       observed = answer.versions || {};
       show();
     }, () => { /* older review API or an unavailable probe */ });
@@ -4099,18 +4115,28 @@ function renderDrawerEngine(mount) {
         waitTimer = setTimeout(resolve, ENGINE_FOLLOW_MS);
       });
       if (!alive()) break;
-      const healthy = await engineWithin(api("/health")).then(() => true, () => false);
-      let next = healthy ? await engineWithin(engineOpsLoad()).catch(() => null) : {
-        discovery: state.discovery, base: state.base, auth: state.auth, refusal: null,
-        status: state.base
-          ? await engineWithin(engineOpsRequest(state.base, "/status"))
-            .then((answer) => answer.ok ? answer.data : null, () => null)
-          : null,
-      };
+      const healthy = await engineWithin((signal) => api("/health", "GET", undefined, {}, signal))
+        .then(() => true, () => false);
+      let next;
+      if (healthy) next = await engineWithin((signal) => engineOpsLoad(signal)).catch(() => null);
+      else {
+        const answer = state.base
+          ? await engineWithin((signal) => engineOpsRequest(state.base, "/status", "GET", {}, signal))
+            .catch(() => null) : null;
+        next = { discovery: state.discovery, base: state.base,
+          auth: answer?.data?.pinned === false ? answer.data : state.auth,
+          refusal: answer && !answer.ok ? answer.data.error || null : null,
+          status: answer?.ok && answer.data.pinned !== false ? answer.data : null };
+      }
       if (!alive()) break;
       if (!next) next = { discovery: state.discovery, base: state.base,
         auth: state.auth, status: null, refusal: null };
       state = { ...next, discovery: next.discovery || state.discovery, base: next.base || state.base };
+      if (next.auth?.pinned === false || next.refusal) {
+        following = false;
+        paint(state);
+        return;
+      }
       if (!next.status) {
         if (++offline >= ENGINE_NOT_STARTED_AFTER) paint(state, {
           text: `Still waiting for ${op} status. Check it from the CLI.`
@@ -4192,7 +4218,7 @@ function renderDrawerEngine(mount) {
       if (!closed && painted) paint(...painted);
       return;
     }
-    const state = await engineWithin(engineOpsLoad()).catch(() => null);
+    const state = await engineWithin((signal) => engineOpsLoad(signal)).catch(() => null);
     if (closed) return;
     if (!state) { starting = false; paint(painted?.[0] || {},
       { text: "Could not reach the engine-ops service. Check its status before trying again.", tone: "warn" }); return; }
@@ -4202,7 +4228,7 @@ function renderDrawerEngine(mount) {
     following = true;
     paint(state, { text: `Starting ${op}…`, tone: "busy" });
     let answer = null;
-    try { answer = await engineWithin(engineOpsRequest(url, "/ops/" + op, "POST")); }
+    try { answer = await engineWithin((signal) => engineOpsRequest(url, "/ops/" + op, "POST", {}, signal)); }
     catch { /* no answer: handled below */ }
     starting = false;
     if (closed) return;
@@ -4218,7 +4244,7 @@ function renderDrawerEngine(mount) {
     const problem = answer?.data?.error;
     const fix = problem?.code === "gui_origin_unpinned"
       ? ` On the host, run ${problem.details?.pin_cli || ENGINE_PIN_CLI}.` : "";
-    paint(await engineWithin(engineOpsLoad()).catch(() => state), {
+    paint(await engineWithin((signal) => engineOpsLoad(signal)).catch(() => state), {
       text: `${op} was not started: ` + (problem
         ? [problem.code, problem.message].filter(Boolean).join(": ") + fix
         : "the engine-ops service did not answer."),
@@ -4227,7 +4253,7 @@ function renderDrawerEngine(mount) {
   };
 
   paint({ discovery: null, status: null }, { text: "Loading…" });
-  engineWithin(engineOpsLoad()).then((state) => {
+  engineWithin((signal) => engineOpsLoad(signal)).then((state) => {
     if (!alive()) return;
     if (state.status?.running && state.status.operation)
       follow(state, state.status.operation.op, null);

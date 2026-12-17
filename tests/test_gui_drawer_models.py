@@ -169,19 +169,19 @@ def test_models_section_shows_server_freshness_and_refreshes_on_demand():
 def test_engine_section_talks_to_the_authority_with_the_session_and_nothing_else():
     request = ENGINE[ENGINE.index("async function engineOpsRequest"):
                      ENGINE.index("const ENGINE_PIN_CLI")]
-    assert 'const init = { method, credentials: "include" };' in request
+    assert 'const init = { method, credentials: "include", signal };' in request
     assert 'init.headers = { "Content-Type": "application/json" };' in request
     assert "sessionFetch(base + path, init)" in request
     assert "Authorization" not in ENGINE.replace("never an Authorization header", "")
     # The one call site for the authority: nothing else in the file builds a
     # request to it.
     assert APP.count('credentials: "include"') == 1
-    assert 'engineOpsRequest(base, "/auth/status")' in ENGINE
+    assert 'engineOpsRequest(base, "/auth/status", "GET", {}, signal)' in ENGINE
     # Discovery goes through the review API; the verbs never do.
-    assert 'api("/engine-ops")' in ENGINE
-    assert 'engineOpsRequest(url, "/ops/" + op, "POST")' in ENGINE
+    assert 'api("/engine-ops", "GET", undefined, {}, signal)' in ENGINE
+    assert 'engineOpsRequest(url, "/ops/" + op, "POST", {}, signal)' in ENGINE
     assert 'api("/ops' not in APP and "/api/ops" not in APP
-    assert 'api("/health")' in ENGINE
+    assert 'api("/health", "GET", undefined, {}, signal)' in ENGINE
     for op, cli in [("update", "./sc update"), ("restart", "./sc restart"),
                     ("update-harnesses", "./sc update-harnesses")]:
         assert f'"{cli}"' in ENGINE and f'["{op}", "' in ENGINE
@@ -1205,7 +1205,7 @@ const running = (op, startedAt) => ({...finished(op, null, startedAt), state: "r
   finished_at: null, ok: null});
 const server = {
   health: true, route: true, serviceUp: true, post: null, defaults: null, versions: null,
-  check: null, discoveryRead: null,
+  check: null, discoveryRead: null, authRead: null, statusRead: null, healthRead: null,
   discovery: {port: 8857, url: SERVICE, up: true, up_source: "probe", runtime: "host",
     ops: HOST, recovery_cli: "./sc launch", start_cli: "./sc launch"},
   status: {ok: true, service: "engine-ops", runtime: "host", ops: HOST, recovery_cli: "./sc launch",
@@ -1245,16 +1245,16 @@ globalThis.fetch = async (url, init = {}) => {
     serviceRequests.push({path, method: init.method || "GET", credentials: init.credentials,
       headers: Object.keys(init.headers || {}), body: init.body ?? null});
     if (!server.serviceUp) throw new TypeError("Failed to fetch");
-    if (path === "/auth/status") return json(200, server.auth);
+    if (path === "/auth/status") return server.authRead ? server.authRead(init) : json(200, server.auth);
     if (!server.auth.signed_in) return json(401, SIGN_IN_REQUIRED);
-    if (path === "/status") return json(200, server.status);
-    return server.post(path);
+    if (path === "/status") return server.statusRead ? server.statusRead(init) : json(200, server.status);
+    return server.post(path, init);
   }
   apiRequests.push(url);
   if (!server.health) throw new TypeError("Failed to fetch");
-  if (url === "/api/health") return json(200, {ok: true});
+  if (url === "/api/health") return server.healthRead ? server.healthRead(init) : json(200, {ok: true});
   if (url === "/api/engine-ops")
-    return server.discoveryRead ? server.discoveryRead()
+    return server.discoveryRead ? server.discoveryRead(init)
       : server.route ? json(200, server.discovery) : json(404, {error: "not found"});
   if (url === "/api/engine-ops/update-check") return server.check
     ? server.check() : json(200, {state: "unknown"});
@@ -1684,20 +1684,167 @@ def test_hung_harness_post_is_bounded_and_does_not_repeat_the_operation():
 const timer = globalThis.setTimeout;
 globalThis.setTimeout = (fn, ms) => ms === ENGINE_REQUEST_MS
   ? setImmediate(fn) : timer(fn, ms);
-server.post = () => new Promise(() => {});
+let aborts = 0;
+server.post = (_path, init) => new Promise((_resolve, reject) => {
+  init.signal.addEventListener("abort", () => { aborts += 1;
+    reject(new DOMException("aborted", "AbortError")); }, {once: true});
+});
 (async () => {
   const mount = await open();
   press(mount, "Update harnesses");
   await settle();
   finish({view: snap(mount), posts: serviceRequests.filter((r) => r.method === "POST").length,
-    ticks});
+    ticks, aborts});
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 """
     result = run_js(script)
-    assert result["posts"] == 1 and result["ticks"] == 5
+    assert result["posts"] == 1 and result["ticks"] == 5 and result["aborts"] == 1
     assert result["view"]["banner"] == (
         "Could not confirm whether update-harnesses started. "
         "Check the operation status before trying again.")
+
+
+@needs_node
+@pytest.mark.parametrize("stage", ["fetch", "body"])
+def test_eight_hung_status_reads_are_aborted_then_one_accepted_update_recovers(stage):
+    script = ENGINE_HARNESS + r"""
+const stage = __STAGE__;
+const timer = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms) => ms === ENGINE_REQUEST_MS
+  ? setImmediate(fn) : timer(fn, ms);
+let active = false, hung = false, aborts = 0, outstanding = 0;
+const pending = (signal) => new Promise((_resolve, reject) => {
+  outstanding += 1;
+  signal.addEventListener("abort", () => { aborts += 1; outstanding -= 1;
+    reject(new DOMException("aborted", "AbortError")); }, {once: true});
+});
+server.statusRead = (init) => {
+  if (!hung) return json(200, server.status);
+  if (stage === "fetch") return pending(init.signal);
+  return {...json(200, {}), json: () => pending(init.signal)};
+};
+server.post = () => {
+  active = true;
+  server.status = {...server.status, running: true,
+    operation: running("update-harnesses", "2026-09-09T00:00:00Z")};
+  return json(202, {started: true, operation: server.status.operation});
+};
+(async () => {
+  const mount = await open();
+  onTick = (tick) => {
+    hung = active && tick <= 8;
+    if (tick === 9) server.status = {...server.status, running: false,
+      operation: finished("update-harnesses", 0, "2026-09-09T00:00:00Z")};
+  };
+  press(mount, "Update harnesses"); await settle();
+  finish({aborts, outstanding, ticks, banner: snap(mount).banner,
+    posts: serviceRequests.filter((r) => r.method === "POST").length});
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+    result = run_js(script.replace("__STAGE__", json.dumps(stage)))
+    assert result == {"aborts": 8, "outstanding": 0, "ticks": 9,
+                      "banner": "update-harnesses finished.", "posts": 1}
+
+
+@needs_node
+@pytest.mark.parametrize("route", ["discovery", "auth"])
+@pytest.mark.parametrize("stage", ["fetch", "body"])
+def test_initial_nested_reads_abort_transport_or_body(route, stage):
+    script = ENGINE_HARNESS + r"""
+const route = __ROUTE__, stage = __STAGE__;
+const timer = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms) => ms === ENGINE_REQUEST_MS
+  ? setImmediate(fn) : timer(fn, ms);
+let aborts = 0;
+const pending = (signal) => new Promise((_resolve, reject) => {
+  signal.addEventListener("abort", () => { aborts += 1;
+    reject(new DOMException("aborted", "AbortError")); }, {once: true});
+});
+const hang = (init) => stage === "fetch" ? pending(init.signal)
+  : {...json(200, {}), json: () => pending(init.signal)};
+if (route === "discovery") server.discoveryRead = hang;
+else server.authRead = hang;
+(async () => {
+  const mount = await open();
+  finish({aborts, banner: snap(mount).banner,
+    posts: serviceRequests.filter((r) => r.method === "POST").length});
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+    result = run_js(script.replace("__ROUTE__", json.dumps(route))
+                    .replace("__STAGE__", json.dumps(stage)))
+    assert result == {"aborts": 1, "posts": 0,
+                      "banner": "Engine status did not answer. Check the engine-ops service and reopen this drawer."}
+
+
+@needs_node
+def test_follow_aborts_hung_health_read_then_recovers_without_repost():
+    script = ENGINE_HARNESS + r"""
+const timer = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms) => ms === ENGINE_REQUEST_MS
+  ? setImmediate(fn) : timer(fn, ms);
+let aborts = 0;
+server.healthRead = (init) => ticks === 1 ? new Promise((_resolve, reject) => {
+  init.signal.addEventListener("abort", () => { aborts += 1;
+    reject(new DOMException("aborted", "AbortError")); }, {once: true});
+}) : json(200, {ok: true});
+server.post = () => {
+  server.status = {...server.status, running: true,
+    operation: running("update-harnesses", "2026-09-10T00:00:00Z")};
+  return json(202, {started: true, operation: server.status.operation});
+};
+(async () => {
+  const mount = await open();
+  onTick = (tick) => { if (tick === 2) server.status = {...server.status, running: false,
+    operation: finished("update-harnesses", 0, "2026-09-10T00:00:00Z")}; };
+  press(mount, "Update harnesses"); await settle();
+  finish({aborts, ticks, banner: snap(mount).banner,
+    posts: serviceRequests.filter((r) => r.method === "POST").length});
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+    assert run_js(script) == {"aborts": 1, "ticks": 2,
+                              "banner": "update-harnesses finished.", "posts": 1}
+
+
+@needs_node
+@pytest.mark.parametrize("condition", ["unpinned", "unpinned_status", "refused"])
+@pytest.mark.parametrize("review_down", [False, True])
+def test_follow_uses_authoritative_pin_or_refusal_guidance(condition, review_down):
+    script = ENGINE_HARNESS + r"""
+const condition = __CONDITION__, reviewDown = __REVIEW_DOWN__;
+server.post = () => {
+  server.status = {...server.status, running: true,
+    operation: running("update-harnesses", "2026-10-10T00:00:00Z")};
+  return json(202, {started: true, operation: server.status.operation});
+};
+(async () => {
+  const mount = await open();
+  onTick = (tick) => {
+    if (tick !== 1) return;
+    if (reviewDown) server.health = false;
+    if (condition === "unpinned" || condition === "unpinned_status") {
+      const unpinned = {...server.auth, pinned: false, reason: "Origin pin was removed.",
+        pin_cli: "./sc auth origin", setup_cli: null};
+      if (condition === "unpinned") server.auth = unpinned;
+      if (reviewDown || condition === "unpinned_status")
+        server.statusRead = () => json(200, unpinned);
+    } else if (reviewDown) server.statusRead = () =>
+      json(403, {error: {code: "origin_refused", message: "wrong origin"}});
+    else server.authRead = () =>
+      json(403, {error: {code: "origin_refused", message: "wrong origin"}});
+  };
+  press(mount, "Update harnesses"); await settle();
+  finish({view: snap(mount), ticks,
+    posts: serviceRequests.filter((r) => r.method === "POST").length});
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+    result = run_js(script.replace("__CONDITION__", json.dumps(condition))
+                    .replace("__REVIEW_DOWN__", json.dumps(review_down)))
+    assert result["ticks"] == 1 and result["posts"] == 1
+    assert result["view"]["banner"] == (
+        "Origin pin was removed. On the host, run ./sc auth origin."
+        if condition.startswith("unpinned")
+        else "The host authority refused this page: origin_refused: wrong origin")
+    assert [control["disabled"] for control in result["view"]["controls"]] == [True] * 3
 
 
 @needs_node
