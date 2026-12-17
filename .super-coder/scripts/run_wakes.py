@@ -40,14 +40,18 @@ def record_enqueue_in_transaction(con, message_id, native_ref):
     ).fetchone()
     if message["sprint_id"] is not None or message["declared_type"] != "re-enter":
         return
-    # Binding a fact to a turn (first delivery or a busy retry) also clears
-    # the retry schedule that belonged to the previous turn; the busy counters
-    # stay with the fact.
+    # A fact's owner only ever moves forward, to a newer turn (a busy retry)
+    # while its receipt is open; a replayed or late binding to an older turn
+    # never overwrites it. Moving also clears the retry schedule that belonged
+    # to the previous turn; the busy counters stay with the fact.
     con.execute(
         "INSERT INTO engine_wake_receipts(message_id,conversation_message_id) "
         "VALUES(?,?) ON CONFLICT(message_id) DO UPDATE SET "
         "conversation_message_id=excluded.conversation_message_id,"
-        "retry_at=NULL,last_error=NULL",
+        "retry_at=NULL,last_error=NULL "
+        "WHERE engine_wake_receipts.settled_at IS NULL AND ("
+        "engine_wake_receipts.conversation_message_id IS NULL OR "
+        "excluded.conversation_message_id>engine_wake_receipts.conversation_message_id)",
         (message_id, int(native_ref.split(":")[1])),
     )
 

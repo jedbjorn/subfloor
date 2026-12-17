@@ -7,6 +7,7 @@ live registry, and performs the native enqueue outside database transactions.
 """
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import json
 import os
@@ -85,6 +86,9 @@ class WakeLease:
     idempotency_key: str
     attempt_number: int
     claim_owner: str
+    # Facts of this lease an earlier turn already owns (bound receipt); they
+    # get no new turn.
+    bound_message_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1272,29 +1276,15 @@ class SprintWakeDeliveryService:
                     owner,
                 ),
             )
-            # A prior attempt's turn already carried these engine-wide facts
-            # to its end (receipt consumed or blocked): never sent again.
-            handled = self._handled_by_prior_turn(
+            # An engine receipt (open or settled) names the turn that owns a
+            # fact: only facts no turn owns yet are ever enqueued again.
+            bound = self._bound_to_prior_turn(
                 [int(m["message_id"]) for m in messages if m["sprint_id"] is None]
             )
             sendable = [
                 message for message in messages
-                if int(message["message_id"]) not in handled
+                if int(message["message_id"]) not in bound
             ]
-            if sendable and len(sendable) < len(messages):
-                # A recovered lease whose earlier turn already carried some
-                # facts settles just those; newer facts move to a fresh wake
-                # of their own, never re-sent under this wake's turn keys.
-                self._hold_on_pending_wake(
-                    row,
-                    [int(message["message_id"]) for message in sendable],
-                    "after-handled",
-                )
-                messages = [
-                    message for message in messages
-                    if int(message["message_id"]) in handled
-                ]
-                sendable = []
             message_ids = tuple(int(message["message_id"]) for message in messages)
             turns: list[list[sqlite3.Row]] = []
             for message in sendable:
@@ -1337,18 +1327,44 @@ class SprintWakeDeliveryService:
                 idempotency_key=str(row["idempotency_key"]),
                 attempt_number=int(row["attempt_count"]) + 1,
                 claim_owner=owner,
+                bound_message_ids=tuple(sorted(bound)),
             )
 
-    def _handled_by_prior_turn(self, engine_ids: list[int]) -> set[int]:
-        """Engine-wide facts whose receipt is settled (consumed or blocked)."""
+    def _move_unbound_to_fresh_wake(self, lease: WakeLease) -> None:
+        with db_driver.write_transaction(self.con, "wake.recovered.move_unbound"):
+            row = self.con.execute(
+                "SELECT wake_id,receiver_shell_id,state,claim_owner "
+                "FROM sprint_wake_outbox WHERE wake_id=?",
+                (lease.wake_id,),
+            ).fetchone()
+            if (
+                row is None
+                or row["state"] != "delivering"
+                or row["claim_owner"] != lease.claim_owner
+            ):
+                raise SprintInvariantError("wake lease is no longer deliverable")
+            self._hold_on_pending_wake(
+                row,
+                [i for i in lease.message_ids if i not in lease.bound_message_ids],
+                "after-bound",
+            )
+
+    def _bound_to_prior_turn(self, engine_ids: list[int]) -> set[int]:
+        """Engine-wide facts a queued turn already owns.
+
+        The receipt is bound in the transaction that queued the turn and moves
+        only to a newer busy retry, so it names the owner whether that turn is
+        pending, running, consumed or blocked. Such a fact is never enqueued
+        again: the owner turn and reconciliation account for it.
+        """
         if not engine_ids:
             return set()
         marks = ",".join("?" for _ in engine_ids)
         return {
             int(row[0])
             for row in self.con.execute(
-                "SELECT message_id FROM engine_wake_receipts WHERE settled_at "
-                "IS NOT NULL AND message_id IN (" + marks + ")",
+                "SELECT message_id FROM engine_wake_receipts WHERE "
+                "conversation_message_id IS NOT NULL AND message_id IN (" + marks + ")",
                 engine_ids,
             )
         }
@@ -1737,11 +1753,22 @@ class SprintWakeDeliveryService:
         inboxed = self._route_cli_recipient(lease)
         if inboxed is not None:
             return inboxed
+        if lease.prompts and lease.bound_message_ids:
+            # A recovered lease whose earlier turns own some facts settles
+            # just those; the unbound ones move to a fresh wake of their own,
+            # never sent under this wake's turn keys.
+            self._move_unbound_to_fresh_wake(lease)
+            lease = dataclasses.replace(
+                lease,
+                message_ids=lease.bound_message_ids,
+                prompts=(),
+                turn_message_ids=(),
+            )
         target_conversation_id = None
         native_run_ref = None
         try:
-            # A recovered lease whose facts a prior attempt's turn already
-            # carried to the end has nothing to send and opens no chat.
+            # A recovered lease whose facts prior turns already own has
+            # nothing to send and opens no chat.
             if lease.prompts:
                 target_conversation_id = self._resolve_conversation(lease)
             # The last turn carries the wake's own key so turn evidence and

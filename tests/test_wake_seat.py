@@ -874,6 +874,114 @@ def test_busy_retry_queued_by_a_dead_worker(wake_db, monkeypatch, seat):
         assert broker.claim_next("broker").message_id == retry
 
 
+@pytest.mark.parametrize("seat", ["gui", "tui"])
+def test_recovery_enqueues_only_facts_no_turn_owns(wake_db, tmp_path, seat):
+    """A stopped worker queued A and B; A was consumed, B still waits; N is
+    new. Recovery gives only N a new turn: GUI keeps B's own turn, a late
+    CLI withdraws it and inboxes B and N once; A is never sent again."""
+    from datetime import datetime, timedelta, timezone
+
+    path, con, seats = wake_db
+    a = _fact(con, key="pr-a", body="Fact A")
+    b = _fact(con, key="pr-b", body="Fact B")
+    now = datetime.now(timezone.utc)
+    _crash_after(path, con, "enqueued", now, turns=2)
+    _run_turn(path, tmp_path, consumed=True)  # the broker consumes A's turn
+    run_wakes.reconcile(con)
+    n = _fact(con, key="pr-n", body="Fact N")
+    seats["DEV"] = [seat]
+    recovery = delivery.SprintWakeDeliveryService(
+        con, now=lambda: now + timedelta(seconds=61))
+    while recovery.deliver_once("after-crash", _engine_enqueue(path)):
+        pass
+    run_wakes.reconcile(con)
+
+    def turns_carrying(fact):
+        return _count(con, "SELECT count(*) FROM conversation_messages "
+                      "WHERE body LIKE ?", f"%wake_message #{fact.message_id} %")
+
+    assert turns_carrying(a) == 1
+    assert turns_carrying(b) == 1
+    inbox = sorted(r[0] for r in con.execute("SELECT body FROM shell_messages"))
+    if seat == "gui":
+        assert turns_carrying(n) == 1
+        assert inbox == []
+        queued = [r[0] for r in con.execute(
+            "SELECT body FROM conversation_messages WHERE state='queued' "
+            "ORDER BY message_id")]
+        assert len(queued) == 2 and "Fact B" in queued[0] and "Fact N" in queued[1]
+    else:
+        assert turns_carrying(n) == 0
+        assert inbox == ["Fact B", "Fact N"]
+        assert BrokerStore(path).claim_next("broker") is None
+    assert _count(con, "SELECT count(*) FROM wake_message "
+                  "WHERE delivered_at IS NULL") == 0
+    assert recovery.deliver_once("again", _engine_enqueue(path)) is None
+
+
+def test_lease_recovery_keeps_a_busy_retry_as_the_owner(wake_db, monkeypatch):
+    """The first turn met SHELL_BUSY after its worker died; the pulse queues
+    the retry before recovering the lease. Recovery leaves the retry as the
+    fact's owner, and a later terminal routes it to the inbox once."""
+    from datetime import datetime, timedelta, timezone
+
+    path, con, seats = wake_db
+    fact = _fact(con, key="pr-green", body="PR green")
+    now = datetime.now(timezone.utc)
+    _crash_after(path, con, "enqueued", now)
+    broker = BrokerStore(path)
+    first = broker.claim_next("broker")
+    broker.finish_run(first.run_id, "failed", error_code="SHELL_BUSY",
+                      event_type="run.failed")
+    run_wakes.reconcile(con, now=now)
+    run_wakes.reconcile(con, now=now + timedelta(seconds=16))  # queues the retry
+    retry = con.execute("SELECT conversation_message_id FROM engine_wake_receipts "
+                        "WHERE message_id=?", (fact.message_id,)).fetchone()[0]
+    assert retry != first.message_id
+    recovery = delivery.SprintWakeDeliveryService(
+        con, now=lambda: now + timedelta(seconds=61))
+    while recovery.deliver_once("after-crash", _engine_enqueue(path)):
+        pass
+
+    assert con.execute("SELECT conversation_message_id FROM engine_wake_receipts "
+                       "WHERE message_id=?", (fact.message_id,)).fetchone()[0] == retry
+    assert _count(con, "SELECT count(*) FROM conversation_messages") == 2
+    seats["DEV"] = ["tui"]
+    run_wakes.reconcile(con, now=now + timedelta(seconds=62))
+    assert [r[0] for r in con.execute("SELECT body FROM shell_messages")] == ["PR green"]
+    assert broker.claim_next("broker") is None
+
+
+def test_receipt_owner_only_moves_forward_while_open(wake_db):
+    _, con, _ = wake_db
+    fact = _fact(con)
+    chat = con.execute(
+        "INSERT INTO conversations (conversation_id,shell_id,owner_user_id,harness,"
+        "worktree,creation_idempotency_key,creation_request_hash) VALUES "
+        "('cv_owner',1,1,'codex','/w','owner','h') RETURNING conversation_id"
+    ).fetchone()[0]
+    turns = [con.execute(
+        "INSERT INTO conversation_messages (conversation_id,sender_kind,sender_ref,"
+        "message_kind,body,idempotency_key,request_hash,state) VALUES "
+        "(?,'engine','sprint-runtime','prompt','b',?,'h','queued') RETURNING message_id",
+        (chat, f"k{i}")).fetchone()[0] for i in range(3)]
+    con.commit()
+
+    def bind(turn):
+        with db_driver.write_transaction(con, "test.bind"):
+            run_wakes.record_enqueue_in_transaction(
+                con, fact.message_id, f"conversation-message:{turn}")
+        return con.execute("SELECT conversation_message_id FROM engine_wake_receipts "
+                           "WHERE message_id=?", (fact.message_id,)).fetchone()[0]
+
+    assert bind(turns[1]) == turns[1]
+    assert bind(turns[0]) == turns[1]  # a replayed older binding is ignored
+    assert bind(turns[2]) == turns[2]  # a newer (retry) owner takes over
+    con.execute("UPDATE engine_wake_receipts SET settled_at=datetime('now')")
+    con.commit()
+    assert bind(turns[1]) == turns[2]  # a settled owner never changes
+
+
 def _operator_prompt_behind_refusal(path, con, seats, *, error_code=None):
     import conversation_routes
 
