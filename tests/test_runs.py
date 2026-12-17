@@ -39,6 +39,7 @@ import shell_liveness
 import sprint_message_delivery as delivery
 import sprint_runtime
 import test_sprint_work_dispatch as sprint_fixture
+import wake_seat
 from conversation_launch import ConversationLaunchPreparer
 from sprint_message_delivery import SprintMessageStore, SprintWakeDeliveryService
 from test_conversation_broker import ConversationBrokerCase, FakeAdapter
@@ -1413,6 +1414,278 @@ class RunContinuationTest(ApiFixture, ConversationBrokerCase):
         self.assertEqual(
             con.execute("SELECT attempts FROM engine_wake_failures").fetchone()[0], 7
         )
+
+
+class _GuardPassed(Exception):
+    """The launch preparer cleared the CLI-seat guard and would prepare."""
+
+
+class CliSeatWakeTest(ApiFixture, ConversationBrokerCase):
+    """Flag #823 / decision #424: an engine wake for a CLI recipient (Admin, or
+    a shell with a live SC_SEAT=tui process) never starts a browser turn; it
+    lands once in the inbox. GUI recipients keep their browser wake."""
+
+    def setUp(self):
+        super().setUp()
+        con = self.connect()
+        con.execute("UPDATE shells SET api_key=? WHERE shell_id=1", (TOKEN,))
+        con.commit()
+        con.close()
+        self.start_api()
+        # Authoritative seat evidence: the launcher's SC_SEAT marker on the
+        # recipient's live processes, stubbed here per shortname.
+        self.seats: dict[str, list[str]] = {}
+        seats = mock.patch.object(
+            wake_seat,
+            "live_process_seats",
+            lambda name, snapshot=None: list(self.seats.get(name, [])),
+        )
+        seats.start()
+        self.addCleanup(seats.stop)
+        # The API service's own environment is never seat evidence.
+        env = mock.patch.dict(os.environ, {"SC_SEAT": "gui"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.busy = {"busy": False}
+        self.con = self.connect()
+        self.addCleanup(self.con.close)
+
+    def preparer(self):
+        native = ConversationLaunchPreparer(
+            self.db_path,
+            prepare_launch=lambda **_: (_ for _ in ()).throw(_GuardPassed()),
+            liveness_retries=0,
+            liveness=lambda: {
+                "supported": True,
+                "processes": [
+                    {"pid": os.getpid(), "shortname": "sh1",
+                     "orphaned": False, "claimed": False}
+                ] if self.busy["busy"] else [],
+            },
+        )
+
+        def prepare(run):
+            try:
+                native(run)
+            except _GuardPassed:
+                return run.context(), None
+            raise AssertionError("the native preparer must refuse or pass")
+
+        return prepare
+
+    def settle(self, broker):
+        broker.notify()
+        self.assertTrue(broker.wait_idle(3))
+
+    def inbox(self):
+        return self.con.execute(
+            "SELECT kind,body,from_shell_id FROM shell_messages "
+            "WHERE to_shell_id=1 ORDER BY message_id"
+        ).fetchall()
+
+    def chat_turns(self, chat):
+        return self.con.execute(
+            "SELECT count(*) FROM conversation_messages WHERE conversation_id=?",
+            (chat,),
+        ).fetchone()[0]
+
+    def pr_wake(self, key="pr-transition:t1:shell:1"):
+        return SprintMessageStore(self.con).send_to_shell(
+            1,
+            message_kind="notification",
+            body="GitHub PR event: repository=acme/repo, number=42, event=green.",
+            idempotency_key=key,
+            declared_type="re-enter",
+        )
+
+    def assert_no_browser_work(self, adapter, chat):
+        self.assertEqual(adapter.started, 0)
+        self.assertEqual(adapter.resumed, 0)
+        self.assertEqual(self.chat_turns(chat), 0)
+        self.assertEqual(
+            self.con.execute("SELECT count(*) FROM conversation_runs").fetchone()[0], 0
+        )
+        self.assertEqual(
+            self.con.execute(
+                "SELECT chat_id FROM active_shell_chats WHERE shell_id=1"
+            ).fetchone()[0],
+            chat,
+        )
+        self.assertEqual(
+            self.con.execute(
+                "SELECT state FROM conversations WHERE conversation_id=?", (chat,)
+            ).fetchone()[0],
+            "idle",
+        )
+        self.assertIsNone(self.registry_pid())
+
+    def test_cli_dev_job_outcome_lands_in_inbox_once_without_browser_turn(self):
+        self.seats = {"sh1": ["tui"]}
+        chat = self.add_conversation(state="idle")
+        # No client-side inbox hint: the engine decides from the recipient.
+        row = self.terminal(self.register())
+        adapter = FakeAdapter()
+        broker = self.start_broker(lambda _: adapter, launch_preparer=self.preparer())
+        runtime = sprint_runtime.SprintRuntimeService(self.db_path)
+
+        runtime.pulse_once()
+        self.settle(broker)
+        runtime.pulse_once()
+        self.settle(broker)
+
+        self.assert_no_browser_work(adapter, chat)
+        result = job.ledger_run(str(row["run_id"]))
+        self.assertEqual(result["wake_state"], "none")
+        self.assertIsNone(result["last_error"])
+        inbox = self.inbox()
+        self.assertEqual(len(inbox), 1)  # the run's own inbox row, no duplicate
+        self.assertEqual(inbox[0]["kind"], "result")
+        self.assertIn(f"Run {row['run_id']}", inbox[0]["body"])
+        outbox = self.con.execute(
+            "SELECT state,last_error FROM sprint_wake_outbox"
+        ).fetchone()
+        self.assertEqual(outbox["state"], "cancelled")
+        self.assertIn("CLI inbox", outbox["last_error"])
+        self.assertEqual(
+            self.con.execute("SELECT count(*) FROM sprint_wake_attempts").fetchone()[0],
+            0,
+        )
+
+    def test_gui_dev_positive_control_still_gets_its_browser_wake(self):
+        self.seats = {"sh1": ["gui"]}
+        os.environ["SC_SEAT"] = "tui"  # still not evidence
+        chat = self.add_conversation(state="idle")
+        self.pr_wake()
+        adapter = FakeAdapter()
+        broker = self.start_broker(lambda _: adapter, launch_preparer=self.preparer())
+
+        sprint_runtime.SprintRuntimeService(self.db_path).pulse_once()
+        broker.notify()
+        wait_for(lambda: adapter.started == 1)
+        self.assertTrue(broker.wait_idle(3))
+
+        self.assertEqual(self.chat_turns(chat), 1)
+        self.assertEqual(self.inbox(), [])
+        self.assertEqual(
+            self.con.execute("SELECT state FROM sprint_wake_outbox").fetchone()[0],
+            "delivered",
+        )
+
+    def test_admin_pr_wake_and_jobs_never_reach_the_browser(self):
+        self.con.execute("UPDATE shells SET flavor='admin' WHERE shell_id=1")
+        self.con.commit()
+        chat = self.add_conversation(state="idle")  # a stale pre-fix chat
+        self.pr_wake()
+        registered = self.register(registration_key="admin-job")
+        self.assertEqual(registered["inbox_only"], 1)
+        finished = self.terminal(registered)
+        self.assertEqual(finished["wake_state"], "none")
+        self.assertIsNone(finished["message_id"])
+        adapter = FakeAdapter()
+        broker = self.start_broker(lambda _: adapter, launch_preparer=self.preparer())
+
+        sprint_runtime.SprintRuntimeService(self.db_path).pulse_once()
+        self.settle(broker)
+
+        self.assert_no_browser_work(adapter, chat)
+        bodies = [r["body"] for r in self.inbox()]
+        self.assertEqual(len(bodies), 2)
+        self.assertTrue(bodies[0].startswith("Run "))
+        self.assertTrue(bodies[1].startswith("GitHub PR event:"))
+        # `sc job start` reports the ledger's routing, not a browser wake.
+        env = {k: v for k, v in self.env.items() if k != "SC_SEAT"}
+        started = self.cli("start", "--label", "adm", "--", "sh", "-c", "exit 0", env=env)
+        self.assertEqual(started.returncode, 0, started.stderr + started.stdout)
+        self.assertIn("completion goes to your inbox", started.stdout)
+        self.assertNotIn("completion wakes you", started.stdout)
+
+    def test_wake_queued_before_a_terminal_opened_is_refused_then_inboxed(self):
+        self.seats = {"sh1": ["gui"]}
+        chat = self.add_conversation(state="idle")
+        sent = self.pr_wake()
+        sprint_runtime.SprintRuntimeService(self.db_path).pulse_once()
+        self.assertEqual(self.chat_turns(chat), 1)  # pending browser work
+        self.seats = {"sh1": ["tui"]}  # the FnB opened a CLI session
+        adapter = FakeAdapter()
+        broker = self.start_broker(lambda _: adapter, launch_preparer=self.preparer())
+        broker.notify()
+        wait_for(lambda: self.con.execute(
+            "SELECT 1 FROM conversation_runs WHERE error_code IS NOT NULL").fetchone())
+        self.assertTrue(broker.wait_idle(3))
+        self.assertEqual(
+            self.con.execute("SELECT error_code FROM conversation_runs").fetchone()[0],
+            wake_seat.LAUNCH_REFUSAL,
+        )
+
+        now = datetime.now(timezone.utc)
+        run_wakes.reconcile(self.con, now=now)
+        self.seats = {}  # the terminal closed: still no delayed browser boot
+        for later in (16, 400, 4000):
+            run_wakes.reconcile(self.con, now=now + timedelta(seconds=later))
+            self.settle(broker)
+
+        self.assertEqual(adapter.started, 0)
+        self.assertEqual(self.chat_turns(chat), 1)
+        self.assertEqual(
+            self.con.execute("SELECT count(*) FROM conversation_runs").fetchone()[0], 1
+        )
+        receipt = self.con.execute(
+            "SELECT settled_at,blocked_reason FROM engine_wake_receipts WHERE message_id=?",
+            (sent.message_id,),
+        ).fetchone()
+        self.assertIsNotNone(receipt["settled_at"])
+        self.assertIsNone(receipt["blocked_reason"])
+        inbox = self.inbox()
+        self.assertEqual(len(inbox), 1)
+        self.assertTrue(inbox[0]["body"].startswith("GitHub PR event:"))
+
+    def test_one_pulse_settles_every_cli_recipient_and_keeps_delivering(self):
+        self.seats = {"sh1": ["tui"], "sh2": ["gui"]}
+        gui_chat = self.add_conversation(shell_id=2, state="idle")
+        self.pr_wake()
+        SprintMessageStore(self.con).send_to_shell(
+            2, message_kind="notification", body="gui fact",
+            idempotency_key="gui-after-cli", declared_type="re-enter",
+        )
+        delivered = []
+        runtime = sprint_runtime.SprintRuntimeService(
+            self.db_path,
+            deliver=lambda chat, _prompt, _key: delivered.append(chat) or "native",
+        )
+        runtime.pulse_once()
+        self.assertEqual(
+            [("cancelled", 1), ("delivered", 2)],
+            [tuple(r) for r in self.con.execute(
+                "SELECT state,receiver_shell_id FROM sprint_wake_outbox ORDER BY wake_id")],
+        )
+        self.assertEqual(delivered, [gui_chat])
+
+    def test_busy_retry_for_a_cli_recipient_is_inboxed_not_replayed(self):
+        self.busy["busy"] = True  # an unmarked holder: plain SHELL_BUSY
+        chat = self.add_conversation(state="idle")
+        row = self.terminal(self.register())
+        adapter = FakeAdapter()
+        broker = self.start_broker(lambda _: adapter, launch_preparer=self.preparer())
+        sprint_runtime.SprintRuntimeService(self.db_path).pulse_once()
+        broker.notify()
+        wait_for(lambda: self.con.execute(
+            "SELECT 1 FROM conversation_runs WHERE error_code IS NOT NULL").fetchone())
+        self.assertTrue(broker.wait_idle(3))
+        now = datetime.now(timezone.utc)
+        run_wakes.reconcile(self.con, now=now)
+        self.assertEqual(job.ledger_run(str(row["run_id"]))["wake_state"], "pending")
+
+        self.seats = {"sh1": ["tui"]}  # the holder is a marked CLI session
+        self.busy["busy"] = False
+        for later in (16, 400):
+            run_wakes.reconcile(self.con, now=now + timedelta(seconds=later))
+            self.settle(broker)
+
+        self.assertEqual(adapter.started, 0)
+        self.assertEqual(self.chat_turns(chat), 1)
+        result = job.ledger_run(str(row["run_id"]))
+        self.assertEqual(result["wake_state"], "none")
+        self.assertEqual(len(self.inbox()), 1)
 
 
 class RunPulseIsolationTest(sprint_fixture.SprintWorkDispatchCase):
