@@ -6,7 +6,9 @@ import io
 import json
 import multiprocessing
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,11 +18,14 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / ".super-coder" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import install
 import instance_state
 import migrate
 import rebuild
+import rollback
 import snapshot
 import state_relocation
+import update
 sys.path.insert(0, str(ROOT / ".super-coder" / "api"))
 import server
 
@@ -81,6 +86,279 @@ class RelocationFixture(unittest.TestCase):
             proc_root=self.base / "empty-proc",
             **kwargs,
         )
+
+
+class UpdateRestorePointTests(RelocationFixture):
+    def setUp(self):
+        super().setUp()
+        os.environ["XDG_STATE_HOME"] = str(self.state_home)
+        os.environ.pop("SC_DB_BACKUP_DIR", None)
+        self.enterContext(mock.patch.multiple(
+            update, ENGINE=self.engine, REPO_ROOT=self.repo, DB_PATH=self.legacy,
+            stop_docker_review_server=mock.Mock(return_value=None),
+            stop_pm2_review_server=mock.Mock(return_value=None),
+            stop_host_review_server=mock.Mock(return_value=None),
+            restart_review_servers=mock.Mock(),
+        ))
+        self.enterContext(mock.patch.multiple(
+            rebuild, REPO_ROOT=self.repo, DB_PATH=self.legacy, SNAPSHOT=self.state.snapshot
+        ))
+        self.enterContext(mock.patch.multiple(
+            snapshot, DB_PATH=self.legacy, OUT_PATH=self.state.snapshot
+        ))
+        self.enterContext(mock.patch.object(rollback, "REPO_ROOT", self.repo))
+        self.enterContext(mock.patch.object(state_relocation, "refuse_live_database_owners"))
+        self.migrate = self.enterContext(mock.patch.object(migrate, "migrate"))
+        self.backup = self.enterContext(mock.patch.object(
+            rebuild, "backup_existing", wraps=rebuild.backup_existing
+        ))
+
+    def assert_cutover(self, *, ordinary_backup: bool):
+        update.migrate_with_service_cutover()
+        self.migrate.assert_called_once_with(str(self.state.database), backup=False)
+        self.assertFalse(self.legacy.exists())
+        restore = rollback.latest_db_restore_point()
+        self.assertIsNotNone(restore)
+        with contextlib.closing(sqlite3.connect(restore.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("SELECT value FROM payload").fetchone(), ("current",))
+        if ordinary_backup:
+            self.backup.assert_called_once_with(prefix="preupdate")
+        else:
+            self.backup.assert_not_called()
+            self.assertEqual(list(self.state.backups.glob("shell_db.preupdate.*.db")), [restore])
+
+    def test_fresh_relocation_supplies_the_only_backup(self):
+        self.create_database(value="current")
+        self.assert_cutover(ordinary_backup=False)
+
+    def test_regular_private_update_takes_one_backup(self):
+        self.create_database(self.state.database, "current")
+        self.assert_cutover(ordinary_backup=True)
+
+    def advance_private(self):
+        with contextlib.closing(sqlite3.connect(self.state.database)) as db, db:
+            db.execute("UPDATE payload SET value='current'")
+
+    def test_private_receipt_without_stray_needs_a_new_backup(self):
+        self.create_database(value="old")
+        self.relocate()
+        self.advance_private()
+        self.assert_cutover(ordinary_backup=True)
+
+    def test_discarding_blank_stray_needs_a_new_backup(self):
+        self.create_database(value="old")
+        self.relocate()
+        self.advance_private()
+        sqlite3.connect(self.legacy).close()
+        self.assert_cutover(ordinary_backup=True)
+
+    def test_retry_after_auxiliary_failure_needs_a_new_backup(self):
+        self.create_database(value="old")
+        with mock.patch.object(
+            state_relocation, "_relocate_auxiliary_state", side_effect=OSError("interrupted")
+        ), self.assertRaisesRegex(OSError, "interrupted"):
+            self.relocate()
+        self.assertTrue(self.legacy.exists())
+        self.advance_private()
+        self.assert_cutover(ordinary_backup=True)
+
+    def test_conflicting_stray_stops_before_backup_and_migration(self):
+        self.create_database(value="old")
+        self.relocate()
+        self.advance_private()
+        self.create_database(value="unrelated")
+        with self.assertRaisesRegex(SystemExit, "conflicting complete"):
+            update.migrate_with_service_cutover()
+        self.assertTrue(self.legacy.exists())
+        self.backup.assert_not_called()
+        self.migrate.assert_not_called()
+
+    def interrupt_publication(self):
+        self.create_database(value="current")
+        with self.assertRaisesRegex(state_relocation.RelocationError, "after relocation receipt"):
+            self.relocate(failpoint="after_receipt")
+        return Path(json.loads(self.state.relocation_receipt.read_text())["backup"])
+
+    def test_publishing_recovery_can_import_update(self):
+        self.interrupt_publication()
+        for name in ("scripts", "render"):
+            shutil.copytree(ROOT / ".super-coder" / name, self.engine / name)
+        result = subprocess.run(
+            [sys.executable, "-c", "import update"], cwd=self.engine / "scripts",
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_publishing_reuses_verified_backup_even_without_legacy(self):
+        self.interrupt_publication()
+        self.legacy.unlink()
+        self.assert_cutover(ordinary_backup=False)
+
+    def test_publishing_reuses_verified_backup_with_legacy(self):
+        self.interrupt_publication()
+        self.assert_cutover(ordinary_backup=False)
+
+    def test_publishing_with_missing_backup_takes_a_new_one(self):
+        self.interrupt_publication().unlink()
+        self.assert_cutover(ordinary_backup=True)
+
+    def test_publishing_with_stale_backup_takes_a_new_one(self):
+        backup = self.interrupt_publication()
+        with contextlib.closing(sqlite3.connect(backup)) as db, db:
+            db.execute("UPDATE payload SET value='old'")
+        self.assert_cutover(ordinary_backup=True)
+
+    def test_publishing_with_corrupt_backup_takes_a_new_one(self):
+        self.interrupt_publication().write_bytes(b"corrupt")
+        self.assert_cutover(ordinary_backup=True)
+
+    def test_publishing_backup_superseded_in_rollback_selection(self):
+        os.utime(self.interrupt_publication(), ns=(1, 1))
+        stale = self.create_database(self.state.backups / "shell_db.preupdate.other.db", "old")
+        os.utime(stale, ns=(2, 2))
+        self.assert_cutover(ordinary_backup=True)
+
+    def test_preupdate_retention_keeps_current_backup_after_clock_rollback(self):
+        self.create_database(self.state.database, "current")
+        old = [
+            self.state.backups / f"shell_db.preupdate.20990101_0123{i:02d}.db"
+            for i in range(rebuild.KEEP_BACKUPS)
+        ]
+        for path in reversed(old):
+            self.create_database(path, "old")
+            os.utime(path, (10, 10))
+
+        self.assert_cutover(ordinary_backup=True)
+        retained = set(self.state.backups.glob("shell_db.preupdate.*.db"))
+        self.assertEqual(len(retained), rebuild.KEEP_BACKUPS)
+        self.assertEqual(set(old) - retained, {old[0]})
+
+    def test_shadowed_new_backup_refuses_before_migration(self):
+        self.create_database(self.state.database, "current")
+        stale = self.create_database(self.state.backups / "shell_db.preupdate.old.db", "old")
+        future = stale.stat().st_mtime + 3600
+        os.utime(stale, (future, future))
+        self.assertEqual(rollback.latest_db_restore_point(), stale)
+        with self.assertRaisesRegex(SystemExit, "rollback would not select") as refused:
+            update.migrate_with_service_cutover()
+        self.migrate.assert_not_called()
+        update.restart_review_servers.assert_not_called()
+        self.assertEqual(rollback.latest_db_restore_point(), stale)
+        (new,) = set(self.state.backups.glob("shell_db.preupdate.*.db")) - {stale}
+        for path, expected in ((stale, "old"), (new, "current")):
+            with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                self.assertEqual(db.execute("SELECT value FROM payload").fetchone(), (expected,))
+        message = str(refused.exception)
+        self.assertNotIn("./sc rollback", message)
+        self.assertIn(f"new backup: {new}", message)
+        self.assertIn(f"selected backup: {stale}", message)
+        self.assertIn("runtime remains stopped", message)
+        self.assertIn("database migration has not started", message)
+        self.assertIn("Inspect backup timestamps", message)
+        self.assertIn("./sc update", message)
+
+    def test_retention_cannot_remove_a_shadowing_backup_to_pass_the_check(self):
+        self.create_database(self.state.database, "current")
+        stale = self.create_database(self.state.backups / "shell_db.preupdate.0000.db", "old")
+        future = stale.stat().st_mtime + 3600
+        os.utime(stale, (future, future))
+        with mock.patch.object(rebuild, "KEEP_BACKUPS", 1), self.assertRaisesRegex(
+            SystemExit, "rollback would not select"
+        ):
+            update.migrate_with_service_cutover()
+        self.assertEqual(rollback.latest_db_restore_point(), stale)
+        self.migrate.assert_not_called()
+        update.restart_review_servers.assert_not_called()
+
+    def test_missing_preupdate_selection_reports_none_without_rollback_hint(self):
+        self.create_database(self.state.database, "current")
+        with mock.patch.object(rebuild, "latest_preupdate_backup", return_value=None), \
+                self.assertRaises(SystemExit) as refused:
+            update.migrate_with_service_cutover()
+        self.migrate.assert_not_called()
+        update.restart_review_servers.assert_not_called()
+        (new,) = self.state.backups.glob("shell_db.preupdate.*.db")
+        message = str(refused.exception)
+        self.assertIn(f"new backup: {new}", message)
+        self.assertIn("selected backup: none", message)
+        self.assertNotIn("./sc rollback", message)
+
+
+class SandboxMaintenanceTests(RelocationFixture):
+    def setUp(self):
+        super().setUp()
+        os.environ.update(SC_SANDBOX="1", XDG_STATE_HOME=str(self.state_home))
+        self.mountinfo = self.base / "mountinfo"
+        self.enterContext(mock.patch.object(
+            state_relocation, "_MOUNTINFO", self.mountinfo
+        ))
+        self.enterContext(mock.patch.object(sys, "platform", "linux"))
+        self.enterContext(mock.patch.object(os.path, "ismount", return_value=False))
+
+    def mount(self, path):
+        if isinstance(path, Path):
+            path = path.resolve()
+        self.mountinfo.write_text(f"99 42 8:1 /source {path} rw shared:1 - ext4 /dev/test rw\n")
+
+    def test_same_filesystem_bind_with_escaped_path(self):
+        home = self.base / "a b\tc\nd\\040"
+        state = instance_state.resolve(instance_config=self.config, state_home=home)
+        escaped = str(self.base.resolve()) + r"/a\040b\011c\012d\134040/" + str(state.root.relative_to(home))
+        self.mount(escaped)
+        self.create_database()
+        state_relocation.require_bound_sandbox_state(self.engine, state=state)
+
+    def test_only_exact_mount_target_counts(self):
+        self.create_database()
+        root = self.state.root
+        for target in (root.parent, str(root) + "-other", root / "child"):
+            with self.subTest(target=target):
+                self.mount(target)
+                with self.assertRaises(state_relocation.RelocationError):
+                    state_relocation.require_bound_sandbox_state(self.engine)
+        for record in (
+            f"99 42 8:1 {root} /other rw - ext4 /dev/test rw\n",
+            f"99 42 8:1 /source {root} rw\n",
+            f"invalid mount record /source {root} rw - ext4 /dev/test rw\n",
+        ):
+            self.mountinfo.write_text(record)
+            with self.assertRaises(state_relocation.RelocationError):
+                state_relocation.require_bound_sandbox_state(self.engine)
+
+    def test_bound_sandbox_allows_force_install_without_legacy(self):
+        self.mount(self.state.root)
+        with mock.patch.multiple(
+            install, ENGINE=self.engine, REPO_ROOT=self.repo,
+            report_host_runtime=mock.Mock(), is_source_repo=mock.Mock(return_value=False),
+        ), mock.patch.object(install.ports_mod, "CONFIG", self.config), mock.patch(
+            "sc_wrapper.check_install", side_effect=RuntimeError("reached wrapper")
+        ), self.assertRaisesRegex(RuntimeError, "reached wrapper"):
+            install.main(["--force"])
+
+    def test_unbound_rebuild_refuses_before_lease_or_mutation(self):
+        for legacy, held in ((False, False), (False, True), (True, False)):
+            with self.subTest(legacy=legacy, lease_held=held):
+                if legacy:
+                    self.create_database()
+                with mock.patch.multiple(
+                    rebuild, ENGINE=self.engine, REPO_ROOT=self.repo,
+                    DB_PATH=self.legacy if legacy else self.state.database,
+                ), mock.patch.object(rebuild, "_main_under_lease") as run, self.assertRaisesRegex(
+                    SystemExit, "rebuild: .*host"
+                ):
+                    rebuild.main(["--no-backup"], lease_held=held)
+                run.assert_not_called()
+                self.assertFalse(self.state.maintenance_lock.exists())
+                self.assertFalse(self.state.database.exists())
+                self.assertEqual(self.legacy.exists(), legacy)
+
+    def test_bound_sandbox_allows_rebuild_without_legacy(self):
+        self.mount(self.state.root)
+        with mock.patch.multiple(
+            rebuild, ENGINE=self.engine, REPO_ROOT=self.repo, DB_PATH=self.state.database,
+        ), mock.patch.object(rebuild, "_main_under_lease", return_value=0) as run:
+            self.assertEqual(rebuild.main([]), 0)
+        run.assert_called_once_with(False)
 
 
 class StateRelocationTests(RelocationFixture):

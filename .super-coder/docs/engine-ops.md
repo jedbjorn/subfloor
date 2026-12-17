@@ -31,6 +31,12 @@ The three verbs replace or bounce the engine, and they are host commands:
 So one small host process owns the verbs under both runtimes, and the review
 API only tells the GUI where that process is.
 
+**Upgrading a fork from before #1884.** If the database is still in the
+checkout, run the first `./sc update` that moves it to private state **on the
+host**, then relaunch the sandbox. The installed `update.py` runs through
+that floor change. It lacks the guard against moving the only database
+copy into the sandbox's disposable layer.
+
 ## Boundary: host loopback TCP, and state the sandbox cannot write
 
 The other brokers listen on a unix socket inside the bind-mounted engine

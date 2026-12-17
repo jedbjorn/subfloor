@@ -105,14 +105,27 @@ environment plus three neutral facts:
 | `SC_DEVKIT_SEAT` | `docker` when `SC_SANDBOX` is set, otherwise `host` |
 | `SC_DEVKIT_HOOK` | the hook name |
 
-Exit codes are a contract:
+In a GUI shell, a direct `test`, `lint` or `typecheck` starts one durable job.
+It waits up to five seconds after launch. A finished hook returns its status
+and still sends one completion wake. Exit `75` with a **pending** message
+means the result is outstanding, so `&&` stops. End the turn and check
+`sc job status <id>` and `sc job tail <id>` on wake. A hook that itself exits
+75 prints `failed exit=75`.
+
+For a chain that can take longer, run
+`./sc job start -- sh -c './sc test && ./sc lint && ./sc typecheck'`.
+Each hook runs in the foreground with its own receipt. The parent job reports
+the chain's status and sends the only wake. Nested hooks, TUI, Admin and
+`deps` also run in the foreground without a hook wake.
+
+Completed hook exit codes
 
 | Code | Meaning |
 |---|---|
 | `78` | Declaration absent, or the named hook is not declared. No fallback is attempted. |
 | `64` | Declaration invalid, or `SC_DEVKIT_OUTPUT` is neither `compact` nor `full`. |
 | `126` | The declared executable is unavailable, not executable, or failed to start. |
-| child status | Anything else is the child's exact shell-observable status; a signal `N` reports as `128 + N`. |
+| child status | A started child returns its exact shell-observable status. A signal `N` reports as `128 + N`. |
 
 `deps` always streams its full output. `test`, `lint` and `typecheck` default
 to **compact** mode: the full stream is written to a log and the command

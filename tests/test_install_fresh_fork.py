@@ -189,6 +189,7 @@ class FreshForkInstallTest(unittest.TestCase):
                 "NO_COLOR": "1",
             },
             args=["--force", "--skip-harness-install", "--username", "Gate"],
+            clear_env=("SC_SANDBOX",),
             timeout=120,
         )
 
@@ -215,6 +216,7 @@ class FreshForkInstallTest(unittest.TestCase):
                 env={
                     **os.environ,
                     "HOME": str(home),
+                    "XDG_STATE_HOME": str(home / ".local/state"),
                     "PYTHONDONTWRITEBYTECODE": "1",
                     "SC_BIND": "127.0.0.1",
                 },
@@ -304,6 +306,29 @@ class FreshForkInstallTest(unittest.TestCase):
                 ).stdout
                 self.assertEqual(after_index, before_index)
 
+    def test_unbound_sandbox_force_refuses_before_identity_or_strip(self) -> None:
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as raw:
+                repo, home = self.prepare_repo(raw)
+                engine = repo / ".super-coder"
+                if legacy:
+                    with contextlib.closing(sqlite3.connect(engine / "shell_db.db")) as db:
+                        db.execute("CREATE TABLE payload (value TEXT)")
+                    content = repo / ".sc-state" / "content.sql"
+                    content.parent.mkdir()
+                    content.write_text("persistent snapshot\n")
+                before = self.snapshot_tree(repo)
+                result = self.run_direct_host(
+                    repo, home, "Linux", home / "os-release",
+                    {"SC_SANDBOX": "1", "XDG_STATE_HOME": str(home / "state")},
+                    args=["--force", "--skip-harness-install", "--username", "Gate"],
+                )
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertRegex(result.stderr, "install: .*host")
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(self.snapshot_tree(repo), before)
+                self.assertEqual(self.snapshot_tree(home), [])
+
     def test_noninteractive_install_reaches_durable_completion_marker(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             repo, home = self.prepare_repo(raw)
@@ -358,7 +383,12 @@ class FreshForkInstallTest(unittest.TestCase):
             manager_help = subprocess.run(
                 [str(repo / "sc"), "manager", "--help"],
                 cwd=repo,
-                env={**os.environ, "HOME": str(home), "SC_PYTHON": sys.executable},
+                env={
+                    **os.environ,
+                    "HOME": str(home),
+                    "XDG_STATE_HOME": str(home / ".local/state"),
+                    "SC_PYTHON": sys.executable,
+                },
                 capture_output=True,
                 text=True,
                 timeout=10,

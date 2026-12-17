@@ -30,12 +30,16 @@ each unsubscribed one to the shell named by the first
 `Co-Authored-By: <name> <SHORTNAME@subfloor.local>` trailer on its head commit —
 the trailer the `prepare-commit-msg` hook writes on every shell commit. What the
 shell has checked out afterwards does not matter. An open PR is always eligible.
-A merged or closed PR is eligible only above the repository's high-water mark
-(`pr_discovery_watermarks`, advanced every pass), so a PR opened and merged
-between two passes, or while the engine was down, still wakes its owner, while
-the first pass on an upgraded install never replays historic merges. A head
-commit not yet in the local object store is retried on the next pass; a PR with
-no shell trailer (an operator's own) is never subscribed. Each new subscription
+The first pass sets the repository's high-water mark without replaying historic
+merges or closures. Later passes also consider terminal PRs above that mark,
+so a PR opened and merged between passes can still wake its owner.
+
+If an eligible head is missing or unreadable locally, discovery saves that
+repository and PR number in `pr_discovery_retries` in the same transaction that
+advances `pr_discovery_watermarks`. Each time the PR appears in the listing,
+discovery retries its current head, even after a restart, merge or closure.
+A subscription or a definitive lookup clears the retry. A readable commit
+without a live shell's trailer gets no subscription. Each new subscription
 takes an immediate first observation.
 
 A Sprint's registered PRs are the same subscriptions with
@@ -54,8 +58,8 @@ and the review loop on top.
 
 Each pulse polls only subscriptions whose latest transition is not `merged` or
 `closed`, and groups them by repository: two or more in one repo take a single
-`gh pr list`, a lone one takes `gh pr view`, and a listed PR missing a base SHA
-falls back to the exact read.
+`gh pr list` and a lone one takes `gh pr view`. A missing base SHA or a new
+green Sprint observation requires an exact read even in a batch.
 
 ## CI rollup truth
 
@@ -83,11 +87,16 @@ So "green" means *proven green at this head SHA*; an unproven rollup is pending.
 
 ## What becomes a wake, and to whom
 
-An observation is recorded only when `(normalized_state, head_sha)` differs from
+An owner transition is recorded only when `(normalized_state, head_sha)` differs from
 the latest transition, so a steady PR is silent. A recorded transition gets a
 chained `transition_key` (a hash over subscription, parent key, state and head),
 a row in `pr_subscription_transitions`, a mirrored `sprint_pr_transitions` row
 when the PR is registered, and a `pr.transition` Sprint event.
+
+If discovery observes a PR before registration, the first successful read
+after linking supplies the Sprint evidence. When state and head still match,
+the Sprint row and event reuse the existing transition identity without
+another owner wake. Earlier states are never copied into the Sprint.
 
 Four states message the **owning shell** — and only that shell —
 as a `notification` with `declared_type: "re-enter"` and an idempotency key of

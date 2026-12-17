@@ -179,6 +179,7 @@ class SprintPRWatcherCase(SprintMessageCase):
             repo_root=ROOT,
             reader_factory=reader_factory,
             monotonic=lambda: self.clock[0],
+            commit_shell=lambda _sha: None,
         )
 
     def register(self, *, number: int = 42):
@@ -2302,6 +2303,32 @@ class OwnerMergedAndGreenWakeTest(SprintPRWatcherCase):
         )
 
 
+class DiscoveryRetryMigrationTest(unittest.TestCase):
+    def test_existing_watermark_is_preserved_without_seeding_history(self):
+        migration = SCRIPTS.parent / "migrations" / "0299_pr_discovery_retries.sql"
+        with closing(sqlite3.connect(":memory:")) as con:
+            apply_schema(con, through="0298_review_materiality.sql")
+            con.execute(
+                "INSERT INTO pr_discovery_watermarks (repository,pr_number) "
+                "VALUES ('acme/repo',42)"
+            )
+            con.executescript(migration.read_text())
+            self.assertEqual(
+                [], con.execute("SELECT * FROM pr_discovery_retries").fetchall()
+            )
+            con.execute("INSERT INTO pr_discovery_retries VALUES ('acme/repo',9)")
+            con.executescript(migration.read_text())
+            self.assertEqual(
+                [("acme/repo", 42, 9)],
+                con.execute(
+                    "SELECT repository,w.pr_number,r.pr_number "
+                    "FROM pr_discovery_watermarks w JOIN pr_discovery_retries r "
+                    "USING (repository)"
+                ).fetchall(),
+            )
+            self.assertEqual([], con.execute("PRAGMA foreign_key_check").fetchall())
+
+
 class TrailerDiscoveryTest(SprintPRWatcherCase):
     """Every PR a shell authored is subscribed to that shell, from its commit trailer."""
 
@@ -2371,6 +2398,125 @@ class TrailerDiscoveryTest(SprintPRWatcherCase):
         self.assertEqual(0, self.watcher.discover_once(force=True))
         self.assertEqual([(1, "acme/repo", 7)], self._subscriptions())
 
+    def _discover_green(self) -> PullRequest:
+        pr = pull_request(checks="SUCCESS", checks_failed=False)
+        self.authors = {"a" * 40: "dev1"}
+        self._list(pr)
+        self.assertEqual(1, self.watcher.discover_once(force=True))
+        self.assertTrue(self.watcher.poll_once())
+        self.assertEqual([], self._states())
+        return pr
+
+    def _request_review(self, registered_pr_id: int):
+        return self.watcher.review_loop.request_review(
+            self.sprint_id, registered_pr_id, 1,
+            intent="submit", idempotency_key="after-discovery",
+        )
+
+    def test_link_confirms_discovered_green_once_without_another_owner_wake(self):
+        green = self._discover_green()
+        self._list(replace(green, base_sha="d" * 40))
+        registration = self.register()
+        self.assertTrue(self.watcher.poll_once())
+        self.assertTrue(self.watcher.poll_once())
+
+        self.assertEqual(["green"], self._states())
+        [generic] = self.con.execute("SELECT * FROM pr_subscription_transitions")
+        [linked] = self.con.execute("SELECT * FROM sprint_pr_transitions")
+        self.assertEqual(generic["transition_key"], linked["transition_key"])
+        self.assertEqual(green.head_sha, linked["observed_head_sha"])
+        self.assertEqual(green.base_sha, json.loads(generic["evidence"])["base_sha"])
+        self.assertEqual("d" * 40, json.loads(linked["evidence"])["base_sha"])
+        [event] = self.con.execute(
+            "SELECT payload FROM sprint_events WHERE event_type='pr.transition'"
+        )
+        self.assertEqual(generic["transition_id"], json.loads(event[0])["transition_id"])
+        self.assertTrue(self._request_review(registration.registered_pr_id).created)
+        self.assertEqual([1], [receiver for receiver, _ in self._wakes()])
+
+    def test_link_waits_for_successful_poll_after_registration_read_failure(self):
+        green = self._discover_green()
+        self.reader.current = GitHubReadError("offline")
+        registration = self.register()
+        self.assertEqual([], self._states())
+        with self.assertRaisesRegex(sprint_domain.SprintInvariantError, "no observation"):
+            self._request_review(registration.registered_pr_id)
+
+        self.reader.current = green
+        self.clock[0] = 60.0
+        self.watcher.poll_once()
+        self.watcher.poll_once()
+        self.assertEqual(["green"], self._states())
+        self.assertEqual(1, len(self._wakes()))
+
+    def test_link_during_generic_read_waits_for_a_post_link_observation(self):
+        green = self._discover_green()
+
+        def link_while_reading(number):
+            self.watcher.registration.register(
+                self.sprint_id, owner_shell_id=1, repository="acme/repo",
+                pr_number=number, work_unit_ids=(self.unit_id,), notify_service=False,
+            )
+            return green
+
+        with mock.patch.object(self.reader, "get", side_effect=link_while_reading):
+            self.watcher.poll_once()
+        self.assertEqual([], self._states())
+        self._list(replace(green, checks="PENDING"))
+        self.watcher.poll_once()
+        self.assertEqual(["pending"], self._states())
+
+    def test_link_batch_rechecks_listed_green_before_first_sprint_observation(self):
+        green = self._discover_green()
+        self.reader.current = GitHubReadError("offline")
+        registration = self.register()
+        self.clock[0] = 60.0
+        self.reader.current = green
+        other = pull_request(number=43)
+        self._list(green, other)
+        self.reader.by_number[42] = replace(green, checks="PENDING")
+        self.watcher.subscribe(owner_shell_id=1, repository="acme/repo", pr_number=43)
+
+        self.watcher.poll_once()
+        self.watcher.poll_once()
+        self.assertEqual(["pending"], self._states())
+        with self.assertRaisesRegex(sprint_domain.SprintInvariantError, "pending"):
+            self._request_review(registration.registered_pr_id)
+
+    def test_link_records_only_the_new_red_head_and_review_stays_gated(self):
+        self._discover_green()
+        self._list(pull_request(head_sha="d" * 40))
+        registration = self.register()
+        self.watcher.poll_once()
+        self.assertEqual(["red"], self._states())
+        with self.assertRaisesRegex(sprint_domain.SprintInvariantError, "red @ ddddddd"):
+            self._request_review(registration.registered_pr_id)
+        self.assertEqual(2, len(self._wakes()))
+        self.assertIn("event=red", self._wakes()[-1][1])
+
+    def test_link_after_closure_stays_terminal_without_replaying_green(self):
+        green = self._discover_green()
+        self._list(replace(green, state="CLOSED"))
+        self.watcher.poll_once()
+        registration = self.register()
+        self.assertFalse(self.watcher.poll_once())
+        self.assertEqual(["closed"], self._states())
+        self.assertEqual(2, len(self._wakes()))
+        with self.assertRaisesRegex(sprint_domain.SprintInvariantError, "closed"):
+            self._request_review(registration.registered_pr_id)
+
+    def test_link_cannot_revive_a_merged_subscription_with_stale_green(self):
+        green = self._discover_green()
+        self._list(replace(green, state="MERGED", merge_sha="b" * 40))
+        self.watcher.poll_once()
+        self._list(green)
+        registration = self.register()
+        self.assertFalse(self.watcher.poll_once())
+        self.assertEqual([], self._states())
+        self.assertEqual(2, len(self._wakes()))
+        with self.assertRaisesRegex(sprint_domain.SprintInvariantError, "no observation"):
+            self._request_review(registration.registered_pr_id)
+
     def test_any_shell_flavor_owns_the_pr_it_authored(self):
         self.authors = {"e" * 40: "pln1"}
         self._list(pull_request(number=8, head_sha="e" * 40))
@@ -2394,14 +2540,119 @@ class TrailerDiscoveryTest(SprintPRWatcherCase):
         self.assertEqual(0, self.watcher.discover_once(force=True))
         self.assertEqual(1, self.attribution_calls.count("d" * 40))
 
+    def _restart_watcher(self) -> None:
+        self.watcher = sprint_pr_watcher.SprintPRWatcher(
+            self.con,
+            repo_root=ROOT,
+            reader_factory=self.watcher.reader_factory,
+            monotonic=lambda: self.clock[0],
+            commit_shell=self.watcher.commit_shell,
+        )
+
     def test_commit_not_yet_local_is_retried_next_pass(self):
         self._list(pull_request(number=7, head_sha="d" * 40))
 
         self.assertEqual(0, self.watcher.discover_once(force=True))
+        self._restart_watcher()
         self.authors = {"d" * 40: "dev1"}
         self.assertEqual(1, self.watcher.discover_once(force=True))
 
         self.assertEqual([(1, "acme/repo", 7)], self._subscriptions())
+        self.assertEqual(0, self.watcher.discover_once(force=True))
+        self.assertEqual(1, len(self._wakes()))
+
+    def test_missing_open_head_then_merge_survives_restart_without_history(self):
+        self._list(pull_request(number=4, state="CLOSED"))
+        self.assertEqual(0, self.watcher.discover_once(force=True))
+        self.assertEqual(4, self._watermark())
+
+        pr = pull_request(number=9, head_sha="d" * 40)
+        self._list(pr)
+        self.assertEqual(0, self.watcher.discover_once(force=True))
+        self.assertEqual(9, self._watermark())
+        self._restart_watcher()
+
+        self.authors = {"d" * 40: "dev1", "a" * 40: "pln1"}
+        self._list(
+            replace(pr, state="MERGED", merge_sha="b" * 40),
+            pull_request(number=8, state="MERGED"),
+            pull_request(number=4, state="CLOSED"),
+        )
+        self.assertEqual(1, self.watcher.discover_once(force=True))
+        self._restart_watcher()
+        self.assertEqual(0, self.watcher.discover_once(force=True))
+        self.assertFalse(self.watcher.poll_once())
+        self.assertEqual([(1, "acme/repo", 9)], self._subscriptions())
+        [(receiver, body)] = self._wakes()
+        self.assertEqual(1, receiver)
+        self.assertIn("event=merged", body)
+        self.assertIn("merge_sha=" + "b" * 40, body)
+        self.assertEqual(["d" * 40] * 2, self.attribution_calls)
+
+    def test_retry_uses_current_head_across_gaps_and_later_watermarks(self):
+        # Even on the first pass an open PR is eligible, unlike historic merges.
+        self._list(pull_request(number=7), pull_request(number=9, state="MERGED"))
+        self.assertEqual(0, self.watcher.discover_once(force=True))
+        self.authors = {"e" * 40: "pln1"}
+        self._list(pull_request(number=12, state="MERGED", head_sha="e" * 40))
+        self.assertEqual(1, self.watcher.discover_once(force=True))
+        self.assertEqual(12, self._watermark())
+
+        self._restart_watcher()
+        self._list(
+            pull_request(number=7, state="CLOSED", head_sha="d" * 40),
+            pull_request(number=9, state="MERGED"),
+            pull_request(number=11, state="CLOSED"),
+        )
+        self.authors["a" * 40] = "pln1"
+        self.assertEqual(0, self.watcher.discover_once(force=True))
+        self.authors["d" * 40] = "dev1"
+        self.assertEqual(1, self.watcher.discover_once(force=True))
+        self.assertEqual(0, self.watcher.discover_once(force=True))
+        self.assertEqual(
+            [(3, "acme/repo", 12), (1, "acme/repo", 7)], self._subscriptions()
+        )
+        self.assertEqual(2, len(self._wakes()))
+        self.assertIn("event=closed", self._wakes()[-1][1])
+        self.assertEqual(12, self._watermark())
+
+    def test_definitive_unowned_results_retire_only_their_own_retries(self):
+        self._list(pull_request(number=4, state="CLOSED"))
+        self.watcher.discover_once(force=True)
+        self._list(
+            pull_request(number=7, state="MERGED", head_sha="d" * 40),
+            pull_request(number=8, head_sha="e" * 40),
+            pull_request(number=9, state="MERGED", head_sha="f" * 40),
+        )
+        self.assertEqual(0, self.watcher.discover_once(force=True))
+        self.authors = {"d" * 40: None, "e" * 40: "ghost"}
+        self.assertEqual(0, self.watcher.discover_once(force=True))
+        self._restart_watcher()
+        self.authors = {"a" * 40: "pln1", "f" * 40: "dev1"}
+        self._list(
+            pull_request(number=7, state="MERGED"),
+            pull_request(number=8, state="CLOSED"),
+            pull_request(number=9, state="MERGED", head_sha="f" * 40),
+        )
+        self.assertEqual(1, self.watcher.discover_once(force=True))
+        self.assertEqual([(1, "acme/repo", 9)], self._subscriptions())
+        self.assertEqual(1, len(self._wakes()))
+        self.assertEqual(
+            [], self.con.execute("SELECT * FROM pr_discovery_retries").fetchall()
+        )
+
+    def test_watermark_cannot_advance_if_missing_head_retry_write_fails(self):
+        self._list(pull_request(number=4, state="CLOSED"))
+        self.watcher.discover_once(force=True)
+        self.con.execute(
+            "CREATE TEMP TRIGGER reject_retry BEFORE INSERT ON pr_discovery_retries "
+            "BEGIN SELECT RAISE(ABORT, 'retry failed'); END"
+        )
+        self._list(replace(pull_request(number=9), head_sha=None))
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "retry failed"):
+            self.watcher.discover_once(force=True)
+        self.assertEqual(4, self._watermark())
+        self.assertEqual([], self._subscriptions())
 
     def test_first_pass_never_replays_merged_history(self):
         self.authors = {"d" * 40: "dev1", "e" * 40: "dev1"}

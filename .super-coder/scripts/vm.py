@@ -3070,6 +3070,37 @@ def _broker_failure(operation: str, response: dict) -> dict:
     )
 
 
+def client_transfer_body(operation: str, src: str | None, dest: str | None,
+                         *, remote: bool = False) -> tuple[dict, dict | None]:
+    """Anchor only the local operand. The host broker still checks containment."""
+    body = {"src": src, "dest": dest}
+    local = "src" if operation == "push" else "dest"
+    for key, field in (("src", "source"), ("dest", "destination")):
+        value = body[key]
+        if key == "dest" and operation == "push" and not remote and value is None:
+            continue  # The guest workspace default is broker-owned.
+        if remote:
+            code = "remote_push_invalid" if operation == "push" else "remote_pull_invalid"
+        elif operation == "push":
+            code = "push_source_invalid" if key == "src" else "push_destination_invalid"
+        else:
+            code = "pull_source_invalid" if key == "src" else "pull_destination_invalid"
+        if not isinstance(value, str) or not value.strip():
+            return {}, operation_error(operation, code, f"the {operation} {field} is empty")
+        if "\0" in value:
+            return {}, operation_error(
+                operation, code, f"the {operation} {field} holds a NUL byte"
+            )
+        if key == local:
+            try:
+                body[key] = str(project_root.invocation_path(value))
+            except (OSError, RuntimeError, ValueError):
+                return {}, operation_error(
+                    operation, code, f"the {operation} {field} is invalid"
+                )
+    return body, None
+
+
 def run_operation(operation: str, *, command: str | None = None,
                   src: str | None = None, dest: str | None = None,
                   output: str | None = None, force: bool = False,
@@ -3080,18 +3111,11 @@ def run_operation(operation: str, *, command: str | None = None,
         return operation_error(
             operation, "exec_command_invalid", "the guest command is empty"
         )
-    if operation == "push" and (not isinstance(src, str) or not src):
-        return operation_error(
-            operation, "push_source_invalid", "the push source is empty"
-        )
-    if operation == "pull" and (not isinstance(src, str) or not src):
-        return operation_error(
-            operation, "pull_source_invalid", "the pull source is empty"
-        )
-    if operation == "pull" and (not isinstance(dest, str) or not dest):
-        return operation_error(
-            operation, "pull_destination_invalid", "the pull destination is empty"
-        )
+    transfer = None
+    if operation in {"push", "pull"}:
+        transfer, error = client_transfer_body(operation, src, dest)
+        if error:
+            return error
     if operation == "capture" and output is not None:
         try:
             validated_target = _capture_target(output, "ppm")
@@ -3124,12 +3148,8 @@ def run_operation(operation: str, *, command: str | None = None,
             BAKE_CLIENT_TIMEOUT,
         ),
         "exec": ("POST", "/exec", {"command": command}, EXEC_CLIENT_TIMEOUT),
-        "push": (
-            "POST", "/push", {"src": src, "dest": dest}, TRANSFER_CLIENT_TIMEOUT
-        ),
-        "pull": (
-            "POST", "/pull", {"src": src, "dest": dest}, TRANSFER_CLIENT_TIMEOUT
-        ),
+        "push": ("POST", "/push", transfer, TRANSFER_CLIENT_TIMEOUT),
+        "pull": ("POST", "/pull", transfer, TRANSFER_CLIENT_TIMEOUT),
         "capture": ("POST", "/capture", {}, CAPTURE_CLIENT_TIMEOUT),
     }
     if operation not in calls:

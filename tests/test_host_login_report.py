@@ -46,6 +46,7 @@ def host(tmp_path, monkeypatch):
     (home / ".codex" / "auth.json").write_text(json.dumps({"tokens": "saved"}))
     (home / ".local" / "share" / "opencode" / "auth.json").write_text(json.dumps({"p": "saved"}))
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("SC_SANDBOX", raising=False)
     monkeypatch.setenv("PATH", str(bindir))
     for key in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
         monkeypatch.delenv(key, raising=False)

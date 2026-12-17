@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import io
 import json
 import os
@@ -34,6 +35,7 @@ import job
 import run_wakes
 import runs
 import server
+import shell_liveness
 import sprint_message_delivery as delivery
 import sprint_runtime
 import test_sprint_work_dispatch as sprint_fixture
@@ -563,30 +565,241 @@ class RunLedgerTest(ApiFixture, unittest.TestCase):
                 launcher.kill()
                 launcher.wait(3)
 
-    def test_supervisor_loss_and_terminal_gap_reconcile_without_token(self):
-        row = self.start_job("sleep 60")
-        meta_path = Path(row["evidence_path"]).with_name("meta.json")
-        meta = job.read_meta(meta_path.parent)
-        os.kill(meta["supervisor_pid"], signal.SIGKILL)
-        wait_for(
-            lambda: (
-                runs.process_alive(
-                    meta["supervisor_pid"],
-                    meta["supervisor_start_ticks"],
-                    meta["boot_id"],
+    def assert_lost_note(self, row, expected):
+        lost = self.store.get(row["run_id"])
+        self.assertEqual(lost["state"], "lost")
+        self.assertIsNone(lost["exit_code"])
+        note = json.loads(lost["terminal_json"])["spawn_error"]
+        self.assertIn(expected, note)
+        for table, key in (("shell_messages", "inbox_message_id"), ("wake_message", "message_id")):
+            body = self.con.execute(
+                f"SELECT body FROM {table} WHERE message_id=?", (lost[key],)
+            ).fetchone()[0]
+            self.assertIn(f"When the run was marked lost: {note}", body)
+        return note
+
+    def test_supervisor_loss_stops_command_group_before_delayed_write(self):
+        for kind in ("job", "devkit"):
+            with self.subTest(kind=kind):
+                row = self.start_job(
+                    f"echo started >> starts; (sleep 1.5; touch {kind}-late) & echo $! > {kind}-pid; wait",
+                    "--kind", kind, "--timeout", "1",
                 )
-                is False
-            )
-        )
-        try:
+                rid = row["run_id"]
+                wait_for(lambda: self.store.get(rid)["start_ticks"])
+                row = self.store.get(rid)
+                child = int(wait_for(lambda: (self.root / f"{kind}-pid").read_text().strip()))
+                ticks = job._start_ticks(child)
+                self.assertIsNotNone(ticks)
+                os.kill(row["supervisor_pid"], signal.SIGKILL)
+                wait_for(lambda: runs.process_alive(
+                    row["supervisor_pid"], row["supervisor_start_ticks"], row["boot_id"]
+                ) is False)
+                try:
+                    self.store.reconcile()
+                    self.store.reconcile()
+                    time.sleep(1.6)
+                    self.assertFalse((self.root / f"{kind}-late").exists())
+                    for pid, start in ((row["pid"], row["start_ticks"]), (child, ticks)):
+                        self.assertFalse(runs.process_alive(pid, start, row["boot_id"]))
+                    self.assert_lost_note(row, "command group")
+                finally:
+                    if runs.process_alive(row["pid"], row["start_ticks"], row["boot_id"]):
+                        os.killpg(row["pid"], signal.SIGKILL)
+        self.assertEqual((self.root / "starts").read_text().splitlines(), ["started"] * 2)
+        self.assertEqual(self.con.execute("SELECT count(*) FROM wake_message").fetchone()[0], 2)
+
+    def test_orphan_command_needs_ledger_identity_and_run_ownership(self):
+        for case in ("unrelated", "recycled", "missing", "metadata"):
+            with self.subTest(case=case):
+                row = self.register(registration_key=case)
+                env = {} if case == "unrelated" else {"SC_JOB_EVIDENCE": row["evidence_path"]}
+                other = subprocess.Popen(["sleep", "60"], cwd=self.root, env=env, start_new_session=True)
+                self.addCleanup(other.wait)
+                self.addCleanup(other.kill)
+                identity = dict(pid=other.pid, start_ticks=job._start_ticks(other.pid))
+                supervisor = dict(supervisor_pid=os.getpid(), supervisor_start_ticks=1,
+                                  boot_id=runs.boot_id())
+                if case == "recycled":
+                    identity["start_ticks"] += 1
+                checked = {} if case in ("metadata", "missing") else identity
+                self.store.running(row["run_id"], 1, {**supervisor, **checked})
+                if case == "metadata":
+                    directory = Path(row["evidence_path"]).parent
+                    directory.mkdir(parents=True)
+                    job.write_meta(directory, dict(run_id=row["run_id"], **identity, **supervisor))
+                    with mock.patch.object(runs, "process_alive", return_value=True):
+                        self.store.reconcile()
+                    self.assertIsNone(self.store.get(row["run_id"])["pid"])
+                self.store.reconcile()
+                self.assertIsNone(other.poll())
+                self.assert_lost_note(row, "may still be running")
+
+    def orphan_command(self, *argv, key="test"):
+        row = self.register(registration_key=key)
+        child = subprocess.Popen(argv, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 start_new_session=True,
+                                 env={"SC_JOB_EVIDENCE": row["evidence_path"]})
+        self.addCleanup(child.stdin.close)
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.store.running(row["run_id"], 1, dict(
+            pid=child.pid, start_ticks=job._start_ticks(child.pid), boot_id=runs.boot_id(),
+            supervisor_pid=os.getpid(), supervisor_start_ticks=1))
+        return row, child
+
+    def individual_pidfds_only(self):
+        real_send = signal.pidfd_send_signal
+
+        def individual_only(fd, sig, siginfo=None, flags=0):
+            if flags:
+                self.assertEqual(flags, runs._PIDFD_SIGNAL_PROCESS_GROUP)
+                raise OSError(errno.EINVAL, "group signal unsupported")
+            return real_send(fd, sig, siginfo, flags)
+
+        return mock.patch.object(signal, "pidfd_send_signal", side_effect=individual_only)
+
+    def assert_individual_warning(self, note):
+        self.assertIn("individually", note)
+        self.assertIn("Children may have started", note)
+        self.assertIn("The command or its children may still be running", note)
+        self.assertNotIn("sent a stop signal to command group", note)
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
+    def test_native_group_signal_keeps_group_outcome(self):
+        row, leader = self.orphan_command("sleep", "60")
+        # Simulate native success even on hosts without the group flag.
+        with mock.patch.object(signal, "pidfd_send_signal") as send:
             self.store.reconcile()
-            lost = self.store.get(row["run_id"])
-            self.assertEqual(lost["state"], "lost")
-            self.assertIsNone(lost["exit_code"])
-            self.assertIsNotNone(lost["wake_id"])
-        finally:
-            if runs.process_alive(meta["pid"], meta["start_ticks"], meta["boot_id"]):
-                os.killpg(meta["pid"], signal.SIGKILL)
+            send.assert_called_once_with(mock.ANY, signal.SIGKILL, None, runs._PIDFD_SIGNAL_PROCESS_GROUP)
+        note = self.assert_lost_note(row, f"sent a stop signal to command group {leader.pid}")
+        self.assertNotIn("may still be running", note)
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
+    def test_unsupported_group_flag_stops_only_owned_command_and_children(self):
+        row, leader = self.orphan_command(
+            "sh", "-c", "trap '' TERM; (sleep 1; touch late) & echo $!; wait")
+        member = int(leader.stdout.readline())
+        ticks = job._start_ticks(member)
+        self.assertIsNotNone(ticks)
+        other = subprocess.Popen(["sleep", "60"], cwd=self.root, start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        with self.individual_pidfds_only() as send, \
+                mock.patch.object(os, "kill") as numeric, mock.patch.object(os, "killpg") as group:
+            self.store.reconcile()
+            numeric.assert_not_called()
+            group.assert_not_called()
+            self.assertEqual(send.call_args_list[0].args[3], runs._PIDFD_SIGNAL_PROCESS_GROUP)
+        time.sleep(1.1)
+        self.assertFalse((self.root / "late").exists())
+        self.assertIsNotNone(leader.poll())
+        self.assertIs(runs.process_alive(member, ticks, runs.boot_id()), False)
+        self.assertIsNone(other.poll())
+        self.assert_individual_warning(self.assert_lost_note(row, "verified members"))
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
+    def test_child_started_after_group_scan_still_requires_a_lost_warning(self):
+        row, leader = self.orphan_command("sh", "-c", "read go; sleep 30 & echo $!; wait")
+        scan = shell_liveness._group_members
+        child_fd = None
+
+        def scan_then_spawn(fd, pid, known):
+            nonlocal child_fd
+            members = scan(fd, pid, known)
+            if child_fd is None:
+                # The first snapshot is complete. Start exactly one child
+                # before the engine signals the still-pinned leader.
+                leader.stdin.write(b"go\n")
+                leader.stdin.flush()
+                late = int(leader.stdout.readline())
+                child_fd = os.pidfd_open(late)
+                self.addCleanup(os.close, child_fd)
+                self.addCleanup(shell_liveness._send, child_fd, signal.SIGKILL)
+                self.assertEqual(os.getpgid(late), leader.pid)
+            return members
+
+        with self.individual_pidfds_only(), \
+                mock.patch.object(shell_liveness, "_group_members", side_effect=scan_then_spawn):
+            self.store.reconcile()
+        self.assertIsNotNone(child_fd)
+        self.assert_individual_warning(self.assert_lost_note(row, "verified members"))
+        self.assertEqual(leader.wait(timeout=3), -signal.SIGKILL)
+        self.assertEqual(shell_liveness._wait_exit([child_fd], 3), [])
+        self.store.reconcile()
+        self.assertEqual(self.con.execute("SELECT count(*) FROM wake_message").fetchone()[0], 1)
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
+    def test_blocked_command_keeps_individual_warning_after_leader_exits(self):
+        row, child = self.orphan_command("sleep", "60")
+        self.con.execute("UPDATE runs SET wake_state='blocked', last_error='reconciliation blocked' "
+                         "WHERE run_id=?", (row["run_id"],))
+        self.con.commit()
+        with self.individual_pidfds_only():
+            self.store.reconcile()
+        child.wait(timeout=3)
+        error = self.store.get(row["run_id"])["last_error"]
+        self.assert_individual_warning(error)
+        self.store.reconcile()
+        after = self.store.get(row["run_id"])
+        self.assertEqual((after["wake_state"], after["last_error"]), ("blocked", error))
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
+    def test_unavailable_group_signal_reports_uncertainty_without_numeric_fallback(self):
+        for errors in ([OSError(errno.EIO, "failed")],
+                       [OSError(errno.EINVAL, "group signal unsupported"), PermissionError()]):
+            with self.subTest(errors=errors):
+                row, child = self.orphan_command("sleep", "60", key=str(errors[0].errno))
+                with mock.patch.object(signal, "pidfd_send_signal", side_effect=errors) as send, \
+                        mock.patch.object(os, "kill") as numeric, mock.patch.object(os, "killpg") as group:
+                    self.store.reconcile()
+                    self.assertEqual(send.call_count, len(errors))
+                    numeric.assert_not_called()
+                    group.assert_not_called()
+                self.assertIsNone(child.poll())
+                self.assert_lost_note(row, "may still be running")
+
+    def test_blocked_command_retains_stop_note_on_later_pulses(self):
+        row, child = self.orphan_command("sleep", "60")
+        self.con.execute("UPDATE runs SET wake_state='blocked', last_error='reconciliation blocked' "
+                         "WHERE run_id=?", (row["run_id"],))
+        self.con.commit()
+        self.store.reconcile()
+        child.wait(timeout=3)
+        stopped = self.store.get(row["run_id"])["last_error"]
+        self.assertIn(f"command group {child.pid}", stopped)
+        self.store.reconcile()
+        self.assertEqual(self.store.get(row["run_id"])["last_error"], stopped)
+
+    def test_no_supervisor_check_in_does_not_imply_a_command_is_running(self):
+        row = self.register()
+        self.con.execute("UPDATE runs SET created_at=datetime('now','-60 seconds') WHERE run_id=?",
+                         (row["run_id"],))
+        self.con.commit()
+        self.store.reconcile()
+        self.assert_lost_note(row, "no supervisor check-in")
+        note = json.loads(self.store.get(row["run_id"])["terminal_json"])["spawn_error"]
+        self.assertNotIn("may still be running", note)
+
+    def test_terminal_write_during_liveness_check_wins_over_orphan_stop(self):
+        row = self.register()
+        path = Path(row["evidence_path"]).parent
+        path.mkdir(parents=True)
+        self.store.running(row["run_id"], 1, dict(
+            supervisor_pid=os.getpid(), supervisor_start_ticks=1, boot_id=runs.boot_id()))
+
+        def finish(*_):
+            job.write_meta(path, dict(run_id=row["run_id"], finished_at=job._now(), exit_code=9))
+            return False
+
+        with mock.patch.object(runs, "process_alive", side_effect=finish), \
+                mock.patch.object(self.store, "_stop_orphan") as stop:
+            self.store.reconcile()
+            stop.assert_not_called()
+        self.assertEqual(self.store.get(row["run_id"])["exit_code"], 9)
+
+    def test_terminal_gap_reconciles_without_token(self):
         row = self.register(registration_key="terminal-gap")
         path = Path(row["evidence_path"]).parent
         path.mkdir(parents=True)
@@ -602,7 +815,7 @@ class RunLedgerTest(ApiFixture, unittest.TestCase):
         self.store.reconcile()
         self.assertEqual(self.store.get(row["run_id"])["exit_code"], 7)
         self.assertEqual(
-            self.con.execute("SELECT count(*) FROM wake_message").fetchone()[0], 2
+            self.con.execute("SELECT count(*) FROM wake_message").fetchone()[0], 1
         )
 
     def test_recycled_pid_boot_and_deleted_owner(self):

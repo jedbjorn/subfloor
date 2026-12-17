@@ -430,7 +430,7 @@ class SprintSnapshotRebuildTest(unittest.TestCase):
         ), mock.patch.object(snapshot, "snapshot_map"):
             self.assertEqual(snapshot.main(), 0)
 
-        with mock.patch.multiple(
+        with mock.patch.dict("os.environ", SC_SANDBOX=""), mock.patch.multiple(
             rebuild,
             ENGINE=self.root / ".super-coder",
             REPO_ROOT=self.root,

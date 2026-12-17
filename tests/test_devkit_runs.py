@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -22,7 +23,7 @@ import devkit_receipts
 import job
 import runs
 from test_job import build_db
-from test_runs import ENGINE, ApiFixture
+from test_runs import ENGINE, ApiFixture, wait_for
 
 
 class DevkitRunsTest(ApiFixture, unittest.TestCase):
@@ -56,7 +57,7 @@ class DevkitRunsTest(ApiFixture, unittest.TestCase):
         for args in (('init', '-q'), ('add', '.'), ('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'fixture')):
             subprocess.run(['git', '-C', str(self.checkout), *args], check=True, capture_output=True)
         self.env.update(SC_PYTHON=sys.executable, SC_SHELL_FLAVOR='dev', PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'])
-        for key in ('SC_DEVKIT_RUN_ID', 'SC_DEVKIT_NESTED', 'SC_DISPATCH', 'SC_CALLER_ROOT', 'SC_DEVKIT_OUTPUT'):
+        for key in ('SC_JOB_EVIDENCE', 'SC_DEVKIT_RUN_ID', 'SC_DEVKIT_NESTED', 'SC_DISPATCH', 'SC_CALLER_ROOT', 'SC_DEVKIT_OUTPUT'):
             self.env.pop(key, None)
 
     def hook(self, selection, seat='tui', **extra):
@@ -73,7 +74,7 @@ class DevkitRunsTest(ApiFixture, unittest.TestCase):
                 with self.subTest(seat=seat, selection=selection):
                     before = self.con.execute('SELECT count(*) FROM runs').fetchone()[0]
                     done = self.hook(selection, seat)
-                    self.assertEqual(done.returncode, 0 if seat == 'gui' else code, done.stderr)
+                    self.assertEqual(done.returncode, code, done.stderr)
                     self.assertEqual('job:' in done.stdout, seat == 'gui', done.stdout)
                     row = self.finished(self.latest())
                     self.assertEqual(row['kind'], 'devkit')
@@ -96,6 +97,107 @@ class DevkitRunsTest(ApiFixture, unittest.TestCase):
                     self.assertEqual(self.con.execute('SELECT count(*) FROM runs').fetchone()[0], before + 1)
                     self.assertEqual(row['wake_state'], 'pending' if seat == 'gui' else 'none')
                     self.assertEqual(self.con.execute('SELECT count(*) FROM wake_message WHERE message_id=?', (row['message_id'],)).fetchone()[0], int(seat == 'gui'))
+
+    def gui_chain(self, command, *, parent=False):
+        argv = ['sh', '-c', command + ' && echo NEXT_STEP']
+        if parent:
+            argv = ['./sc', 'job', 'start', '--', *argv]
+        return subprocess.run(argv, cwd=self.checkout, env={**self.env, 'SC_SEAT': 'gui'},
+                              capture_output=True, text=True, timeout=15, check=False)
+
+    def test_gui_chains_only_advance_on_success(self):
+        for command, code in (('./sc test test_fail.py -q', 1),
+                              ('./sc lint test_pass.py -q', 0),
+                              ('./sc typecheck test_fail.py -q', 1)):
+            with self.subTest(command=command):
+                done = self.gui_chain(command)
+                row = self.finished(self.latest())
+                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                self.assertEqual('NEXT_STEP' in done.stdout, code == 0)
+                self.assertIn(f"job: {row['run_id']}", done.stdout)
+                self.assertIn(f"exit={code}", done.stdout)
+                self.assertEqual(row['receipt_json']['exit_status'], code)
+                self.assertEqual(row['wake_state'], 'pending')
+        self.assertEqual(self.con.execute('SELECT count(*) FROM runs').fetchone()[0], 3)
+        self.assertEqual(self.con.execute('SELECT count(*) FROM wake_message').fetchone()[0], 3)
+
+    def test_gui_parent_job_owns_chain_status_and_only_wake(self):
+        for selection, code in (('test_fail.py', 1), ('test_pass.py', 0)):
+            with self.subTest(selection=selection):
+                done = self.gui_chain(f'./sc test {selection} -q', parent=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                parent = self.finished(job._api('GET', '/_sc/runs?kind=job')['runs'][0])
+                hook = self.finished(self.latest())
+                log = Path(parent['evidence_path']).read_text()
+                self.assertEqual(parent['exit_code'], code, log)
+                self.assertEqual('NEXT_STEP' in log, code == 0)
+                self.assertNotIn('job:', log)
+                self.assertIn(f'dev-kit exit status: {code}', log)
+                self.assertEqual(parent['wake_state'], 'pending')
+                self.assertEqual(hook['kind'], 'devkit')
+                self.assertEqual(hook['foreground'], 1)
+                self.assertEqual(hook['wake_state'], 'none')
+                self.assertEqual(hook['receipt_json']['exit_status'], code)
+        self.assertEqual(self.con.execute('SELECT count(*) FROM runs').fetchone()[0], 4)
+        self.assertEqual(self.con.execute('SELECT count(*) FROM wake_message').fetchone()[0], 2)
+
+    def test_gui_wrapper_loss_during_wait_cannot_advance_chain(self):
+        runner = self.checkout / '.subfloor/runner'
+        runner.write_text('#!/bin/sh\necho $$ > ready\nsleep 10\ntouch late\n')
+        with subprocess.Popen(['sh', '-c', './sc test && echo NEXT_STEP'], cwd=self.checkout,
+                              env={**self.env, 'SC_SEAT': 'gui'}, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as caller:
+            wait_for(lambda: (self.checkout / 'ready').is_file(), timeout=5)
+            row = self.latest()
+            child = int((self.checkout / 'ready').read_text())
+            ticks = job._start_ticks(child)
+            self.assertEqual(os.getpgid(child), row['pid'])
+            os.kill(row['supervisor_pid'], signal.SIGKILL)
+            try:
+                out, err = caller.communicate(timeout=7)
+                self.assertNotEqual(caller.returncode, 0)
+                self.assertNotIn('NEXT_STEP', out)
+                self.assertIn(f"sc job status {row['run_id']}", err)
+                runs.RunStore(self.con, self.engine).reconcile()
+                self.assertEqual(self.latest()['state'], 'lost')
+                wait_for(lambda: runs.process_alive(child, ticks, row['boot_id']) is False, timeout=2)
+            finally:
+                if runs.process_alive(row['pid'], row['start_ticks'], row['boot_id']):
+                    os.killpg(row['pid'], signal.SIGKILL)
+
+    def test_child_exit_75_is_distinct_from_pending(self):
+        runner = self.checkout / '.subfloor/runner'
+        runner.write_text('#!/bin/sh\nexit 75\n')
+        done = self.gui_chain('./sc typecheck')
+        self.assertEqual(done.returncode, 75)
+        self.assertIn('failed exit=75', done.stdout)
+        self.assertNotIn('pending', done.stdout)
+        self.assertEqual(self.latest()['receipt_json']['exit_status'], 75)
+
+    def test_pending_gui_hook_blocks_chain_then_wakes_once(self):
+        runner = self.checkout / '.subfloor/runner'
+        runner.write_text(f'#!{sys.executable}\n' + """
+import os, time
+deadline = time.monotonic() + 20
+while not os.path.exists("release") and time.monotonic() < deadline:
+    time.sleep(0.05)
+raise SystemExit(17)
+""")
+        try:
+            done = self.gui_chain('./sc lint')
+            row = self.latest()
+            self.assertEqual(row['state'], 'running')
+            self.assertEqual(done.returncode, 75, done.stdout + done.stderr)
+            self.assertIn('pending', done.stdout)
+            self.assertIn(f"sc job status {row['run_id']}", done.stdout)
+            self.assertNotIn('NEXT_STEP', done.stdout)
+        finally:
+            (self.checkout / 'release').touch()
+            row = self.finished(self.latest())
+        self.assertEqual(row['exit_code'], 17)
+        self.assertEqual(row['receipt_json']['exit_status'], 17)
+        self.assertEqual(row['wake_state'], 'pending')
+        self.assertEqual(self.con.execute('SELECT count(*) FROM wake_message').fetchone()[0], 1)
 
     def test_full_output_and_admin_foreground(self):
         full = self.hook('test_fail.py', SC_DEVKIT_OUTPUT='full')
@@ -150,7 +252,7 @@ class DevkitRunsTest(ApiFixture, unittest.TestCase):
         (self.checkout / '.subfloor/dev-kit.json').write_text(json.dumps({
             'version': 1, 'hooks': {'test': {'argv': ['./outer']}, 'lint': {'argv': ['./inner']}}}))
         done = self.hook('unused', 'gui')
-        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.returncode, 23, done.stderr)
         # Registration is synchronous; the outer is the first run even if the
         # nested hook has already registered by the time start returns.
         rows = job._api('GET', '/_sc/runs')['runs']
@@ -220,7 +322,9 @@ class DevkitRunsTest(ApiFixture, unittest.TestCase):
 
     def test_no_summary_and_wrapper_marker_is_scrubbed(self):
         script = self.checkout / 'plain.py'
-        script.write_text(f'#!{sys.executable}\nimport os\nassert "SC_DEVKIT_RUN_ID" not in os.environ\nprint("2 passed progress only")\n')
+        script.write_text(f'#!{sys.executable}\nimport os\n'
+                          'assert not {"SC_DEVKIT_RUN_ID", "SC_JOB_EVIDENCE"}.intersection(os.environ)\n'
+                          'print("2 passed progress only")\n')
         script.chmod(0o755)
         declaration = {'version': 1, 'hooks': {'test': {'argv': ['./plain.py']}}}
         (self.checkout / '.subfloor/dev-kit.json').write_text(json.dumps(declaration))

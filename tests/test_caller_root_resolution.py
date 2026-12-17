@@ -465,6 +465,90 @@ class ProjectVerbTest(CallerRootFixture):
         self.assertIn("usage: sc make-cleanup", helped.stdout)
 
 
+class TransferOperandTest(CallerRootFixture):
+    """Run the copied clients through a fixture broker, stopping before scp."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        with mock.patch.object(sys, "path", [str(ENGINE / "api"), *sys.path]):
+            import vm_broker
+
+        # Managed worktrees are inside the broker's existing repo root.
+        cls.local = cls.main / ".sc-worktrees" / "dev"
+        git(cls.main, "worktree", "add", "-q", "--detach", str(cls.local), "feature")
+        sock = cls.main / ".super-coder" / "run" / "vm-broker.sock"
+        sock.parent.mkdir(exist_ok=True)
+        server = vm_broker.UnixHTTPServer(str(sock), vm_broker.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        cls.addClassCleanup(thread.join, 2)
+        cls.addClassCleanup(server.server_close)
+        cls.addClassCleanup(server.shutdown)
+
+    def setUp(self):
+        import remote
+        import vm
+
+        self.enterContext(mock.patch.object(vm, "repo_root", return_value=self.main))
+        self.enterContext(mock.patch.object(vm, "read", return_value={
+            "ssh_host": "guest", "ssh_user": "tester", "ssh_key_path": "/key",
+        }))
+        self.enterContext(mock.patch.object(remote, "_connection", return_value=({
+            "host": "box", "user": "tester", "key_path": "/key",
+            "known_hosts_path": "/pins",
+        }, None)))
+        self.vm_run = self.enterContext(
+            mock.patch.object(vm, "_run", return_value=(True, "")))
+        self.remote_run = self.enterContext(
+            mock.patch.object(remote, "_run", return_value=(0, "", "")))
+
+    def transfer(self, seat, operation, local):
+        name = ["box"] if seat == "remote" else []
+        other = "remote dir/Δ.txt" if name else r"C:\Guest dir\Δ.txt"
+        paths = [local, other] if operation == "push" else [other, local]
+        done = self.sc(self.local, seat, operation, *name, *paths, "--json",
+                       cwd=self.local / "sub")
+        return done, other
+
+    def test_nested_transfers_use_only_the_local_worktree_operand(self):
+        for seat, run in (("vm", self.vm_run), ("remote", self.remote_run)):
+            for operation in ("push", "pull"):
+                with self.subTest(seat=seat, operation=operation):
+                    name = "Δ build.txt"
+                    main = write(self.main / name, "MAIN")
+                    local = write(self.local / "sub" / name, "WT")
+                    done, other = self.transfer(seat, operation, name)
+                    self.assert_ok(done)
+                    result = json.loads(done.stdout)["result"]
+                    source, destination = run.call_args.args[0][-2:]
+                    if operation == "push":
+                        self.assertEqual(result["destination"], other)
+                        self.assertEqual(Path(source), local)
+                        self.assertEqual(Path(source).read_text(), "WT")
+                    else:
+                        self.assertEqual(result["source"], other)
+                        self.assertEqual(Path(destination), local)
+                        Path(destination).write_text("pulled")
+                        self.assertEqual(local.read_text(), "pulled")
+                    self.assertEqual(main.read_text(), "MAIN")
+
+    def test_broker_still_refuses_escapes_and_excluded_paths(self):
+        (self.local / "sub" / "link").symlink_to(self.main / ".sc-state/local/vm")
+        for seat in ("vm", "remote"):
+            for operation, path in (
+                ("push", "link/key"), ("pull", "../../../.git/config"),
+                ("pull", "../../../../outside"), ("push", str(self.wt / "note.md")),
+            ):
+                with self.subTest(seat=seat, operation=operation, path=path):
+                    done, _ = self.transfer(seat, operation, path)
+                    self.assertEqual(done.returncode, 1)
+                    self.assertEqual(json.loads(done.stdout)["error"]["code"],
+                                     "remote_path_not_allowed")
+        self.vm_run.assert_not_called()
+        self.remote_run.assert_not_called()
+
+
 class CatalogueSubjectTest(CallerRootFixture):
     """The dr_* catalogue maps the install's main line, never the caller
     (decision #429): a worktree run maps the live root and names that first."""

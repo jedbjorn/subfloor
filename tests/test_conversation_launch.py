@@ -568,6 +568,28 @@ def test_preparer_waits_for_a_prior_browser_process_to_exit(launch_case):
     assert sleeps == [0.05]
 
 
+def test_idle_chat_refusal_explains_the_cli_handoff(launch_case, monkeypatch):
+    db_path, _ = launch_case
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+    monkeypatch.setattr(run_mod, "open_db", lambda: con)
+    monkeypatch.setenv("RENDER_ONLY", "1")
+    monkeypatch.setenv("SC_USER", "operator")
+    monkeypatch.setattr(sys, "argv", ["run.py", "dev"])
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+
+    with pytest.raises(SystemExit) as caught:
+        run_mod.main()
+
+    message = str(caught.value)
+    assert "shell 'dev': Browser chat is open." in message
+    assert "idle chat counts" in message
+    assert "ordinary chat" in message
+    assert "Chats" in message and "choose Close" in message
+    assert "Sprint-managed chats do not offer Close" in message
+    assert "Interface" not in message
+
+
 def test_cli_launch_is_reserved_until_the_browser_chat_is_ended(launch_case):
     db_path, worktree = launch_case
     con = sqlite3.connect(db_path)

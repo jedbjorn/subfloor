@@ -2359,7 +2359,9 @@ def main() -> None:
         con.close()
         sys.exit(
             f"shell '{chosen['shortname']}': Browser chat is open. "
-            "Close it in Interface before starting a CLI session."
+            "Even an idle chat counts as this shell's one session. "
+            "For an ordinary chat, find this shell in Chats and choose Close "
+            "before starting a CLI session. Sprint-managed chats do not offer Close."
         )
     # Direct interactive boots (`./sc enter dev3`) skip the picker and its
     # confirm — run the same guard here. Picker path already confirmed.
