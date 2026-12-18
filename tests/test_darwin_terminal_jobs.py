@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import pty
+import select
 import signal
 import subprocess
 import sys
@@ -25,12 +26,17 @@ import shell_liveness
 
 def test_engine_ops_requires_the_process_identity_and_exact_script(tmp_path):
     script_path = tmp_path / "engine ops fixture.py"
-    script_path.write_text("import time; time.sleep(30)\n")
+    # The script reports readiness itself, so its argv is published before any identity read.
+    script_path.write_text("import sys, time; sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(30)\n")
     with subprocess.Popen(
         [sys.executable, script_path.name, "", "last"], cwd=tmp_path,
         start_new_session=True, env={**os.environ, "SC_TEST_MARKER": "sample"},
+        stdout=subprocess.PIPE, bufsize=0,
     ) as child:
         try:
+            ready = child.stdout.fileno()
+            assert select.select([ready], [], [], 10)[0], "fixture never signalled readiness"
+            assert os.read(ready, 6) == b"ready\n"
             ticks = engine_ops.pid_start_ticks(child.pid)
             assert ticks is not None
             assert engine_ops.pid_alive(child.pid, ticks)
