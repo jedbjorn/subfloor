@@ -68,6 +68,10 @@ console.log(JSON.stringify([
   "file:///tmp/enc%20oded.mp4",
   "file:///repo/report.pdf#page=2",
   "/repo/docs/guide.html#install",
+  "/repo/r.html?view=1#summary",
+  "/home/j3d1/my%20shots/a#1.png",
+  "/repo/shots/a?1.png",
+  "file:///tmp/b#2.mp4",
 ].map(localFileHref)));
 """)
     assert got == [
@@ -77,6 +81,11 @@ console.log(JSON.stringify([
         "/api/local-file/tmp/enc%20oded.mp4",
         "/api/local-file/repo/report.pdf#page=2",
         "/api/local-file/repo/docs/guide.html#install",
+        "/api/local-file/repo/r.html?view=1#summary",
+        # Before the `#`/`?` is no served file, the whole is: a filename.
+        "/api/local-file/home/j3d1/my%20shots/a%231.png",
+        "/api/local-file/repo/shots/a%3F1.png",
+        "/api/local-file/tmp/b%232.mp4",
     ]
 
 

@@ -46,19 +46,25 @@ const unlinkedLast = (entries) =>
 // routes. Only the suffixes that route serves are rewritten (keep this list in
 // step with `_LOCAL_FILE_TYPES` in api/server.py), so a code citation such as
 // `/repo/app.py:42` still reaches the chat source viewer. A root-relative path
-// needs a directory, which leaves the engine's own `/index.html` alone; a
-// `#fragment` or `?query` rides along unencoded.
+// needs a directory, which leaves the engine's own `/index.html` alone.
 const LOCAL_FILE_SUFFIX = /\.(html?|png|jpe?g|gif|webp|avif|svg|mp4|webm|mov|pdf)$/i;
 const ENGINE_PATH = /^\/(api|_sc|vendor)(\/|$)/;
+function localFileRoute(url) {
+  let path = url;
+  if (/^file:\/\//i.test(path)) path = path.replace(/^file:\/\/(localhost)?/i, "");
+  else if (!/^\/[^/]+\/./.test(path) || ENGINE_PATH.test(path)) return null;
+  try { path = decodeURIComponent(path); } catch { /* keep it as written */ }
+  if (!path.startsWith("/") || !LOCAL_FILE_SUFFIX.test(path)) return null;
+  return "/api/local-file" + path.split("/").map(encodeURIComponent).join("/");
+}
+// A `#` or `?` is URI syntax when the part before it is a served file
+// (`report.pdf#page=2`), and part of the filename when only the whole is
+// (`shots/a#1.png`).
 function localFileHref(href) {
   const tailAt = href.search(/[?#]/);
-  let path = tailAt < 0 ? href : href.slice(0, tailAt);
-  const tail = tailAt < 0 ? "" : href.slice(tailAt);
-  if (/^file:\/\//i.test(path)) path = path.replace(/^file:\/\/(localhost)?/i, "");
-  else if (!/^\/[^/]+\/./.test(path) || ENGINE_PATH.test(path)) return href;
-  try { path = decodeURIComponent(path); } catch { /* keep it as written */ }
-  if (!path.startsWith("/") || !LOCAL_FILE_SUFFIX.test(path)) return href;
-  return "/api/local-file" + path.split("/").map(encodeURIComponent).join("/") + tail;
+  const split = tailAt < 0 ? null : localFileRoute(href.slice(0, tailAt));
+  if (split) return split + href.slice(tailAt);
+  return localFileRoute(href) || href;
 }
 
 // Markdown → sanitized HTML via the vendored marked + DOMPurify (the same
@@ -5988,8 +5994,10 @@ function chatCollapseOtherReasoning(disclosure) {
 
 function chatLocalFileTarget(anchor) {
   const href = anchor.getAttribute("href") || "";
-  if (!href.startsWith("/") || href.startsWith("//") || /[?#]/.test(href)
-    || href.startsWith("/api/")) return null;
+  // The engine's own pages and routes are links, not sources: a path with no
+  // directory (`/`, `/index.html`) or under `/api/`, `/_sc/`, `/vendor/`.
+  if (!/^\/[^/]+\/./.test(href) || /[?#]/.test(href) || ENGINE_PATH.test(href))
+    return null;
   let decoded;
   try { decoded = decodeURIComponent(href); } catch { return null; }
   const cited = decoded.match(/^(.*?):([1-9]\d*)(?::([1-9]\d*))?$/);
