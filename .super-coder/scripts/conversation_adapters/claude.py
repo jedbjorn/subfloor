@@ -1864,12 +1864,37 @@ class ClaudeAdapter(ConversationAdapter):
         # restart the previous turn's reply is still the file's last message
         # if the process died before writing anything.
         offset = turn.metadata.get("transcript_offset")
-        inspection = self._inspect_since(
-            turn.session_ref,
-            context,
-            offset if isinstance(offset, int) and offset > 0 else 0,
+        since = offset if isinstance(offset, int) and offset > 0 else 0
+        found: set[str] = set()
+        steers = turn.metadata.get("attach_steers")
+        durable = (
+            {str(ref) for ref, read in steers.items() if read}
+            if isinstance(steers, Mapping)
+            else set()
         )
+        if durable:
+            # Inputs whose read is already stored: a reply before the entry
+            # of any of them answers none, and one missing or split leaves
+            # the turn unproven. Only a reply after the last one counts.
+            path = self._session_path(turn.session_ref, context.checked_worktree())
+            since, found = self._past_inputs(path, since, durable)
+        inspection = self._inspect_since(turn.session_ref, context, since)
         transcript_terminal = inspection.metadata.get("terminal")
+        if durable and (
+            found != durable or transcript_terminal not in TERMINAL_EVENTS
+        ):
+            if self._identity_alive(turn):
+                return ReconcileResult(
+                    "running",
+                    True,
+                    "Claude process is still running",
+                )
+            return ReconcileResult(
+                "failed",
+                True,
+                "Claude exited with no whole transcript entry for an input "
+                "it read, or no reply after it",
+            )
         if transcript_terminal in TERMINAL_EVENTS:
             outcome = terminal_outcome(str(transcript_terminal))
             return ReconcileResult(

@@ -217,7 +217,10 @@ written and what proves it was read (Claude Code 2.1.352, jobs 605/606).
   and nothing earlier is replayed. An attached run completes only if the
   slice's last user or assistant entry is assistant text with no tool call: an
   earlier reply followed by an unanswered input, or a reply that only calls
-  tools, fails it.
+  tools, fails it. A restart that finds the process gone (or that loses it
+  before the attach) reconciles from the same slice with the same rule: the
+  run completes only if every recorded read has a whole entry and a reply
+  follows the last of them; otherwise it fails with nothing replayed.
 - **The turn's end.** At the turn's `result` the stdin is closed: Claude
   finishes what it accepted and exits. A line accepted just too late then runs
   as the extra native turn, read by the same run. That turn owes its own

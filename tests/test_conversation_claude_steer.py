@@ -1696,6 +1696,77 @@ class AttachOrderTest(RecoveryTest):
         self.assertEqual(self.runner.processes, [])
         self.assertEqual(self.run_count(conversation), 1)
 
+    def _reconcile_gone(self, run_id: int, adapter: ClaudeAdapter, state: str, *,
+                        at_attach: bool = False) -> None:
+        """Recover with the turn's process gone: before the restart looks,
+        or (``at_attach``) between its identity check and the attach."""
+        real = conversation_broker.active_chat_registry.process_identity
+        alive = threading.Event()
+        if at_attach:
+            alive.set()
+
+        def identity(pid):
+            if str(pid) == "4194399":
+                return (4194399, 9001) if alive.is_set() else None
+            return real(pid)
+
+        def attach(turn):
+            alive.clear()
+            return original(turn)
+
+        original = adapter.attach
+        with mock.patch.object(conversation_broker.active_chat_registry,
+                               "process_identity", side_effect=identity), \
+             mock.patch.object(adapter, "attach", side_effect=attach) as attached:
+            broker = self.start_broker(lambda _h: adapter, recovery_seconds=1)
+            self.wait_run_state(run_id, state, timeout=6)
+            self.assertTrue(broker.wait_idle(3))
+        self.assertEqual(attached.call_count, 1 if at_attach else 0)
+        self.assertEqual(self.runner.processes, [])
+
+    def gone_with_stored_read(self, entry: str, state: str, *, at_attach: bool = False) -> None:
+        conversation, run_id, [late], [ref], adapter, transcript = self.scene(
+            ("late",), delivered=1)
+        with transcript.open("a") as stream:
+            stream.write({"absent": "", "split": self.late(ref, "late")[:25],
+                          "whole": self.late(ref, "late"),
+                          "answered": self.late(ref, "late") + self.reply("response 3"),
+                          # Not a conversation entry: the slice's last one
+                          # is still reply 2, which comes before the read.
+                          "attached": self.line({"type": "attachment", "attachment": {
+                              "type": "queued_command", "source_uuid": ref,
+                              "prompt": [{"type": "text", "text": "late"}]}}),
+                          }[entry])
+        self._reconcile_gone(run_id, adapter, state, at_attach=at_attach)
+        # Reconcile replays nothing: what was stored stays as it was.
+        self.assertEqual(self.told(conversation), ["response 2", ("read", late)])
+        self.assertEqual(self.steer_state(late), "delivered")
+        self.assertEqual(self.message_state(late),
+                         "completed" if state == "succeeded" else "failed")
+        self.assertEqual(self.run_count(conversation), 1)
+
+    def test_a_gone_turn_whose_stored_read_has_no_entry_fails(self) -> None:
+        self.gone_with_stored_read("absent", "failed")
+
+    def test_a_gone_turn_whose_stored_read_is_split_fails(self) -> None:
+        self.gone_with_stored_read("split", "failed")
+
+    def test_a_gone_turn_with_no_reply_after_its_stored_read_fails(self) -> None:
+        self.gone_with_stored_read("whole", "failed")
+
+    def test_a_gone_turn_whose_stored_read_is_only_an_attachment_fails(self) -> None:
+        self.gone_with_stored_read("attached", "failed")
+
+    def test_a_gone_turn_with_a_reply_after_its_stored_read_completes(self) -> None:
+        self.gone_with_stored_read("answered", "succeeded")
+
+    def test_a_turn_gone_at_attach_whose_stored_read_has_no_entry_fails(self) -> None:
+        self.gone_with_stored_read("absent", "failed", at_attach=True)
+
+    def test_a_turn_gone_at_attach_with_a_reply_after_its_stored_read_completes(self) -> None:
+        self.gone_with_stored_read("answered", "succeeded", at_attach=True)
+
+
 class AdapterSteerTest(unittest.TestCase):
     def setUp(self) -> None:
         import tempfile
