@@ -518,42 +518,37 @@ def _kimi_prompts(run, adapter, turn):
 _NATIVE_PROMPTS = {"codex": _codex_prompts, "kimi": _kimi_prompts}
 
 
-def observe_native_transcript(store, run, adapter, turn):
-    """Prove consumption from the exact native turn's recorded user prompt.
+def native_consumed(run, adapter, turn):
+    """True when the exact native turn's recorded user prompt holds the wake.
 
-    Runs outside transactions. Only a user prompt carrying the full queued
+    Evidence only: no writes, so it runs outside transactions and the run's
+    finish records the consumption in its own transaction (a busy writer
+    meanwhile cannot lose it). Only a user prompt carrying the full queued
     wake body proves consumption; turn start or assistant activity alone is
     insufficient. A compacted session's dispatched prompt carries a trailing
     re-ground line, so the stored body is matched as a prefix.
     """
     prompts = _NATIVE_PROMPTS.get(run.harness)
     if prompts is None or "## wake_message #" not in run.body:
-        return
+        return False
     from conversation_adapters.base import AdapterError
 
     body = run.body.rstrip()
     try:
-        matched = any(text.startswith(body) for text in prompts(run, adapter, turn))
+        return any(text.startswith(body) for text in prompts(run, adapter, turn))
     except AdapterError:
-        return  # no evidence; the ledger keeps enqueued/blocked visible
-    if not matched:
-        return
-    con = store.connect()
-    try:
-        with db_driver.write_transaction(con, "runs.native_consumed"):
-            _record_consumed(con, run, run.message_id, run.body)
-    finally:
-        con.close()
+        return False  # no evidence; the ledger keeps enqueued/blocked visible
 
 
 def record_consumed_in_transaction(
     con, *, shell_id, run_id, conversation_message_id, body
 ):
-    """Settle the wake facts of a message a running turn read (decision #496).
+    """Settle the wake facts of a message a running turn read.
 
-    Called by the transaction that ends ``run_id`` for each message steered
+    Called by the transaction that ends ``run_id``: for its trigger when
+    ``native_consumed`` proved the prompt read, and for each message steered
     into it whose input the turn's own record (or live input item) showed
-    read: the same evidence a trigger needs. The fact's turn is that run.
+    read (decision #496). The fact's turn is that run.
     """
     if "## wake_message #" not in body:
         return

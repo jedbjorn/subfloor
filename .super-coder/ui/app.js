@@ -7223,29 +7223,33 @@ function chatTranscriptEvictPage(state, index) {
   }
 }
 
+function chatTranscriptCompare(items) {
+  return (left, right) => {
+    const a = items.get(left);
+    const b = items.get(right);
+    return Number(a.order_sequence) - Number(b.order_sequence)
+      || left.localeCompare(right);
+  };
+}
+
+// Pages bound what is loaded and unloaded; the order shown is the event
+// order. A message a running turn took sits where the turn took it, so an
+// older page may hold items that belong between newer ones (decision #496).
 function chatTranscriptRebuildOrder(state) {
-  state.order = state.pages.flatMap((page) => page.itemIds);
+  state.order = state.pages.flatMap((page) => page.itemIds)
+    .sort(chatTranscriptCompare(state.items));
 }
 
 function chatMergeOlderTranscriptPage(state, snapshot) {
   if (snapshot.conversation_id !== state.conversationId)
     throw new Error("Transcript conversation identity changed.");
   const incoming = chatTranscriptPageItems(snapshot);
-  const incomingOrder = [...incoming.keys()].sort((left, right) => {
-    const a = incoming.get(left);
-    const b = incoming.get(right);
-    return Number(a.order_sequence) - Number(b.order_sequence)
-      || left.localeCompare(right);
-  });
+  const incomingOrder = [...incoming.keys()].sort(
+    chatTranscriptCompare(incoming));
   if (!incomingOrder.length)
     throw new Error("Transcript history page was empty.");
   if (incomingOrder.some((id) => state.items.has(id)))
     throw new Error("Transcript history page overlaps loaded turns.");
-  const currentFirst = state.items.get(state.order[0]);
-  const incomingLast = incoming.get(incomingOrder.at(-1));
-  if (currentFirst && Number(incomingLast.order_sequence)
-      >= Number(currentFirst.order_sequence))
-    throw new Error("Transcript history page is out of order.");
   for (const [id, item] of incoming) {
     state.items.set(id, item);
     state.dirty.add(id);

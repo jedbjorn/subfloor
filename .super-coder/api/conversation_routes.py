@@ -114,6 +114,8 @@ TRANSCRIPT_MAX_SOURCE_BYTES = 8 * 1024 * 1024
 TRANSCRIPT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 TRANSCRIPT_PROJECTION_VERSION = 3
 TRANSCRIPT_MAX_WARNINGS = 20
+# Prompts the default page shows below its window: the newest reply's owner.
+TRANSCRIPT_MAX_PROMOTED = 1
 TRANSCRIPT_MAX_ACTIVITY_LABEL_BYTES = 1024
 SOURCE_MAX_BYTES = 512 * 1024
 UPLOAD_MAX_BYTES = 8 * 1024 * 1024
@@ -2613,9 +2615,18 @@ def _bound_transcript_response(
     limits: TranscriptLimits,
     total_messages: int,
     total_events: int,
+    owners: dict[str, int] | None = None,
+    keep: set[int] | frozenset[int] = frozenset(),
 ) -> None:
+    """Drop the oldest whole turns until the page fits, then shorten texts.
+
+    A reply goes with the message that owns it (``owners``: a message a
+    running turn took owns what the turn said after it). Turns in ``keep``
+    are dropped last: the promoted prompts the cursor already skips.
+    """
     if _transcript_size(projection) <= limits.max_response_bytes:
         return
+    owners = owners or {}
 
     items = projection["items"]
     projection["truncation"] = _transcript_truncation(
@@ -2634,7 +2645,7 @@ def _bound_transcript_response(
     )
 
     def group_key(item: dict) -> tuple[str, int | str]:
-        message_id = item.get("message_id")
+        message_id = owners.get(item["item_id"], item.get("message_id"))
         return (
             ("message", int(message_id))
             if message_id is not None
@@ -2647,9 +2658,13 @@ def _bound_transcript_response(
             key = group_key(item)
             if key not in keys:
                 keys.append(key)
-        if len(keys) <= 1:
+        removable = [
+            key for key in keys
+            if not (key[0] == "message" and key[1] in keep)
+        ]
+        if len(keys) <= 1 or not removable:
             break
-        removed = keys[0]
+        removed = removable[0]
         items[:] = [item for item in items if group_key(item) != removed]
 
     retained_from = min(
@@ -2722,19 +2737,16 @@ def _transcript_projection(
             owner_user_id,
         )
         before_message_id = None
-        # Runs newer than the default page's oldest prompt whose trigger is
-        # older than it (decision #496: a PR notice waits at the turn
-        # boundary while later messages join the running turn, then runs
-        # last). Those prompts are shown on the default page with their
-        # replies, so the newest reply is never on an older page. The cursor
-        # carries the run range, and older pages leave those prompts out.
-        promoted_after = None
-        promoted_through = None
+        # The default page also shows the prompt that owns the newest reply
+        # when it is older than the page's oldest one (decision #496: a PR
+        # notice waits at the turn boundary while later messages join the
+        # running turn, then runs last). The cursor names it, and older pages
+        # leave out just that one.
+        promoted: list[int] = []
         if cursor is not None:
             decoded = _cursor_decode(cursor, "transcript")
             before_message_id = decoded.get("before_message_id")
-            promoted_after = decoded.get("promoted_after_run")
-            promoted_through = decoded.get("promoted_through_run")
+            promoted = decoded.get("promoted", [])
             if (
                 decoded.get("kind") != "transcript"
                 or decoded.get("projection_version")
@@ -2744,11 +2756,11 @@ def _transcript_projection(
                 or not isinstance(before_message_id, int)
                 or isinstance(before_message_id, bool)
                 or before_message_id <= 0
-                or (promoted_after is None) != (promoted_through is None)
+                or not isinstance(promoted, list)
+                or len(promoted) > TRANSCRIPT_MAX_PROMOTED
                 or any(
-                    value is not None
-                    and (not isinstance(value, int) or isinstance(value, bool))
-                    for value in (promoted_after, promoted_through)
+                    not isinstance(value, int) or isinstance(value, bool)
+                    for value in promoted
                 )
             ):
                 raise ApiError(
@@ -2769,13 +2781,13 @@ def _transcript_projection(
         message_params: list[object] = [conversation_id]
         if before_message_id is not None:
             message_params.append(before_message_id)
-        if promoted_after is not None:
+        if promoted:
             message_boundary += (
-                " AND message_id NOT IN (SELECT later.trigger_message_id"
-                " FROM conversation_runs later WHERE later.conversation_id=?"
-                " AND later.run_id>? AND later.run_id<=?)"
+                " AND message_id NOT IN ("
+                + ",".join("?" for _ in promoted)
+                + ")"
             )
-            message_params.extend((conversation_id, promoted_after, promoted_through))
+            message_params.extend(promoted)
         ranked_sql = (
             "WITH ranked AS ("
             " SELECT message_id,body,state,created_at,completed_at,"
@@ -2794,26 +2806,28 @@ def _transcript_projection(
             "SELECT * FROM ranked WHERE source_rank<=? "
             "AND (message_source_bytes<=? OR source_rank=1)"
         )
+        active_run_id = conversation["active_run_id"]
         if cursor is None:
+            # The newest reply's owner: the last message its run took before
+            # it, or the run's trigger. Both lookups seek one index entry.
             message_rows = con.execute(
                 ranked_sql
                 + ", page AS ("
                 + page_sql
-                + "), cover AS (SELECT MAX(run_id) AS run_id FROM ("
-                " SELECT own.run_id FROM conversation_runs own"
-                " WHERE own.trigger_message_id=(SELECT MIN(message_id) FROM page)"
-                " UNION ALL SELECT steer.run_id FROM conversation_steers steer"
-                " WHERE steer.message_id=(SELECT MIN(message_id) FROM page)))"
-                " SELECT page.*,0 AS promoted,"
-                "(SELECT run_id FROM cover) AS promoted_after_run,"
-                "(SELECT MAX(newest.run_id) FROM conversation_runs newest"
-                " WHERE newest.conversation_id=?) AS promoted_through_run"
-                " FROM page UNION ALL"
+                + "), latest AS (SELECT run_id,sequence FROM conversation_events"
+                " WHERE conversation_id=? AND event_type='assistant.delta'"
+                " ORDER BY sequence DESC LIMIT 1), anchor AS ("
+                " SELECT COALESCE((SELECT took.message_id"
+                " FROM conversation_events took WHERE took.run_id=latest.run_id"
+                " AND took.event_type='message.steered'"
+                " AND took.sequence<latest.sequence"
+                " ORDER BY took.sequence DESC LIMIT 1),"
+                "(SELECT own.trigger_message_id FROM conversation_runs own"
+                " WHERE own.run_id=latest.run_id)) AS message_id FROM latest)"
+                " SELECT page.*,0 AS promoted FROM page UNION ALL"
                 " SELECT m.message_id,m.body,m.state,m.created_at,m.completed_at,"
-                "NULL,NULL,NULL,1,NULL,NULL FROM conversation_messages m"
-                " WHERE m.message_id IN (SELECT later.trigger_message_id"
-                " FROM conversation_runs later WHERE later.conversation_id=?"
-                " AND later.run_id>(SELECT run_id FROM cover))"
+                "NULL,NULL,NULL,1 FROM conversation_messages m"
+                " WHERE m.message_id IN (SELECT message_id FROM anchor)"
                 " AND m.conversation_id=? AND m.message_kind='prompt'"
                 " AND m.message_id<(SELECT MIN(message_id) FROM page)",
                 (
@@ -2822,19 +2836,19 @@ def _transcript_projection(
                     limits.max_source_bytes,
                     conversation_id,
                     conversation_id,
-                    conversation_id,
                 ),
             ).fetchall()
             paged = [row for row in message_rows if not row["promoted"]]
-            if paged and paged[0]["promoted_after_run"] is not None:
-                promoted_after = int(paged[0]["promoted_after_run"])
-                promoted_through = int(paged[0]["promoted_through_run"])
         else:
             message_rows = con.execute(
                 ranked_sql + " " + page_sql,
                 (*message_params, limits.max_turns, limits.max_source_bytes),
             ).fetchall()
             paged = list(message_rows)
+        paged_ids = {int(row["message_id"]) for row in paged}
+        promoted_ids = {
+            int(row["message_id"]) for row in message_rows
+        } - paged_ids
         # Keep the windows in index order; sort only the bounded prompt page.
         message_rows.sort(key=lambda row: int(row["message_id"]))
         total_messages = int(paged[0]["total_messages"]) if paged else 0
@@ -2857,7 +2871,6 @@ def _transcript_projection(
             if marks
             else "0"
         )
-        active_run_id = conversation["active_run_id"]
         include_active_run = cursor is None and active_run_id is not None
         run_rows = con.execute(
             "SELECT r.run_id,r.trigger_message_id,r.state,"
@@ -3173,6 +3186,7 @@ def _transcript_projection(
         # Each reply belongs to the latest user message before it in its
         # run (the trigger, or a message the run took mid-turn) and is shown
         # on that message's page only, so pages never repeat or lose it.
+        reply_owner: dict[str, int] = {}
         for run_id, run in sorted(segment_runs.items()):
             message_id = int(run["trigger_message_id"])
             steered = sorted(steered_by_run.get(run_id, []))
@@ -3188,6 +3202,7 @@ def _transcript_projection(
                     owner = steered_message
                 if owner not in retained_messages:
                     continue
+                reply_owner[f"run:{run_id}:assistant:{anchor}"] = owner
                 items.append({
                     "item_id": f"run:{run_id}:assistant:{anchor}",
                     "kind": "assistant",
@@ -3288,22 +3303,22 @@ def _transcript_projection(
                 ),
             )
         older_cursor = None
-        if paged and total_messages > len(message_rows):
+        # Older pages leave out only the promoted prompts this page shows.
+        shown_promoted = promoted_ids & retained_messages
+        if paged and total_messages > len(paged) + len(shown_promoted):
+            floor = min(paged_ids)
+            skip = sorted(
+                {value for value in promoted if value < floor}
+                | shown_promoted
+            )
             older_cursor = _cursor_encode({
                 "v": 1,
                 "kind": "transcript",
                 "projection_version": TRANSCRIPT_PROJECTION_VERSION,
                 "conversation_id": conversation_id,
                 "owner_user_id": owner_user_id,
-                "before_message_id": min(int(row["message_id"]) for row in paged),
-                **(
-                    {
-                        "promoted_after_run": promoted_after,
-                        "promoted_through_run": promoted_through,
-                    }
-                    if promoted_after is not None
-                    else {}
-                ),
+                "before_message_id": floor,
+                **({"promoted": skip} if skip else {}),
             })
         projection = {
             "conversation_id": conversation_id,
@@ -3429,6 +3444,8 @@ def _transcript_projection(
             limits=limits,
             total_messages=total_messages,
             total_events=total_events,
+            owners=reply_owner,
+            keep=shown_promoted,
         )
         return projection
     finally:

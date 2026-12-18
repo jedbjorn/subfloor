@@ -141,19 +141,29 @@ no `live_steering` capability and keep the queue.
 - **Close.** Close cancels every queued message, held steers included, at
   once; nothing the turn later reads or leaves unread is revived.
 - **Busy writers.** The worker keeps what it proved (read or unread) for
-  each steer until the run ends. A write lost to a busy SQLite writer is
-  applied in the transaction that ends the run, so a proof never turns into
-  a failure, a lost return or a blocked wake.
+  each steer until the run ends. A read seen live joins the run's ordered
+  event queue: it is committed before, or in the same transaction as,
+  anything the turn said after it, however long a busy SQLite writer holds
+  the queue back; the message is never sent twice. A write still lost when the
+  turn ends is applied in the transaction that ends the run, on every
+  terminal path (an error finish included), so a proof never turns into a
+  failure, a lost return or a blocked wake.
 - **Wake receipts.** A job result's wake is consumed by the run whose turn
-  read it, recorded in the same transaction that ends that run.
+  read it, recorded in the same transaction that ends that run. For the
+  run's own trigger the proof is the exact turn's recorded prompt (Codex
+  `thread/read`), read outside any transaction and recorded by the finish;
+  nothing is recorded without it.
 - **Transcript pages.** A reply belongs to the latest user message before it
   in its run (the trigger or a steered message) and appears on that message's
   page, so a long steered turn's replies are on exactly one page each. Pages
-  stay by message id. A prompt older than the default page's oldest one but
-  run after it (a notice that waited while later messages joined the turn)
-  is shown on the default page with its replies. The cursor names that run
-  range, so older pages leave it out. A `message.steer.failed` line stays
-  with its message whatever page the run it was sent into is on.
+  stay by message id, within the usual turn and byte budgets. The default
+  page also shows the prompt that owns the newest reply when it is older
+  than the page's oldest one (a notice that waited while later messages
+  joined the turn runs last): one prompt more at most. The cursor names it,
+  so older pages leave out just that one, and the byte budget drops it last.
+  A `message.steer.failed` line stays with its message whatever page the run
+  it was sent into is on. The page merges an older page by event order, since
+  a steered message sits where its turn read it, between newer items.
 
 ## A lingering process is background work, not a bug
 

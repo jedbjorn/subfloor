@@ -13,10 +13,13 @@ import copy
 import json
 import os
 import queue
+import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
+import unittest
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -537,21 +540,68 @@ class LiveSteerCase(ConversationBrokerCase):
 
     def transcript_pages(self, conversation_id: str) -> list[list[dict]]:
         """Every transcript page, newest first, following ``older_cursor``."""
+        return [
+            page["items"] for page in self.transcript_snapshots(conversation_id)
+        ]
+
+    def transcript_snapshots(self, conversation_id: str, limits=None) -> list[dict]:
+        """Every transcript projection, newest first, following its cursor."""
         import conversation_routes
 
-        pages, cursor = [], None
+        pages, cursor, seen = [], None, set()
         while True:
             con = db_driver.connect(str(self.db_path))
             try:
                 projection = conversation_routes._transcript_projection(
-                    con, conversation_id, owner_user_id=1, cursor=cursor
+                    con,
+                    conversation_id,
+                    owner_user_id=1,
+                    cursor=cursor,
+                    limits=limits or conversation_routes.DEFAULT_TRANSCRIPT_LIMITS,
                 )
             finally:
                 con.close()
-            pages.append(projection["items"])
+            pages.append(projection)
             cursor = projection["older_cursor"]
             if cursor is None:
                 return pages
+            self.assertNotIn(cursor, seen)
+            seen.add(cursor)
+
+    def browser_merge(self, snapshots: list[dict]) -> dict:
+        """Load the pages the way the chat page does (app.js), newest first."""
+        app = (ENGINE / "ui" / "app.js").read_text()
+        helpers = app[
+            app.index("function chatTranscriptPageItems"):
+            app.index("function chatTranscriptItemNode")
+        ]
+        script = (
+            "const CHAT_TRANSCRIPT_PAGE_TURNS = 20;\n"
+            "const CHAT_TRANSCRIPT_MAX_PAGES = 5;\n"
+            + helpers
+            + """
+const pages = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const state = chatCreateTranscriptState(pages[0]);
+let error = null;
+try {
+  for (const page of pages.slice(1)) chatMergeOlderTranscriptPage(state, page);
+} catch (caught) { error = caught.message; }
+console.log(JSON.stringify({
+  error,
+  order: state.order,
+  sequences: state.order.map((id) => Number(state.items.get(id).order_sequence)),
+  olderCursor: state.olderCursor,
+}));
+"""
+        )
+        result = subprocess.run(
+            ["node", "-e", script],
+            input=json.dumps(snapshots),
+            capture_output=True,
+            encoding="utf-8",
+            check=True,
+        )
+        return json.loads(result.stdout)
 
     def event_types(self, conversation_id: str) -> list[str]:
         return [row["event_type"] for row in self.conversation_events(conversation_id)]
@@ -1766,6 +1816,211 @@ class UncertainDeliveryTest(LiveSteerCase):
         self.evidence("unprovable_delivery_transcript", projection["items"])
 
 
+class TranscriptPagingTest(LiveSteerCase):
+    """Review 623: pages stay bounded, reach every prompt once, keep the
+    newest reply on the default page, and merge in the browser."""
+
+    def _check_every_item_once(self, snapshots: list[dict], prompts: list[int]):
+        users = [
+            item["message_id"]
+            for page in snapshots
+            for item in page["items"]
+            if item["kind"] == "user"
+        ]
+        self.assertEqual(sorted(users), sorted(prompts))
+        ids = [item["item_id"] for page in snapshots for item in page["items"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        return users
+
+    def test_a_burst_of_notices_with_long_replies_pages_every_prompt_once(self) -> None:
+        import conversation_routes
+
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "long task")
+        broker = self.start()
+        host = self.running_turn(first)
+        notices = [self.pr_notice(n)[1] for n in range(30)]
+        followups = [self.prompt(conversation, f"follow-up {n}") for n in range(21)]
+        broker.notify()
+        wait_for(
+            lambda: all(self.steer_state(m) == "delivered" for m in followups),
+            timeout=15,
+            message="every follow-up read",
+        )
+        self.server.finish()
+        self.wait_run_state(host, "succeeded")
+        runs = []
+        for notice in notices:
+            run = self.running_turn(notice)
+            runs.append(run)
+            for _ in range(5):
+                self.server.emit(
+                    "item/agentMessage/delta",
+                    {"turnId": self.server.active, "delta": "reply details " * 300},
+                )
+            self.server.finish()
+            self.wait_run_state(run, "succeeded", timeout=10)
+        self.assertTrue(broker.wait_idle(4))
+        snapshots = self.transcript_snapshots(conversation)
+        self._check_every_item_once(snapshots, [first, *notices, *followups])
+        replies = {
+            item["run_id"]
+            for page in snapshots
+            for item in page["items"]
+            if item["kind"] == "assistant"
+        }
+        self.assertTrue(set(runs) <= replies)
+        newest = snapshots[0]
+        page_users = [i["message_id"] for i in newest["items"] if i["kind"] == "user"]
+        # The page's twenty newest prompts and the newest reply's owner only.
+        self.assertEqual(
+            page_users, sorted([notices[-1], *followups[-20:]])
+        )
+        self.assertIn(
+            runs[-1],
+            [i["run_id"] for i in newest["items"] if i["kind"] == "assistant"],
+        )
+        self.assertNotIn(notices[-1], [
+            item["message_id"]
+            for page in snapshots[1:]
+            for item in page["items"]
+            if item["kind"] == "user"
+        ])
+        # Under a response budget too small for the page, the oldest turns
+        # go first and the promoted one with the newest reply stays.
+        limits = conversation_routes.TranscriptLimits(
+            max_response_bytes=conversation_routes._transcript_size(newest) - 2000
+        )
+        bounded = self.transcript_snapshots(conversation, limits)[0]
+        self.assertEqual(bounded["truncation"]["reason"], "response_byte_limit")
+        bounded_users = [
+            i["message_id"] for i in bounded["items"] if i["kind"] == "user"
+        ]
+        self.assertIn(notices[-1], bounded_users)
+        self.assertIn(
+            runs[-1],
+            [i["run_id"] for i in bounded["items"] if i["kind"] == "assistant"],
+        )
+        self.assertLess(len(bounded_users), len(page_users))
+        self.evidence(
+            "burst_pages",
+            [
+                {
+                    "users": [i["message_id"] for i in page["items"] if i["kind"] == "user"],
+                    "bytes": conversation_routes._transcript_size(page),
+                    "truncation": page["truncation"],
+                }
+                for page in snapshots
+            ],
+        )
+
+    def test_a_running_notice_reply_shows_over_a_queued_tail(self) -> None:
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "long task")
+        broker = self.start()
+        host = self.running_turn(first)
+        _wake, notice = self.pr_notice(1)
+        followups = [self.prompt(conversation, f"follow-up {n}") for n in range(21)]
+        tail = [self.pr_notice(n + 2)[1] for n in range(21)]
+        broker.notify()
+        wait_for(
+            lambda: all(self.steer_state(m) == "delivered" for m in followups),
+            timeout=15,
+            message="every follow-up read",
+        )
+        self.server.finish()
+        self.wait_run_state(host, "succeeded")
+        run = self.running_turn(notice)
+        wait_for(
+            lambda: self.event_types(conversation).count("assistant.delta") == 23,
+            message="the notice's reply",
+        )
+        snapshots = self.transcript_snapshots(conversation)
+        newest = snapshots[0]
+        self.assertIn(
+            run, [i["run_id"] for i in newest["items"] if i["kind"] == "assistant"]
+        )
+        self.assertIn(
+            notice, [i["message_id"] for i in newest["items"] if i["kind"] == "user"]
+        )
+        self._check_every_item_once(snapshots, [first, notice, *followups, *tail])
+        self.server.finish()
+        self.wait_run_state(run, "succeeded")
+
+    @unittest.skipIf(shutil.which("node") is None, "node is required")
+    def test_the_browser_merges_interleaved_pages_in_event_order(self) -> None:
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "long task")
+        broker = self.start()
+        host = self.running_turn(first)
+        _wake, notice = self.pr_notice(7)
+        followups = [self.prompt(conversation, f"follow-up {n}") for n in range(21)]
+        broker.notify()
+        wait_for(
+            lambda: all(self.steer_state(m) == "delivered" for m in followups),
+            timeout=15,
+            message="every follow-up read",
+        )
+        self.server.finish()
+        self.wait_run_state(host, "succeeded")
+        run = self.running_turn(notice)
+        wait_for(
+            lambda: self.event_types(conversation).count("assistant.delta") == 23,
+            message="the notice's reply",
+        )
+        results = {}
+        for state in ("running", "completed"):
+            snapshots = self.transcript_snapshots(conversation)
+            self.assertGreater(len(snapshots), 1, state)
+            merged = self.browser_merge(snapshots)
+            self.assertIsNone(merged["error"], state)
+            self.assertIsNone(merged["olderCursor"], state)
+            self.assertEqual(merged["sequences"], sorted(merged["sequences"]), state)
+            self.assertEqual(
+                sorted(merged["order"]),
+                sorted(i["item_id"] for page in snapshots for i in page["items"]),
+                state,
+            )
+            self.assertEqual(merged["order"][-1].split(":")[1], str(run), state)
+            results[state] = merged
+            if state == "running":
+                self.server.finish()
+                self.wait_run_state(run, "succeeded")
+        self.evidence("browser_merge_notice", results)
+
+    @unittest.skipIf(shutil.which("node") is None, "node is required")
+    def test_the_browser_merges_pages_of_unprovable_steers(self) -> None:
+        self.server.auto_read = False
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "long task")
+        broker = self.start()
+        host = self.running_turn(first)
+        followups = [self.prompt(conversation, f"follow-up {n}") for n in range(21)]
+        broker.notify()
+        wait_for(
+            lambda: all(self.steer_state(m) == "acknowledged" for m in followups),
+            timeout=15,
+            message="every follow-up acknowledged",
+        )
+        self.server.read_fails = True
+        broker.interrupt(host)
+        self.wait_run_state(host, "cancelled")
+        snapshots = self.transcript_snapshots(conversation)
+        self.assertGreater(len(snapshots), 1)
+        merged = self.browser_merge(snapshots)
+        self.assertIsNone(merged["error"])
+        self.assertEqual(merged["sequences"], sorted(merged["sequences"]))
+        failures = [
+            item["item_id"]
+            for page in snapshots
+            for item in page["items"]
+            if item.get("activity_type") == "message.steer.failed"
+        ]
+        self.assertEqual(len(failures), 21)
+        self.assertTrue(set(failures) <= set(merged["order"]))
+        self.evidence("browser_merge_unprovable", merged)
+
+
 class WriterContentionTest(LiveSteerCase):
     """Review 617: a proven read or unread verdict survives a busy writer.
 
@@ -1883,6 +2138,204 @@ class WriterContentionTest(LiveSteerCase):
             == "consumed",
             message="consumed by its own turn",
         )
+
+    def test_a_read_keeps_its_place_when_its_write_meets_a_busy_writer(self) -> None:
+        """QA 624: the read's write exhausts its retries under a held lock;
+        it is still committed before what the turn said after reading."""
+        import conversation_routes
+
+        self.server.auto_read = False
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "long task")
+        store = conversation_broker.BrokerStore(self.db_path)
+        busy = threading.Event()
+        append, deliver = store.append_events, store.mark_steer_delivered
+
+        def observed(run_id, events):
+            try:
+                return append(run_id, events)
+            except sqlite3.OperationalError as exc:
+                if db_driver.is_busy_error(exc) and any(
+                    isinstance(event, getattr(conversation_broker, "SteerRead", ()))
+                    for event in events
+                ):
+                    busy.set()
+                raise
+
+        def observed_delivery(*args, **kwargs):
+            # The write a read made directly before reads joined the queue.
+            try:
+                return deliver(*args, **kwargs)
+            except sqlite3.OperationalError as exc:
+                if db_driver.is_busy_error(exc):
+                    busy.set()
+                raise
+
+        store.append_events = observed
+        store.mark_steer_delivered = observed_delivery
+        broker = self.start(store=store, busy_retry_attempts=1)
+        run_id = self.running_turn(first)
+        wait_for(
+            lambda: "assistant.delta" in self.event_types(conversation),
+            message="first reply persisted",
+        )
+        second = self.prompt(conversation, "second")
+        broker.notify()
+        wait_for(lambda: self.steer_state(second) == "acknowledged", message="ack")
+        lock = db_driver.connect(str(self.db_path))
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+            self.assertEqual(self.server.read_input(), 1)
+            self.server.emit(
+                "item/agentMessage/delta",
+                {"turnId": self.server.active, "delta": "more after"},
+            )
+            self.assertTrue(busy.wait(30), "the read's write never met the lock")
+        finally:
+            lock.rollback()
+            lock.close()
+        wait_for(
+            lambda: self.steer_state(second) == "delivered",
+            timeout=20,
+            message="the read written once the lock is gone",
+        )
+        self.server.finish()
+        self.wait_run_state(run_id, "succeeded", timeout=20)
+        events = [
+            (row["sequence"], row["event_type"], row["message_id"])
+            for row in self.rows(
+                "SELECT sequence,event_type,message_id FROM conversation_events "
+                "WHERE conversation_id=? ORDER BY sequence",
+                conversation,
+            )
+        ]
+        steered = [seq for seq, kind, mid in events if kind == "message.steered"]
+        deltas = [seq for seq, kind, _mid in events if kind == "assistant.delta"]
+        self.assertEqual(len(steered), 1)
+        # One reply before the read, the rest after it.
+        self.assertEqual(sum(seq < steered[0] for seq in deltas), 1)
+        con = db_driver.connect(str(self.db_path))
+        try:
+            items = conversation_routes._transcript_projection(
+                con, conversation, owner_user_id=1
+            )["items"]
+        finally:
+            con.close()
+        shown = [
+            (item["kind"], item.get("message_id") if item["kind"] == "user"
+             else item["text"].strip())
+            for item in items
+            if item["kind"] in {"user", "assistant"}
+        ]
+        self.assertEqual(
+            shown,
+            [
+                ("user", first),
+                ("assistant", "before-1"),
+                ("user", second),
+                ("assistant", "after-steer more after"),
+            ],
+        )
+        self.assertEqual(len(self.server.calls("turn/steer")), 1)
+        self.assertEqual(self.message_state(second), "completed")
+        self.evidence("busy_writer_read_order", {"events": events, "items": shown})
+
+    def _error_finish_of_an_engine_wake_turn(self, *, read: bool) -> dict:
+        """Review 623: an engine-woken turn ends under a held writer and its
+        terminal write then fails outright, so the run ends through
+        ``_finish_error``; what the turn's record proved still settles."""
+        self.server.auto_read = False
+        self.server.live_items = False
+        self.server.interrupt_completes = False
+        conversation = self.add_conversation()
+        host_wake, first = self.job_wake(conversation)
+        self._settle_under_a_held_writer(
+            "mark_steer_delivered" if read else "return_steer",
+            lambda: self.server.finish("completed" if read else "interrupted"),
+        )
+        store = self.store_under_test
+        finish = store.finish_run
+        finishes = []
+
+        def failing_once(*args, **kwargs):
+            finishes.append(dict(kwargs))
+            if len(finishes) == 1:
+                raise RuntimeError("terminal write failed")
+            return finish(*args, **kwargs)
+
+        store.finish_run = failing_once
+        broker = self.start(store=store, busy_retry_attempts=1)
+        host = self.running_turn(first)
+        wake, job = self.job_wake(conversation)
+        broker.notify()
+        wait_for(lambda: self.steer_state(job) == "acknowledged", message="ack")
+        if read:
+            self.assertEqual(self.server.read_input(), 1)
+        else:
+            broker.interrupt(host)
+            wait_for(lambda: self.server.calls("turn/interrupt"), message="stop")
+            time.sleep(0.3)
+        self._hold_writer_through()
+        self.wait_run_state(host, "unknown", timeout=20)
+        self.assertEqual(len(finishes), 2)
+        self.assertEqual(finishes[1]["steer_verdicts"], {job: read})
+        self.assertTrue(finishes[1]["host_consumed"])
+        self.reconcile_wakes()
+        host_ledger = self.row(
+            "SELECT wake_state,turn_run_id FROM runs WHERE message_id=?", host_wake
+        )
+        self.assertEqual(
+            (host_ledger["wake_state"], host_ledger["turn_run_id"]), ("consumed", host)
+        )
+        self.assertIsNone(
+            self.row(
+                "SELECT blocked_reason FROM engine_wake_receipts WHERE message_id=?",
+                host_wake,
+            )["blocked_reason"]
+        )
+        self.assertNotIn("message.steer.failed", self.event_types(conversation))
+        self.assertEqual(len(self.server.calls("turn/steer")), 1)
+        return {"conversation": conversation, "host": host, "wake": wake, "job": job,
+                "broker": broker, "finishes": finishes}
+
+    def test_an_error_finish_keeps_a_proven_read_and_the_host_wake(self) -> None:
+        case = self._error_finish_of_an_engine_wake_turn(read=True)
+        job, wake, host = case["job"], case["wake"], case["host"]
+        self.assertEqual(self.steer_state(job), "delivered")
+        self.assertEqual(self.message_state(job), "failed")
+        ledger = self.row(
+            "SELECT wake_state,turn_run_id FROM runs WHERE message_id=?", wake
+        )
+        self.assertEqual((ledger["wake_state"], ledger["turn_run_id"]), ("consumed", host))
+        self.evidence("error_finish_read", {
+            "finish_evidence": [
+                {k: f.get(k) for k in ("steer_verdicts", "host_consumed")}
+                for f in case["finishes"]
+            ],
+            "events": self.event_types(case["conversation"]),
+        })
+
+    def test_an_error_finish_keeps_an_unread_return_and_the_host_wake(self) -> None:
+        case = self._error_finish_of_an_engine_wake_turn(read=False)
+        job, wake = case["job"], case["wake"]
+        self.assertEqual(self.steer_state(job), "declined")
+        self.assertIn(self.message_state(job), {"queued", "running"})
+        self.assertIn(self.outbox_state(job), {"pending", "claimed"})
+        self.assertIsNone(
+            self.row(
+                "SELECT blocked_reason FROM engine_wake_receipts WHERE message_id=?",
+                wake,
+            )["blocked_reason"]
+        )
+        self.evidence("error_finish_unread", {
+            "finish_evidence": [
+                {k: f.get(k) for k in ("steer_verdicts", "host_consumed")}
+                for f in case["finishes"]
+            ],
+            "message": self.message_state(job),
+            "outbox": self.outbox_state(job),
+            "events": self.event_types(case["conversation"]),
+        })
 
     def test_the_run_end_applies_kept_verdicts_and_respects_close(self) -> None:
         conversation, _trigger, run_id = self.add_live_run(
@@ -2261,6 +2714,4 @@ class FakeContext:
 
 
 if __name__ == "__main__":
-    import unittest
-
     unittest.main()
