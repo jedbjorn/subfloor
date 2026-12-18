@@ -347,6 +347,25 @@ class InterruptResult:
     detail: str | None = None
 
 
+# The three answers to a live steer (decision #496). ``delivered``: the
+# harness confirmed the text joined the exact running turn. ``declined``:
+# the harness refused it, or the adapter never sent it, so the message can
+# safely wait for the next turn. ``uncertain``: it may have been sent and the
+# answer was lost or did not name the turn; only the turn's record can say.
+STEER_DELIVERED = "delivered"
+STEER_DECLINED = "declined"
+STEER_UNCERTAIN = "uncertain"
+
+
+@dataclass(frozen=True)
+class SteerResult:
+    outcome: str
+    detail: str | None = None
+    # True when the refusal says the harness has no steering at all, not
+    # that this one turn could not take the message.
+    unsupported: bool = False
+
+
 @dataclass(frozen=True)
 class SessionInspection:
     session_ref: str
@@ -392,6 +411,11 @@ class ConversationAdapter(abc.ABC):
     # harness's trigger in ``ConversationContext.compact_window``. The
     # others get nothing and are compacted by the engine between turns.
     compact_window_native = False
+    # True when the harness can add input to its running turn on request
+    # (decision #496). The broker then offers a queued message to ``steer``
+    # instead of holding it for the next turn; every other adapter keeps the
+    # queue.
+    live_steering = False
 
     def __init__(self, manifest: Mapping[str, Any]) -> None:
         self.manifest = dict(manifest)
@@ -460,6 +484,32 @@ class ConversationAdapter(abc.ABC):
     @abc.abstractmethod
     def interrupt(self, turn: NativeTurn) -> InterruptResult:
         raise NotImplementedError
+
+    def steer(
+        self,
+        turn: NativeTurn,
+        message: str,
+        *,
+        client_ref: str,
+    ) -> SteerResult:
+        """Add ``message`` to the exact running ``turn``; never start one."""
+        return SteerResult(
+            STEER_DECLINED,
+            f"{self.harness} has no live steering",
+            unsupported=True,
+        )
+
+    def turn_prompts(
+        self,
+        turn: NativeTurn,
+        context: ConversationContext,
+    ) -> list[str] | None:
+        """Every user prompt the harness recorded for the exact ``turn``.
+
+        None when the harness cannot list them; the caller then has no
+        evidence either way.
+        """
+        return None
 
     @abc.abstractmethod
     def inspect(

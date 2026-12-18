@@ -15,6 +15,7 @@ from .base import (
     ProbeResult,
     ReconcileResult,
     SessionInspection,
+    SteerResult,
 )
 from .claude import ClaudeAdapter
 from .codex import CodexAdapter, JsonLineRpcProcess, RpcTransport
@@ -59,5 +60,6 @@ __all__ = [
     "ReconcileResult",
     "RpcTransport",
     "SessionInspection",
+    "SteerResult",
     "adapter_for",
 ]

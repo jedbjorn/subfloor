@@ -73,6 +73,49 @@ leads. A failure to signal never fails the committed close; it is printed and
 left to the reaper. Closing is unconditional: a live turn does not block it, and
 `state` may only ever be changed to `closed`.
 
+## Live steering: messages sent during a running turn
+
+Decision #496. There is no setting: a message queued while a Codex turn runs
+is delivered into that turn with the app-server's `turn/steer`
+(`threadId`, `expectedTurnId` = the run's native turn, `input`,
+`clientUserMessageId`), instead of waiting for the next turn. Nothing is
+interrupted or cancelled; Stop and Close are unchanged. Other harnesses have
+no `live_steering` capability and keep the queue.
+
+- **Who sends it.** A commit wake only raises a flag on each live run; the
+  run's own worker reads the queue and calls the harness, outside any
+  transaction, at most every 0.1 s even when the stream is silent. One shell's
+  harness never holds up another's.
+- **What may join.** Only the chat's oldest queued message, and only when
+  the running turn is this broker's exact native turn, not a compaction, not
+  stopping, not recovered or a continuation, the chat is not closing, the shell
+  is not Admin, and no compaction is waiting for its re-ground line. Operator
+  prompts join. An engine wake turn joins only when every fact it carries is a
+  job/run outcome from the runs ledger (`runs.message_id`), still open and not
+  on a busy retry, and the shell has no live terminal seat (#424). PR event
+  notices and every other wake wait for the turn boundary (#458). A message
+  that may not join holds every later one back, so the order never changes.
+- **Delivered.** Only an answer naming the expected turn counts. The message
+  goes `queued → running`, its outbox row is closed (`cancelled`, with
+  `last_error` naming the run), `conversation_steers` records the run, and a
+  `message.steered` event places it in the transcript at that point. It ends
+  with the run's outcome. It is never sent again.
+- **Refused or unsupported.** An error answer (turn ended, wrong turn,
+  method not found) puts the message back to `pending` and marks the steer
+  `declined`; it starts the next turn as before. The run stops offering
+  messages for the rest of its turn, so a refusal never repeats.
+- **In doubt.** A lost or timed-out answer, or one naming another turn,
+  leaves the steer `sending` and the outbox row `claimed` (lease expiry never
+  re-queues it); later messages wait behind it. When the turn ends, its
+  `thread/read` record decides: present → delivered; absent (the record holds
+  the trigger but not this text) → queued once for the next turn; no usable
+  record → the message is `failed` with a `message.steer.failed` line and is
+  not resent. A broker that dies meanwhile leaves the same record to the
+  recovering broker or to the run's finish.
+- **Wake receipts.** A steered job result settles its receipt from the same
+  evidence a trigger needs (the turn's recorded user prompt), with the run
+  that took it as its turn.
+
 ## A lingering process is background work, not a bug
 
 A harness can emit its `result` and keep working — background tasks, a long

@@ -14,6 +14,9 @@ from typing import Any, Iterable, Iterator, Mapping, Protocol
 import route_transport
 
 from .base import (
+    STEER_DECLINED,
+    STEER_DELIVERED,
+    STEER_UNCERTAIN,
     TERMINAL_EVENTS,
     AdapterError,
     ConversationAdapter,
@@ -24,6 +27,7 @@ from .base import (
     ProbeResult,
     ReconcileResult,
     SessionInspection,
+    SteerResult,
     cleanup_owned_process,
     command_version,
     compaction_event,
@@ -53,6 +57,13 @@ COMPACT_METHOD = "thread/compact/start"
 COMPACT_START_SECONDS = 30.0
 COMPACT_WAIT_SECONDS = 300.0
 COMPACT_POLL_SECONDS = 0.25
+# Live steering (decision #496): ``turn/steer`` adds user input to the
+# in-flight turn named by ``expectedTurnId`` and answers with that turn's id;
+# it never starts a turn. Codex refuses it for a turn that has ended or is a
+# review or compaction, and the refusal is an error response.
+STEER_METHOD = "turn/steer"
+# JSON-RPC "method not found": this app-server has no steering at all.
+RPC_METHOD_NOT_FOUND = -32601
 
 
 class RpcTransport(Protocol):
@@ -212,10 +223,14 @@ class JsonLineRpcProcess:
             if isinstance(response, AdapterError):
                 raise response
             if "error" in response:
-                raise AdapterError(
+                error = AdapterError(
                     "HARNESS_PROTOCOL_ERROR",
                     f"Codex {method} failed: {response['error']}",
                 )
+                # An error response is the app-server's own answer: the
+                # request was read and refused, not lost.
+                error.rpc_error = response["error"]
+                raise error
             return response.get("result")
         finally:
             with self._pending_lock:
@@ -262,6 +277,8 @@ class CodexAdapter(ConversationAdapter):
     manual_compaction = True
     # ``model_auto_compact_token_limit`` on the launch and the thread config.
     compact_window_native = True
+    # ``turn/steer`` on the app-server that runs the turn.
+    live_steering = True
 
     def __init__(
         self,
@@ -959,6 +976,79 @@ class CodexAdapter(ConversationAdapter):
             {"threadId": turn.session_ref, "turnId": turn.run_ref},
         )
         return InterruptResult(True)
+
+    def steer(
+        self,
+        turn: NativeTurn,
+        message: str,
+        *,
+        client_ref: str,
+    ) -> SteerResult:
+        """Add ``message`` to the exact running turn with ``turn/steer``.
+
+        Only an answer naming the expected turn counts as delivered. An error
+        response is Codex refusing it (nothing was added). A lost answer, a
+        timeout, or an answer naming any other turn may have delivered it.
+        """
+        if self._rpc is None:
+            return SteerResult(STEER_DECLINED, "Codex app-server is not connected")
+        if turn.metadata.get("compaction"):
+            return SteerResult(STEER_DECLINED, "a compaction turn takes no input")
+        if turn.metadata.get("terminal"):
+            return SteerResult(STEER_DECLINED, "the turn has ended")
+        text = ensure_nonempty_message(message)
+        try:
+            result = self._rpc.request(
+                STEER_METHOD,
+                {
+                    "threadId": turn.session_ref,
+                    "expectedTurnId": turn.run_ref,
+                    "input": [{"type": "text", "text": text}],
+                    "clientUserMessageId": client_ref,
+                },
+            )
+        except AdapterError as exc:
+            rpc_error = getattr(exc, "rpc_error", None)
+            if rpc_error is None:
+                return SteerResult(STEER_UNCERTAIN, exc.detail[:2000])
+            code = rpc_error.get("code") if isinstance(rpc_error, dict) else None
+            return SteerResult(
+                STEER_DECLINED,
+                exc.detail[:2000],
+                unsupported=code == RPC_METHOD_NOT_FOUND,
+            )
+        answered = result.get("turnId") if isinstance(result, dict) else None
+        if answered == turn.run_ref:
+            return SteerResult(STEER_DELIVERED)
+        return SteerResult(
+            STEER_UNCERTAIN,
+            "Codex turn/steer answered without the expected turn id",
+        )
+
+    def turn_prompts(
+        self,
+        turn: NativeTurn,
+        context: ConversationContext,
+    ) -> list[str] | None:
+        """The user prompts ``thread/read`` records for the exact turn."""
+        try:
+            inspection = self.inspect(turn.session_ref, context)
+        except AdapterError:
+            return None
+        if not inspection.exists:
+            return None
+        for native in inspection.metadata.get("turns") or []:
+            if not isinstance(native, dict) or native.get("id") != turn.run_ref:
+                continue
+            prompts: list[str] = []
+            for item in native.get("items") or []:
+                if not isinstance(item, dict) or item.get("type") != "userMessage":
+                    continue
+                for part in item.get("content") or []:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        prompts.append(part["text"])
+            return prompts
+        return None
 
     def inspect(
         self,

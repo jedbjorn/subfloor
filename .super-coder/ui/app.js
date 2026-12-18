@@ -6124,6 +6124,7 @@ function chatOpenStream(
     "message.accepted", "session.started", "run.started",
     "assistant.delta", "tool.started", "tool.completed", "permission.requested",
     "input.requested", "usage", "context.compacted", "message.reground",
+    "message.steered", "message.steer.failed",
     "compaction.requested", "compaction.failed", "compaction.not_reported",
     "run.completed", "run.resumed", "run.failed",
     "run.interrupt.requested", "run.interrupted", "run.unknown",
@@ -8260,6 +8261,8 @@ async function chatRenderOpen(
     if (event.event_type === "compaction.not_reported")
       return chatCompactionNotReportedLabel();
     if (event.event_type === "message.reground") return chatRegroundLabel();
+    if (event.event_type === "message.steer.failed")
+      return "Not confirmed in the running turn — this message was not resent";
     if (event.event_type === "run.process.ended") return payload.label || "Turn process ended";
     if (event.event_type === "permission.requested")
       return "Waiting for permission";
@@ -8290,6 +8293,7 @@ async function chatRenderOpen(
       "tool.completed",
       "permission.requested",
       "input.requested",
+      "message.steered",
     ].includes(type);
     // Events of the manual compact request's own run. It is not a turn: it
     // drives the chat's state like one, but shows nothing of its own. Its
@@ -8315,6 +8319,23 @@ async function chatRenderOpen(
       }
       userItem.order_sequence = sequence;
       userItem.state = "queued";
+      transcriptState.order.sort((left, right) => {
+        const a = transcriptState.items.get(left);
+        const b = transcriptState.items.get(right);
+        return Number(a.order_sequence) - Number(b.order_sequence)
+          || left.localeCompare(right);
+      });
+      transcriptState.dirty.add(userItem.item_id);
+    } else if (type === "message.steered") {
+      // The running turn took this queued message: it moves to where the
+      // turn took it and ends with that turn (decision #496).
+      if (!userItem) {
+        reconcileTranscript();
+        return;
+      }
+      userItem.order_sequence = sequence;
+      userItem.state = "running";
+      if (message) message.state = "running";
       transcriptState.order.sort((left, right) => {
         const a = transcriptState.items.get(left);
         const b = transcriptState.items.get(right);
@@ -8403,6 +8424,7 @@ async function chatRenderOpen(
       "compaction.failed",
       "compaction.not_reported",
       "message.reground",
+      "message.steer.failed",
     ].includes(type)) {
       const itemId = `event:${sequence}`;
       const activity = {
@@ -8456,6 +8478,7 @@ async function chatRenderOpen(
     if (message && ["run.failed", "run.unknown"].includes(type))
       message.state = "failed";
     if (message && type === "run.interrupted") message.state = "cancelled";
+    if (message && type === "message.steer.failed") message.state = "failed";
     if (userItem && message) {
       userItem.state = message.state;
       userItem.completed_at = message.completed_at;
@@ -8518,7 +8541,8 @@ async function chatRenderOpen(
       return;
     }
     paint();
-    if (["message.accepted", "run.completed", "run.failed",
+    if (["message.accepted", "message.steered", "message.steer.failed",
+         "run.completed", "run.failed",
          "run.interrupted", "run.unknown",
          "compaction.requested", "compaction.failed",
          "compaction.not_reported",

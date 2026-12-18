@@ -620,8 +620,12 @@ booting a second session beside the first.
 
 - **＋ Chat** creates a distinct durable conversation and closes only an idle,
   waiting, or failed prior chat for that shell.
-- Messages submitted during an active turn remain ordered in the queue; they do
-  not interrupt the running turn.
+- Messages submitted during an active turn never interrupt it. On Codex they
+  are delivered into the running turn itself (live steering): the message
+  moves to where the turn took it and finishes with that turn. Other harnesses,
+  and any message the running turn cannot take, wait in order in the queue and
+  start the next turn. Job results join a running turn the same way; GitHub PR
+  notices always wait for the turn to end.
 - **Stop** interrupts only the active turn and preserves queued follow-ups.
 - **Close** cancels queued work, requests interruption when needed, waits for
   terminal proof, and then releases the shell.

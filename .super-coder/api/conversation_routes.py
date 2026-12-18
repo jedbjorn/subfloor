@@ -2544,6 +2544,11 @@ COMPACTION_NOT_REPORTED_LABEL = (
 )
 
 
+STEER_FAILED_LABEL = (
+    "Not confirmed in the running turn — this message was not resent"
+)
+
+
 def _transcript_activity_label(
     event_type: str, payload: dict, harness: str | None = None
 ) -> str:
@@ -2555,6 +2560,8 @@ def _transcript_activity_label(
         label = COMPACTION_NOT_REPORTED_LABEL
     elif event_type == "message.reground":
         label = "Re-ground line added to this message (context was compacted)"
+    elif event_type == "message.steer.failed":
+        label = STEER_FAILED_LABEL
     elif event_type == "permission.requested":
         label = "Waiting for permission"
     elif event_type == "input.requested":
@@ -2792,14 +2799,14 @@ def _transcript_projection(
             " WHERE evidence_count.run_id=r.run_id "
             " AND evidence_count.event_type IN "
             " ('assistant.delta','tool.started','tool.completed',"
-            "'permission.requested','input.requested') "
+            "'permission.requested','input.requested','message.steered') "
             " AND evidence_count.sequence<=?) AS segmentation_evidence_count,"
             "(SELECT COALESCE(MAX(boundary.sequence),0) "
             " FROM conversation_events boundary "
             " WHERE boundary.run_id=r.run_id "
             " AND boundary.event_type IN "
             " ('tool.started','tool.completed','permission.requested',"
-            "'input.requested') "
+            "'input.requested','message.steered') "
             " AND boundary.sequence<=?) AS latest_boundary_sequence "
             "FROM conversation_runs r WHERE r.conversation_id=? AND ("
             + run_where
@@ -2848,7 +2855,7 @@ def _transcript_projection(
             "LAG(sequence) OVER (ORDER BY sequence) AS prior_sequence,"
             "MAX(CASE WHEN run_id IS NOT NULL AND event_type IN "
             " ('tool.started','tool.completed','permission.requested',"
-            "'input.requested') THEN sequence ELSE 0 END) OVER ("
+            "'input.requested','message.steered') THEN sequence ELSE 0 END) OVER ("
             " PARTITION BY run_id ORDER BY sequence "
             " ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
             ") AS segment_anchor_sequence "
@@ -2942,6 +2949,15 @@ def _transcript_projection(
             if event["event_type"] == "message.accepted"
             and event["message_id"] is not None
         }
+        # A message the running turn took mid-run (decision #496) sits where
+        # that turn took it, between the replies before and after it.
+        for event in events:
+            if (
+                event["event_type"] == "message.steered"
+                and event["message_id"] is not None
+                and int(event["message_id"]) in accepted_sequence
+            ):
+                accepted_sequence[int(event["message_id"])] = event["sequence"]
         segments_by_run: dict[int, dict[int, list[dict]]] = {}
         context_tokens_by_run: dict[int, dict[int, int]] = {}
         context_measured: set[tuple[int, int]] = set()
@@ -2954,6 +2970,7 @@ def _transcript_projection(
             "tool.completed",
             "permission.requested",
             "input.requested",
+            "message.steered",
         }
         activity_types = {
             "permission.requested",
@@ -2966,6 +2983,7 @@ def _transcript_projection(
             "compaction.failed",
             "compaction.not_reported",
             "message.reground",
+            "message.steer.failed",
         }
         for event in events:
             run_id = event["run_id"]
