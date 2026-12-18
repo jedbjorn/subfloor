@@ -33,6 +33,7 @@ import json
 import math
 import os
 import re
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -180,21 +181,42 @@ class AuthFixture(base.ServiceFixture):
     def restart_as_a_new_process(self) -> int:
         """End this process's service and start the real service in a NEW
         process over the same private and published directories. Returns its
-        port. That process runs on the real clock."""
+        port. That process runs on the real clock.
+
+        It listens on a port the kernel chooses. `./sc auth user add` stored a
+        service port in the private config, and the launcher only lets the
+        kernel choose when none is stored, so that one key is cleared first;
+        the GUI pin and every auth record stay as they are."""
         self.service.shutdown()
         self.service.server_close()
+        config_path = self.private / engine_ops.CONFIG_NAME
+        config = engine_ops.read_private(config_path) or {}
+        config.pop("port", None)
+        engine_ops.write_private(config_path, config)
         launcher = self.base / "launcher"
         launcher.mkdir()
         script = launcher / "engine_ops_service.py"
         script.write_text(base.SERVICE_LAUNCHER)
-        proc = subprocess.Popen(
-            [sys.executable, str(script), str(ENGINE), str(self.root),
-             str(self.private), "session", json.dumps(["noop"])],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, start_new_session=True)
+        errors = launcher / "stderr"
+        with errors.open("wb") as stderr:
+            proc = subprocess.Popen(
+                [sys.executable, str(script), str(ENGINE), str(self.root),
+                 str(self.private), "session", json.dumps(["noop"])],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=stderr, start_new_session=True)
         self.addCleanup(base.reap, proc)
         port_file = self.root / "service.port"
-        self.assertTrue(base.wait_for(port_file.exists, timeout=30))
+        base.wait_for(lambda: port_file.exists() or proc.poll() is not None,
+                      timeout=30)
+        if not port_file.exists():
+            # Only the last line (the exception, if it raised), and bounded.
+            lines = errors.read_text(errors="replace").strip().splitlines()
+            state = ("still running" if proc.poll() is None
+                     else f"exited with status {proc.returncode}")
+            # Raised directly: RateLimitTest's `fail` is a sign-in attempt.
+            raise self.failureException(
+                f"the restarted service published no port ({state}): "
+                f"{lines[-1][:200] if lines else 'no output'}")
         return int(port_file.read_text())
 
     def accepted_by(self, cookie: str) -> tuple[bool, bool]:
@@ -1534,6 +1556,38 @@ class RestartAndRaceTest(AuthFixture):
         self.assertEqual(status, 200, out)
         self.assertIn("HttpOnly", headers["Set-Cookie"])
         self.assertEqual(self.store()["users"][0]["totp_last_step"], step + 1)
+
+    def test_a_restart_does_not_need_the_stored_service_port(self):
+        """The service port `./sc auth user add` stored may be held by
+        something else by the time the service restarts (flag #837): the new
+        process still starts, on another port, with the GUI pin and every
+        session it had."""
+        cookie, _secret = self.enrol()
+        config_path = self.private / engine_ops.CONFIG_NAME
+        config = engine_ops.read_private(config_path)
+        self.assertTrue(engine_ops._valid_port(config.get("port")), config)
+        store = self.store()
+        # Something else holds the stored port: a loopback port the kernel
+        # chose, so nothing on the host is contended.
+        with socket.socket() as holder:
+            holder.bind(("127.0.0.1", 0))
+            holder.listen()
+            taken = holder.getsockname()[1]
+            config["port"] = taken
+            engine_ops.write_private(config_path, config)
+
+            port = self.restart_as_a_new_process()
+
+            self.assertNotEqual(port, taken)
+            after = engine_ops.read_private(config_path)
+            self.assertEqual((after["gui_port"], after["pinned_at"]),
+                             (config["gui_port"], config["pinned_at"]))
+            self.assertEqual(engine_ops.pinned_gui_port(), GUI_PORT)
+            self.assertEqual(self.store()["users"], store["users"])
+            self.assertEqual(self.store()["sessions"], store["sessions"])
+            status, _headers, out = base.http_call(
+                port, "GET", "/status", origin=GUI, cookie=cookie)
+            self.assertEqual(status, 200, out)
 
     def simultaneously(self, count: int, request):
         barrier = threading.Barrier(count)
