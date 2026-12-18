@@ -42,8 +42,12 @@ conflicting outcomes are refused.
 
 Terminal state and the result inbox row commit atomically with any engine-wide
 re-enter wake intent. The wake names the outcome and status/tail commands;
-it conveys no review, merge or Sprint authority. Each run has its own message;
-transport may coalesce wakes. Status distinguishes `pending`, `enqueued`,
+it conveys no review, merge or Sprint authority. A command or dev-kit wake
+reads on its own, in the inbox or a chat: kind, label, id, outcome, exit and
+cwd; for a dev-kit run, its receipt (hook, exit, duration and any pytest
+counts) as recorded when the outcome was written; and any lost note. Status
+and log are named for detail or a problem, not as a required next step. Each
+run has its own message; transport may coalesce wakes. Status distinguishes `pending`, `enqueued`,
 `consumed` (the exact wake appears in the native transcript), and `blocked`.
 A broker run id alone is not consumption evidence. Settled receipts leave the
 active reconciliation set, including non-job engine wakes. A completed turn
@@ -62,11 +66,15 @@ running; a running one adds only the 10-second grace, never a longer wait.
 The first pulse at least 60 seconds after the oldest pending result releases
 the batch, so later arrivals never push it back. Any other wake for the owner
 releases the batch at once, in arrival order: an agent completion, a watcher
-or probe, a PR notice, a direct or force-new wake, or an operator or Sprint
-message. A batched turn opens with a header: the result count per outcome,
-the runs that did not end `done`, and one line per run with kind, label,
-outcome and exit. A done or failed dev-kit run adds its receipt: hook, exit,
-duration and pytest counts. Each run's own message follows unchanged. A CLI
+or probe, a PR notice, a direct or force-new wake, or an operator or armed
+Sprint message. A paused Sprint's undelivered backlog does not. Outside a
+Sprint route, a turn of several run outcomes opens with one header line: the
+result count per outcome and the ids of runs that did not end `done`. Each
+run's own message follows unchanged, with its own handling; the header adds
+none, so an agent completion in the same turn keeps its review duty. The
+header reads only immutable terminal state, so a retried delivery repeats the
+same prompt even when a receipt arrives later. A Sprint route re-enqueues its
+turns under their original keys, so its run turns carry no header. A CLI
 recipient's batch still settles in its inbox.
 
 A non-Sprint re-enter wake refused before dispatch with `SHELL_BUSY` retries
@@ -360,9 +368,10 @@ directory of that form with no run in the ledger is labelled as such.
 Direct GUI-seat shell `sc test`, `sc lint` and `sc typecheck` calls each register
 one `devkit` job. The caller waits up to five seconds after launch and prints the
 id. A finished hook returns its actual status. A `pending` message and exit 75
-mean the result is still outstanding. End the turn and check `sc job status <id>`
-and `sc job tail <id>` on wake. The hook attaches its receipt before completion
-and produces one owner wake even when it finishes during the wait.
+mean the result is still outstanding. End the turn; the wake states the
+outcome and receipt, and `sc job status <id>` and `sc job tail <id>` give
+detail. The hook attaches its receipt before completion and produces one
+owner wake even when it finishes during the wait.
 
 For a chain that must wait for every hook, use
 `sc job start -- sh -c './sc test && ./sc lint'`. The hooks run in the

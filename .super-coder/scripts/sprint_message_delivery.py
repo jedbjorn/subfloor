@@ -1096,16 +1096,20 @@ class SprintWakeDeliveryService:
         """Hold a pending wake made only of ordinary run results (#497).
 
         Later results coalesce into it and deliver as one turn. Any other
-        message (an agent completion, a watcher or probe, a PR notice, a
-        direct, force-new, operator or Sprint message) releases it at once.
-        The runs table is read only once every message is a run outcome, so
-        other wakes keep no dependency on its schema.
+        deliverable message (an agent completion, a watcher or probe, a PR
+        notice, a direct, force-new, operator or armed Sprint message)
+        releases it at once; a paused Sprint's backlog, which this claim would
+        not deliver, does not. The runs table is read only once every
+        deliverable message is a run outcome, so other wakes keep no
+        dependency on its schema.
         """
         held = self.con.execute(
             "SELECT count(*) AS total,"
-            "sum(m.idempotency_key GLOB ?) AS outcomes FROM sprint_wake_messages wm "
-            "JOIN wake_message m USING (message_id) "
-            "WHERE wm.wake_id=? AND m.delivered_at IS NULL",
+            "sum(m.sprint_id IS NULL AND m.idempotency_key GLOB ?) AS outcomes "
+            "FROM sprint_wake_messages wm JOIN wake_message m USING (message_id) "
+            "LEFT JOIN sprints s ON s.sprint_id=m.sprint_id "
+            "WHERE wm.wake_id=? AND m.delivered_at IS NULL "
+            "AND (m.sprint_id IS NULL OR s.lifecycle='armed')",
             (RUN_OUTCOME_KEY_GLOB, wake_id),
         ).fetchone()
         if not held["total"] or held["outcomes"] != held["total"]:
@@ -1114,7 +1118,7 @@ class SprintWakeDeliveryService:
             "SELECT r.kind,m.created_at FROM sprint_wake_messages wm "
             "JOIN wake_message m USING (message_id) "
             "LEFT JOIN runs r ON r.message_id=m.message_id "
-            "WHERE wm.wake_id=? AND m.delivered_at IS NULL",
+            "WHERE wm.wake_id=? AND m.delivered_at IS NULL AND m.sprint_id IS NULL",
             (wake_id,),
         ).fetchall()
         if any(row["kind"] not in RUN_BATCH_KINDS for row in results):
@@ -1378,12 +1382,20 @@ class SprintWakeDeliveryService:
                 declared_types=tuple(
                     str(message["declared_type"]) for message in sendable
                 ),
+                # Only a shell route gets the results header: there a reclaim
+                # never re-sends a turn its receipts already bound. A Sprint
+                # route re-enqueues its turns under the same keys, so its
+                # prompts stay exactly as earlier revisions rendered them.
                 prompts=tuple(
                     self._delivery_prompt(
                         route_sprint_id,
                         route_role,
                         turn,
-                        self._run_results_summary(turn),
+                        (
+                            self._run_results_summary(turn)
+                            if route_sprint_id is None
+                            else None
+                        ),
                     )
                     for turn in turns
                 ),
@@ -1478,20 +1490,20 @@ class SprintWakeDeliveryService:
         )
 
     def _run_results_summary(self, turn: list[sqlite3.Row]) -> str | None:
-        """A header for a turn of several run outcomes: totals first.
+        """Outcome counts and the exceptions' run ids for a multi-run turn.
 
-        Built only from the runs' immutable terminal facts, and a receipt only
-        for done or failed runs (attached before their terminal result), so a
-        reclaimed wake renders the same prompt under the same turn keys. Each
-        run's own message still follows in full, as consumption proof needs.
+        Each run's own message follows unchanged with its record, receipt and
+        handling (an agent completion keeps its own review duty), so the
+        header repeats no per-run detail and adds no instruction. It reads only
+        immutable terminal state, so a reclaimed wake renders the same prompt.
         """
         if len(turn) < 2 or not all(message["run_outcome"] for message in turn):
             return None
         ids = [int(message["message_id"]) for message in turn]
         rows = self.con.execute(
-            "SELECT run_id,kind,label,state,exit_code,receipt_json FROM runs "
-            "WHERE message_id IN (" + ",".join("?" for _ in ids) + ") "
-            "ORDER BY message_id",
+            "SELECT run_id,state FROM runs WHERE message_id IN ("
+            + ",".join("?" for _ in ids)
+            + ") ORDER BY message_id",
             ids,
         ).fetchall()
         if len(rows) != len(ids):
@@ -1501,44 +1513,14 @@ class SprintWakeDeliveryService:
             for state in _RUN_STATES
             if any(row["state"] == state for row in rows)
         ]
-        open_runs = [
+        exceptions = [
             f"run {row['run_id']} {row['state']}" for row in rows if row["state"] != "done"
         ]
-        lines = [
+        return (
             f"Run results: {len(rows)} ({', '.join(counts)}). "
-            + (f"Not done: {', '.join(open_runs)}." if open_runs else "All done.")
-        ]
-        for row in rows:
-            exit_code = "unknown" if row["exit_code"] is None else row["exit_code"]
-            line = (
-                f"- Run {row['run_id']} ({row['kind']}: {row['label']}) "
-                f"{row['state']}; exit={exit_code}"
-            )
-            if row["kind"] == "devkit" and row["state"] in {"done", "failed"}:
-                line += "; " + self._receipt_proof(row["receipt_json"])
-            lines.append(line + ".")
-        lines.append(
-            "Each run's own message follows. Use `sc job status <id>` or "
-            "`sc job tail <id>` only for the runs whose detail you need."
+            + (f"Not done: {', '.join(exceptions)}. " if exceptions else "All done. ")
+            + "Each result follows with its own record and handling."
         )
-        return "\n".join(lines)
-
-    @staticmethod
-    def _receipt_proof(receipt_json: str | None) -> str:
-        if not receipt_json:
-            return "no receipt"
-        receipt = json.loads(receipt_json)
-        proof = (
-            f"receipt: {receipt.get('hook', '?')} exit {receipt.get('exit_status')}"
-            f" in {float(receipt.get('duration_s', 0)):.1f}s"
-        )
-        summary = receipt.get("summary")
-        if isinstance(summary, dict):
-            proof += ", pytest " + ", ".join(
-                f"{summary.get(key)} {key}"
-                for key in ("passed", "failed", "errors", "skipped")
-            )
-        return proof
 
     @staticmethod
     def _delivery_prompt(

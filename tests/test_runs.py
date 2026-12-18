@@ -1487,9 +1487,9 @@ class RunBatchTimingTest(unittest.TestCase):
             **data,
         })
 
-    def finish(self, row, state="done", code=0, owner=1):
+    def finish(self, row, state="done", code=0, owner=1, **extra):
         """Record a terminal result at the injected clock's current time."""
-        payload = {"state": state, "finished_at": "2026-12-01T12:00:00Z"}
+        payload = {"state": state, "finished_at": "2026-12-01T12:00:00Z", **extra}
         if code is not None:
             payload["exit_code"] = code
         row = self.store.terminal(row["run_id"], owner, payload)
@@ -1502,6 +1502,22 @@ class RunBatchTimingTest(unittest.TestCase):
 
     def claim(self):
         return self.service.claim_next("worker")
+
+    def receipt(self, row, code, counts=None):
+        summary = None if counts is None else {
+            "framework": "pytest", "passed": counts[0], "failed": counts[1],
+            "errors": 0, "skipped": 1, "failing": ["tests/test_a.py::test_x"] * counts[1],
+        }
+        return self.store.receipt(row["run_id"], 1, {
+            "hook": "test", "run_id": row["run_id"], "commit": "c0ffee",
+            "exit_status": code, "duration_s": 41.25, "argv": ["pytest"],
+            "checkout": str(self.root), "log": "logs/test.log", "summary": summary,
+        })
+
+    def body(self, row):
+        return self.con.execute(
+            "SELECT body FROM wake_message WHERE message_id=?", (row["message_id"],)
+        ).fetchone()[0]
 
     def deliver(self):
         """One delivery pulse: each queued turn's (facts, prompt), or None."""
@@ -1578,18 +1594,11 @@ class RunBatchTimingTest(unittest.TestCase):
         self.at(100 + self.QUIET)
         self.assertEqual(self.deliver()[0][0], (hook["message_id"],))
 
-    def test_mixed_failures_header_lists_outcomes_proof_and_every_body(self):
+    def test_mixed_failures_header_counts_exceptions_over_compact_bodies(self):
         passed = self.start("devkit", commit="c0ffee")
         failed = self.start("devkit", commit="c0ffee")
-        for row, code, counts in ((passed, 0, (12, 0)), (failed, 1, (10, 2))):
-            self.store.receipt(row["run_id"], 1, {
-                "hook": "test", "run_id": row["run_id"], "commit": "c0ffee",
-                "exit_status": code, "duration_s": 41.25, "argv": ["pytest"],
-                "checkout": str(self.root), "log": "logs/test.log",
-                "summary": {"framework": "pytest", "passed": counts[0],
-                            "failed": counts[1], "errors": 0, "skipped": 1,
-                            "failing": ["tests/test_a.py::test_x"] * counts[1]},
-            })
+        self.receipt(passed, 0, (12, 0))
+        self.receipt(failed, 1, (10, 2))
         lint = self.start("devkit")
         suite, hung, gone = self.start(), self.start(), self.start()
         rows = [
@@ -1598,44 +1607,76 @@ class RunBatchTimingTest(unittest.TestCase):
             self.finish(lint, "failed", 2),
             self.finish(suite, "timeout", None),
             self.finish(hung, "killed", None),
-            self.finish(gone, "lost", None),
+            self.finish(gone, "lost", None, spawn_error="supervisor never checked in"),
         ]
         self.at(self.QUIET)
-        lease = self.claim()
-        (prompt,) = lease.prompts
+        (prompt,) = self.claim().prompts
         rid = [row["run_id"] for row in rows]
-        header = prompt.split("\n\n")[1].splitlines()
-        self.assertEqual(header[0], (
+        lead, header, first = prompt.split("\n\n")[:3]
+        self.assertEqual(lead, "Wake-message delivery. Act on every message below.")
+        self.assertEqual(header, (
             "Run results: 6 (1 done, 2 failed, 1 timeout, 1 killed, 1 lost). "
             f"Not done: run {rid[1]} failed, run {rid[2]} failed, run {rid[3]} timeout, "
-            f"run {rid[4]} killed, run {rid[5]} lost."
+            f"run {rid[4]} killed, run {rid[5]} lost. "
+            "Each result follows with its own record and handling."
         ))
-        self.assertEqual(header[1], (
-            f"- Run {rid[0]} (devkit: devkit-1) done; exit=0; receipt: test exit 0 "
-            "in 41.2s, pytest 12 passed, 0 failed, 0 errors, 1 skipped."
-        ))
-        self.assertEqual(header[2], (
-            f"- Run {rid[1]} (devkit: devkit-2) failed; exit=1; receipt: test exit 1 "
-            "in 41.2s, pytest 10 passed, 2 failed, 0 errors, 1 skipped."
-        ))
-        self.assertEqual(
-            header[3], f"- Run {rid[2]} (devkit: devkit-3) failed; exit=2; no receipt."
-        )
-        self.assertEqual(header[4], f"- Run {rid[3]} (job: job-4) timeout; exit=unknown.")
-        self.assertEqual(len(header), 8)
-        self.assertIn("only for the runs whose detail you need", header[7])
-        # The header precedes every original record, each intact with its
-        # marker, authority warning and status/tail commands.
-        self.assertLess(prompt.index("Run results:"), prompt.index("## wake_message #"))
+        self.assertTrue(first.startswith("## wake_message #"))
+        # Each run's record appears once, in its own verbatim body.
         for row in rows:
-            body = self.con.execute(
-                "SELECT body FROM wake_message WHERE message_id=?", (row["message_id"],)
-            ).fetchone()[0]
+            body = self.body(row)
             self.assertIn(
                 f"## wake_message #{row['message_id']} (declared Re-Enter)\n\n{body}",
                 prompt,
             )
-            self.assertIn("grants no review, merge, or Sprint authority", body)
+            self.assertEqual(prompt.count(f"Run {row['run_id']} ("), 1)
+            self.assertIn("This outcome grants no review, merge, or Sprint authority.", body)
+            self.assertIn(
+                f"For detail or a problem: `sc job status {row['run_id']}`, "
+                f"`sc job tail {row['run_id']}`.",
+                body,
+            )
+            self.assertNotIn("Inspect `sc job status", body)
+        self.assertEqual(self.body(rows[0]).splitlines()[:2], [
+            f"Run {rid[0]} (devkit: devkit-1) done; exit=0; cwd={self.root}.",
+            "Receipt: test exit 0 in 41.2s; pytest 12 passed, 0 failed, 0 errors, 1 skipped.",
+        ])
+        self.assertIn(
+            "Receipt: test exit 1 in 41.2s; pytest 10 passed, 2 failed, 0 errors, 1 skipped.",
+            self.body(rows[1]),
+        )
+        self.assertIn("Receipt: none recorded.", self.body(rows[2]))
+        self.assertNotIn("Receipt", self.body(rows[3]))
+        self.assertEqual(self.body(rows[5]).splitlines()[1:], [
+            "When the run was marked lost: supervisor never checked in.",
+            (
+                f"For detail or a problem: `sc job status {rid[5]}`, `sc job tail {rid[5]}`. "
+                "Check for unfinished work before retrying. "
+                "This outcome grants no review, merge, or Sprint authority."
+            ),
+        ])
+
+    def test_late_receipt_never_changes_a_retried_batch_prompt(self):
+        first = self.finish(self.start("devkit", commit="c0ffee"))
+        second = self.finish(self.start("devkit", commit="c0ffee"))
+        self.at(self.QUIET)
+        calls = []
+
+        def deliver(chat, prompt, key, *, wake_message_ids):
+            calls.append((prompt, key, wake_message_ids))
+            if len(calls) == 1:
+                raise OSError("broker offline")
+            return key
+
+        with mock.patch.object(self.service, "_resolve_conversation", return_value="c"):
+            self.assertEqual(self.service.deliver_once("worker", deliver).state, "pending")
+            # The receipt lands after the outcome was published.
+            self.receipt(first, 0, (3, 0))
+            self.at(self.QUIET + run_wakes.BACKOFF[0])
+            self.assertEqual(self.service.deliver_once("worker", deliver).state, "delivered")
+        self.assertEqual(calls[0], calls[1])
+        self.assertIn("Receipt: none recorded.", calls[1][0])
+        self.assertEqual(calls[1][2], (first["message_id"], second["message_id"]))
+        self.assertIsNotNone(self.store.get(first["run_id"])["receipt_json"])
 
     def test_cap_releases_on_first_pulse_after_oldest_result_and_never_slides(self):
         self.start("devkit")  # a hung sibling hook
@@ -1697,7 +1738,8 @@ class RunBatchTimingTest(unittest.TestCase):
         # A probe outcome is never held; consecutive outcomes share a turn.
         ((ids, prompt),) = self.deliver()
         self.assertEqual(ids, (held["message_id"], probe["message_id"]))
-        self.assertIn("(probe: probe-", prompt.split("## wake_message")[0])
+        self.assertIn("Run results: 2 (2 done). All done.", prompt.split("## wake_message")[0])
+        self.assertIn("(probe: probe-", self.body(probe))
 
         self.at(10)
         result = self.finish(self.start("devkit"))
@@ -1711,17 +1753,29 @@ class RunBatchTimingTest(unittest.TestCase):
         )
         self.assertNotIn("Run results:", "".join(lease.prompts))
 
-    def test_agent_completion_is_never_held_by_active_hooks(self):
+    def test_agent_completion_is_never_held_and_keeps_its_own_handling(self):
         self.start("devkit")  # active sibling hooks and jobs
         self.start()
         self.at(0)
+        result = self.finish(self.start("devkit"))
+        self.assertIsNone(self.claim())
         agent = self.finish(self.start(
             "agent", argv=["x"], cwd=None, commit="a" * 40,
             agent={"harness": "codex", "requested_model": "m", "brief_bytes": 1},
         ))
-        lease = self.claim()
-        self.assertEqual(lease.message_ids, (agent["message_id"],))
-        self.assertNotIn("Run results:", lease.prompts[0])
+        ((ids, prompt),) = self.deliver()  # released at once, in order
+        self.assertEqual(ids, (result["message_id"], agent["message_id"]))
+        header = prompt.split("\n\n")[1]
+        self.assertEqual(
+            header,
+            "Run results: 2 (2 done). All done. "
+            "Each result follows with its own record and handling.",
+        )
+        # Nothing in the header relaxes the agent's review duty.
+        agent_body = self.body(agent)
+        self.assertIn(agent_body, prompt)
+        self.assertIn("You are accountable for what this subagent did", agent_body)
+        self.assertNotIn("sc job", header)
 
     def test_transport_retry_replays_the_same_batched_prompt_and_identity(self):
         rows = []
