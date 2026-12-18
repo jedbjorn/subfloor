@@ -120,6 +120,19 @@ class ApiFixture:
             },
         )
 
+    def quiet_batch(self):
+        """Age pending run results past the batch quiet window (#497)."""
+        con = sqlite3.connect(self.db_path)
+        try:
+            con.execute(
+                "UPDATE wake_message SET created_at=datetime(created_at,?) "
+                "WHERE delivered_at IS NULL",
+                (f"-{delivery.RUN_BATCH_QUIET_SECONDS} seconds",),
+            )
+            con.commit()
+        finally:
+            con.close()
+
     def start_job(self, script, *args):
         result = self.cli("start", *args, "--", "sh", "-c", script)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -259,11 +272,15 @@ class RunLedgerTest(ApiFixture, unittest.TestCase):
 
     def test_parallel_devkit_outcomes_deliver_as_one_turn(self):
         first, second = self._devkit("first"), self._devkit("second")
-        service = SprintWakeDeliveryService(self.con)
+        now = datetime.now(timezone.utc)
+        clock = [now]
+        service = SprintWakeDeliveryService(self.con, now=lambda: clock[0])
         first = self._done(first)
         self.assertIsNone(service.claim_next("worker"))
         second = self._done(second)
         self.assertEqual(first["wake_id"], second["wake_id"])
+        # The batch waits out its quiet window after the latest result.
+        clock[0] = now + timedelta(seconds=delivery.RUN_BATCH_QUIET_SECONDS + 1)
         prompts = []
         with mock.patch.object(service, "_resolve_conversation", return_value="chat"):
             outcome = service.deliver_once(
@@ -275,10 +292,15 @@ class RunLedgerTest(ApiFixture, unittest.TestCase):
             self.assertIn(f"wake_message #{row['message_id']} ", prompt)
 
     def test_outcome_wake_waits_only_for_background_devkit_siblings(self):
+        # A long job (a server) and a foreground hook never hold a dev-kit
+        # result beyond its quiet window.
         self.register(registration_key="server")
         self._devkit("foreground", foreground=True)
         self._done(self._devkit("quick"))
-        self.assertIsNotNone(SprintWakeDeliveryService(self.con).claim_next("worker"))
+        now = datetime.now(timezone.utc)
+        later = now + timedelta(seconds=delivery.RUN_BATCH_QUIET_SECONDS + 1)
+        released = SprintWakeDeliveryService(self.con, now=lambda: later)
+        self.assertIsNotNone(released.claim_next("worker"))
 
     def test_hung_sibling_releases_outcome_after_hold_window(self):
         self._devkit("hung")
@@ -286,7 +308,7 @@ class RunLedgerTest(ApiFixture, unittest.TestCase):
         now = datetime.now(timezone.utc)
         held = SprintWakeDeliveryService(self.con, now=lambda: now)
         self.assertIsNone(held.claim_next("worker"))
-        later = now + timedelta(seconds=delivery.RUN_BATCH_HOLD_SECONDS + 1)
+        later = now + timedelta(seconds=delivery.RUN_BATCH_CAP_SECONDS + 1)
         released = SprintWakeDeliveryService(self.con, now=lambda: later)
         self.assertIsNotNone(released.claim_next("worker"))
 
@@ -1155,6 +1177,7 @@ class RunContinuationTest(ApiFixture, ConversationBrokerCase):
         self.add_conversation(state="idle")
         bad = self.terminal(self.register(registration_key="bad"))
         good = self.terminal(self.register(registration_key="good"))
+        self.quiet_batch()
         broker = self.start_broker(lambda _: self._adapter())
         runtime = sprint_runtime.SprintRuntimeService(self.db_path)
         runtime.pulse_once()
@@ -1250,6 +1273,7 @@ class RunContinuationTest(ApiFixture, ConversationBrokerCase):
             self.terminal(self.register(registration_key=f"busy-{n}"))
             for n in range(outcomes)
         ]
+        self.quiet_batch()
         row = self.outcomes[0]
         held = {"busy": True}
         native_preparer = ConversationLaunchPreparer(
@@ -1414,6 +1438,400 @@ class RunContinuationTest(ApiFixture, ConversationBrokerCase):
         self.assertEqual(
             con.execute("SELECT attempts FROM engine_wake_failures").fetchone()[0], 7
         )
+
+
+class RunBatchTimingTest(unittest.TestCase):
+    """Decision #497 / flag #833: ordinary background run results gather per
+    receiver across delivery pulses on the service's injected clock, and
+    deliver as one turn with a results header."""
+
+    QUIET = delivery.RUN_BATCH_QUIET_SECONDS
+    CAP = delivery.RUN_BATCH_CAP_SECONDS
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db_path = self.root / "test.db"
+        build_db(str(self.db_path))
+        self.con = sqlite3.connect(self.db_path)
+        self.con.row_factory = sqlite3.Row
+        self.addCleanup(self.con.close)
+        self.con.execute(
+            "INSERT INTO shells(shell_id,display_name,shortname,system_prompt,user_id,api_key) "
+            "VALUES(2,'Other','other','x',1,'other-token')"
+        )
+        self.con.commit()
+        self.store = runs.RunStore(self.con, self.root / "engine")
+        # Wake rows default available_at to the database's real clock; the
+        # injected clock starts after it, whole seconds like stored stamps.
+        self.T0 = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)
+        self.clock = [self.T0]
+        self.seats: dict[str, list[str]] = {}
+        self.service = SprintWakeDeliveryService(
+            self.con,
+            now=lambda: self.clock[0],
+            process_seats=lambda name: list(self.seats.get(name, [])),
+        )
+        self.keys = 0
+
+    def at(self, seconds):
+        self.clock[0] = self.T0 + timedelta(seconds=seconds)
+
+    def start(self, kind="job", owner=1, **data):
+        self.keys += 1
+        return self.store.register(owner, {
+            "registration_key": f"run-{self.keys}",
+            "kind": kind,
+            "argv": ["./sc", "test"] if kind == "devkit" else ["sh", "-c", "true"],
+            "cwd": str(self.root),
+            "label": f"{kind}-{self.keys}",
+            **data,
+        })
+
+    def finish(self, row, state="done", code=0, owner=1, **extra):
+        """Record a terminal result at the injected clock's current time."""
+        payload = {"state": state, "finished_at": "2026-12-01T12:00:00Z", **extra}
+        if code is not None:
+            payload["exit_code"] = code
+        row = self.store.terminal(row["run_id"], owner, payload)
+        with self.con:
+            self.con.execute(
+                "UPDATE wake_message SET created_at=? WHERE message_id=?",
+                (self.clock[0].strftime("%Y-%m-%d %H:%M:%S"), row["message_id"]),
+            )
+        return row
+
+    def claim(self):
+        return self.service.claim_next("worker")
+
+    def receipt(self, row, code, counts=None):
+        summary = None if counts is None else {
+            "framework": "pytest", "passed": counts[0], "failed": counts[1],
+            "errors": 0, "skipped": 1, "failing": ["tests/test_a.py::test_x"] * counts[1],
+        }
+        return self.store.receipt(row["run_id"], 1, {
+            "hook": "test", "run_id": row["run_id"], "commit": "c0ffee",
+            "exit_status": code, "duration_s": 41.25, "argv": ["pytest"],
+            "checkout": str(self.root), "log": "logs/test.log", "summary": summary,
+        })
+
+    def body(self, row):
+        return self.con.execute(
+            "SELECT body FROM wake_message WHERE message_id=?", (row["message_id"],)
+        ).fetchone()[0]
+
+    def deliver(self):
+        """One delivery pulse: each queued turn's (facts, prompt), or None."""
+        turns = []
+
+        def send(_chat, prompt, key, *, wake_message_ids):
+            turns.append((wake_message_ids, prompt))
+            return key
+
+        with mock.patch.object(self.service, "_resolve_conversation", return_value="c"):
+            outcome = self.service.deliver_once("worker", send)
+        if outcome is None:
+            return None
+        self.assertEqual(outcome.state, "delivered")
+        return turns
+
+    def test_staggered_devkit_runs_wake_once(self):
+        # The FnB's case: each hook registers and finishes on its own pulse.
+        rows = []
+        for t in (0, 5, 10, 15, 20):
+            self.at(t)
+            rows.append(self.finish(self.start("devkit")))
+            self.assertIsNone(self.claim(), f"t={t}")
+        self.at(20 + self.QUIET - 1)
+        self.assertIsNone(self.claim())
+        self.at(20 + self.QUIET)
+        lease = self.claim()
+        ids = tuple(row["message_id"] for row in rows)
+        self.assertEqual(lease.turn_message_ids, (ids,))
+        self.assertEqual({row["wake_id"] for row in rows}, {lease.wake_id})
+        (prompt,) = lease.prompts
+        self.assertIn("Run results: 5 (5 done). All done.", prompt)
+        self.assertEqual(
+            self.con.execute("SELECT count(*) FROM sprint_wake_outbox").fetchone()[0], 1
+        )
+
+    def test_parallel_ordinary_jobs_wake_once_and_a_lone_job_stays_fast(self):
+        self.at(0)
+        lone = self.finish(self.start())
+        (turn,) = self.deliver()  # same pulse: nothing else ran
+        self.assertEqual(turn[0], (lone["message_id"],))
+
+        # Five `sc job start` suites launched together finish two seconds apart.
+        jobs = [self.start() for _ in range(5)]
+        done = []
+        for index, row in enumerate(jobs):
+            self.at(100 + 2 * index)
+            done.append(self.finish(row, "failed" if index == 2 else "done",
+                                    1 if index == 2 else 0))
+            self.assertIsNone(self.claim(), f"job {index}")
+        self.at(108 + self.QUIET - 1)
+        self.assertIsNone(self.claim())
+        self.at(108 + self.QUIET)
+        ((ids, prompt),) = self.deliver()
+        self.assertEqual(ids, tuple(row["message_id"] for row in done))
+        self.assertIn(
+            f"Run results: 5 (4 done, 1 failed). Not done: run {done[2]['run_id']} failed.",
+            prompt,
+        )
+
+    def test_long_unrelated_command_never_holds_a_result_for_the_cap(self):
+        self.start()  # a server or watch command that outlives the cap
+        self.at(0)
+        quick = self.finish(self.start())
+        self.at(self.QUIET - 1)
+        self.assertIsNone(self.claim())  # short grace: another job is running
+        self.at(self.QUIET)
+        self.assertEqual(self.deliver()[0][0], (quick["message_id"],))
+
+        self.at(100)
+        hook = self.finish(self.start("devkit"))
+        self.at(100 + self.QUIET - 1)
+        self.assertIsNone(self.claim())
+        self.at(100 + self.QUIET)
+        self.assertEqual(self.deliver()[0][0], (hook["message_id"],))
+
+    def test_mixed_failures_header_counts_exceptions_over_compact_bodies(self):
+        passed = self.start("devkit", commit="c0ffee")
+        failed = self.start("devkit", commit="c0ffee")
+        self.receipt(passed, 0, (12, 0))
+        self.receipt(failed, 1, (10, 2))
+        lint = self.start("devkit")
+        suite, hung, gone = self.start(), self.start(), self.start()
+        rows = [
+            self.finish(passed),
+            self.finish(failed, "failed", 1),
+            self.finish(lint, "failed", 2),
+            self.finish(suite, "timeout", None),
+            self.finish(hung, "killed", None),
+            self.finish(gone, "lost", None, spawn_error="supervisor never checked in"),
+        ]
+        self.at(self.QUIET)
+        (prompt,) = self.claim().prompts
+        rid = [row["run_id"] for row in rows]
+        lead, header, first = prompt.split("\n\n")[:3]
+        self.assertEqual(lead, "Wake-message delivery. Act on every message below.")
+        self.assertEqual(header, (
+            "Run results: 6 (1 done, 2 failed, 1 timeout, 1 killed, 1 lost). "
+            f"Not done: run {rid[1]} failed, run {rid[2]} failed, run {rid[3]} timeout, "
+            f"run {rid[4]} killed, run {rid[5]} lost. "
+            "Each result follows with its own record and handling."
+        ))
+        self.assertTrue(first.startswith("## wake_message #"))
+        # Each run's record appears once, in its own verbatim body.
+        for row in rows:
+            body = self.body(row)
+            self.assertIn(
+                f"## wake_message #{row['message_id']} (declared Re-Enter)\n\n{body}",
+                prompt,
+            )
+            self.assertEqual(prompt.count(f"Run {row['run_id']} ("), 1)
+            self.assertIn("This outcome grants no review, merge, or Sprint authority.", body)
+            self.assertIn(
+                f"For detail or a problem: `sc job status {row['run_id']}`, "
+                f"`sc job tail {row['run_id']}`.",
+                body,
+            )
+            self.assertNotIn("Inspect `sc job status", body)
+        self.assertEqual(self.body(rows[0]).splitlines()[:2], [
+            f"Run {rid[0]} (devkit: devkit-1) done; exit=0; cwd={self.root}.",
+            "Receipt: test exit 0 in 41.2s; pytest 12 passed, 0 failed, 0 errors, 1 skipped.",
+        ])
+        self.assertIn(
+            "Receipt: test exit 1 in 41.2s; pytest 10 passed, 2 failed, 0 errors, 1 skipped.",
+            self.body(rows[1]),
+        )
+        self.assertIn("Receipt: none recorded.", self.body(rows[2]))
+        self.assertNotIn("Receipt", self.body(rows[3]))
+        self.assertEqual(self.body(rows[5]).splitlines()[1:], [
+            "When the run was marked lost: supervisor never checked in.",
+            (
+                f"For detail or a problem: `sc job status {rid[5]}`, `sc job tail {rid[5]}`. "
+                "Check for unfinished work before retrying. "
+                "This outcome grants no review, merge, or Sprint authority."
+            ),
+        ])
+
+    def test_late_receipt_never_changes_a_retried_batch_prompt(self):
+        first = self.finish(self.start("devkit", commit="c0ffee"))
+        second = self.finish(self.start("devkit", commit="c0ffee"))
+        self.at(self.QUIET)
+        calls = []
+
+        def deliver(chat, prompt, key, *, wake_message_ids):
+            calls.append((prompt, key, wake_message_ids))
+            if len(calls) == 1:
+                raise OSError("broker offline")
+            return key
+
+        with mock.patch.object(self.service, "_resolve_conversation", return_value="c"):
+            self.assertEqual(self.service.deliver_once("worker", deliver).state, "pending")
+            # The receipt lands after the outcome was published.
+            self.receipt(first, 0, (3, 0))
+            self.at(self.QUIET + run_wakes.BACKOFF[0])
+            self.assertEqual(self.service.deliver_once("worker", deliver).state, "delivered")
+        self.assertEqual(calls[0], calls[1])
+        self.assertIn("Receipt: none recorded.", calls[1][0])
+        self.assertEqual(calls[1][2], (first["message_id"], second["message_id"]))
+        self.assertIsNotNone(self.store.get(first["run_id"])["receipt_json"])
+
+    def test_cap_releases_on_first_pulse_after_oldest_result_and_never_slides(self):
+        self.start("devkit")  # a hung sibling hook
+        self.at(0)
+        first = self.finish(self.start("devkit"))
+        self.at(55)
+        straggler = self.finish(self.start("devkit"))
+        self.at(self.CAP - 1)
+        self.assertIsNone(self.claim())
+        self.at(self.CAP + 3)  # the first pulse at or after the deadline
+        ((ids, _prompt),) = self.deliver()
+        self.assertEqual(ids, (first["message_id"], straggler["message_id"]))
+
+        # A steady stream that never goes quiet is still capped by its oldest.
+        stream = []
+        for t in range(100, 100 + self.CAP + 5, 5):
+            self.at(t)
+            stream.append(self.finish(self.start("devkit")))
+            if t < 100 + self.CAP:
+                self.assertIsNone(self.claim(), f"t={t}")
+            else:
+                break
+        ((ids, _prompt),) = self.deliver()
+        self.assertEqual(ids, tuple(row["message_id"] for row in stream))
+        # A straggler after the release starts its own batch (the sibling
+        # hook is still active, so it waits for the cap again).
+        late = self.finish(self.start("devkit"))
+        self.at(100 + self.CAP + self.CAP - 1)
+        self.assertIsNone(self.claim())
+        self.at(100 + self.CAP + self.CAP)
+        self.assertEqual(self.deliver()[0][0], (late["message_id"],))
+
+    def test_batches_are_isolated_per_receiver(self):
+        self.start("devkit", owner=2)  # another shell's active hook
+        self.start("devkit")  # this shell's active sibling
+        self.at(0)
+        mine = self.finish(self.start("devkit"))
+        theirs = self.finish(self.start(owner=2), owner=2)
+        # Shell 2's lone job waits only the quiet grace for its own running
+        # hook; shell 1's batch waits for its own sibling hook, up to the cap.
+        self.assertIsNone(self.claim())
+        self.at(self.QUIET)
+        lease = self.claim()
+        self.assertEqual(lease.receiver_shell_id, 2)
+        self.assertEqual(lease.message_ids, (theirs["message_id"],))
+        self.assertIsNone(self.claim())
+        self.at(self.CAP)
+        lease = self.claim()
+        self.assertEqual(
+            (lease.receiver_shell_id, lease.message_ids), (1, (mine["message_id"],))
+        )
+
+    def test_non_ordinary_messages_release_the_batch_at_once_in_order(self):
+        self.start("devkit")  # active sibling: the batch would wait
+        self.at(0)
+        held = self.finish(self.start("devkit"))
+        self.assertIsNone(self.claim())
+        probe = self.finish(self.start("probe", argv=["sh", "-c", "true"]))
+        # A probe outcome is never held; consecutive outcomes share a turn.
+        ((ids, prompt),) = self.deliver()
+        self.assertEqual(ids, (held["message_id"], probe["message_id"]))
+        self.assertIn("Run results: 2 (2 done). All done.", prompt.split("## wake_message")[0])
+        self.assertIn("(probe: probe-", self.body(probe))
+
+        self.at(10)
+        result = self.finish(self.start("devkit"))
+        note = SprintMessageStore(self.con).send_to_shell(
+            1, message_kind="notification", body="PR #42 checks passed",
+            idempotency_key="pr-green", declared_type="re-enter",
+        )
+        lease = self.claim()
+        self.assertEqual(
+            lease.turn_message_ids, ((result["message_id"],), (note.message_id,))
+        )
+        self.assertNotIn("Run results:", "".join(lease.prompts))
+
+    def test_agent_completion_is_never_held_and_keeps_its_own_handling(self):
+        self.start("devkit")  # active sibling hooks and jobs
+        self.start()
+        self.at(0)
+        result = self.finish(self.start("devkit"))
+        self.assertIsNone(self.claim())
+        agent = self.finish(self.start(
+            "agent", argv=["x"], cwd=None, commit="a" * 40,
+            agent={"harness": "codex", "requested_model": "m", "brief_bytes": 1},
+        ))
+        ((ids, prompt),) = self.deliver()  # released at once, in order
+        self.assertEqual(ids, (result["message_id"], agent["message_id"]))
+        header = prompt.split("\n\n")[1]
+        self.assertEqual(
+            header,
+            "Run results: 2 (2 done). All done. "
+            "Each result follows with its own record and handling.",
+        )
+        # Nothing in the header relaxes the agent's review duty.
+        agent_body = self.body(agent)
+        self.assertIn(agent_body, prompt)
+        self.assertIn("You are accountable for what this subagent did", agent_body)
+        self.assertNotIn("sc job", header)
+
+    def test_transport_retry_replays_the_same_batched_prompt_and_identity(self):
+        rows = []
+        for t in (0, 3):
+            self.at(t)
+            rows.append(self.finish(self.start("devkit")))
+        self.at(3 + self.QUIET)
+        calls = []
+
+        def deliver(chat, prompt, key, *, wake_message_ids):
+            calls.append((prompt, key, wake_message_ids))
+            if len(calls) == 1:
+                raise OSError("broker offline")
+            return key
+
+        with mock.patch.object(self.service, "_resolve_conversation", return_value="c"):
+            first = self.service.deliver_once("worker", deliver)
+            self.assertEqual(first.state, "pending")
+            self.assertIsNone(self.service.deliver_once("worker", deliver))
+            # Backoff elapses; the batch is past its quiet window, so no new hold.
+            self.at(3 + self.QUIET + run_wakes.BACKOFF[0])
+            second = self.service.deliver_once("worker", deliver)
+        self.assertEqual(second.state, "delivered")
+        self.assertEqual(first.wake_id, second.wake_id)
+        ids = tuple(row["message_id"] for row in rows)
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(calls[0][2], ids)
+        self.assertEqual(
+            self.con.execute(
+                "SELECT count(*) FROM wake_message WHERE delivered_at IS NOT NULL"
+            ).fetchone()[0],
+            2,
+        )
+
+    def test_cli_recipient_batch_settles_in_its_inbox_once(self):
+        self.seats = {"dev1": ["tui"]}
+        rows = []
+        for t in (0, 4):
+            self.at(t)
+            rows.append(self.finish(self.start("devkit")))
+        self.assertIsNone(self.service.deliver_once("worker", self.fail_deliver))
+        self.at(4 + self.QUIET)
+        outcome = self.service.deliver_once("worker", self.fail_deliver)
+        self.assertEqual(outcome.state, "inbox")
+        self.assertIsNone(self.service.deliver_once("worker", self.fail_deliver))
+        # Each run keeps its single inbox row from the terminal transaction.
+        self.assertEqual(
+            self.con.execute(
+                "SELECT count(*) FROM shell_messages WHERE to_shell_id=1"
+            ).fetchone()[0],
+            2,
+        )
+
+    @staticmethod
+    def fail_deliver(*_args, **_kwargs):
+        raise AssertionError("a CLI recipient never gets a browser turn")
 
 
 class _GuardPassed(Exception):

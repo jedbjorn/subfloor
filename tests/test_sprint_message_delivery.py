@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
 import unittest
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -3161,3 +3162,101 @@ class ParticipantRelayTest(SprintMessageCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class _WorkerStopped(BaseException):
+    """A delivery worker that stops mid-lease, between two enqueues."""
+
+
+class RunBatchSprintBoundaryTest(SprintMessageCase):
+    """Decision #497 batching at the Sprint boundary (PR #1923 review)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        import runs
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.runs = runs.RunStore(self.con, self.root / "engine")
+        self.clock = [
+            datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)
+        ]
+        self.t0 = self.clock[0]
+        self.service = delivery.SprintWakeDeliveryService(
+            self.con, now=lambda: self.clock[0], process_seats=lambda _name: []
+        )
+
+    def at(self, seconds: int) -> None:
+        self.clock[0] = self.t0 + timedelta(seconds=seconds)
+
+    def result(self, key: str) -> dict:
+        row = self.runs.register(1, {
+            "registration_key": key, "kind": "devkit", "argv": ["./sc", "test"],
+            "cwd": str(self.root), "label": key, "commit": "c0ffee",
+        })
+        row = self.runs.terminal(row["run_id"], 1, {
+            "state": "done", "exit_code": 0, "finished_at": "2026-12-01T12:00:00Z",
+        })
+        with self.con:
+            self.con.execute(
+                "UPDATE wake_message SET created_at=? WHERE message_id=?",
+                (self.clock[0].strftime("%Y-%m-%d %H:%M:%S"), row["message_id"]),
+            )
+        return row
+
+    def test_paused_sprint_backlog_does_not_defeat_batching(self) -> None:
+        paused = self.send("paused-backlog")
+        self.con.execute(
+            "UPDATE sprints SET lifecycle='paused' WHERE sprint_id=?", (self.sprint_id,)
+        )
+        self.con.commit()
+        self.at(0)
+        first = self.result("first")
+        self.assertIsNone(self.service.claim_next("worker"))
+        self.at(5)
+        second = self.result("second")
+        self.assertIsNone(self.service.claim_next("worker"))
+        self.at(5 + delivery.RUN_BATCH_QUIET_SECONDS)
+        lease = self.service.claim_next("worker")
+        assert lease is not None
+        self.assertIsNone(lease.sprint_id)
+        self.assertEqual(
+            lease.turn_message_ids, ((first["message_id"], second["message_id"]),)
+        )
+        self.assertNotIn(paused.message_id, lease.message_ids)
+        self.assertIn("Run results: 2 (2 done). All done.", lease.prompts[0])
+
+    def test_sprint_route_reclaim_reenqueues_identical_run_turn(self) -> None:
+        self.at(0)
+        first, second = self.result("first"), self.result("second")
+        self.assertIsNone(self.service.claim_next("worker"))
+        armed = self.send("armed-trigger")  # releases the batch on a Sprint route
+        calls: list[tuple[str, str]] = []
+
+        def stop_before_notification(_conversation, prompt, key, **_kwargs):
+            calls.append((prompt, key))
+            if len(calls) == 2:
+                raise _WorkerStopped()
+            return f"run-{len(calls)}"
+
+        with self.assertRaises(_WorkerStopped):
+            self.service.deliver_once("worker", stop_before_notification)
+        self.runs.receipt(first["run_id"], 1, {
+            "hook": "test", "run_id": first["run_id"], "commit": "c0ffee",
+            "exit_status": 0, "duration_s": 1.0, "argv": ["pytest"],
+            "checkout": str(self.root), "log": "logs/test.log",
+        })
+        self.at(61)  # the stopped worker's lease expires
+        resent: list[tuple[str, str]] = []
+
+        def succeed(_conversation, prompt, key, **_kwargs):
+            resent.append((prompt, key))
+            return "run-ok"
+
+        outcome = self.service.deliver_once("worker", succeed)
+        assert outcome is not None
+        self.assertEqual(outcome.state, "delivered")
+        self.assertEqual(resent[0], calls[0])  # same key, same prompt
+        self.assertIn(f"wake_message #{first['message_id']} ", calls[0][0])
+        self.assertIn(f"wake_message #{second['message_id']} ", calls[0][0])
+        self.assertIn(f"wake_message #{armed.message_id} ", resent[1][0])
+        self.assertNotIn("Run results:", "".join(p for p, _ in calls + resent))

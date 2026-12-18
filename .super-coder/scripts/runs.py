@@ -326,6 +326,49 @@ def watch_wake_body(row: dict, payload: dict, form: str, condition: str) -> str:
     )
 
 
+def receipt_line(receipt: dict | None) -> str:
+    """A dev-kit receipt's compact proof: hook, exit, duration, pytest counts."""
+    if not receipt:
+        return "Receipt: none recorded."
+    line = (
+        f"Receipt: {receipt.get('hook', '?')} exit {receipt.get('exit_status')} "
+        f"in {float(receipt.get('duration_s') or 0):.1f}s"
+    )
+    summary = receipt.get("summary")
+    if isinstance(summary, dict):
+        line += "; pytest " + ", ".join(
+            f"{summary.get(key)} {key}" for key in ("passed", "failed", "errors", "skipped")
+        )
+    return line + "."
+
+
+def command_wake_body(row: dict, payload: dict) -> str:
+    """The wake for an ordinary command or dev-kit run (decision #497).
+
+    It stands alone in the inbox and in a batched turn. A dev-kit run's
+    receipt is frozen into it here, at terminal, so a later receipt write can
+    never change a prompt that is already on its way. Status and log are for
+    detail or a problem; the outcome needs no inspection to be read.
+    """
+    rid = row["run_id"]
+    lines = [(
+        f"Run {rid} ({row['kind']}: {row['label']}) {payload['state']}; "
+        f"exit={payload.get('exit_code', 'unknown')}; cwd={row['cwd']}."
+    )]
+    if row["kind"] == "devkit":
+        receipt = row.get("receipt_json")
+        lines.append(receipt_line(receipt if isinstance(receipt, dict) else None))
+    next_step = "Continue dependent work under your current authority."
+    if payload["state"] == "lost" and payload.get("spawn_error"):
+        lines.append(f"{LOST_NOTE_LABEL}: {payload['spawn_error']}.")
+        next_step = "Check for unfinished work before retrying."
+    lines.append(
+        f"For detail or a problem: `sc job status {rid}`, `sc job tail {rid}`. "
+        f"{next_step} This outcome grants no review, merge, or Sprint authority."
+    )
+    return "\n".join(lines)
+
+
 def wake_body(row: dict, payload: dict) -> str:
     rid = row["run_id"]
     if row["kind"] == "agent":
@@ -333,11 +376,8 @@ def wake_body(row: dict, payload: dict) -> str:
     watch = watch_form(row)
     if watch and watch[0] != "until":
         return watch_wake_body(row, payload, *watch)
-    note = ""
-    next_step = "then continue dependent work under your current authority"
-    if row["kind"] in {"job", "devkit"} and payload["state"] == "lost" and payload.get("spawn_error"):
-        note = f"{LOST_NOTE_LABEL}: {payload['spawn_error']}.\n"
-        next_step = "then check for unfinished work before retrying"
+    if row["kind"] in {"job", "devkit"}:
+        return command_wake_body(row, payload)
     attempt = payload.get('probe_attempt')
     probe = (
         f"Final probe attempt {attempt['number']}: exit={attempt['exit_code']}; "
@@ -347,8 +387,9 @@ def wake_body(row: dict, payload: dict) -> str:
     return (
         f"Run {rid} ({row['kind']}: {row['label']}) {payload['state']}; "
         f"exit={payload.get('exit_code', 'unknown')}; cwd={row['cwd']}.\n"
-        f"{note}{probe}"
-        f"Inspect `sc job status {rid}` and `sc job tail {rid}`, {next_step}. "
+        f"{probe}"
+        f"Inspect `sc job status {rid}` and `sc job tail {rid}`, "
+        "then continue dependent work under your current authority. "
         "This outcome grants no "
         "review, merge, or Sprint authority."
     )

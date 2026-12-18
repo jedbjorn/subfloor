@@ -36,9 +36,18 @@ MESSAGE_INTENTS = frozenset(
 )
 REPLY_REQUIRED_INTENTS = frozenset({"question", "blocker", "decision"})
 SYSTEM_IDEMPOTENCY_KEY_PREFIX = "_sc:system:"
-# A wake of run outcomes waits for the receiver's other background dev-kit
-# runs so parallel gates wake once; a hung sibling releases it after this.
-RUN_BATCH_HOLD_SECONDS = 600
+# Results of ordinary background runs (dev-kit hooks and `sc job start`
+# commands) gather per receiver across delivery pulses, so a burst wakes once
+# (decision #497). A batch waits RUN_BATCH_QUIET_SECONDS after its latest
+# result; while a dev-kit result is pending it also waits for the receiver's
+# active background dev-kit runs. A lone job result with nothing else running
+# is not held. RUN_BATCH_CAP_SECONDS after the oldest pending result the first
+# pulse at or after that deadline releases the batch, so arrivals never slide it.
+RUN_BATCH_QUIET_SECONDS = 10
+RUN_BATCH_CAP_SECONDS = 60
+RUN_BATCH_KINDS = ("devkit", "job")
+# A batch header counts outcomes in this order.
+_RUN_STATES = ("done", "failed", "timeout", "killed", "lost")
 # runs.RunStore.terminal keys each outcome run-<id>-terminal. Matching the key
 # keeps delivery free of the runs table on schemas that predate it.
 RUN_OUTCOME_KEY_GLOB = "run-[0-9]*-terminal"
@@ -1081,34 +1090,58 @@ class SprintWakeDeliveryService:
             is not None
         )
 
-    def _awaits_sibling_runs(
+    def _holds_run_batch(
         self, wake_id: int, receiver_shell_id: int, now_value: datetime
     ) -> bool:
-        """Hold a run-outcome-only wake while sibling dev-kit runs are active.
+        """Hold a pending wake made only of ordinary run results (#497).
 
-        Their outcomes coalesce into this pending wake and deliver as one turn.
+        Later results coalesce into it and deliver as one turn. Any other
+        deliverable message (an agent completion, a watcher or probe, a PR
+        notice, a direct, force-new, operator or armed Sprint message)
+        releases it at once; a paused Sprint's backlog, which this claim would
+        not deliver, does not. The runs table is read only once every
+        deliverable message is a run outcome, so other wakes keep no
+        dependency on its schema.
         """
         held = self.con.execute(
             "SELECT count(*) AS total,"
-            "sum(m.idempotency_key GLOB ?) AS outcomes,"
-            "min(m.created_at) AS oldest FROM sprint_wake_messages wm "
-            "JOIN wake_message m USING (message_id) "
-            "WHERE wm.wake_id=? AND m.delivered_at IS NULL",
+            "sum(m.sprint_id IS NULL AND m.idempotency_key GLOB ?) AS outcomes "
+            "FROM sprint_wake_messages wm JOIN wake_message m USING (message_id) "
+            "LEFT JOIN sprints s ON s.sprint_id=m.sprint_id "
+            "WHERE wm.wake_id=? AND m.delivered_at IS NULL "
+            "AND (m.sprint_id IS NULL OR s.lifecycle='armed')",
             (RUN_OUTCOME_KEY_GLOB, wake_id),
         ).fetchone()
         if not held["total"] or held["outcomes"] != held["total"]:
             return False
-        age = (now_value - _parse_stamp(str(held["oldest"]))).total_seconds()
-        if age >= RUN_BATCH_HOLD_SECONDS:
+        results = self.con.execute(
+            "SELECT r.kind,m.created_at FROM sprint_wake_messages wm "
+            "JOIN wake_message m USING (message_id) "
+            "LEFT JOIN runs r ON r.message_id=m.message_id "
+            "WHERE wm.wake_id=? AND m.delivered_at IS NULL AND m.sprint_id IS NULL",
+            (wake_id,),
+        ).fetchall()
+        if any(row["kind"] not in RUN_BATCH_KINDS for row in results):
             return False
-        return (
-            self.con.execute(
-                "SELECT 1 FROM runs WHERE owner_shell_id=? AND kind='devkit' "
-                "AND foreground=0 AND state IN ('registered','running') LIMIT 1",
+        stamps = [_parse_stamp(str(row["created_at"])) for row in results]
+        if (now_value - min(stamps)).total_seconds() >= RUN_BATCH_CAP_SECONDS:
+            return False
+        active = {
+            str(row[0])
+            for row in self.con.execute(
+                "SELECT DISTINCT kind FROM runs WHERE owner_shell_id=? "
+                "AND kind IN ('devkit','job') AND foreground=0 AND inbox_only=0 "
+                "AND state IN ('registered','running')",
                 (receiver_shell_id,),
-            ).fetchone()
-            is not None
-        )
+            )
+        }
+        devkit = any(row["kind"] == "devkit" for row in results)
+        if devkit and "devkit" in active:
+            return True
+        if devkit or len(results) > 1 or active:
+            quiet = (now_value - max(stamps)).total_seconds()
+            return quiet < RUN_BATCH_QUIET_SECONDS
+        return False
 
     def claim_next(self, owner: str, *, lease_seconds: int = 60) -> WakeLease | None:
         owner = owner.strip()
@@ -1147,7 +1180,7 @@ class SprintWakeDeliveryService:
             row = None
             for candidate in candidates:
                 receiver_shell_id = int(candidate["receiver_shell_id"])
-                if candidate["state"] == "pending" and self._awaits_sibling_runs(
+                if candidate["state"] == "pending" and self._holds_run_batch(
                     int(candidate["wake_id"]), receiver_shell_id, now_value
                 ):
                     continue
@@ -1349,8 +1382,21 @@ class SprintWakeDeliveryService:
                 declared_types=tuple(
                     str(message["declared_type"]) for message in sendable
                 ),
+                # Only a shell route gets the results header: there a reclaim
+                # never re-sends a turn its receipts already bound. A Sprint
+                # route re-enqueues its turns under the same keys, so its
+                # prompts stay exactly as earlier revisions rendered them.
                 prompts=tuple(
-                    self._delivery_prompt(route_sprint_id, route_role, turn)
+                    self._delivery_prompt(
+                        route_sprint_id,
+                        route_role,
+                        turn,
+                        (
+                            self._run_results_summary(turn)
+                            if route_sprint_id is None
+                            else None
+                        ),
+                    )
                     for turn in turns
                 ),
                 turn_message_ids=tuple(
@@ -1443,16 +1489,52 @@ class SprintWakeDeliveryService:
             (target, *held),
         )
 
+    def _run_results_summary(self, turn: list[sqlite3.Row]) -> str | None:
+        """Outcome counts and the exceptions' run ids for a multi-run turn.
+
+        Each run's own message follows unchanged with its record, receipt and
+        handling (an agent completion keeps its own review duty), so the
+        header repeats no per-run detail and adds no instruction. It reads only
+        immutable terminal state, so a reclaimed wake renders the same prompt.
+        """
+        if len(turn) < 2 or not all(message["run_outcome"] for message in turn):
+            return None
+        ids = [int(message["message_id"]) for message in turn]
+        rows = self.con.execute(
+            "SELECT run_id,state FROM runs WHERE message_id IN ("
+            + ",".join("?" for _ in ids)
+            + ") ORDER BY message_id",
+            ids,
+        ).fetchall()
+        if len(rows) != len(ids):
+            return None
+        counts = [
+            f"{sum(row['state'] == state for row in rows)} {state}"
+            for state in _RUN_STATES
+            if any(row["state"] == state for row in rows)
+        ]
+        exceptions = [
+            f"run {row['run_id']} {row['state']}" for row in rows if row["state"] != "done"
+        ]
+        return (
+            f"Run results: {len(rows)} ({', '.join(counts)}). "
+            + (f"Not done: {', '.join(exceptions)}. " if exceptions else "All done. ")
+            + "Each result follows with its own record and handling."
+        )
+
     @staticmethod
     def _delivery_prompt(
         sprint_id: int | None,
         role: str | None,
         messages: list[sqlite3.Row],
+        summary: str | None = None,
     ) -> str:
         if sprint_id is not None and role is not None:
             lead = wake_prompt(int(sprint_id), str(role))
         else:
             lead = "Wake-message delivery. Act on every message below."
+        if summary:
+            lead += "\n\n" + summary
         rendered = []
         for message in messages:
             declared = str(message["declared_type"]).title()
