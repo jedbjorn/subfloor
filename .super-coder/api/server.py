@@ -245,12 +245,12 @@ def _resolve_vendor(rel: str) -> tuple:
 
 # On-disk files a shell links in chat (`/api/local-file/<absolute path>`): the
 # browser will not follow a `file://` link from an http page, so the GUI
-# rewrites those links to this route. The path is the whole host filesystem,
-# so the SUFFIX is the tenancy gate — what a shell shows the operator (pages,
-# pictures, video, PDF), never configs, keys or text that may hold secrets.
-# The suffix is read off the RESOLVED path, so a symlink named `x.png` that
-# points at a key is refused. The body is buffered by the transport, hence the
-# size cap.
+# rewrites those links to this route. Two gates, both on the RESOLVED path so a
+# symlink cannot launder its target (decision #499): the file must sit inside
+# the directory this Subfloor runs from (`REPO_ROOT` — the checkout, its
+# worktrees and state), and its suffix must be something a shell shows the
+# operator (pages, pictures, video, PDF), never configs, keys or text that may
+# hold secrets. The body is buffered by the transport, hence the size cap.
 _LOCAL_FILE_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".htm": "text/html; charset=utf-8",
@@ -283,11 +283,18 @@ def _resolve_local_file(raw: str) -> tuple:
     `(None, <the gate that said no>)`."""
     if not raw.startswith("/"):
         return None, "not an absolute path"
+    root = os.path.realpath(REPO_ROOT)
     try:
-        candidate = Path(raw).resolve()
-        ctype = _LOCAL_FILE_TYPES.get(candidate.suffix.lower())
-        if ctype is None:
-            return None, "file type not served (html, images, video, pdf only)"
+        resolved = os.path.realpath(raw)
+    except (OSError, ValueError):
+        return None, "unresolvable path"
+    if not resolved.startswith(root + os.sep):
+        return None, "outside the Subfloor directory"
+    candidate = Path(resolved)
+    ctype = _LOCAL_FILE_TYPES.get(candidate.suffix.lower())
+    if ctype is None:
+        return None, "file type not served (html, images, video, pdf only)"
+    try:
         if not candidate.is_file():
             return None, "no such file on the API server's filesystem"
         if candidate.stat().st_size > _LOCAL_FILE_MAX_BYTES:

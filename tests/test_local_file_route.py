@@ -1,7 +1,8 @@
 """`/api/local-file/<absolute path>` — the route chat links to files on disk
 are rewritten to. Over a real socket through the real `dispatch_http`, signed
-in. The suffix allowlist is the tenancy gate, so refusals are asserted on the
-BODY: a 404 that still carried the bytes would pass a status-only check.
+in. The Subfloor directory and the suffix allowlist are the tenancy gates, so
+refusals are asserted on the BODY: a 404 that still carried the bytes would
+pass a status-only check.
 
 Run:
     python3 -m pytest tests/test_local_file_route.py
@@ -25,8 +26,17 @@ class LocalFileRouteTest(ServedAssetTestCase):
 
     def setUp(self):
         super().setUp()
-        self.files = Path(self.tmp.name) / "my shots"
-        self.files.mkdir()
+        # The fixture's temp dir stands in for the directory Subfloor runs
+        # from; `outside` is a sibling of it.
+        base = Path(self.tmp.name)
+        self.root = base / "subfloor"
+        self.files = self.root / "my shots"
+        self.files.mkdir(parents=True)
+        self.outside = base / "elsewhere"
+        self.outside.mkdir()
+        patch = mock.patch.object(server, "REPO_ROOT", self.root)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def url(self, path: Path) -> str:
         return "/api/local-file" + quote(str(path))
@@ -96,3 +106,29 @@ class LocalFileRouteTest(ServedAssetTestCase):
         status, _, body = self.get(self.url(page), headers={"Cookie": ""})
         self.assertNotEqual(status, 200)
         self.assertNotIn(b"report", body)
+
+    def test_a_file_outside_the_subfloor_directory_is_refused(self):
+        page = self.outside / "report.html"
+        page.write_text(CANARY)
+        for path in (self.url(page),
+                     self.url(self.files) + "/../../elsewhere/report.html",
+                     self.url(self.files) + "/%2e%2e/%2e%2e/elsewhere/report.html"):
+            with self.subTest(path=path):
+                status, _, body = self.get(path)
+                self.assertEqual(status, 404)
+                self.assertNotIn(b"CANARY", body)
+
+    def test_a_sibling_whose_name_extends_the_root_is_outside(self):
+        twin = Path(str(self.root) + "-twin")
+        twin.mkdir()
+        (twin / "a.png").write_text(CANARY)
+        status, _, body = self.get(self.url(twin / "a.png"))
+        self.assertEqual(status, 404)
+        self.assertNotIn(b"CANARY", body)
+
+    def test_a_symlink_out_of_the_subfloor_directory_is_refused(self):
+        (self.outside / "shot.png").write_text(CANARY)
+        (self.files / "shot.png").symlink_to(self.outside / "shot.png")
+        status, _, body = self.get(self.url(self.files / "shot.png"))
+        self.assertEqual(status, 404)
+        self.assertNotIn(b"CANARY", body)
