@@ -163,7 +163,12 @@ no `live_steering` capability and keep the queue.
   so older pages leave out just that one, and the byte budget drops it last.
   A `message.steer.failed` line stays with its message whatever page the run
   it was sent into is on. The page merges an older page by event order, since
-  a steered message sits where its turn read it, between newer items.
+  a steered message sits where its turn read it, between newer items, and
+  moves a drawn message to its new place when a turn takes it. A reply that
+  arrived live for a prompt older than the loaded window is on an older page
+  too: loading it then takes one fresh window, which shows that reply with
+  its prompt, and reloads as many older pages as were open. Any other repeat
+  is refused as a conflict.
 
 ## A lingering process is background work, not a bug
 

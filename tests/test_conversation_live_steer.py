@@ -22,6 +22,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any, Mapping
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / ".super-coder"
@@ -2019,6 +2020,461 @@ class TranscriptPagingTest(LiveSteerCase):
         self.assertEqual(len(failures), 21)
         self.assertTrue(set(failures) <= set(merged["order"]))
         self.evidence("browser_merge_unprovable", merged)
+
+
+PLAYWRIGHT = ENGINE / "browser" / "node_modules" / "playwright"
+CHROMIUM = (
+    shutil.which("chromium")
+    or shutil.which("chromium-browser")
+    or shutil.which("google-chrome")
+)
+
+# Drives the real chat page (index.html, app.js, style.css) in Chromium. The
+# network is stubbed from a fixture of real API projections taken per phase;
+# a fake EventSource replays the real stream batches.
+LIVE_BROWSER_DRIVER = r"""
+const fs = require('node:fs');
+const path = require('node:path');
+const {chromium} = require(process.argv[1]);
+const fixture = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const ui = process.argv[4];
+const types = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css'};
+(async () => {
+  const browser = await chromium.launch({executablePath: process.argv[2], headless: true});
+  const results = {};
+  try {
+    for (const session of fixture.sessions) {
+      const page = await browser.newPage();
+      const errors = [];
+      const requests = [];
+      let phase = 0;
+      let pending = 0;
+      let slow = 0;
+      page.on('pageerror', (error) => errors.push(String(error)));
+      await page.addInitScript(() => {
+        window.__streams = [];
+        window.EventSource = class {
+          constructor(url) {
+            this.url = url; this.readyState = 1; this.listeners = {};
+            window.__streams.push(this);
+            setTimeout(() => this.onopen && this.onopen(), 0);
+          }
+          addEventListener(type, handler) { (this.listeners[type] ||= []).push(handler); }
+          close() { this.readyState = 2; }
+        };
+        window.__emit = (events) => {
+          const stream = window.__streams.filter((s) => s.readyState !== 2).at(-1);
+          for (const event of events)
+            for (const handler of stream.listeners[event.event_type] || [])
+              handler({data: JSON.stringify(event)});
+        };
+      });
+      const reply = (route, status, body) => route.fulfill({
+        status, contentType: 'application/json', body: JSON.stringify(body)});
+      await page.route('**/*', async (route) => {
+        const url = new URL(route.request().url());
+        if (!url.pathname.startsWith('/api/')) {
+          const file = path.join(ui, url.pathname === '/' ? 'index.html' : url.pathname);
+          if (!fs.existsSync(file)) return route.fulfill({status: 404, body: ''});
+          return route.fulfill({status: 200, body: fs.readFileSync(file),
+            contentType: types[path.extname(file)] || 'application/octet-stream'});
+        }
+        const api = fixture.phases[session.scenario][phase];
+        const name = url.pathname.slice(4);
+        // The chat's own reads may answer after the stream has moved on, as
+        // they do on a busy page: the session says by how much.
+        const late = session.lateChatReads && (
+          name === `/conversations/${api.conversation.conversation_id}`
+          || name === `/conversations/${api.conversation.conversation_id}/messages`);
+        if (late) {
+          slow += 1;
+          await new Promise((resolve) => setTimeout(resolve, session.lateChatReads));
+          slow -= 1;
+        }
+        pending += 1;
+        try {
+          requests.push(name + url.search);
+          if (name === '/health') return await reply(route, 200, {repo: 'fixture'});
+          if (name === '/flavor-defaults') return await reply(route, 200, {harness_status: {
+            codex: {installed: true, enabled: true, healthy: true, surfaces: {browser: true}}}});
+          if (name === `/conversations/${api.conversation.conversation_id}`)
+            return await reply(route, 200, api.conversation);
+          if (name === `/conversations/${api.conversation.conversation_id}/messages`)
+            return await reply(route, 200, {items: api.messages, next_cursor: null});
+          if (name === `/conversations/${api.conversation.conversation_id}/transcript`) {
+            const cursor = url.searchParams.get('cursor');
+            if (!cursor) return await reply(route, 200, api.fresh);
+            if (api.pages[cursor]) return await reply(route, 200, api.pages[cursor]);
+            return await reply(route, 422, {error: {code: 'CURSOR_INVALID', message: 'unknown cursor'}});
+          }
+          return await reply(route, 404, {error: {code: 'NOT_FOUND', message: name}});
+        } finally { pending -= 1; }
+      });
+      await page.goto('http://subfloor.test/');
+      await page.waitForFunction(() => typeof chatRenderOpen === 'function');
+      await page.waitForTimeout(200);
+      errors.length = 0;
+      const settle = async (label) => {
+        let quiet = 0;
+        for (let tries = 0; tries < 400 && quiet < 10; tries += 1) {
+          const busy = pending > 0 || await page.evaluate(() =>
+            /Loading/.test(document.querySelector('#fixture-chat .chat-transcript-history')?.textContent || ''));
+          quiet = busy ? 0 : quiet + 1;
+          await page.waitForTimeout(20);
+        }
+        if (quiet < 10) throw new Error(`${label}: page never settled`);
+      };
+      const initial = fixture.phases[session.scenario][0];
+      await page.evaluate(({conversation, snapshot}) => {
+        const host = document.createElement('section');
+        host.id = 'fixture-chat';
+        document.body.append(host);
+        window.__reads = new AbortController();
+        chatRenderOpen(host, conversation, snapshot, window.__reads.signal);
+      }, {conversation: initial.conversation, snapshot: initial.snapshot});
+      await settle('open');
+      const checks = [];
+      for (const step of session.steps) {
+        if (step.lateReads) {
+          for (let tries = 0; tries < 400 && slow > 0; tries += 1)
+            await page.waitForTimeout(20);
+          await settle('late reads');
+        } else if (step.emit !== undefined) {
+          phase = step.emit;
+          // One event at a time with frames drawn between them, as a stream
+          // delivers them: each one is painted before the next arrives.
+          for (const event of fixture.phases[session.scenario][phase].events) {
+            await page.evaluate((events) => window.__emit(events), [event]);
+            await page.evaluate(() => new Promise((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          }
+          await settle(`emit ${phase}`);
+        } else if (step.loadOlder) {
+          const before = requests.length;
+          await page.locator('#fixture-chat .chat-transcript-history').click();
+          await settle('load earlier');
+          checks.push({label: `requests:${step.loadOlder}`, requests: requests.slice(before)});
+        } else if (step.check) {
+          checks.push({label: step.check, phase, ...(await page.evaluate(() => {
+            const transcript = document.querySelector('#fixture-chat .chat-transcript');
+            const history = transcript.querySelector('.chat-transcript-history');
+            return {
+              items: [...transcript.querySelectorAll(':scope > [data-item-id]')].map((node) => ({
+                id: node.dataset.itemId,
+                text: (node.querySelector('.chat-assistant-body, .chat-activity-text')
+                  || node).textContent.trim(),
+              })),
+              children: [...transcript.children].map((node) =>
+                node.dataset.itemId || node.className),
+              history: history ? history.textContent : null,
+              historyError: history ? history.title : null,
+            };
+          }))});
+        }
+      }
+      results[session.name] = {checks, errors, requests};
+      await page.close();
+    }
+    console.log(JSON.stringify(results));
+  } finally { await browser.close(); }
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+
+
+@unittest.skipUnless(
+    shutil.which("node") and CHROMIUM and PLAYWRIGHT.is_dir(),
+    "Chromium and the browser package's Playwright are required",
+)
+class LiveBrowserTest(LiveSteerCase):
+    """Review 633: the chat page itself (production app.js in Chromium, real
+    DOM) against the real transcript and event projections."""
+
+    def api_phase(self, conversation: str, after: int, cursors=()) -> dict:
+        """What the API serves now: the default page, every older page any
+        known cursor reaches, the chat, and the stream since ``after``."""
+        import conversation_routes
+
+        con = db_driver.connect(str(self.db_path))
+        try:
+            fresh = conversation_routes._transcript_projection(
+                con, conversation, owner_user_id=1
+            )
+            pages: dict[str, dict] = {}
+            queue = [c for c in (*cursors, fresh["older_cursor"]) if c]
+            while queue:
+                cursor = queue.pop()
+                if cursor in pages:
+                    continue
+                pages[cursor] = conversation_routes._transcript_projection(
+                    con, conversation, owner_user_id=1, cursor=cursor
+                )
+                if pages[cursor]["older_cursor"]:
+                    queue.append(pages[cursor]["older_cursor"])
+            detail = conversation_routes._conversation_projection(
+                conversation_routes._conversation_row(con, conversation, 1)
+            )
+            messages = [
+                conversation_routes._message_projection(row)
+                for row in con.execute(
+                    "SELECT * FROM conversation_messages WHERE conversation_id=? "
+                    "ORDER BY message_id DESC LIMIT 100",
+                    (conversation,),
+                )
+            ]
+        finally:
+            con.close()
+        events = []
+        with mock.patch.object(conversation_routes, "DB_PATH", self.db_path):
+            while True:
+                batch = conversation_routes._event_batch(conversation, after)
+                if not batch:
+                    break
+                events.extend(batch)
+                after = batch[-1]["sequence"]
+        detail.setdefault("shell", {"shortname": "dev", "display_name": "Dev", "shell_id": 1})
+        return {
+            "snapshot": fresh,
+            "fresh": fresh,
+            "pages": pages,
+            "conversation": detail,
+            "messages": messages,
+            "events": events,
+            "through": after,
+        }
+
+    @staticmethod
+    def expected(phase: dict) -> list[str]:
+        """Every item of the default page and its older pages, in event order."""
+        items, cursor = {}, None
+        page = phase["fresh"]
+        while True:
+            for item in page["items"]:
+                items.setdefault(item["item_id"], item)
+            cursor = page["older_cursor"]
+            if not cursor:
+                break
+            page = phase["pages"][cursor]
+        return [
+            item["item_id"]
+            for item in sorted(
+                items.values(), key=lambda i: (i["order_sequence"], i["item_id"])
+            )
+        ]
+
+    def drive(self, phases: dict, sessions: list[dict]) -> dict:
+        fixture = Path(self.worktree).parent / "live-browser-fixture.json"
+        fixture.write_text(json.dumps({"phases": phases, "sessions": sessions}))
+        proc = subprocess.run(
+            ["node", "-e", LIVE_BROWSER_DRIVER, str(PLAYWRIGHT), CHROMIUM,
+             str(fixture), str(ENGINE / "ui")],
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-4000:] + proc.stdout[-2000:])
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def test_earlier_history_loads_after_a_deferred_notice_replies_live(self) -> None:
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "long task")
+        broker = self.start()
+        host = self.running_turn(first)
+        _wake, notice = self.pr_notice(7)
+        followups = [self.prompt(conversation, f"follow-up {n}") for n in range(21)]
+        broker.notify()
+        wait_for(
+            lambda: all(self.steer_state(m) == "delivered" for m in followups),
+            timeout=15,
+            message="every follow-up read",
+        )
+        wait_for(
+            lambda: self.event_types(conversation).count("assistant.delta") == 22,
+            message="host replies",
+        )
+        opened = self.api_phase(conversation, 10**9)
+        opened_cursor = opened["fresh"]["older_cursor"]
+        self.assertNotIn(
+            f"message:{notice}", [i["item_id"] for i in opened["fresh"]["items"]]
+        )
+        self.server.finish()
+        self.wait_run_state(host, "succeeded")
+        run = self.running_turn(notice)
+        wait_for(
+            lambda: self.event_types(conversation).count("assistant.delta") == 23,
+            message="the notice's reply",
+        )
+        live = self.api_phase(
+            conversation, opened["fresh"]["through_sequence"], [opened_cursor]
+        )
+        self.server.finish()
+        self.wait_run_state(run, "succeeded")
+        self.assertTrue(broker.wait_idle(3))
+        done = self.api_phase(
+            conversation, live["fresh"]["through_sequence"],
+            [opened_cursor, live["fresh"]["older_cursor"]],
+        )
+        # Live through completion without a reload: the stream carries both.
+        done_direct = dict(done, events=live["events"] + done["events"])
+        reply = next(
+            i for i in done["fresh"]["items"]
+            if i["kind"] == "assistant" and i["run_id"] == run
+        )
+        # The cursor read before the notice ran still reaches its page.
+        self.assertIn(
+            reply["item_id"],
+            [i["item_id"] for i in live["pages"][opened_cursor]["items"]],
+        )
+        results = self.drive(
+            {"notice": [opened, live, done], "notice_direct": [opened, done_direct]},
+            [
+                {"name": "during", "scenario": "notice", "steps": [
+                    {"emit": 1}, {"check": "live reply"}, {"loadOlder": "during"},
+                    {"check": "during"}, {"emit": 2}, {"check": "completed"},
+                ]},
+                {"name": "after", "scenario": "notice_direct", "steps": [
+                    {"emit": 1}, {"loadOlder": "after"}, {"check": "after"},
+                ]},
+            ],
+        )
+        self.evidence("live_browser_notice_history", results)
+        during = {c["label"]: c for c in results["during"]["checks"]}
+        after = {c["label"]: c for c in results["after"]["checks"]}
+        self.assertEqual(results["during"]["errors"], [])
+        self.assertEqual(results["after"]["errors"], [])
+        # Before the load the live reply is shown (its prompt is older).
+        self.assertIn(reply["item_id"], [i["id"] for i in during["live reply"]["items"]])
+        for label, check, phase in (
+            ("during", during["during"], live),
+            ("completed", during["completed"], done),
+            ("after", after["after"], done),
+        ):
+            ids = [item["id"] for item in check["items"]]
+            self.assertEqual(len(ids), len(set(ids)), label)
+            self.assertEqual(ids, self.expected(phase), label)
+            self.assertEqual(
+                [c for c in check["children"] if c.startswith(("message:", "run:", "event:"))],
+                ids, label,
+            )
+            self.assertIsNone(check["history"], label)
+            texts = {item["id"]: item["text"] for item in check["items"]}
+            self.assertIn(f"message:{first}", texts, label)
+            self.assertIn(f"message:{notice}", texts, label)
+        self.assertEqual(
+            during["completed"]["items"][-1]["text"], reply["text"].strip()
+        )
+        # One fresh window and the older page from its cursor: bounded.
+        for check in (during["requests:during"], after["requests:after"]):
+            reads = [r for r in check["requests"] if "/transcript" in r]
+            self.assertEqual(len([r for r in reads if "cursor=" not in r]), 1, reads)
+            self.assertLessEqual(len(reads), 3, reads)
+
+    def test_a_steered_message_moves_after_the_reply_the_turn_gave_first(self) -> None:
+        self.server.auto_read = False
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "long task")
+        broker = self.start()
+        host = self.running_turn(first)
+        wait_for(
+            lambda: self.event_types(conversation).count("assistant.delta") == 1,
+            message="first reply persisted",
+        )
+        second = self.prompt(conversation, "follow up")
+        broker.notify()
+        wait_for(lambda: self.steer_state(second) == "acknowledged", message="ack")
+        opened = self.api_phase(conversation, 10**9)
+        turn = self.server.active
+        self.server.emit("item/started", {"turnId": turn, "item": {
+            "type": "commandExecution", "id": "cmd-1"}})
+        self.server.emit("item/completed", {"turnId": turn, "item": {
+            "type": "commandExecution", "id": "cmd-1", "status": "completed"}})
+        self.server.emit(
+            "item/agentMessage/delta", {"turnId": turn, "delta": "pre-read tool result"}
+        )
+        wait_for(
+            lambda: self.event_types(conversation).count("assistant.delta") == 2,
+            message="pre-read reply",
+        )
+        self.assertEqual(self.server.read_input(), 1)
+        wait_for(
+            lambda: self.event_types(conversation).count("assistant.delta") == 3,
+            message="post-read reply",
+        )
+        read = self.api_phase(conversation, opened["fresh"]["through_sequence"])
+        results = self.drive(
+            {"steer": [opened, read]},
+            [{"name": "steer", "scenario": "steer", "lateChatReads": 1500, "steps": [
+                {"check": "opened"}, {"emit": 1}, {"check": "read"},
+                {"lateReads": True}, {"check": "refreshed"},
+            ]}],
+        )
+        self.server.finish()
+        self.wait_run_state(host, "succeeded")
+        self.evidence("live_browser_steer_order", results)
+        checks = {c["label"]: c for c in results["steer"]["checks"]}
+        self.assertEqual(results["steer"]["errors"], [])
+        opened_ids = [i["id"] for i in checks["opened"]["items"]]
+        self.assertEqual(opened_ids, self.expected(opened))
+        ids = [i["id"] for i in checks["read"]["items"]]
+        self.assertEqual(ids, self.expected(read))
+        # Still so once the chat's own reads have answered.
+        self.assertEqual(
+            [i["id"] for i in checks["refreshed"]["items"]], self.expected(read)
+        )
+        # The reply the turn gave before reading the follow-up stays above it.
+        texts = [i["text"] for i in checks["read"]["items"]]
+        self.assertLess(
+            texts.index("pre-read tool result"),
+            ids.index(f"message:{second}"),
+        )
+        self.assertEqual(
+            [c for c in checks["read"]["children"] if c.startswith(("message:", "run:", "event:"))],
+            ids,
+        )
+        # The working indicator stays the transcript's tail.
+        self.assertIn("chat-working-indicator", checks["read"]["children"][-1])
+
+    @unittest.skipUnless(shutil.which("node"), "node is required")
+    def test_only_a_live_item_is_a_recognised_overlap(self) -> None:
+        app = (ENGINE / "ui" / "app.js").read_text()
+        helpers = app[
+            app.index("function chatTranscriptPageItems"):
+            app.index("function chatTranscriptItemNode")
+        ]
+        script = (
+            "const CHAT_TRANSCRIPT_PAGE_TURNS = 20;\n"
+            "const CHAT_TRANSCRIPT_MAX_PAGES = 5;\n" + helpers + r"""
+const item = (id, sequence, extra = {}) => ({item_id: id, kind: "user",
+  order_sequence: sequence, message_id: sequence, run_id: null, text: id, ...extra});
+const page = (items, older = null) => ({conversation_id: "cv", projection_version: 3,
+  through_sequence: 50, controls: {active_run_id: null}, older_cursor: older, items});
+const attempt = (state, snapshot) => {
+  try { chatMergeOlderTranscriptPage(state, snapshot); return null; }
+  catch (error) { return {message: error.message, live: error.liveOverlap}; }
+};
+const state = chatCreateTranscriptState(page([item("message:20", 20)], "c1"));
+state.items.set("message:30", item("message:30", 30));
+chatTrackLiveTranscriptItem(state, "message:30", true);
+console.log(JSON.stringify({
+  live: attempt(state, page([item("message:30", 30), item("message:5", 5)])),
+  loaded: attempt(state, page([item("message:20", 20), item("message:5", 5)])),
+  mixed: attempt(state, page([item("message:20", 20), item("message:30", 30)])),
+  order: state.order,
+}));
+""")
+        result = subprocess.run(
+            ["node", "-e", script], capture_output=True, text=True, check=True
+        )
+        found = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertEqual(
+            found["live"],
+            {"message": "Transcript history page repeats a live item.", "live": True},
+        )
+        for case in ("loaded", "mixed"):
+            self.assertEqual(
+                found[case],
+                {"message": "Transcript history page overlaps loaded turns.",
+                 "live": False},
+            )
+        # A refused page changes nothing.
+        self.assertEqual(found["order"], ["message:20", "message:30"])
 
 
 class WriterContentionTest(LiveSteerCase):
