@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
@@ -45,11 +45,13 @@ from conversation_adapters import (
     adapter_for,
 )
 from conversation_adapters.base import (
+    STEER_ACCEPTED,
     STEER_DECLINED,
-    STEER_DELIVERED,
     STEER_UNCERTAIN,
     TERMINAL_EVENTS,
     SteerResult,
+    SteerTaken,
+    TurnInputs,
     terminal_outcome,
 )
 from conversation_events import CONVERSATION_EVENT_TYPES
@@ -124,6 +126,31 @@ _STEERABLE_ENGINE_SQL = (
     "  OR NOT EXISTS (SELECT 1 FROM runs ledger "
     "   WHERE ledger.message_id=w.message_id)))"
 )
+
+
+# A PR event notice from the PR watcher, known by the wake facts the engine
+# message carries, never by its text: every fact is a notification the
+# watcher keyed ``pr-transition:`` (sprint_pr_watcher). It waits for the turn
+# boundary (decision #458) without holding later messages back.
+_PR_NOTICE_PREFIX = "pr-transition:"
+_PR_NOTICE_SQL = (
+    "(m.sender_kind='engine' AND m.sender_ref='sprint-runtime' "
+    "AND m.message_kind='prompt' "
+    "AND EXISTS (SELECT 1 FROM engine_wake_receipts e "
+    " WHERE e.conversation_message_id=m.message_id) "
+    "AND NOT EXISTS (SELECT 1 FROM engine_wake_receipts e "
+    " JOIN wake_message w ON w.message_id=e.message_id "
+    " WHERE e.conversation_message_id=m.message_id AND ("
+    "  w.message_kind<>'notification' OR w.sprint_id IS NOT NULL "
+    "  OR substr(COALESCE(w.idempotency_key,''),1,"
+    + str(len(_PR_NOTICE_PREFIX))
+    + ")<>'"
+    + _PR_NOTICE_PREFIX
+    + "')))"
+)
+# Queued messages read per steer decision. A longer queue ahead of the next
+# candidate is treated as a barrier rather than scanned without bound.
+_STEER_SCAN_LIMIT = 256
 
 
 def unexpected_error_code(exc: Exception) -> str:
@@ -212,6 +239,7 @@ class OpenSteer:
     message_id: int
     body: str
     state: str
+    client_ref: str
 
 
 @dataclass(frozen=True)
@@ -244,6 +272,9 @@ class _ActiveRun:
     steer_wanted: bool = True
     steer_closed: bool = False
     steer_retry_at: float = 0.0
+    # Client reference -> message id for inputs this worker steered, so the
+    # stream's ``SteerTaken`` marker names its message.
+    steer_refs: dict[str, int] = field(default_factory=dict)
     context: ConversationContext | None = None
     # The native run reference the run row currently names. A harness that
     # learns its turn id only after dispatch (a Codex manual compaction)
@@ -687,7 +718,7 @@ class BrokerStore:
                     "AND run_id IS NULL AND NOT EXISTS ("
                     " SELECT 1 FROM conversation_steers steer "
                     " WHERE steer.message_id=conversation_outbox.message_id "
-                    " AND steer.state='sending')",
+                    " AND steer.state IN ('sending','acknowledged'))",
                     (now,),
                 ).rowcount
                 return int(count)
@@ -1752,14 +1783,18 @@ class BrokerStore:
         owner: str,
         run_ref: str,
     ) -> SteerCandidate | None:
-        """The oldest queued message, when the running turn may take it.
+        """The next queued message the running turn may take, in order.
 
-        The oldest unfinished message after the trigger is the only one
-        offered: one that may not be steered (a PR notice, a compact
-        request, a message already refused, a delivery in doubt) holds every
-        later one back, so the queue keeps its order. A compaction the chat
-        has not been re-grounded for yet holds the queue too: that line is
-        added only to a message that starts a turn.
+        Messages are read oldest first. Two kinds are passed over: one this
+        turn already holds (``acknowledged``: it is ahead in the turn's own
+        input), and a PR event notice, which waits for the turn boundary
+        (decision #458) and is delivered there in its own order. Any other
+        message that may not be steered (a compact request, a message
+        refused or returned before, a delivery in doubt, a wake that is not
+        a job result) holds every later one back, so the queue keeps its
+        order. A compaction the chat has not been re-grounded for yet holds
+        the queue too: that line is added only to a message that starts a
+        turn.
         """
         host = con.execute(_STEER_HOST_SQL, (run_id, owner, run_ref)).fetchone()
         if host is None:
@@ -1779,8 +1814,13 @@ class BrokerStore:
             or int(regrounded["compacted"]) > int(regrounded["regrounded"])
         ):
             return None
-        row = con.execute(
+        rows = con.execute(
             "SELECT m.message_id,m.body,m.sender_kind,o.state AS outbox_state,"
+            "EXISTS (SELECT 1 FROM conversation_steers held "
+            " WHERE held.message_id=m.message_id AND held.run_id=? "
+            " AND held.state='acknowledged') AS held,"
+            + _PR_NOTICE_SQL
+            + " AS pr_notice,"
             "(m.message_kind='prompt' AND NOT "
             + conversation_compaction.manual_compact_sql("m")
             + " AND NOT EXISTS (SELECT 1 FROM conversation_steers seen "
@@ -1792,23 +1832,28 @@ class BrokerStore:
             "FROM conversation_messages m "
             "LEFT JOIN conversation_outbox o ON o.message_id=m.message_id "
             "WHERE m.conversation_id=? AND m.state IN ('accepted','queued') "
-            "ORDER BY m.message_id LIMIT 1",
-            (host["conversation_id"],),
-        ).fetchone()
-        if (
-            row is None
-            or int(row["message_id"]) <= int(host["trigger_message_id"])
-            or row["outbox_state"] != "pending"
-            or not row["steerable"]
-        ):
-            return None
-        return SteerCandidate(
-            message_id=int(row["message_id"]),
-            body=row["body"],
-            engine=row["sender_kind"] == "engine",
-            shortname=str(host["shortname"]),
-            flavor=host["flavor"],
-        )
+            "ORDER BY m.message_id LIMIT ?",
+            (run_id, host["conversation_id"], _STEER_SCAN_LIMIT),
+        ).fetchall()
+        for row in rows:
+            if row["held"]:
+                continue
+            if row["pr_notice"] and row["outbox_state"] == "pending":
+                continue
+            if (
+                int(row["message_id"]) <= int(host["trigger_message_id"])
+                or row["outbox_state"] != "pending"
+                or not row["steerable"]
+            ):
+                return None
+            return SteerCandidate(
+                message_id=int(row["message_id"]),
+                body=row["body"],
+                engine=row["sender_kind"] == "engine",
+                shortname=str(host["shortname"]),
+                flavor=host["flavor"],
+            )
+        return None
 
     def steer_candidate(
         self,
@@ -1872,6 +1917,31 @@ class BrokerStore:
         finally:
             con.close()
 
+    def acknowledge_steer(self, run_id: int, message_id: int) -> bool:
+        """The harness accepted the message for the running turn.
+
+        That reserves it and nothing more: it stays ``queued`` and held
+        until the turn shows it read it (``mark_steer_delivered``) or the
+        finished turn's complete record shows it never did (``return_steer``).
+        """
+        con = self.connect()
+        now, _ = self._times()
+        try:
+            with db_driver.write_transaction(
+                con, "conversation.broker.steer_acknowledged"
+            ):
+                return (
+                    con.execute(
+                        "UPDATE conversation_steers SET state='acknowledged',"
+                        "resolved_at=? WHERE message_id=? AND run_id=? "
+                        "AND state='sending'",
+                        (now, message_id, run_id),
+                    ).rowcount
+                    == 1
+                )
+        finally:
+            con.close()
+
     def mark_steer_delivered(
         self,
         run_id: int,
@@ -1879,10 +1949,11 @@ class BrokerStore:
         *,
         evidence: str,
     ) -> bool:
-        """Record that the running turn took the message.
+        """Record that the running turn read the message.
 
         The message joins the run: it is ``running`` until the run ends and
-        then takes the run's outcome. It is never queued or sent again.
+        then takes the run's outcome. It is never queued or sent again. A
+        message the chat's close already cancelled keeps that end.
         """
         con = self.connect()
         now, _ = self._times()
@@ -1896,7 +1967,8 @@ class BrokerStore:
                     "r.state AS run_state FROM conversation_steers st "
                     "JOIN conversation_messages m ON m.message_id=st.message_id "
                     "JOIN conversation_runs r ON r.run_id=st.run_id "
-                    "WHERE st.message_id=? AND st.run_id=? AND st.state='sending'",
+                    "WHERE st.message_id=? AND st.run_id=? "
+                    "AND st.state IN ('sending','acknowledged')",
                     (message_id, run_id),
                 ).fetchone()
                 if row is None or row["run_state"] not in LIVE_RUN_STATES:
@@ -1938,11 +2010,13 @@ class BrokerStore:
         conversation_events.notify(conversation_id)
         return True
 
-    def release_steer(self, run_id: int, message_id: int, detail: str) -> bool:
+    def return_steer(self, run_id: int, message_id: int, detail: str) -> bool:
         """The turn did not take the message: it waits for the next turn.
 
+        For a refusal, or a finished turn whose complete record lacks it.
         The steer row stays as ``declined`` so the message is never offered
-        to a running turn again; the ordinary queue delivers it.
+        to a running turn again; the ordinary queue delivers it once. A
+        message the chat's close already cancelled stays cancelled.
         """
         con = self.connect()
         now, _ = self._times()
@@ -1951,7 +2025,8 @@ class BrokerStore:
                 changed = con.execute(
                     "UPDATE conversation_steers SET state='declined',"
                     "resolved_at=?,detail=? "
-                    "WHERE message_id=? AND run_id=? AND state='sending'",
+                    "WHERE message_id=? AND run_id=? "
+                    "AND state IN ('sending','acknowledged')",
                     (now, (detail or "declined")[:2000], message_id, run_id),
                 ).rowcount
                 if changed != 1:
@@ -1960,7 +2035,10 @@ class BrokerStore:
                 con.execute(
                     "UPDATE conversation_outbox SET state='pending',"
                     "claim_owner=NULL,claimed_at=NULL,lease_expires_at=NULL "
-                    "WHERE message_id=? AND state='claimed'",
+                    "WHERE message_id=? AND state='claimed' AND EXISTS ("
+                    " SELECT 1 FROM conversation_messages m "
+                    " WHERE m.message_id=conversation_outbox.message_id "
+                    " AND m.state IN ('accepted','queued'))",
                     (message_id,),
                 )
                 return True
@@ -1972,17 +2050,23 @@ class BrokerStore:
         con = self.connect()
         try:
             rows = con.execute(
-                "SELECT st.message_id,m.body,st.state FROM conversation_steers st "
+                "SELECT st.message_id,m.body,st.state,st.client_ref "
+                "FROM conversation_steers st "
                 "JOIN conversation_messages m ON m.message_id=st.message_id "
-                "WHERE st.run_id=? AND (st.state='sending' OR "
-                "(st.state='delivered' AND m.state='running')) "
+                "WHERE st.run_id=? AND (st.state IN ('sending','acknowledged') "
+                "OR (st.state='delivered' AND m.state='running')) "
                 "ORDER BY st.message_id",
                 (run_id,),
             ).fetchall()
         finally:
             con.close()
         return [
-            OpenSteer(int(row["message_id"]), row["body"], row["state"])
+            OpenSteer(
+                int(row["message_id"]),
+                row["body"],
+                row["state"],
+                str(row["client_ref"]),
+            )
             for row in rows
         ]
 
@@ -2014,15 +2098,17 @@ def settle_steers_in_transaction(
     """End every message steered into ``run_id`` with the run (decision #496).
 
     Called inside the transaction that makes the run terminal. A delivered
-    message takes the run's message outcome. A delivery still in doubt was
-    not resolved from the turn's record, so it is failed and never resent:
-    an unproven send is not replayed. Returns the steered message ids.
+    message takes the run's message outcome. A delivery still in doubt
+    (``sending``, or ``acknowledged`` but never shown read) was not resolved
+    from the turn's record, so it is failed and never resent: an unproven
+    send is not replayed. Returns the steered message ids.
     """
     rows = con.execute(
-        "SELECT st.message_id,st.state,st.conversation_id,m.state AS message_state "
-        "FROM conversation_steers st "
+        "SELECT st.message_id,st.state,st.conversation_id,m.state AS message_state,"
+        "m.body,c.shell_id FROM conversation_steers st "
         "JOIN conversation_messages m ON m.message_id=st.message_id "
-        "WHERE st.run_id=? AND st.state IN ('sending','delivered')",
+        "JOIN conversations c ON c.conversation_id=st.conversation_id "
+        "WHERE st.run_id=? AND st.state IN ('sending','acknowledged','delivered')",
         (run_id,),
     ).fetchall()
     settled = []
@@ -2030,6 +2116,18 @@ def settle_steers_in_transaction(
         message_id = int(row["message_id"])
         current = row["message_state"]
         if row["state"] == "delivered":
+            # The turn read it, so its wake facts are consumed by this run:
+            # recorded with the run's end, in the same transaction, so a
+            # busy writer cannot leave a read wake looking unread.
+            import run_wakes
+
+            run_wakes.record_consumed_in_transaction(
+                con,
+                shell_id=int(row["shell_id"]),
+                run_id=run_id,
+                conversation_message_id=message_id,
+                body=row["body"],
+            )
             if current == "running":
                 require_transition("message", current, message_state)
                 con.execute(
@@ -2042,7 +2140,7 @@ def settle_steers_in_transaction(
         con.execute(
             "UPDATE conversation_steers SET state='unknown',resolved_at=?,"
             "detail=COALESCE(detail,?) WHERE message_id=?",
-            (now, "the turn ended before delivery was proven", message_id),
+            (now, "the turn ended before its record showed it read", message_id),
         )
         con.execute(
             "UPDATE conversation_outbox SET state='cancelled',claim_owner=NULL,"
@@ -2503,11 +2601,11 @@ class ConversationBroker(threading.Thread):
         """Offer queued messages, oldest first, to the exact running turn.
 
         Every decision is re-read from the database and the message is held
-        before the harness is asked, outside any transaction. A delivered
-        message joins this run; a refused one waits for the next turn as it
-        always did, and so does everything behind it; an answer that was
-        lost leaves the delivery in doubt until the turn's end reads the
-        harness's record.
+        before the harness is asked, outside any transaction. An accepted
+        message stays held and queued until the turn shows it read it; a
+        refused one waits for the next turn as it always did, and so does
+        everything behind it; an answer that was lost leaves the delivery
+        in doubt until the turn's end reads the harness's record.
         """
         active.steer_wanted = False
         for _ in range(STEER_PASS_LIMIT):
@@ -2554,32 +2652,33 @@ class ConversationBroker(threading.Thread):
                 return
             if claim is None:
                 return
+            active.steer_refs[client_ref] = claim.message_id
             try:
                 result = adapter.steer(turn, claim.body, client_ref=client_ref)
             except Exception as exc:  # noqa: BLE001 - the send may have happened
                 result = SteerResult(STEER_UNCERTAIN, type(exc).__name__)
-            if result.outcome == STEER_DELIVERED:
+            if result.outcome == STEER_ACCEPTED:
                 persisted, recorded = self._retry_busy(
                     partial(
-                        self.store.mark_steer_delivered,
+                        self.store.acknowledge_steer,
                         active.run_id,
                         claim.message_id,
-                        evidence="acknowledged",
                     ),
                     wait=True,
                 )
-                if not (persisted and recorded):
-                    # Still ``sending``: the turn's end resolves it.
-                    active.steer_closed = True
-                    return
-                continue
+                if persisted and recorded:
+                    continue
+                # Still ``sending`` (the turn's end resolves it) or settled
+                # by someone else: nothing more is offered to this turn.
+                active.steer_closed = True
+                return
             active.steer_closed = True
             if result.outcome == STEER_DECLINED:
                 if result.unsupported:
                     self._steer_unsupported.add(adapter.harness)
                 self._retry_busy(
                     partial(
-                        self.store.release_steer,
+                        self.store.return_steer,
                         active.run_id,
                         claim.message_id,
                         result.detail or "declined",
@@ -2590,42 +2689,66 @@ class ConversationBroker(threading.Thread):
         # More than one pass's worth is queued: continue on the next pass.
         active.steer_wanted = True
 
+    def _steer_read(self, active: _ActiveRun, taken: SteerTaken) -> None:
+        """The stream showed the turn reading a steered input."""
+        message_id = active.steer_refs.get(taken.client_ref)
+        if message_id is None:
+            return
+        self._retry_busy(
+            partial(
+                self.store.mark_steer_delivered,
+                active.run.run_id,
+                message_id,
+                evidence="turn input",
+            ),
+            wait=True,
+        )
+
     @staticmethod
     def _steer_evidence(
         run: BrokerRun,
-        prompts: list[str] | None,
+        record: TurnInputs | None,
         steers: list[OpenSteer],
-    ) -> dict[int, bool] | None:
-        """Which steered messages the turn's own record contains.
+    ) -> dict[int, bool | None]:
+        """What the turn's own record says of each steered message.
 
-        The record counts only when it also holds the turn's trigger, so a
-        partial record is no evidence of absence. Each recorded prompt
-        proves at most one message, delivered ones first, so a repeated
-        text is never counted twice.
+        True: the exact turn holds an input with the steer's client id.
+        False: the turn is over and its record is complete enough that the
+        absence is proof it never read the input. None: no evidence either
+        way (no record, the turn still running or not the latest, a summary
+        view, an input without a client id, the trigger missing or not
+        first, or the id recorded by some other turn), so it is never
+        replayed.
         """
-        if prompts is None:
-            return None
-        remaining = list(prompts)
-        trigger = run.body.rstrip()
-        index = next(
-            (i for i, text in enumerate(remaining) if text.startswith(trigger)),
-            None,
+        found: dict[int, bool | None] = {}
+        taken = {
+            ref for ref, _text in (record.inputs if record else ()) if ref
+        }
+        ours = {steer.client_ref for steer in steers}
+        complete = bool(
+            record is not None
+            and record.status in {"completed", "interrupted", "failed"}
+            and record.full
+            and record.latest
+            and record.inputs
+            and all(ref for ref, _text in record.inputs)
+            # The turn's own trigger comes first: a record that starts with
+            # a steered input (even one whose text equals the trigger's) is
+            # missing its beginning.
+            and record.inputs[0][0] not in ours
+            and record.inputs[0][1].startswith(run.body.rstrip())
         )
-        if index is None:
-            return None
-        remaining.pop(index)
-        found: dict[int, bool] = {}
-        ordered = sorted(steers, key=lambda item: (item.state != "delivered",
-                                                  item.message_id))
-        for steer in ordered:
-            body = steer.body.strip()
-            match = next(
-                (i for i, text in enumerate(remaining) if text.strip() == body),
-                None,
-            )
-            found[steer.message_id] = match is not None
-            if match is not None:
-                remaining.pop(match)
+        for steer in steers:
+            if steer.client_ref in taken:
+                found[steer.message_id] = True
+            elif (
+                complete
+                and record is not None
+                and steer.client_ref not in record.elsewhere
+            ):
+                found[steer.message_id] = False
+            else:
+                found[steer.message_id] = None
         return found
 
     def _settle_steers(
@@ -2636,10 +2759,11 @@ class ConversationBroker(threading.Thread):
     ) -> None:
         """Resolve this turn's steers from its record before it finishes.
 
-        A delivery in doubt that the record holds is delivered; one the
-        record lacks goes back to the queue; with no usable record it stays
-        in doubt and the finish fails it. Wake facts the record shows were
-        read are settled like a trigger's.
+        An input the record holds was read: its message ends with this
+        turn. One the complete record lacks was never read (a Stop before
+        the turn's next model request): it goes back to the queue, once.
+        With no usable record it stays in doubt and the finish fails it.
+        The finish settles the wake facts of every message the turn read.
         """
         persisted, steers = self._retry_busy(
             partial(self.store.open_steers, active.run.run_id),
@@ -2649,48 +2773,33 @@ class ConversationBroker(threading.Thread):
             return
         context = active.context or active.run.context()
         try:
-            prompts = adapter.turn_prompts(turn, context)
+            record = adapter.turn_inputs(turn, context)
         except Exception:  # noqa: BLE001 - no record is no evidence
-            prompts = None
-        found = self._steer_evidence(active.run, prompts, steers)
-        if found is None:
-            return
-        consumed = []
+            record = None
+        found = self._steer_evidence(active.run, record, steers)
         for steer in steers:
-            present = found.get(steer.message_id, False)
-            if steer.state == "sending":
-                if present:
-                    self._retry_busy(
-                        partial(
-                            self.store.mark_steer_delivered,
-                            active.run.run_id,
-                            steer.message_id,
-                            evidence="turn record",
-                        ),
-                        wait=True,
-                    )
-                else:
-                    self._retry_busy(
-                        partial(
-                            self.store.release_steer,
-                            active.run.run_id,
-                            steer.message_id,
-                            "not in the turn's record",
-                        ),
-                        wait=True,
-                    )
-            if present:
-                consumed.append((steer.message_id, steer.body))
-        if consumed:
-            from run_wakes import record_steered_consumption
-
-            try:
-                record_steered_consumption(self.store, active.run, consumed)
-            except Exception as exc:  # noqa: BLE001 - receipts reconcile later
-                print(
-                    f"conversation-broker: run {active.run.run_id} steered "
-                    f"wake receipts not recorded: {exc}",
-                    flush=True,
+            verdict = found.get(steer.message_id)
+            if steer.state == "delivered":
+                continue
+            if verdict is True:
+                self._retry_busy(
+                    partial(
+                        self.store.mark_steer_delivered,
+                        active.run.run_id,
+                        steer.message_id,
+                        evidence="turn record",
+                    ),
+                    wait=True,
+                )
+            elif verdict is False:
+                self._retry_busy(
+                    partial(
+                        self.store.return_steer,
+                        active.run.run_id,
+                        steer.message_id,
+                        "the finished turn's record shows it was never read",
+                    ),
+                    wait=True,
                 )
 
     def _consume_stream(
@@ -2764,6 +2873,14 @@ class ConversationBroker(threading.Thread):
                     if persisted:
                         active.runner_ref = adopted
 
+                if isinstance(item, SteerTaken):
+                    # What the turn said before reading the input lands
+                    # first; the input then joins the transcript.
+                    silent_since = time.monotonic()
+                    if not lingering and self._flush_all(active, pending):
+                        pending_since = None
+                    self._steer_read(active, item)
+                    item = None
                 if isinstance(item, NormalizedEvent):
                     silent_since = time.monotonic()
                     if item.type in TERMINAL_EVENTS:
@@ -2793,6 +2910,8 @@ class ConversationBroker(threading.Thread):
                 ):
                     if not self._flush_all(active, pending):
                         return False
+                    # The turn is over: its record settles what it read.
+                    self._settle_steers(active, adapter, turn)
                     if not self._finish_adapter_event(
                         active,
                         pending_terminal,

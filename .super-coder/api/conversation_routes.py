@@ -2784,8 +2784,12 @@ def _transcript_projection(
         )
         message_ids = [int(row["message_id"]) for row in message_rows]
         marks = ",".join("?" for _ in message_ids)
+        # A run that took a message on this page mid-turn (decision #496)
+        # is projected too: what it said after that message belongs here.
         run_where = (
-            f"r.trigger_message_id IN ({marks})"
+            f"r.trigger_message_id IN ({marks}) OR r.run_id IN ("
+            "SELECT steer.run_id FROM conversation_steers steer "
+            f"WHERE steer.state='delivered' AND steer.message_id IN ({marks}))"
             if marks
             else "0"
         )
@@ -2816,6 +2820,7 @@ def _transcript_projection(
                 through_sequence,
                 through_sequence,
                 conversation_id,
+                *message_ids,
                 *message_ids,
                 *((int(active_run_id),) if include_active_run else ()),
             ),
@@ -2951,13 +2956,18 @@ def _transcript_projection(
         }
         # A message the running turn took mid-run (decision #496) sits where
         # that turn took it, between the replies before and after it.
+        steered_by_run: dict[int, list[tuple[int, int]]] = {}
         for event in events:
             if (
                 event["event_type"] == "message.steered"
                 and event["message_id"] is not None
-                and int(event["message_id"]) in accepted_sequence
+                and event["run_id"] is not None
             ):
-                accepted_sequence[int(event["message_id"])] = event["sequence"]
+                steered_by_run.setdefault(int(event["run_id"]), []).append(
+                    (int(event["sequence"]), int(event["message_id"]))
+                )
+                if int(event["message_id"]) in accepted_sequence:
+                    accepted_sequence[int(event["message_id"])] = event["sequence"]
         segments_by_run: dict[int, dict[int, list[dict]]] = {}
         context_tokens_by_run: dict[int, dict[int, int]] = {}
         context_measured: set[tuple[int, int]] = set()
@@ -3053,26 +3063,37 @@ def _transcript_projection(
                 [],
             ).append(row)
 
+        def complete_run(run) -> bool:
+            return (
+                evidence_count_by_run.get(int(run["run_id"]), 0)
+                == int(run["segmentation_evidence_count"])
+                or run["state"] in ("leased", "starting", "running")
+            )
+
+        host_by_message = {
+            message_id: run_id
+            for run_id, steered in steered_by_run.items()
+            for _sequence, message_id in steered
+        }
         items = []
         retained_messages = set()
         retained_runs = set()
+        segment_runs = {}
         for message in message_rows:
             message_id = int(message["message_id"])
             order_sequence = accepted_sequence.get(message_id)
             message_runs = run_by_message.get(message_id, [])
-            projected_runs = [
-                run
-                for run in message_runs
-                if (
-                    evidence_count_by_run.get(int(run["run_id"]), 0)
-                    == int(run["segmentation_evidence_count"])
-                    or run["state"] in ("leased", "starting", "running")
-                )
-            ]
+            projected_runs = [run for run in message_runs if complete_run(run)]
             if order_sequence is None or (message_runs and not projected_runs):
                 continue
+            host = run_by_id.get(host_by_message.get(message_id, -1))
+            if host is not None and complete_run(host):
+                projected_runs.append(host)
             retained_messages.add(message_id)
             retained_runs.update(int(run["run_id"]) for run in projected_runs)
+            segment_runs.update(
+                (int(run["run_id"]), run) for run in projected_runs
+            )
             items.append({
                 "item_id": f"message:{message_id}",
                 "kind": "user",
@@ -3085,35 +3106,46 @@ def _transcript_projection(
                 "completed_at": message["completed_at"],
                 "text_truncated": False,
             })
-            for run in projected_runs:
-                run_id = int(run["run_id"])
-                segments = segments_by_run.get(run_id, {})
-                for anchor, deltas in sorted(
-                    segments.items(),
-                    key=lambda entry: entry[1][0]["sequence"],
-                ):
-                    items.append({
-                        "item_id": f"run:{run_id}:assistant:{anchor}",
-                        "kind": "assistant",
-                        "order_sequence": deltas[0]["sequence"],
-                        "message_id": message_id,
-                        "run_id": run_id,
-                        "created_at": deltas[0]["created_at"],
-                        "text": "".join(
-                            delta["payload"]["text"] for delta in deltas
-                        ),
-                        "outcome": run["state"],
-                        "segment": deltas[0]["assistant_segment"],
-                        "segment_anchor_sequence": anchor,
-                        "first_sequence": deltas[0]["sequence"],
-                        "last_sequence": deltas[-1]["sequence"],
-                        "context_tokens": context_tokens_by_run.get(
-                            run_id,
-                            {},
-                        ).get(anchor),
-                        "context_measured": (run_id, anchor) in context_measured,
-                        "text_truncated": False,
-                    })
+        # Each reply belongs to the latest user message before it in its
+        # run (the trigger, or a message the run took mid-turn) and is shown
+        # on that message's page only, so pages never repeat or lose it.
+        for run_id, run in sorted(segment_runs.items()):
+            message_id = int(run["trigger_message_id"])
+            steered = sorted(steered_by_run.get(run_id, []))
+            segments = segments_by_run.get(run_id, {})
+            for anchor, deltas in sorted(
+                segments.items(),
+                key=lambda entry: entry[1][0]["sequence"],
+            ):
+                owner = message_id
+                for steered_sequence, steered_message in steered:
+                    if steered_sequence >= deltas[0]["sequence"]:
+                        break
+                    owner = steered_message
+                if owner not in retained_messages:
+                    continue
+                items.append({
+                    "item_id": f"run:{run_id}:assistant:{anchor}",
+                    "kind": "assistant",
+                    "order_sequence": deltas[0]["sequence"],
+                    "message_id": message_id,
+                    "run_id": run_id,
+                    "created_at": deltas[0]["created_at"],
+                    "text": "".join(
+                        delta["payload"]["text"] for delta in deltas
+                    ),
+                    "outcome": run["state"],
+                    "segment": deltas[0]["assistant_segment"],
+                    "segment_anchor_sequence": anchor,
+                    "first_sequence": deltas[0]["sequence"],
+                    "last_sequence": deltas[-1]["sequence"],
+                    "context_tokens": context_tokens_by_run.get(
+                        run_id,
+                        {},
+                    ).get(anchor),
+                    "context_measured": (run_id, anchor) in context_measured,
+                    "text_truncated": False,
+                })
 
         for event in activities:
             message_id = (

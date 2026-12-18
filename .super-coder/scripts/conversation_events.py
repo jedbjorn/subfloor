@@ -29,7 +29,7 @@ CONVERSATION_EVENT_TYPES = NORMALIZED_EVENTS | frozenset(
         # message body is the operator's text, unchanged.
         "message.reground",
         # Live steering (decision #496): ``steered`` records that the chat's
-        # running turn took this queued message (the event's run); the
+        # running turn read this queued message (the event's run); the
         # message ends with that run. ``steer.failed`` records a delivery
         # that could not be proven either way: the message is failed and
         # never resent.

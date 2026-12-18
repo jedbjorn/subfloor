@@ -347,12 +347,15 @@ class InterruptResult:
     detail: str | None = None
 
 
-# The three answers to a live steer (decision #496). ``delivered``: the
-# harness confirmed the text joined the exact running turn. ``declined``:
-# the harness refused it, or the adapter never sent it, so the message can
-# safely wait for the next turn. ``uncertain``: it may have been sent and the
-# answer was lost or did not name the turn; only the turn's record can say.
-STEER_DELIVERED = "delivered"
+# The three answers to a live steer (decision #496). ``accepted``: the
+# harness took the text for the exact running turn. That only reserves it:
+# the turn reads it at its next model request, and a turn that ends first
+# never does, so only the turn's record (or the harness reporting the input
+# item) proves it was read. ``declined``: the harness refused it, or the
+# adapter never sent it, so the message can safely wait for the next turn.
+# ``uncertain``: it may have been sent and the answer was lost or did not
+# name the turn; only the turn's record can say.
+STEER_ACCEPTED = "accepted"
 STEER_DECLINED = "declined"
 STEER_UNCERTAIN = "uncertain"
 
@@ -364,6 +367,35 @@ class SteerResult:
     # True when the refusal says the harness has no steering at all, not
     # that this one turn could not take the message.
     unsupported: bool = False
+
+
+@dataclass(frozen=True)
+class SteerTaken:
+    """Stream marker: the running turn read the input sent as ``client_ref``.
+
+    Yielded by ``stream`` in native order, only for a client reference this
+    adapter steered into the turn. It is never persisted as an event.
+    """
+
+    client_ref: str
+
+
+@dataclass(frozen=True)
+class TurnInputs:
+    """The user inputs the harness's own record holds for one exact turn.
+
+    ``inputs`` lists (client reference or None, text) in record order.
+    ``status`` is the native turn status; ``full`` says the record lists
+    every item rather than a summary; ``latest`` says no later turn exists;
+    ``elsewhere`` holds client references other turns of the session
+    recorded. Absence proves nothing unless the record is complete.
+    """
+
+    status: str | None
+    full: bool
+    latest: bool
+    inputs: tuple[tuple[str | None, str], ...]
+    elsewhere: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -499,15 +531,15 @@ class ConversationAdapter(abc.ABC):
             unsupported=True,
         )
 
-    def turn_prompts(
+    def turn_inputs(
         self,
         turn: NativeTurn,
         context: ConversationContext,
-    ) -> list[str] | None:
-        """Every user prompt the harness recorded for the exact ``turn``.
+    ) -> TurnInputs | None:
+        """What the harness recorded as the exact ``turn``'s user inputs.
 
-        None when the harness cannot list them; the caller then has no
-        evidence either way.
+        None when the harness cannot say; the caller then has no evidence
+        either way.
         """
         return None
 

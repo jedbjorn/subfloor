@@ -38,31 +38,54 @@ from conversation_adapters import (  # noqa: E402
     OpenCodeAdapter,
 )
 from conversation_adapters.base import (  # noqa: E402
+    STEER_ACCEPTED,
     STEER_DECLINED,
-    STEER_DELIVERED,
     STEER_UNCERTAIN,
+    SteerTaken,
 )
 from test_conversation_broker import ConversationBrokerCase, FakeAdapter  # noqa: E402
 
 _STOP = object()
 
 
-def _user_item(text: str) -> dict[str, Any]:
-    return {"type": "userMessage", "content": [{"type": "text", "text": text}]}
+def _user_item(
+    text: str,
+    client_id: str | None = None,
+    item_id: str = "item",
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "type": "userMessage",
+        "id": item_id,
+        "content": [{"type": "text", "text": text, "text_elements": []}],
+    }
+    if client_id is not None:
+        item["clientId"] = client_id
+    return item
 
 
 class FakeAppServer:
     """The ``codex app-server`` requests the adapter sends, answered in order.
 
+    Modelled on Codex 0.155.1 (job 614): ``turn/steer`` answers as soon as it
+    queues the input, and the turn reads it only at its next model request,
+    when the ``userMessage`` item carrying the steer's ``clientId`` appears
+    (live and in ``thread/read``). A turn interrupted first never reads it.
+    Live item ids differ from the ones history keeps, as on 0.146.1; the
+    client id is the same in both. A repeated client id runs twice.
+
     ``steer_mode`` picks the answer to ``turn/steer``:
-      accept        add the input to the active turn, answer its id
-      reject        error response (Codex refused; nothing added)
+      accept        queue the input, answer the active turn's id
+      reject        error response (Codex refused; nothing queued)
       unsupported   JSON-RPC method-not-found error
-      lost_after    input added, then the answer is lost (timeout)
-      lost_before   input not added, and the answer is lost (timeout)
-      wrong_turn    input added, answer names another turn
+      lost_after    input queued, then the answer is lost (timeout)
+      lost_before   input not queued, and the answer is lost (timeout)
+      wrong_turn    input queued, answer names another turn
     A ``turn/steer`` whose ``expectedTurnId`` is not the active turn is
-    refused whatever the mode, as Codex does.
+    refused whatever the mode, as Codex does. ``auto_read`` makes an
+    accepted input read at once (a turn between model requests); otherwise
+    ``read_input`` reads it, and a turn that completes reads it first.
+    ``record`` overrides fields of the exact turn in ``thread/read``
+    (a stale, partial or summary record); ``strip_ids`` drops client ids.
     """
 
     def __init__(self, worktree: Path, steer_mode: str = "accept") -> None:
@@ -73,9 +96,15 @@ class FakeAppServer:
         self.requests: list[tuple[str, dict[str, Any]]] = []
         self.thread_id = "thread-1"
         self.turns: dict[str, dict[str, Any]] = {}
+        self.unread: dict[str, list[tuple[str, str]]] = {}
         self.active: str | None = None
         self.turn_number = 0
+        self.item_number = 0
         self.read_fails = False
+        self.auto_read = True
+        self.live_items = True
+        self.record: dict[str, Any] = {}
+        self.strip_ids = False
         self.interrupt_completes = True
         self.started = threading.Event()
 
@@ -102,8 +131,16 @@ class FakeAppServer:
                 self.turns[turn_id] = {
                     "id": turn_id,
                     "status": "inProgress",
-                    "items": [_user_item(params["input"][0]["text"])],
+                    "itemsView": "full",
+                    "items": [
+                        _user_item(
+                            params["input"][0]["text"],
+                            params.get("clientUserMessageId"),
+                            f"history-start-{self.turn_number}",
+                        )
+                    ],
                 }
+                self.unread[turn_id] = []
                 self.active = turn_id
             self.emit("turn/started", {"turn": {"id": turn_id, "status": "inProgress"}})
             self.emit(
@@ -127,8 +164,8 @@ class FakeAppServer:
                 ):
                     raise self._refuse(method, -32600, "no active turn matches")
                 if mode != "lost_before":
-                    self.turns[active]["items"].append(
-                        _user_item(params["input"][0]["text"])
+                    self.unread[active].append(
+                        (params["clientUserMessageId"], params["input"][0]["text"])
                     )
             if mode in {"lost_after", "lost_before"}:
                 raise AdapterError(
@@ -138,10 +175,8 @@ class FakeAppServer:
                 )
             if mode == "wrong_turn":
                 return {"turnId": "turn-elsewhere"}
-            self.emit(
-                "item/agentMessage/delta",
-                {"turnId": active, "delta": "after-steer "},
-            )
+            if self.auto_read:
+                self.read_input()
             return {"turnId": active}
         if method == "turn/interrupt":
             if self.interrupt_completes:
@@ -152,6 +187,12 @@ class FakeAppServer:
                 raise AdapterError("HARNESS_UNAVAILABLE", "read failed", retryable=True)
             with self.lock:
                 turns = copy.deepcopy(list(self.turns.values()))
+            for turn in turns:
+                if turn["id"] == self.record.get("id", turn["id"]):
+                    turn.update({k: v for k, v in self.record.items() if k != "id"})
+                if self.strip_ids:
+                    for item in turn.get("items", []):
+                        item.pop("clientId", None)
             return {
                 "thread": {"id": params["threadId"], "cwd": self.worktree, "turns": turns}
             }
@@ -175,12 +216,42 @@ class FakeAppServer:
     def emit(self, method: str, params: dict[str, Any]) -> None:
         self.events.put({"method": method, "params": {"threadId": self.thread_id, **params}})
 
+    def read_input(self, count: int | None = None) -> int:
+        """The active turn's next model request reads queued input (all, or
+        the oldest ``count``). ``live_items`` False loses the live items:
+        only ``thread/read`` shows them."""
+        with self.lock:
+            turn_id = self.active
+            if turn_id is None:
+                return 0
+            pending = self.unread[turn_id]
+            cut = len(pending) if count is None else count
+            taken, self.unread[turn_id] = pending[:cut], pending[cut:]
+            live = []
+            for client_id, text in taken:
+                self.item_number += 1
+                self.turns[turn_id]["items"].append(
+                    _user_item(text, client_id, f"history-{self.item_number}")
+                )
+                live.append(_user_item(text, client_id, f"live-{self.item_number}"))
+        for item in live if self.live_items else ():
+            self.emit("item/started", {"turnId": turn_id, "item": item})
+            self.emit("item/completed", {"turnId": turn_id, "item": item})
+        if live:
+            self.emit("item/agentMessage/delta", {"turnId": turn_id, "delta": "after-steer "})
+        return len(live)
+
     def finish(self, status: str = "completed", *, silently: bool = False) -> str:
+        if status == "completed":
+            # A turn reads what was queued for it before it can complete.
+            self.read_input()
         with self.lock:
             turn_id = self.active
             assert turn_id is not None
             self.active = None
             self.turns[turn_id]["status"] = status
+            # Input an interrupted turn never read is dropped with it.
+            self.unread[turn_id] = []
         if not silently:
             self.emit("turn/completed", {"turn": {"id": turn_id, "status": status}})
         return turn_id
@@ -194,6 +265,13 @@ class FakeAppServer:
     def calls(self, method: str) -> list[dict[str, Any]]:
         with self.lock:
             return [params for name, params in self.requests if name == method]
+
+    def recorded(self, turn_id: str) -> list[tuple[str | None, str]]:
+        with self.lock:
+            return [
+                (item.get("clientId"), item["content"][0]["text"])
+                for item in self.turns[turn_id]["items"]
+            ]
 
 
 def wait_for(predicate, timeout: float = 5.0, message: str = "condition") -> Any:
@@ -318,6 +396,85 @@ class LiveSteerCase(ConversationBrokerCase):
         )
         return int(wake_id), int(ref.split(":")[1])
 
+    def engine_wake(
+        self,
+        conversation_id: str,
+        *,
+        kind: str,
+        key: str,
+        body: str,
+    ) -> tuple[int, int]:
+        """A wake fact with exact provenance, queued by the real enqueue."""
+        import sprint_runtime
+
+        con = self.connect()
+        wake_id = con.execute(
+            "INSERT INTO wake_message (receiver_shell_id,message_kind,body,"
+            "declared_type,idempotency_key) VALUES (1,?,?,'re-enter',?)",
+            (kind, body, key),
+        ).lastrowid
+        con.commit()
+        con.close()
+        prompt = (
+            "Wake-message delivery. Act on every message below.\n\n"
+            f"## wake_message #{wake_id} (declared Re-Enter)\n\n{body}"
+        )
+        ref = sprint_runtime.enqueue_conversation_turn(
+            self.db_path,
+            conversation_id,
+            prompt,
+            f"engine-wake:{wake_id}",
+            wake_message_ids=(int(wake_id),),
+        )
+        return int(wake_id), int(ref.split(":")[1])
+
+    def pr_notice(self, number: int) -> tuple[int, int]:
+        """A PR event notice sent the way ``sprint_pr_watcher`` sends it and
+        delivered by the real wake delivery service into the active chat:
+        returns (wake fact id, conversation message id)."""
+        import sprint_message_delivery
+        import sprint_runtime
+
+        self.serial += 1
+        con = db_driver.connect(str(self.db_path))
+        try:
+            with db_driver.write_transaction(con, "test.pr_watcher"):
+                receipt = sprint_message_delivery.SprintMessageStore(
+                    con
+                ).send_to_shell_in_transaction(
+                    1,
+                    message_kind="notification",
+                    body=(
+                        "GitHub PR event: repository=o/r, "
+                        f"number={number}, head_sha=h{self.serial}, event=red. "
+                        "Investigate."
+                    ),
+                    declared_type="re-enter",
+                    idempotency_key=f"pr-transition:t{self.serial}:shell:1",
+                )
+
+            def deliver(conversation_id, prompt, key, wake_message_ids=()):
+                return sprint_runtime.enqueue_conversation_turn(
+                    str(self.db_path),
+                    conversation_id,
+                    prompt,
+                    key,
+                    wake_message_ids=wake_message_ids,
+                )
+
+            outcome = sprint_message_delivery.SprintWakeDeliveryService(
+                con, process_seats=lambda _name: []
+            ).deliver_once("test-delivery", deliver)
+            assert outcome is not None and outcome.state == "delivered", outcome
+            row = con.execute(
+                "SELECT conversation_message_id FROM engine_wake_receipts "
+                "WHERE message_id=?",
+                (receipt.message_id,),
+            ).fetchone()
+        finally:
+            con.close()
+        return int(receipt.message_id), int(row["conversation_message_id"])
+
     def row(self, sql: str, *params) -> sqlite3.Row | None:
         con = self.connect()
         try:
@@ -354,6 +511,29 @@ class LiveSteerCase(ConversationBrokerCase):
         self.wait_run_state(run_id, "running")
         wait_for(lambda: self.server.active is not None, message="native turn")
         return run_id
+
+    def outbox_state(self, message_id: int) -> str:
+        return self.row(
+            "SELECT state FROM conversation_outbox WHERE message_id=?", message_id
+        )["state"]
+
+    def starts(self) -> list[str]:
+        return [call["input"][0]["text"] for call in self.server.calls("turn/start")]
+
+    def steered_texts(self) -> list[str]:
+        return [call["input"][0]["text"] for call in self.server.calls("turn/steer")]
+
+    def body(self, message_id: int) -> str:
+        return self.row(
+            "SELECT body FROM conversation_messages WHERE message_id=?", message_id
+        )["body"]
+
+    def reconcile_wakes(self) -> None:
+        con = db_driver.connect(str(self.db_path))
+        try:
+            run_wakes.reconcile(con, process_seats=lambda _name: [])
+        finally:
+            con.close()
 
     def event_types(self, conversation_id: str) -> list[str]:
         return [row["event_type"] for row in self.conversation_events(conversation_id)]
@@ -486,6 +666,78 @@ class SameTurnTest(LiveSteerCase):
         self.assertTrue(all(message == first for _k, message, _t in after))
         self.evidence("same_turn_transcript", projection["items"])
 
+    def test_a_long_steered_turn_keeps_every_reply_on_exactly_one_page(self) -> None:
+        import conversation_routes
+
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "long task")
+        broker = self.start()
+        run_id = self.running_turn(first)
+        wait_for(
+            lambda: "assistant.delta" in self.event_types(conversation),
+            message="first reply persisted",
+        )
+        count = conversation_routes.TRANSCRIPT_PAGE_TURNS + 1
+        steered = [self.prompt(conversation, f"follow-up {n}") for n in range(count)]
+        broker.notify()
+        wait_for(
+            lambda: all(self.steer_state(m) == "delivered" for m in steered),
+            timeout=15,
+            message="every follow-up steered",
+        )
+        wait_for(
+            lambda: self.event_types(conversation).count("assistant.delta")
+            == count + 1,
+            message="every reply persisted",
+        )
+
+        def pages() -> list[list[dict]]:
+            found, cursor = [], None
+            while True:
+                con = db_driver.connect(str(self.db_path))
+                try:
+                    projection = conversation_routes._transcript_projection(
+                        con, conversation, owner_user_id=1, cursor=cursor
+                    )
+                finally:
+                    con.close()
+                found.append(projection["items"])
+                cursor = projection["older_cursor"]
+                if cursor is None:
+                    return found
+
+        def check(state: str) -> None:
+            newest, *older = pages()
+            self.assertEqual(len(older), 1, state)
+            replies = [
+                [item for item in page if item["kind"] == "assistant"]
+                for page in (newest, *older)
+            ]
+            # The newest page shows its follow-ups with what the turn said
+            # after each; the reply before the first follow-up and the one
+            # after it stay with them on the older page.
+            self.assertEqual(
+                [item["text"].strip() for item in replies[0]],
+                ["after-steer"] * (count - 1),
+                state,
+            )
+            self.assertEqual(
+                [item["text"].strip() for item in replies[1]],
+                ["before-1", "after-steer"],
+                state,
+            )
+            ids = [item["item_id"] for page in replies for item in page]
+            self.assertEqual(len(ids), len(set(ids)), state)
+            self.assertTrue(
+                all(item["run_id"] == run_id for page in replies for item in page)
+            )
+
+        check("running")
+        self.server.finish()
+        self.wait_run_state(run_id, "succeeded")
+        wait_for(lambda: self.message_state(steered[-1]) == "completed", message="done")
+        check("completed")
+
     def test_a_message_sent_before_the_turn_is_running_is_steered_once(self) -> None:
         conversation = self.add_conversation()
         first = self.prompt(conversation, "one")
@@ -497,6 +749,49 @@ class SameTurnTest(LiveSteerCase):
         self.wait_run_state(run_id, "succeeded")
         wait_for(lambda: self.message_state(second) == "completed", message="done")
         self.assertEqual(len(self.server.calls("turn/steer")), 1)
+        self.assertEqual(self.run_count(conversation), 1)
+
+
+    def test_accepted_input_stays_queued_until_the_turn_reads_it(self) -> None:
+        self.server.auto_read = False
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "long task")
+        broker = self.start()
+        run_id = self.running_turn(first)
+        second = self.prompt(conversation, "read me later")
+        broker.notify()
+        wait_for(lambda: self.steer_state(second) == "acknowledged", message="ack")
+        # The answer only reserved the input: nothing claims it was read.
+        self.assertEqual(self.message_state(second), "queued")
+        self.assertEqual(self.outbox_state(second), "claimed")
+        self.assertNotIn("message.steered", self.event_types(conversation))
+        # Held, so later passes neither resend it nor lose its place.
+        later = conversation_broker.BrokerStore(
+            self.db_path,
+            clock=lambda: conversation_broker._utcnow().replace(year=2999),
+        )
+        self.assertEqual(later.requeue_expired_claims(), 0)
+        for _ in range(3):
+            broker.notify()
+            time.sleep(0.05)
+        self.assertEqual(self.steered_texts(), ["read me later"])
+
+        # The turn's next model request reads it: the input item names the
+        # steer's client id (live item ids differ from history ones).
+        self.assertEqual(self.server.read_input(), 1)
+        wait_for(lambda: self.steer_state(second) == "delivered", message="read")
+        self.assertEqual(self.message_state(second), "running")
+        self.assertEqual(self.outbox_state(second), "cancelled")
+        steered = self.row(
+            "SELECT payload,run_id FROM conversation_events "
+            "WHERE event_type='message.steered' AND message_id=?",
+            second,
+        )
+        self.assertEqual(json.loads(steered["payload"])["evidence"], "turn input")
+        self.assertEqual(steered["run_id"], run_id)
+        self.server.finish()
+        self.wait_run_state(run_id, "succeeded")
+        wait_for(lambda: self.message_state(second) == "completed", message="done")
         self.assertEqual(self.run_count(conversation), 1)
 
 
@@ -553,39 +848,154 @@ class EngineWakeSteerTest(LiveSteerCase):
             },
         )
 
-    def test_pr_notice_waits_for_the_turn_boundary_and_holds_later_messages(self) -> None:
+    def test_pr_notices_wait_for_the_boundary_without_holding_later_messages(
+        self,
+    ) -> None:
         conversation = self.add_conversation()
         first = self.prompt(conversation, "long task")
         broker = self.start()
         run_id = self.running_turn(first)
-        _wake, notice = self.job_wake(conversation, result=False)
-        later = self.prompt(conversation, "operator follow-up")
+        # Two PR event notices arrive during the turn through the watcher's
+        # send and the real wake delivery, then an operator message and a
+        # finished job's result.
+        notice_one_wake, notice_one = self.pr_notice(7)
+        notice_two_wake, notice_two = self.pr_notice(8)
+        operator = self.prompt(conversation, "operator follow-up")
+        job_wake, job = self.job_wake(conversation)
+        self.assertLess(notice_two, operator)
         broker.notify()
-        time.sleep(0.5)
-        self.assertEqual(self.server.calls("turn/steer"), [])
-        self.assertIsNone(self.steer_state(notice))
-        self.assertIsNone(self.steer_state(later))
+        wait_for(
+            lambda: self.steer_state(operator) == "delivered"
+            and self.steer_state(job) == "delivered",
+            message="operator message and job result steered",
+        )
+        # Both joined the running turn, in their order; the notices did not.
+        self.assertEqual(
+            self.steered_texts(), ["operator follow-up", self.body(job)]
+        )
+        for notice in (notice_one, notice_two):
+            self.assertIsNone(self.steer_state(notice))
+            self.assertEqual(self.message_state(notice), "queued")
+            self.assertEqual(self.outbox_state(notice), "pending")
 
         self.server.finish()
         self.wait_run_state(run_id, "succeeded")
-        # The notice starts the next turn at the boundary; the operator
-        # message behind it keeps its place and may join that turn.
-        notice_run = self.running_turn(notice)
-        self.assertEqual(len(self.server.calls("turn/start")), 2)
-        self.assertEqual(
-            self.server.calls("turn/start")[1]["input"][0]["text"].split("\n")[0],
-            "Wake-message delivery. Act on every message below.",
-        )
-        wait_for(lambda: self.steer_state(later) == "delivered", message="steer")
-        self.assertEqual(
-            self.row("SELECT run_id FROM conversation_steers WHERE message_id=?",
-                     later)["run_id"],
-            notice_run,
-        )
+        wait_for(lambda: self.message_state(job) == "completed", message="job done")
+        # At the boundary the notices run, oldest first, each in its own
+        # turn: a notice is never steered, not even into another notice's.
+        notice_one_run = self.running_turn(notice_one)
+        broker.notify()
+        time.sleep(0.3)
+        self.assertIsNone(self.steer_state(notice_two))
+        self.assertEqual(len(self.server.calls("turn/steer")), 2)
         self.server.finish()
-        self.wait_run_state(notice_run, "succeeded")
-        wait_for(lambda: self.message_state(later) == "completed", message="done")
-        self.assertEqual(len(self.server.calls("turn/start")), 2)
+        self.wait_run_state(notice_one_run, "succeeded")
+        notice_two_run = self.running_turn(notice_two)
+        self.assertGreater(notice_two_run, notice_one_run)
+        self.server.finish()
+        self.wait_run_state(notice_two_run, "succeeded")
+        self.assertTrue(broker.wait_idle(3))
+
+        starts = self.starts()
+        self.assertEqual(
+            starts, ["long task", self.body(notice_one), self.body(notice_two)]
+        )
+        for wake_id, own_run in (
+            (notice_one_wake, notice_one_run),
+            (notice_two_wake, notice_two_run),
+        ):
+            receipt = self.row(
+                "SELECT settled_at,blocked_reason FROM engine_wake_receipts "
+                "WHERE message_id=?",
+                wake_id,
+            )
+            self.assertIsNotNone(receipt["settled_at"])
+            self.assertIsNone(receipt["blocked_reason"])
+        ledger = self.row(
+            "SELECT wake_state,turn_run_id FROM runs WHERE message_id=?", job_wake
+        )
+        self.assertEqual((ledger["wake_state"], ledger["turn_run_id"]), ("consumed", run_id))
+        self.evidence(
+            "pr_notices_and_operator_message",
+            {
+                "turn_start": starts,
+                "turn_steer": self.steered_texts(),
+                "messages": [dict(r) for r in self.rows(
+                    "SELECT message_id,sender_kind,state FROM conversation_messages "
+                    "ORDER BY message_id")],
+                "runs": [dict(r) for r in self.rows(
+                    "SELECT run_id,trigger_message_id,state FROM conversation_runs")],
+            },
+        )
+
+    def test_a_pr_notice_is_known_by_provenance_not_by_its_text(self) -> None:
+        conversation, _first, run_id = self.add_live_run(
+            state="running", runner_ref="turn-1", expired=False
+        )
+        store = conversation_broker.BrokerStore(self.db_path)
+
+        def candidate() -> int | None:
+            found = store.steer_candidate(run_id, "dead-broker", "turn-1")
+            return found.message_id if found else None
+
+        def cancel(message_id: int) -> None:
+            con = self.connect()
+            con.execute(
+                "UPDATE conversation_messages SET state='cancelled',"
+                "completed_at=datetime('now') WHERE message_id=?",
+                (message_id,),
+            )
+            con.execute(
+                "UPDATE conversation_outbox SET state='cancelled' WHERE message_id=?",
+                (message_id,),
+            )
+            con.commit()
+            con.close()
+
+        # A notification keyed by something other than the PR watcher reads
+        # like a PR notice but is not one: it holds the queue as before.
+        _wake, lookalike = self.engine_wake(
+            conversation,
+            kind="notification",
+            key="engine-notice:1",
+            body="GitHub PR event: repository=o/r, number=7, event=red.",
+        )
+        operator = self.prompt(conversation, "after the lookalike")
+        self.assertIsNone(candidate())
+        cancel(lookalike)
+        self.assertEqual(candidate(), operator)
+        cancel(operator)
+
+        # A watcher-keyed notice whose text says nothing about a PR is one:
+        # it waits for the boundary and lets the next message through.
+        _wake, notice = self.engine_wake(
+            conversation,
+            kind="notification",
+            key="pr-transition:quiet:shell:1",
+            body="Something happened.",
+        )
+        behind = self.prompt(conversation, "behind the notice")
+        self.assertEqual(candidate(), behind)
+        cancel(behind)
+
+        # Real barriers behind a notice still hold: a manual compact request.
+        con = self.connect()
+        compact = con.execute(
+            "INSERT INTO conversation_messages (conversation_id,sender_kind,"
+            "sender_ref,message_kind,body,idempotency_key,request_hash,state) "
+            "VALUES (?,'engine','compact-button','control','/compact',"
+            "'compact-1','hash-compact-1','queued')",
+            (conversation,),
+        ).lastrowid
+        con.execute(
+            "INSERT INTO conversation_outbox (conversation_id,message_id) VALUES (?,?)",
+            (conversation, compact),
+        )
+        con.commit()
+        con.close()
+        self.prompt(conversation, "behind the compact request")
+        self.assertIsNone(candidate())
+        self.assertEqual(self.message_state(notice), "queued")
 
     def test_engine_wake_for_a_cli_recipient_is_never_steered(self) -> None:
         self.seats = ["tui"]
@@ -736,6 +1146,172 @@ class StopAndCloseTest(LiveSteerCase):
         self.assertTrue(broker.wait_idle(3))
         self.assertEqual(self.run_count(conversation), 1)
 
+    def test_stop_returns_unread_steers_to_the_queue_once(self) -> None:
+        """Job 614 on Codex 0.155.1: both steers answered during a tool,
+        Stop, and the interrupted turn's record held only its trigger."""
+        self.server.auto_read = False
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "INITIAL unique synthetic task")
+        broker = self.start()
+        run_id = self.running_turn(first)
+        operator = self.prompt(conversation, "OPERATOR unique follow-up while tool runs")
+        job_wake, job = self.job_wake(conversation)
+        broker.notify()
+        wait_for(
+            lambda: self.steer_state(operator) == "acknowledged"
+            and self.steer_state(job) == "acknowledged",
+            message="both steers answered",
+        )
+        self.reconcile_wakes()
+        ledger = self.row(
+            "SELECT wake_state,turn_run_id FROM runs WHERE message_id=?", job_wake
+        )
+        self.assertEqual((ledger["wake_state"], ledger["turn_run_id"]), ("enqueued", None))
+
+        broker.interrupt(run_id)
+        self.wait_run_state(run_id, "cancelled")
+        self.assertEqual(
+            self.server.recorded("turn-1")[1:], [], "the turn read neither input"
+        )
+        self.assertEqual(self.message_state(first), "cancelled")
+        # Both go back to the queue exactly as Stop leaves any queued message:
+        # no phantom consumption, no failure, the wake not blocked.
+        for message in (operator, job):
+            self.assertEqual(self.steer_state(message), "declined")
+            self.assertIn(self.message_state(message), {"queued", "running"})
+        types = self.event_types(conversation)
+        self.assertNotIn("message.steered", types)
+        self.assertNotIn("message.steer.failed", types)
+        receipt = self.row(
+            "SELECT settled_at,blocked_reason FROM engine_wake_receipts "
+            "WHERE message_id=?",
+            job_wake,
+        )
+        self.assertIsNone(receipt["blocked_reason"])
+        self.reconcile_wakes()
+        self.assertEqual(
+            self.row("SELECT wake_state FROM runs WHERE message_id=?", job_wake)[
+                "wake_state"
+            ],
+            "enqueued",
+        )
+
+        # Each then runs once, in order, as its own turn; neither is steered
+        # again.
+        operator_run = self.running_turn(operator)
+        broker.notify()
+        time.sleep(0.3)
+        self.assertEqual(len(self.server.calls("turn/steer")), 2)
+        self.server.finish()
+        self.wait_run_state(operator_run, "succeeded")
+        job_run = self.running_turn(job)
+        self.server.finish()
+        self.wait_run_state(job_run, "succeeded")
+        self.assertTrue(broker.wait_idle(3))
+        self.assertEqual(
+            self.starts(),
+            [
+                "INITIAL unique synthetic task",
+                "OPERATOR unique follow-up while tool runs",
+                self.body(job),
+            ],
+        )
+        self.assertEqual(self.message_state(operator), "completed")
+        self.assertEqual(self.message_state(job), "completed")
+        wait_for(
+            lambda: self.row(
+                "SELECT wake_state FROM runs WHERE message_id=?", job_wake
+            )["wake_state"]
+            == "consumed",
+            message="job result consumed by its own turn",
+        )
+        self.assertEqual(
+            self.row("SELECT turn_run_id FROM runs WHERE message_id=?", job_wake)[
+                "turn_run_id"
+            ],
+            job_run,
+        )
+        self.evidence(
+            "stop_returns_unread_steers",
+            {
+                "protocol": self.server.requests,
+                "steers": [dict(r) for r in self.rows(
+                    "SELECT message_id,run_id,state,client_ref,detail "
+                    "FROM conversation_steers")],
+                "messages": [dict(r) for r in self.rows(
+                    "SELECT message_id,state FROM conversation_messages")],
+                "runs": [dict(r) for r in self.rows(
+                    "SELECT run_id,trigger_message_id,state FROM conversation_runs")],
+            },
+        )
+
+    def test_stop_ends_read_input_with_the_turn_and_returns_the_unread(self) -> None:
+        # The same text three times: only the client id tells them apart.
+        self.server.auto_read = False
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "again")
+        broker = self.start()
+        run_id = self.running_turn(first)
+        read = self.prompt(conversation, "again")
+        unread = self.prompt(conversation, "again")
+        broker.notify()
+        wait_for(
+            lambda: self.steer_state(unread) == "acknowledged", message="both answered"
+        )
+        refs = [call["clientUserMessageId"] for call in self.server.calls("turn/steer")]
+        self.assertEqual(len(set(refs)), 2)
+        # The turn reads the first steered input only, then is stopped.
+        self.assertEqual(self.server.read_input(1), 1)
+        wait_for(lambda: self.steer_state(read) == "delivered", message="read")
+        broker.interrupt(run_id)
+        self.wait_run_state(run_id, "cancelled")
+        self.assertEqual(
+            [ref for ref, _text in self.server.recorded("turn-1")[1:]], refs[:1]
+        )
+        self.assertEqual(self.message_state(read), "cancelled")
+        self.assertEqual(self.steer_state(unread), "declined")
+        unread_run = self.running_turn(unread)
+        self.server.finish()
+        self.wait_run_state(unread_run, "succeeded")
+        self.assertEqual(self.message_state(unread), "completed")
+        self.assertEqual(self.starts(), ["again", "again"])
+        self.assertEqual(len(self.server.calls("turn/steer")), 2)
+
+    def test_close_cancels_held_steers_and_never_revives_them(self) -> None:
+        import conversation_routes
+
+        self.server.auto_read = False
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "long task")
+        broker = self.start()
+        run_id = self.running_turn(first)
+        read = self.prompt(conversation, "read after close")
+        unread = self.prompt(conversation, "never read")
+        broker.notify()
+        wait_for(lambda: self.steer_state(unread) == "acknowledged", message="ack")
+        con = db_driver.connect(str(self.db_path))
+        try:
+            with db_driver.write_transaction(con, "test.close"):
+                conversation_routes._begin_close(con, conversation, "running")
+        finally:
+            con.close()
+        for message in (read, unread):
+            self.assertEqual(self.message_state(message), "cancelled")
+            self.assertEqual(self.outbox_state(message), "cancelled")
+        # The turn still reads one input before it ends; the other is
+        # proven unread. Neither is revived or run again.
+        self.server.read_input(1)
+        wait_for(lambda: self.steer_state(read) == "delivered", message="read")
+        broker.interrupt(run_id)
+        self.wait_run_state(run_id, "cancelled")
+        self.assertTrue(broker.wait_idle(3))
+        self.assertEqual(self.steer_state(unread), "declined")
+        for message in (read, unread):
+            self.assertEqual(self.message_state(message), "cancelled")
+            self.assertEqual(self.outbox_state(message), "cancelled")
+        self.assertEqual(self.starts(), ["long task"])
+        self.assertNotIn("message.steered", self.event_types(conversation))
+
     def test_closing_or_compacting_chat_offers_nothing(self) -> None:
         conversation, first, run_id = self.add_live_run(
             state="running", runner_ref="turn-1", expired=False
@@ -830,6 +1406,8 @@ class UncertainDeliveryTest(LiveSteerCase):
 
     def test_lost_answer_with_input_in_the_turn_record_is_delivered(self) -> None:
         conversation, run_id, second, third = self._lost_answer("lost_after")
+        # The live item is lost too: only the turn's record shows the read.
+        self.server.live_items = False
         self.server.finish()
         self.wait_run_state(run_id, "succeeded")
         wait_for(lambda: self.message_state(second) == "completed", message="done")
@@ -867,8 +1445,59 @@ class UncertainDeliveryTest(LiveSteerCase):
         starts = [call["input"][0]["text"] for call in self.server.calls("turn/start")]
         self.assertEqual(starts.count("maybe delivered"), 1)
 
+    def test_lost_answer_then_stop_before_the_read_is_queued_once(self) -> None:
+        conversation, run_id, second, third = self._lost_answer("lost_after")
+        self.brokers[0].interrupt(run_id)
+        self.wait_run_state(run_id, "cancelled")
+        self.assertEqual(self.steer_state(second), "declined")
+        # It runs once as its own turn, and ``third`` behind it may join it.
+        self.server.steer_mode = "accept"
+        next_run = self.running_turn(second)
+        wait_for(lambda: self.steer_state(third) == "delivered", message="third")
+        self.server.finish()
+        self.wait_run_state(next_run, "succeeded")
+        wait_for(lambda: self.message_state(third) == "completed", message="done")
+        self.assertEqual(self.message_state(second), "completed")
+        self.assertEqual(self.starts(), ["long task", "maybe delivered"])
+        self.assertEqual(self.steered_texts(), ["maybe delivered", "behind it"])
+
+    def _stop_with_unknown_record(self, **server) -> tuple[str, int]:
+        """Stop a turn holding an unread steer whose record proves nothing."""
+        self.server.auto_read = False
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "long task")
+        broker = self.start()
+        run_id = self.running_turn(first)
+        second = self.prompt(conversation, "maybe read")
+        broker.notify()
+        wait_for(lambda: self.steer_state(second) == "acknowledged", message="ack")
+        for name, value in server.items():
+            setattr(self.server, name, value)
+        broker.interrupt(run_id)
+        self.wait_run_state(run_id, "cancelled")
+        wait_for(lambda: self.message_state(second) == "failed", message="failed")
+        self.assertEqual(self.steer_state(second), "unknown")
+        self.assertEqual(self.outbox_state(second), "cancelled")
+        self.assertIn("message.steer.failed", self.event_types(conversation))
+        self.assertTrue(broker.wait_idle(3))
+        self.assertEqual(self.starts(), ["long task"])
+        return conversation, second
+
+    def test_unreadable_history_is_no_proof_of_absence(self) -> None:
+        self._stop_with_unknown_record(read_fails=True)
+
+    def test_a_still_running_record_is_no_proof_of_absence(self) -> None:
+        self._stop_with_unknown_record(record={"status": "inProgress"})
+
+    def test_a_summary_record_is_no_proof_of_absence(self) -> None:
+        self._stop_with_unknown_record(record={"itemsView": "notLoaded", "items": []})
+
+    def test_a_record_without_client_ids_is_no_proof_of_absence(self) -> None:
+        self._stop_with_unknown_record(strip_ids=True)
+
     def test_unprovable_delivery_fails_the_message_and_never_resends(self) -> None:
         conversation, run_id, second, third = self._lost_answer("lost_after")
+        self.server.live_items = False
         self.server.read_fails = True
         self.server.finish()
         self.wait_run_state(run_id, "succeeded")
@@ -923,10 +1552,16 @@ class RecoveryTest(LiveSteerCase):
         )
         con.commit()
         con.close()
-        items = [_user_item("hello")]
+        items = [_user_item("hello", "start-1")]
         if recorded:
-            items.append(_user_item("in doubt"))
-        self.server.turns["turn-1"] = {"id": "turn-1", "status": "completed", "items": items}
+            items.append(_user_item("in doubt", "subfloor-steer-x"))
+        self.server.turns["turn-1"] = {
+            "id": "turn-1",
+            "status": "completed",
+            "itemsView": "full",
+            "items": items,
+        }
+        self.server.unread["turn-1"] = []
         self.server.turn_number = 1
         return conversation, run_id, steered
 
@@ -962,6 +1597,46 @@ class RecoveryTest(LiveSteerCase):
             "cancelled",
         )
         self.assertIn("message.steer.failed", self.event_types(conversation))
+
+    def test_a_read_wake_is_consumed_with_the_run_end_itself(self) -> None:
+        conversation, trigger, run_id = self.add_live_run(
+            state="running", runner_ref="turn-1", expired=False
+        )
+        wake_id, steered = self.job_wake(conversation)
+        con = self.connect()
+        con.execute(
+            "UPDATE conversation_outbox SET state='cancelled' WHERE message_id=?",
+            (steered,),
+        )
+        con.execute(
+            "UPDATE conversation_messages SET state='running' WHERE message_id=?",
+            (steered,),
+        )
+        con.execute(
+            "INSERT INTO conversation_steers (message_id,conversation_id,run_id,"
+            "state,client_ref) VALUES (?,?,?,'delivered','subfloor-steer-w')",
+            (steered, conversation, run_id),
+        )
+        con.commit()
+        con.close()
+        # One transaction ends the run and records the read wake: no later
+        # writer race can leave it looking unread and blocked.
+        conversation_broker.BrokerStore(self.db_path).finish_run(
+            run_id, "succeeded", event_type="run.completed"
+        )
+        self.assertEqual(self.message_state(steered), "completed")
+        receipt = self.row(
+            "SELECT settled_at,blocked_reason FROM engine_wake_receipts "
+            "WHERE message_id=?",
+            wake_id,
+        )
+        self.assertIsNotNone(receipt["settled_at"])
+        self.assertIsNone(receipt["blocked_reason"])
+        self.reconcile_wakes()
+        ledger = self.row(
+            "SELECT wake_state,turn_run_id FROM runs WHERE message_id=?", wake_id
+        )
+        self.assertEqual((ledger["wake_state"], ledger["turn_run_id"]), ("consumed", run_id))
 
     def test_reaped_turn_ends_its_delivered_steers(self) -> None:
         conversation, run_id, steered = self._orphaned_steer(recorded=True)
@@ -1003,7 +1678,7 @@ class AdapterSteerTest(LiveSteerCase):
         self.server.request("turn/start", {"input": [{"type": "text", "text": "x"}]})
         self.assertEqual(
             adapter.steer(self.turn(), "more", client_ref="c1").outcome,
-            STEER_DELIVERED,
+            STEER_ACCEPTED,
         )
         self.server.steer_mode = "wrong_turn"
         self.assertEqual(
@@ -1029,13 +1704,17 @@ class AdapterSteerTest(LiveSteerCase):
         self.assertEqual(
             adapter.steer(compaction, "more", client_ref="c6").outcome, STEER_DECLINED
         )
-        self.server.finish()
+        self.server.finish("interrupted")
         result = adapter.steer(self.turn(), "more", client_ref="c7")
         self.assertEqual((result.outcome, result.unsupported), (STEER_DECLINED, False))
-        self.assertEqual(
-            adapter.turn_prompts(self.turn(), FakeContext(self.worktree)),
-            ["x", "more", "more"],
-        )
+        # c1 was read at once (auto_read); c2 was queued but never read
+        # before the turn was interrupted; c3 never reached the turn.
+        record = adapter.turn_inputs(self.turn(), FakeContext(self.worktree))
+        self.assertEqual(record.status, "interrupted")
+        self.assertTrue(record.full and record.latest)
+        self.assertEqual([ref for ref, _text in record.inputs][1:], ["c1"])
+        self.assertEqual([text for _ref, text in record.inputs], ["x", "more"])
+        self.assertEqual(record.elsewhere, frozenset())
         steer = self.server.calls("turn/steer")[0]
         self.assertEqual(
             steer,
@@ -1046,6 +1725,106 @@ class AdapterSteerTest(LiveSteerCase):
                 "clientUserMessageId": "c1",
             },
         )
+
+
+    def test_stream_reports_only_its_own_steered_inputs_once(self) -> None:
+        adapter = CodexAdapter(rpc=self.server)
+        self.server.auto_read = False
+        self.server.request("turn/start", {"input": [{"type": "text", "text": "x"}]})
+        turn = self.turn()
+        self.assertEqual(
+            adapter.steer(turn, "more", client_ref="mine").outcome, STEER_ACCEPTED
+        )
+        # Another client's input in the same turn, and one for another turn.
+        self.server.emit(
+            "item/started",
+            {"turnId": "turn-1", "item": _user_item("theirs", "theirs", "live-x")},
+        )
+        self.server.emit(
+            "item/started",
+            {"turnId": "turn-9", "item": _user_item("more", "mine", "live-y")},
+        )
+        self.server.read_input()
+        self.server.finish()
+        self.server.shutdown()
+        taken = [item for item in adapter.stream(turn) if isinstance(item, SteerTaken)]
+        self.assertEqual(taken, [SteerTaken("mine")])
+
+    def test_turn_record_is_matched_to_the_exact_turn(self) -> None:
+        adapter = CodexAdapter(rpc=self.server)
+        self.server.request("turn/start", {"input": [{"type": "text", "text": "x"}],
+                                           "clientUserMessageId": "s1"})
+        adapter.steer(self.turn(), "more", client_ref="c1")
+        self.server.finish()
+        self.server.request("turn/start", {"input": [{"type": "text", "text": "y"}],
+                                           "clientUserMessageId": "s2"})
+        record = adapter.turn_inputs(self.turn(), FakeContext(self.worktree))
+        self.assertEqual(record.inputs, (("s1", "x"), ("c1", "more")))
+        self.assertFalse(record.latest)
+        self.assertEqual(record.elsewhere, frozenset({"s2"}))
+        missing = NativeTurn(
+            harness="codex",
+            session_ref="thread-1",
+            run_ref="turn-7",
+            worktree=self.worktree.resolve(),
+        )
+        self.assertIsNone(adapter.turn_inputs(missing, FakeContext(self.worktree)))
+        self.server.read_fails = True
+        self.assertIsNone(adapter.turn_inputs(self.turn(), FakeContext(self.worktree)))
+
+
+class SteerEvidenceTest(LiveSteerCase):
+    """Only a complete record of the finished, exact turn proves absence."""
+
+    def verdict(self, record, ref: str = "c1"):
+        from conversation_adapters import TurnInputs
+
+        run = type("Run", (), {"body": "trigger"})()
+        steers = [
+            conversation_broker.OpenSteer(5, "steered", "acknowledged", ref),
+            conversation_broker.OpenSteer(6, "trigger", "delivered", "c2"),
+        ]
+        found = conversation_broker.ConversationBroker._steer_evidence(
+            run, None if record is None else TurnInputs(**record), steers
+        )
+        return found[5]
+
+    def test_evidence_rules(self) -> None:
+        complete = {
+            "status": "interrupted",
+            "full": True,
+            "latest": True,
+            "inputs": (("s1", "trigger"),),
+        }
+        self.assertIs(self.verdict(complete), False)
+        self.assertIs(
+            self.verdict({**complete, "inputs": (("s1", "trigger"), ("c1", "x"))}),
+            True,
+        )
+        # Present is proof even in a record that could not prove absence.
+        self.assertIs(
+            self.verdict({**complete, "status": "inProgress",
+                          "inputs": (("c1", "x"),)}),
+            True,
+        )
+        unknown = [
+            None,
+            {**complete, "status": "inProgress"},
+            {**complete, "status": None},
+            {**complete, "full": False},
+            {**complete, "latest": False},
+            {**complete, "inputs": ()},
+            {**complete, "inputs": ((None, "trigger"),)},
+            {**complete, "inputs": (("s1", "trigger"), (None, "other"))},
+            {**complete, "inputs": (("s1", "someone else"),)},
+            # Partial: it starts with another steer whose text is the
+            # trigger's, so the trigger itself is missing.
+            {**complete, "inputs": (("c2", "trigger"),)},
+            {**complete, "elsewhere": frozenset({"c1"})},
+        ]
+        for record in unknown:
+            with self.subTest(record=record):
+                self.assertIsNone(self.verdict(record))
 
 
 class FakeContext:

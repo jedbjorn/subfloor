@@ -622,11 +622,14 @@ booting a second session beside the first.
   waiting, or failed prior chat for that shell.
 - Messages submitted during an active turn never interrupt it. On Codex they
   are delivered into the running turn itself (live steering): the message
-  moves to where the turn took it and finishes with that turn. Other harnesses,
+  moves to where the turn read it and finishes with that turn. Other harnesses,
   and any message the running turn cannot take, wait in order in the queue and
   start the next turn. Job results join a running turn the same way; GitHub PR
-  notices always wait for the turn to end.
-- **Stop** interrupts only the active turn and preserves queued follow-ups.
+  notices wait for the turn to end without holding later messages back.
+- **Stop** interrupts only the active turn and preserves queued follow-ups,
+  including a message sent into the turn that the turn had not read yet. A
+  message whose delivery cannot be proven either way is marked failed with a
+  Retry, never resent on its own.
 - **Close** cancels queued work, requests interruption when needed, waits for
   terminal proof, and then releases the shell.
 - Closed conversations remain readable history. Send a message to reopen an

@@ -14,8 +14,8 @@ from typing import Any, Iterable, Iterator, Mapping, Protocol
 import route_transport
 
 from .base import (
+    STEER_ACCEPTED,
     STEER_DECLINED,
-    STEER_DELIVERED,
     STEER_UNCERTAIN,
     TERMINAL_EVENTS,
     AdapterError,
@@ -28,6 +28,8 @@ from .base import (
     ReconcileResult,
     SessionInspection,
     SteerResult,
+    SteerTaken,
+    TurnInputs,
     cleanup_owned_process,
     command_version,
     compaction_event,
@@ -834,6 +836,9 @@ class CodexAdapter(ConversationAdapter):
             params = raw.get("params")
             if isinstance(params, dict) and not self._matches(turn, params):
                 continue
+            taken = self._steer_taken(turn, raw)
+            if taken is not None:
+                yield taken
             for event in self._normalize(raw):
                 session = event.payload.get("session_ref")
                 if session:
@@ -847,6 +852,34 @@ class CodexAdapter(ConversationAdapter):
                 yield event
                 if event.type in TERMINAL_EVENTS:
                     return
+
+    @staticmethod
+    def _steer_taken(
+        turn: NativeTurn,
+        raw: Mapping[str, Any],
+    ) -> SteerTaken | None:
+        """The turn read a steered input: its user item names our client id.
+
+        Codex answers ``turn/steer`` when it queues the input and records the
+        user item only when the turn reads it at its next model request, so
+        the item, not the answer, is the evidence. The live item id is not
+        the one history keeps (0.146.1); the client id is the same in both.
+        """
+        if raw.get("method") not in {"item/started", "item/completed"}:
+            return None
+        params = raw.get("params")
+        item = params.get("item") if isinstance(params, dict) else None
+        if not isinstance(item, dict) or item.get("type") != "userMessage":
+            return None
+        ref = item.get("clientId")
+        steered = turn.metadata.get("steer_refs")
+        if not isinstance(ref, str) or not steered or ref not in steered:
+            return None
+        seen = turn.metadata.setdefault("steer_taken", set())
+        if ref in seen:
+            return None
+        seen.add(ref)
+        return SteerTaken(ref)
 
     def _next_notification(
         self,
@@ -986,9 +1019,11 @@ class CodexAdapter(ConversationAdapter):
     ) -> SteerResult:
         """Add ``message`` to the exact running turn with ``turn/steer``.
 
-        Only an answer naming the expected turn counts as delivered. An error
-        response is Codex refusing it (nothing was added). A lost answer, a
-        timeout, or an answer naming any other turn may have delivered it.
+        Only an answer naming the expected turn counts as accepted, and that
+        only reserves the input (see ``_steer_taken``). An error response is
+        Codex refusing it (nothing was added). A lost answer, a timeout, or
+        an answer naming any other turn may have added it. ``client_ref`` is
+        sent once and never reused: Codex runs a repeated id twice.
         """
         if self._rpc is None:
             return SteerResult(STEER_DECLINED, "Codex app-server is not connected")
@@ -997,6 +1032,8 @@ class CodexAdapter(ConversationAdapter):
         if turn.metadata.get("terminal"):
             return SteerResult(STEER_DECLINED, "the turn has ended")
         text = ensure_nonempty_message(message)
+        # Known before the request: the item can arrive before the answer.
+        turn.metadata.setdefault("steer_refs", set()).add(client_ref)
         try:
             result = self._rpc.request(
                 STEER_METHOD,
@@ -1019,35 +1056,63 @@ class CodexAdapter(ConversationAdapter):
             )
         answered = result.get("turnId") if isinstance(result, dict) else None
         if answered == turn.run_ref:
-            return SteerResult(STEER_DELIVERED)
+            return SteerResult(STEER_ACCEPTED)
         return SteerResult(
             STEER_UNCERTAIN,
             "Codex turn/steer answered without the expected turn id",
         )
 
-    def turn_prompts(
+    def turn_inputs(
         self,
         turn: NativeTurn,
         context: ConversationContext,
-    ) -> list[str] | None:
-        """The user prompts ``thread/read`` records for the exact turn."""
+    ) -> TurnInputs | None:
+        """The user inputs ``thread/read`` records for the exact turn."""
         try:
             inspection = self.inspect(turn.session_ref, context)
         except AdapterError:
             return None
         if not inspection.exists:
             return None
-        for native in inspection.metadata.get("turns") or []:
-            if not isinstance(native, dict) or native.get("id") != turn.run_ref:
-                continue
-            prompts: list[str] = []
+        turns = [
+            native
+            for native in inspection.metadata.get("turns") or []
+            if isinstance(native, dict)
+        ]
+
+        def user_inputs(native: Mapping[str, Any]) -> list[tuple[str | None, str]]:
+            found = []
             for item in native.get("items") or []:
                 if not isinstance(item, dict) or item.get("type") != "userMessage":
                     continue
-                for part in item.get("content") or []:
-                    if isinstance(part, dict) and isinstance(part.get("text"), str):
-                        prompts.append(part["text"])
-            return prompts
+                text = "".join(
+                    part["text"]
+                    for part in item.get("content") or []
+                    if isinstance(part, dict) and isinstance(part.get("text"), str)
+                )
+                ref = item.get("clientId")
+                found.append((ref if isinstance(ref, str) and ref else None, text))
+            return found
+
+        for index, native in enumerate(turns):
+            if native.get("id") != turn.run_ref:
+                continue
+            status = native.get("status")
+            elsewhere = frozenset(
+                ref
+                for other in turns
+                if other is not native
+                for ref, _text in user_inputs(other)
+                if ref is not None
+            )
+            return TurnInputs(
+                status=status if isinstance(status, str) else None,
+                # ``notLoaded`` (or any other summary view) lists nothing.
+                full=native.get("itemsView") in {None, "full"},
+                latest=index == len(turns) - 1,
+                inputs=tuple(user_inputs(native)),
+                elsewhere=elsewhere,
+            )
         return None
 
     def inspect(

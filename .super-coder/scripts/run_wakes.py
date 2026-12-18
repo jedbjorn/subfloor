@@ -11,6 +11,7 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import conversation_events
 import db_driver
@@ -545,24 +546,23 @@ def observe_native_transcript(store, run, adapter, turn):
         con.close()
 
 
-def record_steered_consumption(store, run, steered):
-    """Settle the wake facts of messages delivered into ``run``'s turn.
+def record_consumed_in_transaction(
+    con, *, shell_id, run_id, conversation_message_id, body
+):
+    """Settle the wake facts of a message a running turn read (decision #496).
 
-    ``steered`` holds ``(conversation_message_id, body)`` pairs the turn's
-    own recorded prompts were proven to contain (decision #496): the same
-    evidence a trigger needs, read from the turn that took them. The fact's
-    turn is the run that read it.
+    Called by the transaction that ends ``run_id`` for each message steered
+    into it whose input the turn's own record (or live input item) showed
+    read: the same evidence a trigger needs. The fact's turn is that run.
     """
-    bodies = [(int(mid), body) for mid, body in steered if "## wake_message #" in body]
-    if not bodies:
+    if "## wake_message #" not in body:
         return
-    con = store.connect()
-    try:
-        with db_driver.write_transaction(con, "runs.steered_consumed"):
-            for message_id, body in bodies:
-                _record_consumed(con, run, message_id, body)
-    finally:
-        con.close()
+    _record_consumed(
+        con,
+        SimpleNamespace(shell_id=shell_id, run_id=run_id),
+        conversation_message_id,
+        body,
+    )
 
 
 def _record_consumed(con, run, conversation_message_id, body):
