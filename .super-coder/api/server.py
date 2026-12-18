@@ -5003,6 +5003,27 @@ class Handler(BaseHTTPRequestHandler):
             con.close()
 
     @staticmethod
+    def _shell_id_param(value) -> "int | None":
+        """A recipient `to_shell_id` as an exact SQLite integer, or None.
+
+        Only a JSON integer or a plain decimal string counts. `int()` alone
+        would turn 1.9 into 1 and True into 1, routing the message to a
+        different shell, and an out-of-range integer fails at bind time."""
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, str):
+            text = value.strip()
+            digits = text[1:] if text[:1] in ("+", "-") else text
+            if not (digits.isascii() and digits.isdigit() and len(digits) <= 19):
+                return None
+            value = int(text)
+        if not isinstance(value, int):
+            return None
+        if not -(2 ** 63) <= value < 2 ** 63:
+            return None
+        return value
+
+    @staticmethod
     def _recipient_live(con, to_sid: int) -> bool:
         """A new message or wake goes only to an existing, undeleted shell —
         the same rule the shortname path applies (`to`)."""
@@ -5391,11 +5412,8 @@ class Handler(BaseHTTPRequestHandler):
                     to_sid = r[0]
                 if to_sid is None or not msg:
                     return self._send(400, {"error": "to (shortname) or to_shell_id, and body, required"})
-                if isinstance(to_sid, bool):
-                    return self._send(400, {"error": "to_shell_id must be an integer"})
-                try:
-                    to_sid = int(to_sid)
-                except (TypeError, ValueError):
+                to_sid = self._shell_id_param(to_sid)
+                if to_sid is None:
                     return self._send(400, {"error": "to_shell_id must be an integer"})
                 dk = (body.get("dedupe_key") or "").strip() or None
                 wake = body.get("wake", False)

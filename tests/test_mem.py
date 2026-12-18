@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from datetime import date
 from http.server import ThreadingHTTPServer
@@ -806,6 +807,60 @@ class ApiMemTest(unittest.TestCase):
                 "to_shell_id": 12, "body": "after delete", "dedupe_key": "id-retry-2"})
         self.assertEqual(self.q(
             "SELECT COUNT(*) FROM shell_messages WHERE to_shell_id=12")[0], 1)
+
+    # ── messaging: an inexact to_shell_id is refused, never truncated ────────
+    def _post_status(self, payload):
+        req = urllib.request.Request(
+            mem.SC_API_BASE + "/_sc/mem/messages",
+            data=json.dumps(payload).encode(), method="POST",
+            headers={"Authorization": f"Bearer {TOKEN}",
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def test_message_to_shell_id_rejects_inexact_ids_without_misrouting(self):
+        # int() alone would route 1.9 and True to shell 1 and 2.9 to shell 2.
+        bad = [1.9, 2.9, 2.0, 1e3, True, False, "1.9", "1_0", "\u0661",
+               "", " ", "+", "0x2", 2 ** 63, -(2 ** 63) - 1, "9" * 20,
+               "9" * 5000, [2], {"id": 2}]
+        for i, to_sid in enumerate(bad):
+            for wake in (False, True):
+                body = f"inexact-{i}-{wake}"
+                with self.subTest(to_shell_id=repr(to_sid)[:30], wake=wake):
+                    status, out = self._post_status({
+                        "to_shell_id": to_sid, "body": body, "wake": wake,
+                        "dedupe_key": body})
+                    self.assertEqual(status, 400)
+                    self.assertEqual(out["error"], "to_shell_id must be an integer")
+                    self.assertIsNone(self.q(
+                        "SELECT 1 FROM shell_messages WHERE body=?", body))
+        self.assertIsNone(self.q(
+            "SELECT 1 FROM wake_message WHERE idempotency_key LIKE 'shell-wake:%inexact-%'"))
+
+        # Exact integers and plain decimal strings still deliver, and a
+        # retry keeps its dedupe answer.
+        for to_sid, body in ((2, "exact-int"), ("2", "exact-str"),
+                             (" +2 ", "exact-padded")):
+            with self.subTest(to_shell_id=to_sid):
+                status, out = self._post_status({
+                    "to_shell_id": to_sid, "body": body, "dedupe_key": body})
+                self.assertEqual(status, 201)
+                again, dup = self._post_status({
+                    "to_shell_id": to_sid, "body": body, "dedupe_key": body})
+                self.assertEqual((again, dup["message_id"], dup["duplicate"]),
+                                 (200, out["message_id"], True))
+                self.assertEqual(self.q(
+                    "SELECT to_shell_id FROM shell_messages WHERE body=?",
+                    body)[0], 2)
+        # An in-range ID with no shell keeps the 404, on both paths.
+        for wake in (False, True):
+            status, _ = self._post_status({
+                "to_shell_id": 2 ** 63 - 1, "body": f"max-{wake}",
+                "wake": wake, "dedupe_key": f"max-{wake}"})
+            self.assertEqual(status, 404)
 
     # ── messaging: idempotent send — a repeat key never writes a twin (#333) ──
     def test_message_send_dedupe_key(self):
