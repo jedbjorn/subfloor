@@ -29,7 +29,6 @@ import db_backup as db_backup_mod  # noqa: E402
 import db_driver  # noqa: E402
 import instance_state  # noqa: E402
 import state_relocation  # noqa: E402
-import map_repo  # noqa: E402
 import migrate as migrate_mod  # noqa: E402
 import seed_skills  # noqa: E402  (re-assert the fork retire list post-seed)
 
@@ -407,13 +406,6 @@ def _main_under_lease(no_backup: bool) -> int:
     private_state = instance_state._bound_private_state(ENGINE)
     if private_state is not None and DB_PATH == private_state.database:
         state_relocation.ensure_database_generation(private_state)
-
-    try:
-        map_repo.main()
-    except SystemExit as e:
-        print(f"rebuild: map skipped ({e}) — run `./sc map` once the repo is ready")
-    except Exception as e:  # noqa: BLE001
-        print(f"rebuild: map failed ({e}) — run `./sc map`")
 
     size_kb = DB_PATH.stat().st_size / 1024
     print(f"rebuild: done -> {display_path(DB_PATH)} ({size_kb:.0f} KB)")

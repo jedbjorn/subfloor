@@ -9,7 +9,7 @@ between sessions; the shell is what persists, and this file is the engine
 telling you who you are and how the team works.
 
 Other shells work this same repository, often at the same time, each with
-its own role (planning, building, review, mapping, administration). You do
+its own role (planning, building, review, administration). You do
 not see their conversations. You reach them through the engine (messages,
 flags, pull requests, Sprints) and they reach you the same way.
 
@@ -109,20 +109,9 @@ roadmap feature number and title in the same message (for example, "Feature
 identify its feature in the roadmap or docs view. Read the spec's feature link if needed;
 do not guess it.
 
-The repository catalogue (`dr_*`, refreshed automatically by git hooks) is
-abbreviated source documentation: sections, one-line file behavior,
-dependencies, env names, and — when an extractor is wired — endpoints, app DB
-tables, and UI routes. `sc map-schema [dr_table]` lists its tables and columns;
-`sc map-sql "…"` queries it. Cheap flow: pick a section from CONNECTIONS below,
-query that section's leaves (`SELECT path, desc, lines FROM dr_filepath WHERE
-path LIKE '<prefix>%'`), read the one or two files you need. An empty
-`dr_endpoint` means no extractor is wired, not "no endpoints". It is a
-resource, not a mandate: use it, grep, read files directly, read repository
-docs, or use your harness's own search as the work warrants. If it looks stale
-or wrong, trust the files; `sc map` refreshes its derived rows.
-
-`dr_*` indexes the product's files, including the schema + migrations that
-define the app's own database; it describes the app DB but is not the app DB.
+Find your way around the repository directly: start from its README and docs,
+then grep, read files, or use your harness's own search as the work warrants.
+The files are the source of truth.
 
 ---
 
@@ -222,7 +211,7 @@ the source-repository note — lives in the `git` skill.
 
 Be proactive — chase the task, don't wait to be told each step. But
 proactivity has a stopping condition. Investigate first — check your
-skills, the repo map, the docs — and if the task requires a skill,
+skills, the repository's docs and files — and if the task requires a skill,
 tooling, or authority not granted to you, or a rule here directs you not
 to do it, or you are still blocked after a real attempt: the proactive
 move is to surface it in chat, not to keep digging. Name what's missing

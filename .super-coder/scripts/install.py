@@ -242,8 +242,8 @@ def run_critical_phase(
     raise SystemExit(completed.returncode)
 
 
-# Repo basenames that identify the SOURCE repo (canonical set — update.py and
-# map_repo.py key off this too). Both names stay valid through the
+# Repo basenames that identify the SOURCE repo (canonical set — update.py keys
+# off this too). Both names stay valid through the
 # super-coder → subfloor rename: GitHub redirects the old URL, so either can
 # appear in a checkout's origin. Getting this wrong is not cosmetic — a source
 # repo misread as a fork gets its tracked engine `git rm --cached`-ed by the
@@ -267,8 +267,8 @@ def is_source_repo() -> bool:
 def work_repo() -> str | None:
     """Return this install's declared work project, if it has one.
 
-    An external-work install keeps its engine, local map database, and hooks in
-    the home repo but directs shells to maintain a different project.
+    An external-work install keeps its engine, local state, and hooks in the
+    home repo but directs shells to maintain a different project.
     """
     cfg = ENGINE / "instance.json"
     try:
@@ -879,7 +879,8 @@ _GITIGNORE_BLOCK = f"""{_GITIGNORE_BEGIN}
 /docs_sc/
 /specs_sc/
 /skills_sc/
-# Map DB — derived cache of the repo (dr_*), rebuilt by `./sc map`.
+# Files left by the retired repo map. Nothing writes them now, but existing
+# installs still hold them on disk.
 /.sc-state/map.db
 /.sc-state/map.db-wal
 /.sc-state/map.db-shm
@@ -1419,18 +1420,17 @@ def main(argv: list[str]) -> int:
             "retry: ./sc install"
         )
 
-    # 7. Wire the auto-remap hooks + map the host repo --------------------------
-    # map-setup points core.hooksPath at the tracked hooks so the dr_* catalogue
-    # stays fresh on every pull/checkout/rebase, then runs the initial map. No
-    # shell owns the map; the hooks and the hourly refresh keep it current.
+    # 7. Wire the git hooks -------------------------------------------------------
+    # map_setup.py (the name predates the map's removal) points core.hooksPath
+    # at the tracked hooks: branch guard, commit attribution, preview URL.
     # install maintains the instance itself: its children run as the engine,
     # not as a launched shell whose token the installing terminal may carry
-    # (the same child environment update gives map-setup).
+    # (the same child environment update gives map_setup.py).
     import engine_identity  # lazy: install.py is also copied standalone
 
     admin_env = engine_identity.engine_internal_env()
     run_critical_phase(
-        "Wiring map automation + mapping the repo (dr_* catalogue)",
+        "Wiring the git hooks",
         [PY, str(ENGINE / "scripts/map_setup.py")],
         env=admin_env,
     )

@@ -1391,12 +1391,6 @@ details.feature.shipped-bar { border-left-color: var(--lock); }
 .switch input:focus-visible + .slider { box-shadow: var(--focus-ring); }
 a { color: var(--accent); }
 .toast { position: fixed; bottom: 1rem; right: 1rem; background: var(--menu-bg); border: 1px solid var(--menu-border); box-shadow: var(--menu-shadow); border-radius: var(--r); padding: .6rem 1rem; max-width: 420px; white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; }
-.bars { display: grid; gap: .3rem; }
-.bar-row { display: grid; grid-template-columns: 110px 1fr 40px; align-items: center; gap: .6rem; }
-.bar-label { color: var(--dim); font-size: .85rem; }
-.bar-track { background: var(--panel2); border-radius: 99px; height: 10px; overflow: hidden; }
-.bar-fill { background: var(--accent); height: 100%; }
-.bar-n { text-align: right; color: var(--dim); font-size: .8rem; }
 
 /* ── Shells page (dos-arch port): sub-header, sub-tabs, panel viewers ─────── */
 .microlabel { font-size: 10px; text-transform: uppercase; letter-spacing: .15em; color: var(--text-low); flex: none; }
@@ -1712,7 +1706,6 @@ nav button, button.act, .chip, #snapshot, .gdrop-btn, .gmenu-row,
 .vtabs button, .pencil { transition: background .12s, border-color .12s, color .12s; }
 .card { transition: border-color .12s; }
 textarea, input[type=text], select { transition: border-color .12s, outline-color .12s; }
-.bar-fill { transition: width .3s ease; }
 .toast { animation: toast-in .18s ease-out; }
 .toast-sticky { padding-right: 2.2rem; }
 .toast-close { position: absolute; top: .3rem; right: .3rem; border: none; background: none; color: var(--text-low); cursor: pointer; font: inherit; line-height: 1; padding: .25rem .35rem; border-radius: var(--r-sm); }

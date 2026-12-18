@@ -8,8 +8,6 @@ no users and no shells, and `./sc launch` has nothing to authenticate or boot.
 This provisions the local user, then seeds the starting team via the shared
 shell factory: two `planner`, four `dev`, two `reviewer` shells and an `admin`
 — a nine-shell roster out of the box. One planner is your primary by default.
-The repository map needs no shell of its own: `./sc map-setup` (run by install)
-wires the automated remap.
 
 Run ONCE, right after `./sc rebuild`, on a fresh fork. Refuses if a shell already
 exists. After it runs: `./sc snapshot`, then `./sc launch`. More shells (or

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Subfloor post-commit — surface this dev shell's live preview URL.
-# Tracked hook, fired via core.hooksPath (wired by `./sc map-setup`). Best-effort,
+# Tracked hook, fired via core.hooksPath (wired by install and update). Best-effort,
 # never blocks: a commit always succeeds regardless of what this prints.
 #
 # A dev shell commits from its worktree (.sc-worktrees/<shortname>/), so its UI

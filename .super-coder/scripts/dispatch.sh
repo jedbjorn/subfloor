@@ -36,7 +36,7 @@ cd "$here"
 # `.sc-worktrees/<name>/`) has a tracked copy of the `sc` bootstrap — and, in
 # the canonical repo where `.super-coder/` is tracked, even a DB-less engine
 # copy —
-# but never the live DB, map or runtime identity. Resolving the live root via
+# but never the live DB or runtime identity. Resolving the live root via
 # git's common dir (its parent is the main worktree) is what makes `./sc mem`
 # work from any worktree; it is ALSO what used to make `./sc migrate` silently
 # maintain the shared instance from a worktree. So both values are kept, commands
@@ -64,7 +64,6 @@ ROOT="$LIVE_ROOT"          # every path below this line is the LIVE instance's
 ENGINE="$ROOT/.super-coder"
 PY="${SC_PYTHON:-python3}"
 S="$ENGINE/scripts"
-MAPDB=""
 
 sc_engine_db() {
   "$PY" "$S/instance_state.py" active-database "$ENGINE"
@@ -178,49 +177,9 @@ sc_project_env() {
   export SC_PROJECT_ROOT SC_INVOCATION_CWD SC_PROJECT_ENGINE
 }
 
-# The dr_* catalogue is live-instance state whose subject is the install's
-# main line (decision #429): the declared work repo, else the live root — never
-# the caller. Run from a linked worktree, map/map-setup/map finalize still map
-# that subject; this names the confusion first and the target's staleness from
-# its existing refs (no fetch), so the shared index is never re-pointed at a
-# feature branch and its authored descriptions are never pruned by one.
-sc_map_notice() {  # $1 = the command as typed
-  [ "$LINKED" -eq 1 ] || return 0
-  _target="$LIVE_ROOT"
-  _what="the main checkout"
-  # Same resolution as install.work_repo(): stripped, then `~` expanded, so the
-  # notice names the tree map_repo.py actually scans.
-  _work="$("$PY" -c 'import json, os, sys
-try:
-    raw = (json.load(open(sys.argv[1])).get("work_repo") or "").strip()
-    print(os.path.expanduser(raw) if raw else "")
-except (OSError, ValueError, AttributeError):
-    print("")' "$ENGINE/instance.json" 2>/dev/null || true)"
-  if [ -n "$_work" ] && [ -d "$_work" ]; then
-    _target="$_work"
-    _what="this install's declared work repo"
-  fi
-  _branch="$(git -C "$_target" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')"
-  _sha="$(git -C "$_target" rev-parse --short HEAD 2>/dev/null || echo '?')"
-  _behind=""
-  _up="$(git -C "$_target" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
-  if [ -n "$_up" ]; then
-    _n="$(git -C "$_target" rev-list --count 'HEAD..@{u}' 2>/dev/null || echo 0)"
-    [ "${_n:-0}" -gt 0 ] 2>/dev/null && _behind=", behind $_up by $_n"
-  fi
-  echo "sc $1: the catalogue is one shared index of $_what, not of this worktree; mapping $_target ($_branch@$_sha$_behind) instead of $CALLER_ROOT." >&2
-}
-
-sc_mapdb() {
-  if [ -z "$MAPDB" ]; then
-    MAPDB="$("$PY" "$S/artifact_policy.py" path map-db)"
-  fi
-  printf '%s\n' "$MAPDB"
-}
-
 # --- linked-worktree target safety (spec #68, decision #81) -------------------
 # A command whose subject is the SHARED live instance refuses from a linked
-# worktree, BEFORE it opens or deletes anything. The worktree has no DB, map,
+# worktree, BEFORE it opens or deletes anything. The worktree has no DB,
 # instance config or runtime identity of its own, so there is nothing local to
 # act on instead: decision #81 declined a worktree-local runtime mode, because a
 # partial instance replaces one ambiguity with another. A named refusal is the
@@ -1442,16 +1401,16 @@ case " $SC_REFERENCE_HELP_VERBS " in
 esac
 
 # Capability-check every dispatcher route that can execute host Python before
-# it reaches imports or mutation. Shell-implemented help (deps/map/admin/
+# it reaches imports or mutation. Shell-implemented help (deps/admin/
 # launch/restart) stays dependency-free; script-owned help (remove/rebuild/
 # migrate) probes first because it executes host Python. Container entry
 # deliberately remains a Docker handoff rather than a host-runtime gate.
 case "$cmd" in
-  install|ensure-harness|doctor|manager|harness-cleanup|update|update-harnesses|harness-status|docker-cache-gc|rollback|feature|runtime|artifact-mode|eject|remove|init|rebuild|migrate|migration|snapshot|mem|token|persist|job|visual-qa|actions-artifacts|sql|sql-rw|map-sql|map-sql-rw|map-schema|map-extractor|context|render|render-check|map|map-setup|analytics|models|seed-skills|skill|search|ports|url|preview|serve|vm|remote|vm-broker|vm-bake|vm-broker-up|vm-broker-down|vm-broker-sock|vm-mcp-relay|vm-broker-install|vm-broker-uninstall|ts|ts-broker|ts-broker-up|ts-broker-down|ts-broker-sock|ts-broker-install|ts-broker-uninstall|pm2-broker|pm2-broker-up|pm2-broker-down|pm2-broker-sock|pm2-broker-install|pm2-broker-uninstall|engine-ops|engine-ops-up|engine-ops-down|engine-ops-port|engine-ops-pin|auth|db|db-broker|db-broker-up|db-broker-down|db-broker-sock|db-broker-install|db-broker-uninstall|db-init|broker-policy|pg-init|pg-up|pg-down|admin|boot|boot-*|run|deps|test|lint|typecheck|launch|down|restart|build|verify|health|clean-db)
+  install|ensure-harness|doctor|manager|harness-cleanup|update|update-harnesses|harness-status|docker-cache-gc|rollback|feature|runtime|artifact-mode|eject|remove|init|rebuild|migrate|migration|snapshot|mem|token|persist|job|visual-qa|actions-artifacts|sql|sql-rw|context|render|render-check|analytics|models|seed-skills|skill|search|ports|url|preview|serve|vm|remote|vm-broker|vm-bake|vm-broker-up|vm-broker-down|vm-broker-sock|vm-mcp-relay|vm-broker-install|vm-broker-uninstall|ts|ts-broker|ts-broker-up|ts-broker-down|ts-broker-sock|ts-broker-install|ts-broker-uninstall|pm2-broker|pm2-broker-up|pm2-broker-down|pm2-broker-sock|pm2-broker-install|pm2-broker-uninstall|engine-ops|engine-ops-up|engine-ops-down|engine-ops-port|engine-ops-pin|auth|db|db-broker|db-broker-up|db-broker-down|db-broker-sock|db-broker-install|db-broker-uninstall|db-init|broker-policy|pg-init|pg-up|pg-down|admin|boot|boot-*|run|deps|test|lint|typecheck|launch|down|restart|build|verify|health|clean-db)
     case "$cmd" in
       deps|test|lint|typecheck)
         sc_devkit_help_form "$@" || sc_python_probe ;;
-      launch|restart|admin|map)
+      launch|restart|admin)
         sc_help_form "$@" || sc_python_probe ;;
       persist) : ;;
       *) sc_python_probe ;;
@@ -1610,13 +1569,8 @@ case "$cmd" in
   # General engine SQL is an Admin maintenance capability. The helper resolves
   # the bearer token through the API, with a canonical-DB fallback solely for
   # API-down host Admin diagnosis; caller-set flavor/path strings never grant it.
-  # Repository-map SQL is separate: the map DB is a local derived cache, not engine state.
   sql)          exec "$PY" "$S/engine_sql.py" read-only "$@" ;;
-  map-sql)      exec sqlite3 -readonly "$(sc_mapdb)" "$@" ;;
   sql-rw)       exec "$PY" "$S/engine_sql.py" read-write "$@" ;;
-  map-sql-rw)   exec sqlite3 "$(sc_mapdb)" "$@" ;;
-  map-schema)   exec "$PY" "$S/map_schema_cli.py" "$@" ;;
-  map-extractor) sc_project_env; exec "$PY" "$S/map_extractor_install.py" "$@" ;;
   render)       if [ "$LINKED" -eq 1 ]; then
                   sc_refuse_linked render \
                     "$(sc_engine_db) -> $("$PY" "$S/artifact_policy.py" path renders)"
@@ -1635,30 +1589,6 @@ case "$cmd" in
                   exit 1
                 fi
                 exec "$PY" "$CALLER_ENGINE/scripts/render_check.py" ;;
-  # map/map-setup/map finalize act on the live catalogue's subject, never the
-  # caller (decision #429; sc_map_notice). `--auto` is the remap hooks' form:
-  # it refreshes only when the hook fires in the live root, and is a silent
-  # no-op in a linked worktree, whose branch switches are not the index's.
-  map)          case "${1:-}" in
-                  -h|--help) echo "usage: ./sc map [--auto | finalize [--json]] — refresh the dr_* catalogue of the main checkout (or declared work repo), or report map completion"
-                             echo "  --auto  the auto-remap hooks' form: refresh from the main checkout; a silent no-op in a linked worktree"
-                             exit 0 ;;
-                  finalize)  shift
-                             sc_map_notice "map finalize"
-                             exec "$PY" "$S/map_finalize.py" "$@" ;;
-                  --auto)    if [ $# -ne 1 ]; then
-                               echo "sc map: unknown argument '$2' (-h for usage)" >&2
-                               exit 2
-                             fi
-                             [ "$LINKED" -eq 0 ] || exit 0
-                             exec "$PY" "$S/map_repo.py" ;;
-                  ?*)        echo "sc map: unknown argument '$1' (-h for usage)" >&2
-                             exit 2 ;;
-                esac
-                sc_map_notice map
-                exec "$PY" "$S/map_repo.py" ;;
-  map-setup)    sc_help_form "$@" || sc_map_notice map-setup
-                exec "$PY" "$S/map_setup.py" "$@" ;;
   # Token & session analytics — sweep each harness's on-disk usage data for
   # THIS repo into session_token_usage (incremental, idempotent; doc #11).
   analytics)    exec "$PY" "$S/analytics.py" "$@" ;;
@@ -2236,7 +2166,6 @@ Subfloor — forkable shell substrate for one repository
                         harness-cleanup · docker-cache-gc · rollback · runtime · feature · sandbox-memory
                         persist · alias · make-cleanup · actions-artifacts · remove · eject
   Memory & catalogue    mem · context · skill · search · models · job · sprint · token · analytics
-                        map · map-setup · map-sql · map-schema · map-extractor
   Engine (Admin)        rebuild · migrate · migration · snapshot · render · render-check · verify
                         seed-skills · engine-ref · artifact-mode · clean-db
   Host brokers          browser · vm · remote · ts · vm-broker-* · ts-broker-* · pm2-broker-* · db-broker-*
@@ -2259,7 +2188,7 @@ Subfloor — forkable shell substrate — full command reference (./sc help for 
   ./sc ensure-harness      install claude + opencode + codex + vibe + kimi if missing (official native installers, no npm)
   ./sc doctor              runtime readiness: docker (rootless/rootful) + harness login — or, under
                              runtime host, the host process contract + harness login
-  ./sc update              fetch + materialize the engine (gitignored dep) + reconcile IN PLACE (migrate, sync skills, map);
+  ./sc update              fetch + materialize the engine (gitignored dep) + reconcile IN PLACE (migrate, sync skills, hooks);
                              --no-fetch skips the fetch · --ref <tag|sha> pins a version · --branch <name> tracks a
                              different upstream branch (default main) · blocks on local engine edits (--force discards them)
                              first runs git pull --ff-only for any tracked checkout; source repos then reconcile FROM that tree.
@@ -2324,9 +2253,6 @@ Subfloor — forkable shell substrate — full command reference (./sc help for 
   ./sc models resolve <h> [<model>] [--effort <level>] [--shell <shortname>] [--json]
                              print one exact, locally runnable high-effort call; list [harness] shows routes
   ./sc visual-qa <mode>    screenshot QA: ci/run capture routes or states · publish posts inline evidence · init/setup-ci configure
-  sc map-sql "<query>"     read-only query of the repository catalogue (`dr_*`)
-  sc map-schema [dr_table] list live dr_* objects or stable column/index metadata — read-only, no arbitrary SQL
-  sc map-sql-rw            author catalogue rows (dr_section, dr_filepath.desc); derived rows are rewritten by sc map
   ./sc skill <cmd>         skill catalogue surface: list · put --file <SKILL.md> · grant <name> <shell>... ·
                              revoke <name> <shell>... · rm <name> · retire <name> · unretire <name>
                              put creates/updates a DB-canonical LOCAL skill; shells by id or shortname
@@ -2339,12 +2265,6 @@ Subfloor — forkable shell substrate — full command reference (./sc help for 
   ./sc analytics sweep     parse each harness's on-disk token usage for this repo into session_token_usage
                              (incremental + idempotent; --harness <name> · --quiet · --full re-parses everything).
                              Also runs at boot and behind the GUI Analytics tab
-  ./sc map [--auto]        scan the main checkout (or declared work repo) into the dr_* catalogue (re-runnable); --auto = hooks form, no-op in a worktree
-  ./sc map finalize [--json]
-                           refresh + report live/snapshot/install/source/Admin evidence; never owns those actions
-  ./sc map-extractor install <worktree-file>
-                           Admin: validate + atomically install one merged extractor and write its SHA-256 receipt
-  ./sc map-setup           wire the auto-remap git hooks (core.hooksPath) + map (install and update run it)
   ./sc seed-skills         upsert assets/skills/ into the live DB (+ regenerate the seed migration — source repo only)
   ./sc search "<query>" [--max N] [--depth basic|advanced] [--json]
                            web search via the engine API (Tavily; key set in GUI → Scripts → Web Search)

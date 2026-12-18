@@ -284,8 +284,6 @@ class BootPhaseLabelTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(run.ports_mod, "resolve", return_value={}))
             stack.enter_context(mock.patch.object(run, "ensure_worktree"))
             stack.enter_context(mock.patch.object(run, "sync_worktree", sync))
-            stack.enter_context(mock.patch.object(
-                run, "link_worktree_map", return_value=None))
             stack.enter_context(mock.patch.object(run.git_prune, "prune", prune))
             stack.enter_context(mock.patch.object(
                 run.git_prune, "status_line", return_value=None))

@@ -44,7 +44,7 @@ CREATE TABLE shells (
     mandate           TEXT,
     system_prompt     TEXT    NOT NULL,
     current_state     TEXT,
-    connections       TEXT,                          -- RETIRED (B5): authored "where things live" layer; nothing prompted shells to fill it so it sat empty — ## CONNECTIONS is now wholly derived from the dr_* map. Unrendered, unauthored, kept to avoid a table rebuild
+    connections       TEXT,                          -- RETIRED (B5): authored "where things live" layer; nothing prompted shells to fill it so it sat empty. Unrendered, unauthored, kept to avoid a table rebuild
     workspace         TEXT,                          -- RETIRED (B5): superseded by connections (itself since retired); unrendered, unauthored, kept to avoid a table rebuild
 
     lineage_seed      TEXT,
@@ -347,14 +347,10 @@ CREATE TABLE project_shells (
     UNIQUE (project_id, shell_id)
 );
 
--- ── Repo catalogue (dr_*) — VESTIGIAL, transition-only ──────────────────────
--- The map moved to its OWN db (`.sc-state/map.db`, schema in `map_schema.sql`)
--- so engine memory-schema changes never touch it. These definitions remain in
--- shell_db.db for ONE release purely so a pre-split `.sc-state/content.sql`
--- (which still carries `INSERT INTO dr_section …`) can load on a rebuild without
--- erroring. map_repo no longer writes here; map_db.seed_authored() lifts any
--- rows that land here into map.db on the first post-split map. Remove in a later
--- release once all forks have re-snapshotted (dr_section → map_content.sql).
+-- ── Repo catalogue (dr_*) — REMOVED ─────────────────────────────────────────
+-- The repository map is gone; migration 0301 drops these tables. They stay in
+-- this baseline only because earlier migrations (0003) still rebuild
+-- dr_filepath on the way to 0301.
 
 CREATE TABLE dr_repo (
     repo_id        INTEGER PRIMARY KEY,

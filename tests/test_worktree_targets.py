@@ -685,23 +685,14 @@ class LiveSurfacesStillResolveTest(WorktreeFixture):
         self.assertIn("admin_only_engine_state", done.stderr)
         self.assertNotIn("LIVE-INSTANCE-DB", done.stderr)
 
-    def test_map_sql_from_the_worktree_reads_the_live_catalogue(self):
-        mapdb = subprocess.run(
-            [sys.executable,
-             str(self.main / ".super-coder" / "scripts" / "artifact_policy.py"),
-             "path", "map-db"],
-            capture_output=True, text=True, check=True).stdout.strip()
-        Path(mapdb).parent.mkdir(parents=True, exist_ok=True)
-        con = sqlite3.connect(mapdb)
-        con.execute("CREATE TABLE IF NOT EXISTS map_marker (who TEXT)")
-        con.execute("INSERT INTO map_marker VALUES ('LIVE-MAP-DB')")
-        con.commit()
-        con.close()
-        self.addCleanup(Path(mapdb).unlink, missing_ok=True)
-
-        done = run_sc(self.wt, "map-sql", "SELECT who FROM map_marker;")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("LIVE-MAP-DB", done.stdout)
+    def test_removed_map_verbs_are_unknown_commands(self):
+        for verb in ("map", "map-sql", "map-sql-rw", "map-schema",
+                     "map-extractor", "map-setup"):
+            with self.subTest(verb=verb):
+                done = run_sc(self.wt, verb)
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertIn(f"unknown command '{verb}'", done.stderr)
+                self.assertEqual(done.stdout, "")
 
     def test_engine_ref_from_the_worktree_reads_the_full_live_pin(self):
         done = run_sc(self.wt, "engine-ref")

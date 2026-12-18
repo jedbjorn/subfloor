@@ -121,7 +121,7 @@ class SkillLifecycleConvergenceTest(unittest.TestCase):
             rebuild.migrate_mod, "MIGRATIONS_DIR", MIGRATIONS
         ), mock.patch.object(
             rebuild.seed_skills, "apply_retired", return_value=[]
-        ), mock.patch.object(rebuild.map_repo, "main"):
+        ):
             yield
 
     def test_trailing_migration_converges_dirty_database_twice(self) -> None:

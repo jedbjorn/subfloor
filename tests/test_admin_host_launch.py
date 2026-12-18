@@ -139,7 +139,7 @@ class AdminDispatcherTest(unittest.TestCase):
         scripts.mkdir(parents=True)
         shutil.copy2(ENGINE / "scripts" / "dispatch.sh", scripts / "dispatch.sh")
         (scripts / "artifact_policy.py").write_text(
-            "from pathlib import Path\nprint(Path.cwd() / '.sc-state' / 'map.db')\n"
+            "from pathlib import Path\nprint(Path.cwd() / '.sc-state' / 'local' / 'renders')\n"
         )
         (scripts / "run.py").write_text(
             "import json, os, sys\n"

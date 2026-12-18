@@ -13,12 +13,12 @@ real content and the roadmap reflects what's already there. This is the ONE
 legitimate file→DB direction; after it the DB owns content and the flow is
 DB→flat only — re-importing = drift. `<self>` = your shell_id.
 
-## 1. List what exists — from the map, not a blind walk
-```sql
--- the map is its own db: sc map-sql "<query>"
-SELECT path, lang, lines FROM dr_filepath WHERE role='doc' ORDER BY path;
+## 1. List what exists — the tracked docs, not a blind walk
 ```
-These are the repo's real docs (README, `docs/`, `specs/`, guides). NEVER
+git ls-files -- '*.md' '*.mdx' '*.rst'
+```
+These are the repo's real docs (README, `docs/`, `specs/`, guides); git lists
+only tracked files, so ignored scratch and build output stay out. NEVER
 ingest `_sc` dirs — those are OUR render output.
 
 ## 2. Read + classify, with the FnB

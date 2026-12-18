@@ -104,8 +104,6 @@ def armed(stack: ExitStack, tmp: Path, **overrides):
     stack.enter_context(mock.patch.object(
         rebuild.migrate_mod, "migrate", tripwire("migrate")))
     stack.enter_context(mock.patch.object(
-        rebuild.map_repo, "main", tripwire("map_repo.main")))
-    stack.enter_context(mock.patch.object(
         rebuild.backfill_shell_api_keys, "backfill", tripwire("backfill")))
     stack.enter_context(mock.patch.object(
         rebuild.seed_skills, "apply_retired", tripwire("apply_retired")))

@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""The Cartographer flavor is gone; the repository map keeps working.
+"""The Cartographer flavor is gone.
 
 Fresh installs never create one, migration 0300 deletes existing ones and
-strips their flavor, nothing can create, select or grant to the flavor, and
-the map refreshes with no owning shell.
+strips their flavor, and nothing can create, select or grant to the flavor.
 """
 from __future__ import annotations
 
 import io
-import json
 import sqlite3
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,11 +23,7 @@ RETIREMENT = "0300_retire_cartographer.sql"
 for sub in ("scripts", "render"):
     sys.path.insert(0, str(ENGINE / sub))
 
-import artifact_policy  # noqa: E402
 import compose  # noqa: E402
-import map_db  # noqa: E402
-import map_finalize  # noqa: E402
-import map_repo  # noqa: E402
 import run  # noqa: E402
 import shell_factory  # noqa: E402
 import skill as skill_mod  # noqa: E402
@@ -86,7 +79,7 @@ class FreshParityTest(unittest.TestCase):
         self.assertFalse((ENGINE / "templates/shells/cartographer.json").exists())
         self.assertFalse((ENGINE / "templates/shells/cartographer.md").exists())
 
-    def test_fresh_roster_is_nine_shells_without_a_map_owner(self):
+    def test_fresh_roster_is_nine_shells(self):
         import init_fork
         import install
 
@@ -197,79 +190,15 @@ class RenderedGuidanceTest(unittest.TestCase):
                 "system_prompt, user_id, bootstrapped) VALUES (?,?,?,'m','sp',1,0)",
                 (f"S-{flavor}", f"S{flavor}", flavor)).lastrowid
             shell = con.execute("SELECT * FROM shells WHERE shell_id=?", (shell_id,)).fetchone()
-            with self.subTest(flavor=flavor), \
-                    mock.patch.object(compose, "open_map_ro", return_value=None):
+            with self.subTest(flavor=flavor):
                 text = compose.compose_boot(con, shell, user, "0001", 1, launch_mode="host")
                 self.assertNotIn("artographer", text)
                 self.assertNotIn("{{", text)
-                self.assertIn("not mapped — `sc map` builds it", text)
-                self.assertIn("automated hooks keep the map fresh", text)
         for path in (ENGINE / "templates").rglob("*"):
             if path.is_file() and path.suffix in {".md", ".json", ".py"}:
                 with self.subTest(template=str(path.relative_to(ENGINE))):
                     self.assertNotIn("artographer", path.read_text())
         self.assertNotIn("artographer", shell_factory.BESPOKE_TEMPLATE["focus"])
-
-
-class MapStillUsableTest(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        root = Path(self.temp.name)
-        self.live = root / "live"
-        (self.live / "src").mkdir(parents=True)
-        (self.live / "README.md").write_text("# demo\n")
-        (self.live / "src" / "app.py").write_text("print('hi')\n")
-        for command in (["git", "init", "-q", "-b", "main"],
-                        ["git", "add", "."],
-                        ["git", "-c", "user.name=T", "-c", "user.email=t@x.invalid",
-                         "commit", "-qm", "init"]):
-            subprocess.run(command, cwd=self.live, check=True)
-        state = root / "state" / ".sc-state"
-        local = state / "local"
-        # Every map path points into the temp tree; the legacy engine-DB
-        # section import is stubbed so no instance database is even read.
-        for patch in (mock.patch.object(map_repo, "MAP_ROOT", self.live),
-                      mock.patch.object(artifact_policy, "STATE_DIR", state),
-                      mock.patch.object(artifact_policy, "LOCAL_DIR", local),
-                      mock.patch.object(map_db, "MAP_DB_PATH", local / "map" / "map.db"),
-                      mock.patch.object(map_db, "MAP_CONTENT", local / "map" / "content.sql"),
-                      mock.patch.object(map_db, "_legacy_sections", return_value=[])):
-            patch.start()
-            self.addCleanup(patch.stop)
-
-    def test_map_refresh_keeps_authored_rows_and_finalize_needs_no_owner(self):
-        with redirect_stdout(io.StringIO()):
-            first = map_repo.refresh()
-        self.assertEqual(first.files, 2)
-        con = sqlite3.connect(artifact_policy.map_db_path())
-        try:
-            con.execute("UPDATE dr_filepath SET desc='Prints a greeting' WHERE path='src/app.py'")
-            con.execute("UPDATE dr_section SET description='Application source' "
-                        "WHERE path_prefix='src/'")
-            con.commit()
-        finally:
-            con.close()
-        with redirect_stdout(io.StringIO()):
-            second = map_repo.refresh()
-        con = sqlite3.connect(artifact_policy.map_db_path())
-        try:
-            self.assertEqual(con.execute(
-                "SELECT desc FROM dr_filepath WHERE path='src/app.py'").fetchone()[0],
-                "Prints a greeting")
-            self.assertEqual(con.execute(
-                "SELECT description FROM dr_section WHERE path_prefix='src/'").fetchone()[0],
-                "Application source")
-        finally:
-            con.close()
-        with mock.patch.dict("os.environ", {}, clear=True):
-            rows = map_finalize.build_report(second, None)
-        payload = json.loads(map_finalize.render_json(rows))
-        self.assertEqual(
-            [row["key"] for row in payload["rows"]],
-            ["live_map", "authored_sections", "extractor_install",
-             "extractor_source", "admin_handoff"])
-        self.assertNotIn("FAIL", [row["status"] for row in payload["rows"]])
 
 
 if __name__ == "__main__":

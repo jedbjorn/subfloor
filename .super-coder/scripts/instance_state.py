@@ -197,8 +197,6 @@ PRODUCTION_CONSUMERS = (
     StateConsumer(
         "legacy_and_candidate_paths",
         (
-            ".super-coder/scripts/map_db.py",
-            ".super-coder/scripts/map_repo.py",
             ".super-coder/scripts/render_check.py",
             ".super-coder/scripts/state_relocation.py",
         ),

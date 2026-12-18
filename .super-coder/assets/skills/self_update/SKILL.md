@@ -45,7 +45,7 @@ delivery unit here.
    not fork source), pins the new upstream SHA in `.sc-state/engine.ref`
    (prior saved as `engine.ref.prev`), backs up the live DB, applies pending
    migrations in place, syncs the skills catalogue, re-grants common skills,
-   maps the repo, re-snapshots the live state.
+   wires the git hooks, re-snapshots the live state.
    - `sc update --no-fetch` = reconcile against the current working tree
      (offline / dev); engine + `engine.ref` unchanged.
    - Missing-remote error -> `git remote add super-coder <subfloor-url>`.

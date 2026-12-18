@@ -31,8 +31,7 @@ _Recorded with an earlier roster that included a since-removed map shell; a fres
 
 - **A standing team.** A fresh installation seeds nine shells: two Planners,
   four Developers, two Reviewers and one Admin. Their memory and decisions
-  survive sessions. Five flavors are available, including DevOps. Git hooks
-  keep the repository map current without a dedicated shell.
+  survive sessions. Five flavors are available, including DevOps.
 - **Durable browser conversations.** Chats keeps message history, queues,
   exact session resume, Stop/Close controls and read-only Diff review.
   [Continue a conversation](docs/README.md#browser-conversations).

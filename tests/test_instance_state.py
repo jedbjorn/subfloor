@@ -597,7 +597,6 @@ class ProductionSeamInventoryTests(unittest.TestCase):
             ".super-coder/scripts/analytics.py",
             ".super-coder/scripts/init_fork.py",
             ".super-coder/scripts/install.py",
-            ".super-coder/scripts/map_db.py",
             ".super-coder/scripts/models.py",
             ".super-coder/scripts/rebuild.py",
             ".super-coder/scripts/remove.py",

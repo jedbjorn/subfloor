@@ -9,9 +9,9 @@ direct row, a computed hash over a direct row, a launcher-exported runtime fact,
 or a static description of an engine surface. Where the engine does not hold a
 fact it says so or omits the line — it never goes looking.
 
-  project   The pure projector. Reads one engine-DB connection, the optional
-            read-only map DB, the repo root, the fork's declared dev hooks, and
-            the runtime facts the launched shell exported. Raises ContextError
+  project   The pure projector. Reads one engine-DB connection, the repo
+            root, the fork's declared dev hooks, and the runtime facts the
+            launched shell exported. Raises ContextError
             with the HTTP status the API should return.
   render    The six labeled sections as text for model consumption.
   main      `./sc context --task <id> | --work-unit <id> [--json]`, wired
@@ -40,26 +40,6 @@ ONE_LINE = 240            # the same bound `sc mem get flags` renders with
 SECTIONS = ("assignment", "goal", "authority", "blockers", "boundaries", "resources")
 DEV_TOOL_HOOKS = ("deps", "test", "lint", "typecheck")
 GIT_TIMEOUT = 5.0
-
-# Compact purposes for the catalogue tables (the `surface_catalogue` skill has
-# the columns). Tables absent from the map DB are not listed; unknown extra
-# tables are listed without a purpose rather than guessed at.
-MAP_TABLE_PURPOSES = {
-    "dr_repo": "the repo: root, remote, default_branch, file_count, mapped_at",
-    "dr_section": "authored navigation index: name, path_prefix, description",
-    "dr_filepath": "one row per file: path, lang, role, lines, desc (one-line behavior)",
-    "dr_dependency": "manifest dependencies: manager, name, version, source_file",
-    "dr_env": "env-var names from .env example files",
-    "dr_endpoint": "HTTP routes: method, path, handler (semantic; extractor-fed)",
-    "dr_db_table": "product DB tables/views (semantic; extractor-fed)",
-    "dr_db_column": "product DB columns per table (semantic; extractor-fed)",
-    "dr_route": "UI routes: path, kind (semantic; extractor-fed)",
-    "dr_component": "UI components: name, path (semantic; extractor-fed)",
-    "dr_managed_host": "managed hosts the fork declares",
-    "dr_managed_service": "managed services the fork declares",
-    "dr_managed_reference": "references between managed hosts/services",
-}
-SEMANTIC_TABLES = ("dr_endpoint", "dr_db_table", "dr_db_column", "dr_route", "dr_component")
 
 # Developer-lane walls by work-unit disposition. Every command is guidance —
 # the Sprint endpoint revalidates authority and state on the actual call.
@@ -480,29 +460,6 @@ def _worktree(con, caller: dict, runtime: dict, repo_root: Path | None) -> str |
     return str(Path(repo_root) / ".sc-worktrees" / caller["shortname"].lower())
 
 
-def _map_resource(map_con) -> dict:
-    if map_con is None:
-        return {"mapped": False}
-    repo = map_con.execute(
-        "SELECT root, default_branch, mapped_at, file_count FROM dr_repo WHERE repo_id=1"
-    ).fetchone()
-    present = [r[0] for r in map_con.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'dr_%' ORDER BY name")]
-    semantic_empty = []
-    for name in SEMANTIC_TABLES:
-        if name in present and map_con.execute(f"SELECT 1 FROM {name} LIMIT 1").fetchone() is None:
-            semantic_empty.append(name)
-    return {
-        "mapped": bool(repo and repo["root"]),
-        "root": repo["root"] if repo else None,
-        "default_branch": repo["default_branch"] if repo else None,
-        "mapped_at": repo["mapped_at"] if repo else None,
-        "file_count": repo["file_count"] if repo else None,
-        "tables": [{"name": n, "purpose": MAP_TABLE_PURPOSES.get(n)} for n in present],
-        "semantic_empty": semantic_empty,
-    }
-
-
 def _declared_hooks(repo_root: Path | None) -> dict:
     if repo_root is None:
         return {"state": "unavailable", "hooks": []}
@@ -541,7 +498,7 @@ def runtime_from_environment(env=None, run=None) -> dict:
 # -- the projector ------------------------------------------------------------
 
 def project(con, *, task_id: int | None = None, work_unit_id: int | None = None,
-            caller_shell_id: int, map_con=None, repo_root: Path | str | None = None,
+            caller_shell_id: int, repo_root: Path | str | None = None,
             runtime: dict | None = None) -> dict:
     """Six sections from direct relations. Exactly one selector; no writes."""
     if (task_id is None) == (work_unit_id is None):
@@ -594,12 +551,9 @@ def project(con, *, task_id: int | None = None, work_unit_id: int | None = None,
         blockers["dependencies"] = unit["dependencies"]
         blockers["unit_blockers"] = unit["unit_blockers"]
 
-    # Boundaries — only what is known through the selection, caller, runtime,
-    # and map header. An unknown fact is absent, never invented.
-    map_res = _map_resource(map_con)
-    # The live engine root wins: a map built on another host records that
-    # host's path, and Boundaries must render a path that resolves here.
-    root = str(repo_root) if repo_root else map_res.get("root")
+    # Boundaries — only what is known through the selection, caller, and
+    # runtime. An unknown fact is absent, never invented.
+    root = str(repo_root) if repo_root else None
     locations = {"worktree": _worktree(con, caller, runtime, repo_root),
                  "repo_root": root,
                  "shared": f"{root}/shared" if root else None}
@@ -700,13 +654,8 @@ def project(con, *, task_id: int | None = None, work_unit_id: int | None = None,
             sprint_id=sid, lifecycle=sprint["lifecycle"],
             developer=unit["assigned"], caller_is_developer=is_developer)
 
-    # Resources — the catalogue as abbreviated documentation, never a mandate.
+    # Resources — the fork's declared dev hooks.
     resources = {
-        "map": map_res,
-        "map_commands": ['sc map-schema [dr_table]', 'sc map-sql "<read-only query>"'],
-        "map_note": "a resource, not a navigation mandate — grep, direct reads, repository "
-                    "docs, or harness-native search are equally valid; empty semantic "
-                    "tables mean no extractor is wired, not an empty surface",
         "dev_hooks": _declared_hooks(repo_root),
         "dev_hooks_note": "seat and readiness: boot DEV TOOLS; run as `sc <hook>`",
     }
@@ -816,17 +765,6 @@ def render(p: dict) -> str:
     out.append(f"  ({bo['note']})")
 
     out.append("## Resources")
-    m = r["map"]
-    if m.get("mapped"):
-        out.append(f"  repo map: {m['root']} · {m['default_branch'] or '?'} · "
-                   f"mapped {m['mapped_at'] or '?'} · {m['file_count'] or '?'} files")
-        out.append("  tables: " + "; ".join(
-            f"{t['name']} — {t['purpose']}" if t["purpose"] else t["name"] for t in m["tables"]))
-        if m["semantic_empty"]:
-            out.append("  empty semantic tables: " + ", ".join(m["semantic_empty"]))
-    else:
-        out.append("  repo map: not mapped yet (`sc map` builds it)")
-    out.append("  " + " · ".join(r["map_commands"]) + f" — {r['map_note']}")
     hooks = r["dev_hooks"]
     where = f" [declared in {hooks['checkout']}]" if hooks.get("checkout") else ""
     if hooks["hooks"]:

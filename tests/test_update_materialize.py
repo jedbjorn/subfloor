@@ -96,9 +96,9 @@ class EnginePathsCoverageTest(unittest.TestCase):
             f"top-level engine file(s) absent from update.ENGINE_PATHS — forks "
             f"won't receive them on `./sc update`: {missing}")
 
-    def test_map_schema_specifically_present(self):
-        # The file whose omission caused the dos-arch update failure.
-        self.assertIn(".super-coder/map_schema.sql", update.ENGINE_PATHS)
+    def test_removed_map_schema_is_no_longer_materialized(self):
+        # The repo map is gone; an update retires the installed copy.
+        self.assertNotIn(".super-coder/map_schema.sql", update.ENGINE_PATHS)
 
     def test_shadow_specifically_present(self):
         # The dir whose omission broke the Interface on every fresh fork (#59).

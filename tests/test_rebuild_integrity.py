@@ -84,7 +84,7 @@ class RebuildIntegrityTest(unittest.TestCase):
                     REPO_ROOT=tmp,
                     SNAPSHOT=snapshot,
                     SNAPSHOT_LEGACY=tmp / "missing-content.sql",
-                ), mock.patch.object(rebuild.map_repo, "main"):
+                ):
                     self.assertEqual(rebuild.main(["--no-backup"]), 0)
 
                 con = sqlite3.connect(outgoing)
@@ -145,7 +145,7 @@ class RebuildIntegrityTest(unittest.TestCase):
                 REPO_ROOT=tmp,
                 SNAPSHOT=snapshot,
                 SNAPSHOT_LEGACY=tmp / "missing-content.sql",
-            ), mock.patch.object(rebuild.map_repo, "main"):
+            ):
                 self.assertEqual(rebuild.main(["--no-backup"]), 0)
 
             con = sqlite3.connect(outgoing)
@@ -201,7 +201,7 @@ class RebuildIntegrityTest(unittest.TestCase):
                 SNAPSHOT_LEGACY=tmp / "missing-content.sql",
             ), mock.patch.object(
                 rebuild, "backup_dir", return_value=backups
-            ), mock.patch.object(rebuild.map_repo, "main"):
+            ):
                 with self.assertRaises(SystemExit) as ctx:
                     rebuild.main([])
 

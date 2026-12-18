@@ -14,7 +14,7 @@ testing environments, and core Subfloor processes.
 
 ## Discover the real capability
 
-Read the repo map, tracked configuration, declared dev-kit hooks, and current
+Read the repository's docs, tracked configuration, declared dev-kit hooks, and current
 readiness evidence before drafting. Identify:
 
 - the capability and the shells that need it;

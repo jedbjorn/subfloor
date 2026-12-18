@@ -50,8 +50,7 @@ LIVE_DB = instance_state.active_database_path(ENGINE)
 
 def _build_tracked_db(path: Path) -> None:
     """Materialize a DB from authored engine text plus local instance state:
-    content.sql plus the fork skill-retire list. No map step (the dr_* cache
-    isn't part of the mirror) and no touch of the live DB. This is what a fresh
+    content.sql plus the fork skill-retire list. No touch of the live DB. This is what a fresh
     `./sc rebuild` would produce, so its engine skills are always current — the
     mirror is a pure function of the sources about to be committed."""
     con = sqlite3.connect(path)

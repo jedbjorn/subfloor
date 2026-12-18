@@ -531,6 +531,31 @@ class SessionLifecycle(GateCase):
             "GET", "/api/conversations", self.browser.headers())
         self.assertEqual(status, 200, payload)
 
+    def test_dependencies_answer_from_tracked_manifests_without_a_map(self) -> None:
+        import project_dependencies
+
+        with tempfile.TemporaryDirectory() as raw:
+            project = Path(raw) / "project"
+            (project / "web").mkdir(parents=True)
+            (project / "web" / "package.json").write_text(
+                '{"dependencies":{"svelte":"5"}}')
+            ident = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"]
+            for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "init"]):
+                subprocess.run(["git", *ident, *args], cwd=project, check=True,
+                               capture_output=True)
+            with mock.patch.object(project_dependencies, "project_root",
+                                   return_value=(project, None)):
+                status, _, payload = self.json(
+                    "GET", "/api/dependencies", self.browser.headers())
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["dependencies"], [{
+            "manager": "npm", "name": "svelte", "version": "5",
+            "kind": "runtime", "source_file": "web/package.json"}])
+        self.assertIsNone(payload["error"])
+        # The map route is gone with the map.
+        status, _, _ = self.call("GET", "/api/map", self.browser.headers())
+        self.assertEqual(status, 404)
+
     def test_revocation_holds_from_the_next_request(self) -> None:
         headers = self.browser.headers()
         self.assertEqual(self.call("GET", "/api/shells", headers)[0], 200)

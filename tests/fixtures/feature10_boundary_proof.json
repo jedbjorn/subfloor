@@ -54,7 +54,6 @@
       "anchors": [
         "tests/test_engine_sql.py#test_api_down_local_non_admin_is_still_refused",
         "tests/test_mem.py#test_write_lands_on_the_token_shell",
-        "tests/test_map_repo.py#test_declared_work_repo_is_the_map_target",
         "tests/test_sprint_work_dispatch.py#test_armed_pulse_enqueues_every_parallel_ready_lane"
       ]
     },
@@ -68,10 +67,8 @@
     {
       "id": "V09",
       "claim": "Cartographer retains repository-map authority without engine-state authority.",
-      "anchors": [
-        "tests/test_fresh_install_shell_contract.py#test_map_guidance_targets_canonical_local_map_state",
-        "tests/test_map_repo.py#test_declared_work_repo_is_the_map_target"
-      ]
+      "superseded_by_decision": 495,
+      "anchors": []
     },
     {
       "id": "V10",
@@ -144,8 +141,7 @@
       "tests/test_mem.py",
       "tests/test_role_aware_boot_contract.py",
       "tests/test_fresh_install_shell_contract.py",
-      "tests/test_flavor_skill_packs.py",
-      "tests/test_map_repo.py"
+      "tests/test_flavor_skill_packs.py"
     ],
     "full": "./sc test tests/ -q",
     "verify": "./sc verify",

@@ -427,7 +427,7 @@ class SprintSnapshotRebuildTest(unittest.TestCase):
             snapshot, "require_admin"
         ), mock.patch.object(
             snapshot.artifact_policy, "prepare_local_state", return_value=[]
-        ), mock.patch.object(snapshot, "snapshot_map"):
+        ):
             self.assertEqual(snapshot.main(), 0)
 
         with mock.patch.dict("os.environ", SC_SANDBOX=""), mock.patch.multiple(
@@ -439,7 +439,7 @@ class SprintSnapshotRebuildTest(unittest.TestCase):
             SNAPSHOT_LEGACY=self.root / "missing-legacy.sql",
         ), mock.patch.object(
             rebuild.artifact_policy, "prepare_local_state", return_value=[]
-        ), mock.patch.object(rebuild.map_repo, "main"):
+        ):
             self.assertEqual(rebuild.main(["--no-backup"]), 0)
 
     def assert_roundtrip(self, *, armed: bool) -> None:

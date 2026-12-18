@@ -14,11 +14,6 @@ one acted on and the main-checkout marker never is.
 One test per verb, named after it, so an issue can cite
 ``tests/test_caller_root_resolution.py::<Class>::test_<verb>``.
 
-The dr_* catalogue is the deliberate exception (decision #429): it is
-live-instance state whose subject is the install's main line, so ``map``,
-``map-setup`` and ``map finalize`` from a worktree map the LIVE root and say so
-(``CatalogueSubjectTest``); only an extractor candidate path is caller-resolved.
-
 The engine under test is copied from this checkout; the fixture never reads a
 live ``instance.json`` and runs with the ambient engine environment scrubbed
 and a private XDG state home.
@@ -87,7 +82,6 @@ class _RecordingApi(BaseHTTPRequestHandler):
 
     requests: list[tuple[str, str, object]] = []
     context: dict = {}
-    whoami: dict = {}
 
     def _reply(self, payload: dict) -> None:
         body = json.dumps(payload).encode()
@@ -101,8 +95,6 @@ class _RecordingApi(BaseHTTPRequestHandler):
         type(self).requests.append(("GET", self.path, None))
         if urlparse(self.path).path == "/_sc/context":
             return self._reply(type(self).context)
-        if urlparse(self.path).path == "/_sc/mem/whoami":
-            return self._reply(type(self).whoami)
         return self._reply({})
 
     def do_POST(self):
@@ -211,20 +203,9 @@ class CallerRootFixture(unittest.TestCase):
     def assert_ok(self, done: subprocess.CompletedProcess) -> None:
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
-    def map_repo_row(self) -> tuple[str, set[str]]:
-        db = self.main / ".sc-state" / "local" / "map" / "map.db"
-        con = sqlite3.connect(db)
-        try:
-            root = con.execute("SELECT root FROM dr_repo WHERE repo_id=1").fetchone()[0]
-            paths = {row[0] for row in con.execute("SELECT path FROM dr_filepath")}
-        finally:
-            con.close()
-        return root, paths
-
     def start_api(self, context: dict | None = None) -> str:
         _RecordingApi.requests = []
         _RecordingApi.context = context or {}
-        _RecordingApi.whoami = {}
         server = ThreadingHTTPServer(("127.0.0.1", 0), _RecordingApi)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -553,173 +534,6 @@ class TransferOperandTest(CallerRootFixture):
         self.remote_run.assert_not_called()
 
 
-class CatalogueSubjectTest(CallerRootFixture):
-    """The dr_* catalogue maps the install's main line, never the caller
-    (decision #429): a worktree run maps the live root and names that first."""
-
-    def notice(self, verb: str) -> str:
-        return (f"sc {verb}: the catalogue is one shared index of the main checkout, "
-                f"not of this worktree; mapping {self.main} (main@")
-
-    def mapped(self) -> tuple[str, set[str], str]:
-        db = self.main / ".sc-state" / "local" / "map" / "map.db"
-        con = sqlite3.connect(db)
-        try:
-            root, at = con.execute(
-                "SELECT root, mapped_at FROM dr_repo WHERE repo_id=1").fetchone()
-            paths = {row[0] for row in con.execute("SELECT path FROM dr_filepath")}
-        finally:
-            con.close()
-        return root, paths, at
-
-    def describe(self, path: str, desc: str) -> None:
-        con = sqlite3.connect(self.main / ".sc-state" / "local" / "map" / "map.db")
-        try:
-            con.execute("UPDATE dr_filepath SET desc=? WHERE path=?", (desc, path))
-            con.commit()
-        finally:
-            con.close()
-
-    def desc_of(self, path: str) -> str | None:
-        con = sqlite3.connect(self.main / ".sc-state" / "local" / "map" / "map.db")
-        try:
-            row = con.execute("SELECT desc FROM dr_filepath WHERE path=?", (path,)).fetchone()
-        finally:
-            con.close()
-        return row[0] if row else None
-
-    def setUp(self):
-        self.assert_ok(self.sc(self.main, "map"))
-
-    def test_map(self):
-        """#1354: from a worktree the live root is mapped and the confusion named."""
-        done = self.sc(self.wt, "map", cwd=self.wt / "sub")
-        self.assert_ok(done)
-        first = done.stderr.splitlines()[0]
-        self.assertTrue(first.startswith(self.notice("map")), done.stderr)
-        self.assertTrue(first.endswith(f") instead of {self.wt}."), first)
-        self.assertNotIn("behind", first)
-        root, paths, _ = self.mapped()
-        self.assertEqual(root, str(self.main))
-        self.assertIn("main_only.txt", paths)
-        self.assertNotIn("wt_only.txt", paths)
-
-    def test_map_notice_names_staleness(self):
-        """The live root's staleness comes from its existing refs (no fetch)."""
-        tree = git(self.main, "rev-parse", "HEAD^{tree}")
-        ahead = git(self.main, "commit-tree", tree, "-p", "HEAD", "-m", "upstream")
-        git(self.main, "branch", "fixture-upstream", ahead)
-        git(self.main, "branch", "--set-upstream-to=fixture-upstream", "main")
-        self.addCleanup(git, self.main, "branch", "-D", "fixture-upstream")
-        self.addCleanup(git, self.main, "branch", "--unset-upstream", "main")
-        done = self.sc(self.wt, "map")
-        self.assert_ok(done)
-        self.assertIn(", behind fixture-upstream by 1) instead of", done.stderr)
-
-    def test_map_notice_expands_a_home_relative_work_repo(self):
-        """The notice resolves `~/…` like install.work_repo(), so it names the
-        tree map_repo.py scans rather than falling back to the main checkout."""
-        work = self.home / "workrepo"
-        write(work / "work_only.txt", "work\n")
-        git(work, "init", "-q", "-b", "trunk")
-        git(work, "add", "-A")
-        git(work, "commit", "-qm", "work repo")
-        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
-        config = self.main / ".super-coder" / "instance.json"
-        self.assertFalse(config.exists())
-        config.write_text(json.dumps({"work_repo": " ~/workrepo "}))
-        self.addCleanup(config.unlink, missing_ok=True)
-        done = self.sc(self.wt, "map")
-        self.assert_ok(done)
-        first = done.stderr.splitlines()[0]
-        self.assertTrue(first.startswith(
-            "sc map: the catalogue is one shared index of this install's declared "
-            f"work repo, not of this worktree; mapping {work} (trunk@"), first)
-        self.assertEqual(self.mapped()[0], str(work))
-
-    def test_map_auto(self):
-        _, _, before = self.mapped()
-        silent = self.sc(self.wt, "map", "--auto")
-        self.assert_ok(silent)
-        self.assertEqual((silent.stdout, silent.stderr), ("", ""))
-        self.assertEqual(self.mapped()[2], before)
-        time.sleep(1.1)  # mapped_at has one-second resolution
-        refreshed = self.sc(self.main, "map", "--auto")
-        self.assert_ok(refreshed)
-        self.assertIn("map_repo:", refreshed.stdout)
-        self.assertEqual(refreshed.stderr, "")
-        self.assertNotEqual(self.mapped()[2], before)
-
-    def test_map_authored_descriptions_survive_worktree_map(self):
-        self.describe("main_only.txt", "Cartographer-authored description")
-        self.assert_ok(self.sc(self.wt, "map"))
-        self.assertEqual(self.desc_of("main_only.txt"), "Cartographer-authored description")
-
-    def test_map_finalize(self):
-        self.describe("main_only.txt", "Cartographer-authored description")
-        done = self.sc(self.wt, "map", "finalize", "--json")
-        self.assertTrue(done.stderr.startswith(self.notice("map finalize")), done.stderr)
-        rows = {row["key"]: row for row in json.loads(done.stdout)["rows"]}
-        self.assertFalse([e for e in rows["live_map"]["evidence"]
-                          if "repo identity mismatch" in e], rows["live_map"])
-        root, paths, _ = self.mapped()
-        self.assertEqual(root, str(self.main))
-        self.assertNotIn("wt_only.txt", paths)
-        self.assertEqual(self.desc_of("main_only.txt"), "Cartographer-authored description")
-
-    def test_map_setup(self):
-        done = self.sc(self.wt, "map-setup", SC_API_TOKEN="fixture-shell-token")
-        self.addCleanup(git, self.main, "config", "--unset", "core.hooksPath")
-        self.assert_ok(done)
-        self.assertTrue(done.stderr.startswith(self.notice("map-setup")), done.stderr)
-        root, paths, _ = self.mapped()
-        self.assertEqual(root, str(self.main))
-        self.assertNotIn("wt_only.txt", paths)
-        self.assertEqual(git(self.wt, "config", "--get", "core.hooksPath"),
-                         str(self.main / ".super-coder" / "hooks"))
-        helped = self.sc(self.wt, "map-setup", "--help")
-        self.assert_ok(helped)
-        self.assertEqual(helped.stderr, "")
-
-    def test_map_admin_seat(self):
-        done = self.sc(self.main, "map")
-        self.assert_ok(done)
-        self.assertEqual(done.stderr, "")
-        self.assertEqual(self.mapped()[0], str(self.main))
-
-    def test_map_extractor(self):
-        """Admin installs from the main checkout; the candidate path is
-        caller-resolved and the install is the live one. A worktree shell is
-        refused even when it declares itself Admin."""
-        body = ("def extract(con, repo_root, cfg):\n"
-                "    return 'scanned ' + str(repo_root)\n")
-        draft_dir = self.wt / ".sc-state" / "map_extractors"
-        write(draft_dir / "rootprobe.py", body)
-        self.addCleanup(shutil.rmtree, draft_dir, ignore_errors=True)
-        base = self.start_api()
-        _RecordingApi.whoami = {"flavor": "dev"}
-        refused = self.sc(self.wt, "map-extractor", "install", "rootprobe.py",
-                          cwd=draft_dir, SC_SHELL_FLAVOR="admin",
-                          SC_SHELL_WORKTREE=str(self.wt), SC_API_BASE=base,
-                          SC_API_TOKEN="fixture-dev-token")
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("only the launched Admin", refused.stderr)
-        installed = self.main / ".sc-state" / "map_extractors" / "rootprobe.py"
-        self.assertFalse(installed.exists())
-
-        write(installed, body)
-        self.addCleanup(installed.unlink, missing_ok=True)
-        _RecordingApi.whoami = {"flavor": "admin"}
-        done = self.sc(self.main, "map-extractor", "install", "rootprobe.py",
-                       cwd=installed.parent, SC_SHELL_WORKTREE=str(self.main),
-                       SC_API_BASE=base, SC_API_TOKEN="fixture-admin-token")
-        self.assert_ok(done)
-        self.assertIn(f"installed: {installed}", done.stdout)
-        mapped = self.sc(self.main, "map")
-        self.assert_ok(mapped)
-        self.assertIn(f"rootprobe: scanned {self.main}", mapped.stdout)
-
-
 class SourceCallerEngineTest(unittest.TestCase):
     """Source-repository verbs that run the CALLER's tracked engine."""
 
@@ -773,10 +587,10 @@ class DispatcherClassificationTest(unittest.TestCase):
     """The dispatcher exports the caller identity to project verbs only."""
 
     DISPATCH = (ENGINE / "scripts" / "dispatch.sh").read_text()
-    PROJECT = ("visual-qa", "map-extractor", "context", "sprint", "mem",
+    PROJECT = ("visual-qa", "context", "sprint", "mem",
                "skill", "job", "actions-artifacts", "vm", "remote")
     LIVE = ("install", "update", "rollback", "rebuild", "migrate", "snapshot", "render",
-            "remove", "eject", "sql", "map-sql", "map-setup", "models", "analytics",
+            "remove", "eject", "sql", "models", "analytics",
             "boot", "run", "make-cleanup")
 
     def arm(self, verb: str) -> str:
@@ -795,10 +609,6 @@ class DispatcherClassificationTest(unittest.TestCase):
         for verb in self.LIVE:
             with self.subTest(verb=verb):
                 self.assertNotIn("sc_project_env", self.arm(verb))
-
-    def test_catalogue_arms_never_export(self):
-        block = self.DISPATCH.split("\n  map)", 1)[1].split("\n  map-setup)", 1)[0]
-        self.assertNotIn("sc_project_env", block)
 
     def test_inherited_identity_is_cleared_before_dispatch(self):
         head = self.DISPATCH.split("sc_invocation_cwd=", 1)[0]

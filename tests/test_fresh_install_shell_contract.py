@@ -35,19 +35,6 @@ class FreshInstallShellContractTest(unittest.TestCase):
         ).read_text()
         self.assertNotIn("./sc mem", dogfood)
 
-    def test_map_guidance_targets_canonical_local_map_state(self) -> None:
-        # The Cartographer procedure is retired; the extractor reference and
-        # the user guide carry the map's local-state locations instead.
-        extractors = (
-            ROOT / ".super-coder" / "templates" / "map_extractors" / "README.md"
-        ).read_text()
-        guide = (ROOT / "docs" / "README.md").read_text()
-        self.assertIn("`.sc-state/map_extractors/<name>.py`", extractors)
-        self.assertIn("`.sc-state/local/map/config.json`", extractors)
-        self.assertIn("`.sc-state/local/map/config.json`", guide)
-        self.assertNotIn("SC_ROOT", extractors)
-        self.assertFalse(
-            (ROOT / ".super-coder" / "templates" / "shells" / "cartographer.md").exists())
 
 if __name__ == "__main__":
     unittest.main()

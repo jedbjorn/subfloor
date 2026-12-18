@@ -108,8 +108,7 @@ class BoundaryRenderingTest(unittest.TestCase):
 
         self.assertIn("## DATA BOUNDARIES", rendered)
         self.assertIn("`sc mem`", boundary)
-        self.assertIn("`sc map-schema`", boundary)
-        self.assertIn("`sc map-sql`", boundary)
+        self.assertNotIn("sc map", boundary)
         self.assertIn("app code, migrations", boundary)
         self.assertIn("app database connection", boundary)
         self.assertIn("Engine maintenance variables are not given to this shell; the "
@@ -413,17 +412,11 @@ class SkillSplitTest(unittest.TestCase):
 
         dispatch = (ENGINE / "scripts" / "dispatch.sh").read_text()
         self.assertNotIn('sc sql "<query>"', dispatch)
-        self.assertIn('sc map-sql "<query>"', dispatch)
+        self.assertNotIn("sc map", dispatch)
 
         dogfood = (ENGINE / "scripts" / "seed_dogfood.py").read_text()
         self.assertNotIn("shell_db.db", dogfood)
         self.assertNotIn("schema.sql", dogfood)
-        extractor_help = (
-            ENGINE / "templates" / "map_extractors" / "README.md"
-        ).read_text()
-        self.assertNotIn("SC_ROOT", extractor_help)
-        self.assertNotIn("SC_ENGINE_DIR", extractor_help)
-        self.assertNotIn("SC_SHELL_WORKTREE", extractor_help)
 
 
 if __name__ == "__main__":

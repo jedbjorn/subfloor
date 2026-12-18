@@ -4,8 +4,7 @@ Shells can diagnose the live application PostgreSQL database through the host
 broker. Operators can opt into repair access with `db.access_mode: read_write`.
 The default remains `read_only`; the configured PostgreSQL role determines the
 database privileges. Credentials stay on the host.
-Subfloor's own SQLite memory and repository map use their existing `sc mem`
-and `sc map-*` interfaces.
+Subfloor's own SQLite memory uses its existing `sc mem` interface.
 
 ## Shell commands
 

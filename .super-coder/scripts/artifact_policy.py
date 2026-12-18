@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import sqlite3
 import sys
 from contextlib import contextmanager
 from fcntl import LOCK_EX, LOCK_UN, flock
@@ -86,30 +85,6 @@ def render_root() -> Path:
     return LOCAL_DIR / "renders"
 
 
-def map_db_path() -> Path:
-    return LOCAL_DIR / "map" / "map.db"
-
-
-def map_content_path() -> Path:
-    return LOCAL_DIR / "map" / "content.sql"
-
-
-def map_config_path() -> Path:
-    return LOCAL_DIR / "map" / "config.json"
-
-
-def map_extractor_receipts_dir() -> Path:
-    return LOCAL_DIR / "map" / "extractor-receipts"
-
-
-def map_extractor_install_lock_path() -> Path:
-    return LOCAL_DIR / "map" / ".extractor-install.lock"
-
-
-def map_extractor_status_path() -> Path:
-    return LOCAL_DIR / "map" / "extractor-status.json"
-
-
 def retired_skills_path() -> Path:
     return LOCAL_DIR / "skills_retired.json"
 
@@ -148,24 +123,6 @@ def _copy_file_once(source: Path, destination: Path) -> bool:
     return True
 
 
-def _backup_sqlite_once(source: Path, destination: Path) -> bool:
-    if destination.exists() or not source.exists() or source == destination:
-        return False
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    tmp = destination.with_name(destination.name + ".migrating")
-    tmp.unlink(missing_ok=True)
-    src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
-    dst = sqlite3.connect(tmp)
-    try:
-        src.backup(dst)
-        dst.commit()
-    finally:
-        dst.close()
-        src.close()
-    tmp.replace(destination)
-    return True
-
-
 def prepare_local_state() -> list[Path]:
     """Copy old tracked state into local mode once, without deleting the source.
 
@@ -180,26 +137,6 @@ def prepare_local_state() -> list[Path]:
     for source, destination in pairs:
         if _copy_file_once(source, destination):
             copied.append(destination)
-    return copied + prepare_map_state()
-
-
-def prepare_map_state() -> list[Path]:
-    """Localize only the derived map artifacts.
-
-    The map never needs the engine snapshot, whose path resolves through the
-    owner-private instance namespace — intentionally unreadable from sandbox
-    seats. Map callers use this so that boundary cannot block a refresh.
-    """
-    copied: list[Path] = []
-    pairs = [
-        (STATE_DIR / "map_content.sql", map_content_path()),
-        (STATE_DIR / "map.config.json", map_config_path()),
-    ]
-    for source, destination in pairs:
-        if _copy_file_once(source, destination):
-            copied.append(destination)
-    if _backup_sqlite_once(STATE_DIR / "map.db", map_db_path()):
-        copied.append(map_db_path())
     return copied
 
 
@@ -224,15 +161,12 @@ def main(argv: list[str]) -> int:
         paths = {
             "content": content_path,
             "renders": render_root,
-            "map-db": map_db_path,
-            "map-content": map_content_path,
-            "map-config": map_config_path,
             "skills-retired": retired_skills_path,
         }
         resolver = paths.get(argv[1])
         if resolver is None:
             raise ArtifactPolicyError(
-                "usage: sc artifact-mode path <content|renders|map-db|map-content|map-config|skills-retired>"
+                "usage: sc artifact-mode path <content|renders|skills-retired>"
             )
         print(resolver())
         return 0

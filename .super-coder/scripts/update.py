@@ -34,7 +34,7 @@ Flow:
        new/changed engine skills reach the fork without a rebuild, while
        project-local skills are left intact.
     7. re-grant common skills to every flavor pack + Bespoke shell.
-    8. wire the auto-remap hooks + map the repo + snapshot the (live) state.
+    8. wire the git hooks + snapshot the (live) state.
     9. only after every step succeeds, atomically publish the new `engine.ref`.
 
 Then review + commit (only `.sc-state/` — content.sql + engine.ref — moves; the
@@ -160,7 +160,7 @@ def git(
 def run_script(name: str, *, update_target_ref: str | None = None) -> None:
     # update maintains the instance itself: its children run as the engine,
     # not as whichever launched shell's token the operator's terminal carries
-    # (engine_identity.engine_internal_env), so map-setup runs the owner bridge.
+    # (engine_identity.engine_internal_env), so map_setup.py runs the owner bridge.
     import engine_identity  # lazy: update.py is also copied standalone
 
     env = engine_identity.engine_internal_env()
@@ -194,8 +194,8 @@ def run_update_compat() -> None:
     """Finish a partially adopted legacy update before reconciliation.
 
     The first old-updater adoption reaches this script through the freshly
-    materialized map-setup process. This early call covers recovery when that
-    legacy run materialized the new floor but stopped before map setup: the next
+    materialized map_setup.py process. This early call covers recovery when that
+    legacy run materialized the new floor but stopped before that step: the next
     invocation completes the bridge before doing any other update work.
     """
     script = ENGINE / "scripts" / "update_compat.py"
@@ -1911,7 +1911,7 @@ def reconcile_under_cutover(
     """Reconcile the new floor while relocation ownership is still held."""
     refresh_installed_brokers()
     reconcile_database()
-    print("→ wire map automation + map the repo")
+    print("→ wire the git hooks")
     run_script("map_setup.py", update_target_ref=target_sha)
     print("→ snapshot the live state")
     snapshot_under_cutover()
