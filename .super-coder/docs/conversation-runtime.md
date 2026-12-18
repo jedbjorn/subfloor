@@ -73,6 +73,108 @@ leads. A failure to signal never fails the committed close; it is printed and
 left to the reaper. Closing is unconditional: a live turn does not block it, and
 `state` may only ever be changed to `closed`.
 
+## Live steering: messages sent during a running turn
+
+Decision #496. There is no setting: a message queued while a Codex turn runs
+is delivered into that turn with the app-server's `turn/steer`
+(`threadId`, `expectedTurnId` = the run's native turn, `input`,
+`clientUserMessageId`), instead of waiting for the next turn. Nothing is
+interrupted or cancelled; Stop and Close are unchanged. Other harnesses have
+no `live_steering` capability and keep the queue.
+
+- **Who sends it.** A commit wake only raises a flag on each live run; the
+  run's own worker reads the queue and calls the harness, outside any
+  transaction, at most every 0.1 s even when the stream is silent. One shell's
+  harness never holds up another's.
+- **What may join.** Queued messages are read oldest first, and only when
+  the running turn is this broker's exact native turn, not a compaction, not
+  stopping, not recovered or a continuation, the chat is not closing, the shell
+  is not Admin, and no compaction is waiting for its re-ground line. Operator
+  prompts join. An engine wake turn joins only when every fact it carries is a
+  job/run outcome from the runs ledger (`runs.message_id`), still open and not
+  on a busy retry, and the shell has no live terminal seat (#424).
+- **PR event notices wait without blocking.** A notice is known by provenance,
+  never by text: an engine turn whose every wake fact is a `notification`
+  keyed `pr-transition:` by the PR watcher. It stays queued until the turn
+  ends (#458) and is passed over, so the operator message or job result
+  behind it still joins the running turn, however many notices wait. At the
+  boundary the notices run in their own order, each once. Every other message that may not join (a
+  manual compact request, a message refused or returned before, a delivery
+  in doubt, any other wake) holds every later one back, so order is kept.
+- **Accepted is not read.** Codex answers `turn/steer` as soon as it queues
+  the input; the turn reads it only at its next model request, and a turn
+  stopped first never does (Codex 0.155.1, job 614). So an answer naming the
+  expected turn only reserves the message: the steer is `acknowledged`, the
+  message stays `queued` and its outbox row `claimed` (lease expiry never
+  re-queues it), and the next queued message may follow it.
+- **Read.** The proof is the turn's own `userMessage` item carrying the
+  steer's client id (`clientUserMessageId`, stored as `client_ref`): live from
+  the stream, or from `thread/read` of the exact turn when it ends. Item ids
+  are not used (they differ between the stream and history on 0.146.1); text
+  is not used (repeated text is told apart by client id). Then the message
+  goes `queued → running`, its outbox row is closed (`cancelled`, with
+  `last_error` naming the run), the steer is `delivered`, and a
+  `message.steered` event places it in the transcript where the turn read it.
+  It ends with the run's outcome, Stop included. It is never sent again: a
+  client id is used once, since Codex runs a repeated one twice.
+- **Stop before the read.** When the turn ends, a steer not yet read is
+  settled from the exact turn's `thread/read` record. Only a complete record
+  proves absence: the turn finished (`completed`, `interrupted` or `failed`),
+  its items are listed in full, it is the thread's latest turn, every input
+  has a client id, the first is the run's own trigger, and no other turn holds
+  the id. Then the message goes back to `pending` exactly as Stop leaves any
+  queued follow-up: it starts a later turn once, in order, and is never
+  steered again; a job result's wake stays `enqueued` for that turn.
+- **Refused or unsupported.** An error answer (turn ended, wrong turn,
+  method not found) puts the message back to `pending` and marks the steer
+  `declined`; it starts the next turn as before. The run stops offering
+  messages for the rest of its turn, so a refusal never repeats.
+- **In doubt.** A lost or timed-out answer, or one naming another turn,
+  leaves the steer `sending` with the outbox row `claimed`; later messages
+  wait behind it. It is settled like an unread one: read → delivered;
+  absent from a complete record → queued once. With no usable record
+  (unreadable, still running, a summary view, inputs without client ids, a
+  later turn) an unread steer is never replayed: the message is `failed`
+  with a `message.steer.failed` line and the transcript's Retry. A broker
+  that dies meanwhile leaves the same record to the recovering broker or to
+  the run's finish.
+- **Close.** Close cancels every queued message, held steers included, at
+  once; nothing the turn later reads or leaves unread is revived.
+- **Busy writers.** The worker keeps what it proved (read or unread) for
+  each steer until the run ends. A read seen live joins the run's ordered
+  event queue: it is committed before, or in the same transaction as,
+  anything the turn said after it, however long a busy SQLite writer holds
+  the queue back; the message is never sent twice. A write still lost when the
+  turn ends is applied in the transaction that ends the run, on every
+  terminal path (an error finish included), so a proof never turns into a
+  failure, a lost return or a blocked wake.
+- **Wake receipts.** A job result's wake is consumed by the run whose turn
+  read it, recorded in the same transaction that ends that run. For the
+  run's own trigger the proof is the exact turn's recorded prompt (Codex
+  `thread/read`), read outside any transaction and recorded by the finish;
+  nothing is recorded without it.
+- **Transcript pages.** A reply belongs to the latest user message before it
+  in its run (the trigger or a steered message) and appears on that message's
+  page, so a long steered turn's replies are on exactly one page each. Pages
+  stay by message id, within the usual turn and byte budgets. The default
+  page also shows the prompt that owns the newest reply when it is older
+  than the page's oldest one (a notice that waited while later messages
+  joined the turn runs last): one prompt more at most. The cursor names it,
+  so older pages leave out just that one, and the byte budget drops it last.
+  A `message.steer.failed` line stays with its message whatever page the run
+  it was sent into is on. The page merges an older page by event order, since
+  a steered message sits where its turn read it, between newer items, and
+  moves a drawn message to its new place when a turn takes it (moves are
+  placed from the end of the page, so messages one request read together
+  keep their order). A reply that arrived live for a prompt older than the
+  loaded window is on an older page too: loading it then takes one fresh
+  window, which shows that reply with its prompt, and reloads as many older
+  pages as were open. Any other repeat is refused as a conflict. Stream
+  events that arrive while a fresh window is read are held (2048 at most)
+  and replayed past the sequence the window reaches, so a reply that ends
+  during the read still shows its last text and its turn still ends; more
+  than that reopens the stream from the window.
+
 ## A lingering process is background work, not a bug
 
 A harness can emit its `result` and keep working — background tasks, a long

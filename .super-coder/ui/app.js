@@ -5124,6 +5124,9 @@ const CHAT_PR_POLL_MS = 15000;   // PR discovery itself runs once a minute
 const CHAT_MODES = ["chat", "diff"];
 const CHAT_TRANSCRIPT_PAGE_TURNS = 20;
 const CHAT_TRANSCRIPT_MAX_PAGES = 5;
+// Stream events held while a fresh transcript read is in flight, replayed
+// past the snapshot it returns; more than this resumes the stream instead.
+const CHAT_RECONCILE_REPLAY_MAX = 2048;
 let chatRouteShell = "";
 let chatRouteConversation = "";
 let chatRouteMode = "chat";
@@ -6124,6 +6127,7 @@ function chatOpenStream(
     "message.accepted", "session.started", "run.started",
     "assistant.delta", "tool.started", "tool.completed", "permission.requested",
     "input.requested", "usage", "context.compacted", "message.reground",
+    "message.steered", "message.steer.failed",
     "compaction.requested", "compaction.failed", "compaction.not_reported",
     "run.completed", "run.resumed", "run.failed",
     "run.interrupt.requested", "run.interrupted", "run.unknown",
@@ -7198,6 +7202,11 @@ function chatCreateTranscriptState(snapshot) {
     nodes: new Map(),
     dirty: new Set(items.keys()),
     evicted: new Set(),
+    // Items whose place in the order changed after they were drawn (a
+    // message the running turn took moves to where it took it).
+    moved: new Set(),
+    // Items this window received from the live stream, not from a page.
+    liveIds: new Set(),
     fullBuild: true,
     hiddenDirty: false,
     frame: null,
@@ -7218,33 +7227,49 @@ function chatTranscriptEvictPage(state, index) {
   for (const id of page.itemIds) {
     state.items.delete(id);
     state.dirty.delete(id);
+    state.moved.delete(id);
+    state.liveIds.delete(id);
     state.evicted.add(id);
   }
 }
 
+function chatTranscriptCompare(items) {
+  return (left, right) => {
+    const a = items.get(left);
+    const b = items.get(right);
+    return Number(a.order_sequence) - Number(b.order_sequence)
+      || left.localeCompare(right);
+  };
+}
+
+// Pages bound what is loaded and unloaded; the order shown is the event
+// order. A message a running turn took sits where the turn took it, so an
+// older page may hold items that belong between newer ones (decision #496).
 function chatTranscriptRebuildOrder(state) {
-  state.order = state.pages.flatMap((page) => page.itemIds);
+  state.order = state.pages.flatMap((page) => page.itemIds)
+    .sort(chatTranscriptCompare(state.items));
 }
 
 function chatMergeOlderTranscriptPage(state, snapshot) {
   if (snapshot.conversation_id !== state.conversationId)
     throw new Error("Transcript conversation identity changed.");
   const incoming = chatTranscriptPageItems(snapshot);
-  const incomingOrder = [...incoming.keys()].sort((left, right) => {
-    const a = incoming.get(left);
-    const b = incoming.get(right);
-    return Number(a.order_sequence) - Number(b.order_sequence)
-      || left.localeCompare(right);
-  });
+  const incomingOrder = [...incoming.keys()].sort(
+    chatTranscriptCompare(incoming));
   if (!incomingOrder.length)
     throw new Error("Transcript history page was empty.");
-  if (incomingOrder.some((id) => state.items.has(id)))
-    throw new Error("Transcript history page overlaps loaded turns.");
-  const currentFirst = state.items.get(state.order[0]);
-  const incomingLast = incoming.get(incomingOrder.at(-1));
-  if (currentFirst && Number(incomingLast.order_sequence)
-      >= Number(currentFirst.order_sequence))
-    throw new Error("Transcript history page is out of order.");
+  const overlap = incomingOrder.filter((id) => state.items.has(id));
+  if (overlap.length) {
+    // Only an item that arrived live after this window was read (a reply
+    // owned by an older prompt) is a recognised overlap: a fresh window
+    // places it. Anything else is a real identity conflict.
+    const live = overlap.every((id) => state.liveIds.has(id));
+    const error = new Error(live
+      ? "Transcript history page repeats a live item."
+      : "Transcript history page overlaps loaded turns.");
+    error.liveOverlap = live;
+    throw error;
+  }
   for (const [id, item] of incoming) {
     state.items.set(id, item);
     state.dirty.add(id);
@@ -7272,6 +7297,7 @@ function chatTrackLiveTranscriptItem(state, itemId, startsTurn = false) {
     state.pages.push(page);
   }
   if (!page.itemIds.includes(itemId)) page.itemIds.push(itemId);
+  state.liveIds.add(itemId);
   while (state.pages.length > CHAT_TRANSCRIPT_MAX_PAGES) {
     chatTranscriptEvictPage(state, 0);
     state.pendingPrepend = true;
@@ -7283,6 +7309,7 @@ function chatTrackLiveTranscriptItem(state, itemId, startsTurn = false) {
 function chatTranscriptItemNode(item, conversation, retry) {
   if (item.kind === "activity") {
     const activity = chatBubble("activity", item.label || item.activity_type);
+    activity.dataset.itemId = item.item_id;
     if (item.activity_type === "context.compacted") {
       // The marker: a full-width rule in the transcript, so a compaction is
       // never mistaken for an ordinary activity line.
@@ -7315,6 +7342,8 @@ function chatTranscriptItemNode(item, conversation, retry) {
     item.segment,
     Boolean(item.context_measured),
   );
+  // The item's key, so the page can be checked against the transcript API.
+  node.dataset.itemId = item.item_id;
   if (item.kind === "user" && item.state === "failed") {
     const button = el("button", {
       className: "chat-retry",
@@ -7406,7 +7435,7 @@ function chatUpdateTranscriptHistoryControl(transcript, state, loadOlder) {
     ? "Loading earlier messages…"
     : state.olderError ? "Retry earlier messages" : "Load earlier messages";
   control.title = state.olderError?.message || "";
-  control.onclick = loadOlder;
+  control.onclick = () => loadOlder();
   transcript.insertBefore(control, transcript.firstChild);
 }
 
@@ -7472,6 +7501,7 @@ function chatFlushTranscript(
     transcript.replaceChildren(...nodes);
     state.fullBuild = false;
     state.dirty.clear();
+    state.moved.clear();
   } else {
     for (const id of state.evicted) {
       state.nodes.get(id)?.remove();
@@ -7480,26 +7510,34 @@ function chatFlushTranscript(
     state.evicted.clear();
     if (state.order.length && state.nodes.size === 0)
       transcript.querySelector(".chat-empty")?.remove();
-    for (const id of state.order) {
-      if (!state.dirty.has(id)) continue;
-      const item = state.items.get(id);
+    // Placed from the end: each new or moved node goes straight before the
+    // node that follows it in order, which is already where it belongs, so a
+    // batch of moves (two steered messages read in one frame) cannot place
+    // one against a node that is itself about to move.
+    const tail = transcript.querySelector(
+      ".chat-working-indicator, .chat-waiting-indicator");
+    let following = null;
+    for (let index = state.order.length - 1; index >= 0; index -= 1) {
+      const id = state.order[index];
       let node = state.nodes.get(id);
-      if (!node) {
-        node = chatTranscriptItemNode(item, conversation, retry);
-        state.nodes.set(id, node);
-        const index = state.order.indexOf(id);
-        const next = state.order
-          .slice(index + 1)
-          .map((nextId) => state.nodes.get(nextId))
-          .find(Boolean);
-        const tail = transcript.querySelector(
-          ".chat-working-indicator, .chat-waiting-indicator");
-        transcript.insertBefore(node, next || tail || null);
-      } else {
-        chatUpdateTranscriptNode(node, item, retry, conversation);
+      if (state.dirty.has(id) || state.moved.has(id)) {
+        const item = state.items.get(id);
+        const drawn = Boolean(node);
+        if (!drawn) {
+          node = chatTranscriptItemNode(item, conversation, retry);
+          state.nodes.set(id, node);
+        } else {
+          chatUpdateTranscriptNode(node, item, retry, conversation);
+        }
+        // A drawn item whose order changed moves with it, so the page reads
+        // in the order the API gives.
+        if (!drawn || state.moved.has(id))
+          transcript.insertBefore(node, following || tail || null);
       }
+      if (node) following = node;
     }
     state.dirty.clear();
+    state.moved.clear();
   }
   chatUpdateTranscriptHistoryControl(transcript, state, loadOlder);
   chatUpdateTranscriptWindowGap(transcript, state);
@@ -7564,6 +7602,10 @@ async function chatRenderOpen(
     };
   };
   let streamStatus = "connecting";
+  const onStreamState = (value) => {
+    streamStatus = value;
+    updateStreamStatus();
+  };
   let stopRequest = null;
   let compactRequest = null;
   // The cold-return notice is latched when the operator opens or returns to
@@ -7573,6 +7615,10 @@ async function chatRenderOpen(
   let uploading = 0;
   let reconcilePromise = null;
   let reconcileFailures = 0;
+  // The stream events seen while a fresh transcript read is in flight, by
+  // sequence; null when no read is.
+  let replay = null;
+  let replayOverflow = false;
   let currentMode = CHAT_MODES.includes(chatRouteMode) ? chatRouteMode : "chat";
 
   const header = el("div", { className: "chat-pane-head" });
@@ -7739,13 +7785,14 @@ async function chatRenderOpen(
     composer.focus();
     await submit();
   };
-  async function loadOlder() {
+  async function loadOlder(recovering = false) {
     const pageState = transcriptState;
     const cursor = pageState.olderCursor;
     if (!cursor || pageState.olderLoading) return;
     pageState.olderLoading = true;
     pageState.olderError = null;
     scheduleTranscript();
+    let liveOverlap = null;
     try {
       const snapshot = await chatRead(
         `/conversations/${conversation.conversation_id}/transcript`
@@ -7759,13 +7806,37 @@ async function chatRenderOpen(
     } catch (error) {
       if (!readSignal.aborted && generation === chatRenderGeneration
           && transcriptState === pageState
-          && pageState.olderCursor === cursor)
-        pageState.olderError = error;
+          && pageState.olderCursor === cursor) {
+        if (error.liveOverlap && recovering !== true) liveOverlap = error;
+        else pageState.olderError = error;
+      }
     } finally {
       if (generation === chatRenderGeneration
           && transcriptState === pageState)
         pageState.olderLoading = false;
       if (!readSignal.aborted) scheduleTranscript();
+    }
+    if (!liveOverlap) return;
+    // The page repeats an item this window received live: a reply that went
+    // live after the window was read, owned by an older prompt (a PR notice
+    // that waited while later messages joined the turn). A fresh window
+    // shows it with that prompt and its cursor skips it; the window then
+    // reloads as many older pages as it held. Once per request, bounded by
+    // the window: a second overlap is shown as an error to retry.
+    const wanted = Math.min(CHAT_TRANSCRIPT_MAX_PAGES, pageState.pages.length + 1);
+    await reconcileTranscript(true);
+    if (readSignal.aborted || generation !== chatRenderGeneration) return;
+    if (transcriptState === pageState) {
+      pageState.olderError = liveOverlap;
+      scheduleTranscript();
+      return;
+    }
+    while (transcriptState.pages.length < wanted && transcriptState.olderCursor
+        && !transcriptState.olderError) {
+      const state = transcriptState;
+      const loaded = state.pages.length;
+      await loadOlder(true);
+      if (transcriptState !== state || state.pages.length === loaded) break;
     }
   }
   const flushTranscript = () => chatFlushTranscript(
@@ -7819,6 +7890,20 @@ async function chatRenderOpen(
     conversation.cold_return = chatColdReturnClock(
       snapshot.cold_return, Date.now(), conversation.cold_return);
   };
+  // An event that arrives while the read is in flight, or that sent for it
+  // (a gap ahead of the last one applied), may be newer than the snapshot the
+  // read returns: it is kept to replay.
+  const holdForReplay = (event) => {
+    const sequence = Number(event.sequence);
+    if (!replay || !Number.isFinite(sequence) || replay.has(sequence)) return;
+    if (replay.size >= CHAT_RECONCILE_REPLAY_MAX) replayOverflow = true;
+    else replay.set(sequence, event);
+  };
+  const receiveEvent = (event) => {
+    holdForReplay(event);
+    reduceEvent(event);
+    holdForReplay(event);
+  };
   const reconcileTranscript = async (manual = false) => {
     if (manual) reconcileFailures = 0;
     if (reconcilePromise || (!manual && reconcileFailures >= 2))
@@ -7828,9 +7913,16 @@ async function chatRenderOpen(
       readSignal,
     );
     reconcilePromise = request;
+    replay = new Map();
+    replayOverflow = false;
+    let held = null;
+    let overflow = false;
     try {
       const snapshot = await request;
       if (readSignal.aborted || generation !== chatRenderGeneration) return;
+      held = replay;
+      overflow = replayOverflow;
+      replay = null;
       installSnapshot(snapshot);
       reconcileFailures = 0;
       transcriptState.reconcileError = null;
@@ -7842,8 +7934,23 @@ async function chatRenderOpen(
       transcriptState.fullBuild = true;
       if (currentMode === "chat") scheduleTranscript();
     } finally {
-      if (reconcilePromise === request) reconcilePromise = null;
+      if (reconcilePromise === request) {
+        reconcilePromise = null;
+        replay = null;
+      }
     }
+    if (!held) return null;
+    // What the stream delivered past the snapshot carries on from it, in
+    // order: a reply finished while the read was in flight still shows, and
+    // its turn still settles. Too many to hold: the stream resumes from the
+    // snapshot instead.
+    const through = transcriptState.throughSequence;
+    if (overflow)
+      chatOpenStream(conversation.conversation_id, generation, through,
+        receiveEvent, onStreamState);
+    else
+      for (const sequence of [...held.keys()].sort((x, y) => x - y))
+        if (sequence > through) receiveEvent(held.get(sequence));
     return null;
   };
   const setMode = (mode) => {
@@ -8260,6 +8367,8 @@ async function chatRenderOpen(
     if (event.event_type === "compaction.not_reported")
       return chatCompactionNotReportedLabel();
     if (event.event_type === "message.reground") return chatRegroundLabel();
+    if (event.event_type === "message.steer.failed")
+      return "Not confirmed in the running turn — this message was not resent";
     if (event.event_type === "run.process.ended") return payload.label || "Turn process ended";
     if (event.event_type === "permission.requested")
       return "Waiting for permission";
@@ -8290,6 +8399,7 @@ async function chatRenderOpen(
       "tool.completed",
       "permission.requested",
       "input.requested",
+      "message.steered",
     ].includes(type);
     // Events of the manual compact request's own run. It is not a turn: it
     // drives the chat's state like one, but shows nothing of its own. Its
@@ -8315,12 +8425,23 @@ async function chatRenderOpen(
       }
       userItem.order_sequence = sequence;
       userItem.state = "queued";
-      transcriptState.order.sort((left, right) => {
-        const a = transcriptState.items.get(left);
-        const b = transcriptState.items.get(right);
-        return Number(a.order_sequence) - Number(b.order_sequence)
-          || left.localeCompare(right);
-      });
+      transcriptState.order.sort(
+        chatTranscriptCompare(transcriptState.items));
+      transcriptState.moved.add(userItem.item_id);
+      transcriptState.dirty.add(userItem.item_id);
+    } else if (type === "message.steered") {
+      // The running turn took this queued message: it moves to where the
+      // turn took it and ends with that turn (decision #496).
+      if (!userItem) {
+        reconcileTranscript();
+        return;
+      }
+      userItem.order_sequence = sequence;
+      userItem.state = "running";
+      if (message) message.state = "running";
+      transcriptState.order.sort(
+        chatTranscriptCompare(transcriptState.items));
+      transcriptState.moved.add(userItem.item_id);
       transcriptState.dirty.add(userItem.item_id);
     } else if (type === "assistant.delta") {
       if (typeof event.payload?.text !== "string") {
@@ -8349,7 +8470,8 @@ async function chatRenderOpen(
         reconcileTranscript();
         return;
       }
-      if (!assistant) {
+      const created = !assistant;
+      if (created) {
         assistant = {
           item_id: itemId,
           kind: "assistant",
@@ -8369,9 +8491,13 @@ async function chatRenderOpen(
         transcriptState.items.set(itemId, assistant);
         chatTrackLiveTranscriptItem(transcriptState, itemId);
       }
-      assistant.text += event.payload?.text || "";
-      assistant.last_sequence = sequence;
-      transcriptState.dirty.add(itemId);
+      // A page read after this event (an older page loaded while a resumed
+      // stream catches up) already carries its text: only later text is new.
+      if (created || !(Number(assistant.last_sequence) >= sequence)) {
+        assistant.text += event.payload?.text || "";
+        assistant.last_sequence = sequence;
+        transcriptState.dirty.add(itemId);
+      }
     } else if (type === "usage") {
       const runId = event.run_id;
       const assistant = [...transcriptState.order].reverse()
@@ -8403,7 +8529,9 @@ async function chatRenderOpen(
       "compaction.failed",
       "compaction.not_reported",
       "message.reground",
-    ].includes(type)) {
+      "message.steer.failed",
+    ].includes(type) && !transcriptState.items.has(`event:${sequence}`)) {
+      // An activity line a loaded page already shows stays on that page.
       const itemId = `event:${sequence}`;
       const activity = {
         item_id: itemId,
@@ -8456,6 +8584,7 @@ async function chatRenderOpen(
     if (message && ["run.failed", "run.unknown"].includes(type))
       message.state = "failed";
     if (message && type === "run.interrupted") message.state = "cancelled";
+    if (message && type === "message.steer.failed") message.state = "failed";
     if (userItem && message) {
       userItem.state = message.state;
       userItem.completed_at = message.completed_at;
@@ -8518,7 +8647,8 @@ async function chatRenderOpen(
       return;
     }
     paint();
-    if (["message.accepted", "run.completed", "run.failed",
+    if (["message.accepted", "message.steered", "message.steer.failed",
+         "run.completed", "run.failed",
          "run.interrupted", "run.unknown",
          "compaction.requested", "compaction.failed",
          "compaction.not_reported",
@@ -8531,11 +8661,8 @@ async function chatRenderOpen(
     conversation.conversation_id,
     generation,
     transcriptState.throughSequence,
-    reduceEvent,
-    (value) => {
-      streamStatus = value;
-      updateStreamStatus();
-    },
+    receiveEvent,
+    onStreamState,
   );
   checkHarnessAvailability();
   // "Returns to a chat" is opening it, coming back to a tab that was left

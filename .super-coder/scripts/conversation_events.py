@@ -28,6 +28,13 @@ CONVERSATION_EVENT_TYPES = NORMALIZED_EVENTS | frozenset(
         # re-ground line after a compaction (Feature #95). The stored
         # message body is the operator's text, unchanged.
         "message.reground",
+        # Live steering (decision #496): ``steered`` records that the chat's
+        # running turn read this queued message (the event's run); the
+        # message ends with that run. ``steer.failed`` records a delivery
+        # that could not be proven either way: the message is failed and
+        # never resent.
+        "message.steered",
+        "message.steer.failed",
         # The manual compact button (Feature #95). ``requested`` records the
         # engine-initiated request; a press then ends in a
         # ``context.compacted`` marker, in ``failed`` (the harness refused or

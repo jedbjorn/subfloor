@@ -165,6 +165,9 @@ PER_INSTANCE_TABLES = [
     "conversation_runs",
     "conversation_events",
     "conversation_outbox",
+    # Which running turn took a live-steered message (decision #496); a
+    # child of conversation_messages and conversation_runs.
+    "conversation_steers",
     # Sprints are durable orchestration truth, not a derived runtime cache.
     # This includes terminal rows and append-only evidence: numeric allocators,
     # exact approvals, active routes, retries, reports, and history must all

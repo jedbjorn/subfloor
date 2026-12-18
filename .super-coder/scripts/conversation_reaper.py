@@ -405,6 +405,13 @@ class ReaperStore:
                             "completed_at=? WHERE message_id=?",
                             (now, candidate.message_id),
                         )
+                    # Messages the reaped turn took mid-run end with it
+                    # (decision #496).
+                    import conversation_broker
+
+                    conversation_broker.settle_steers_in_transaction(
+                        con, candidate.run_id, "cancelled", now=now
+                    )
                     conversation_state = str(row["conversation_state"])
                     if conversation_state == "running":
                         pending = (

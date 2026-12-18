@@ -11,6 +11,7 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import conversation_events
 import db_driver
@@ -153,8 +154,13 @@ def reconcile(con, *, now=None, process_seats=None):
         "FROM engine_wake_receipts e JOIN wake_message m USING(message_id) "
         "JOIN conversation_messages cm ON cm.message_id=e.conversation_message_id "
         "JOIN conversations c ON c.conversation_id=cm.conversation_id "
-        "LEFT JOIN conversation_runs r ON r.run_id=(SELECT MAX(cr.run_id) FROM conversation_runs cr "
-        "WHERE cr.trigger_message_id=cm.message_id) WHERE e.settled_at IS NULL"
+        "LEFT JOIN conversation_runs r ON r.run_id=COALESCE((SELECT MAX(cr.run_id) "
+        "FROM conversation_runs cr WHERE cr.trigger_message_id=cm.message_id),"
+        # A turn delivered into a running turn (decision #496) has no run of
+        # its own: the run that took it is its turn.
+        "(SELECT st.run_id FROM conversation_steers st "
+        "WHERE st.message_id=cm.message_id AND st.state='delivered')) "
+        "WHERE e.settled_at IS NULL"
     ).fetchall()
     retries = []
     # Batched run outcomes share one turn: its CLI routing is decided once,
@@ -512,49 +518,67 @@ def _kimi_prompts(run, adapter, turn):
 _NATIVE_PROMPTS = {"codex": _codex_prompts, "kimi": _kimi_prompts}
 
 
-def observe_native_transcript(store, run, adapter, turn):
-    """Prove consumption from the exact native turn's recorded user prompt.
+def native_consumed(run, adapter, turn):
+    """True when the exact native turn's recorded user prompt holds the wake.
 
-    Runs outside transactions. Only a user prompt carrying the full queued
+    Evidence only: no writes, so it runs outside transactions and the run's
+    finish records the consumption in its own transaction (a busy writer
+    meanwhile cannot lose it). Only a user prompt carrying the full queued
     wake body proves consumption; turn start or assistant activity alone is
     insufficient. A compacted session's dispatched prompt carries a trailing
     re-ground line, so the stored body is matched as a prefix.
     """
     prompts = _NATIVE_PROMPTS.get(run.harness)
     if prompts is None or "## wake_message #" not in run.body:
-        return
+        return False
     from conversation_adapters.base import AdapterError
 
     body = run.body.rstrip()
     try:
-        matched = any(text.startswith(body) for text in prompts(run, adapter, turn))
+        return any(text.startswith(body) for text in prompts(run, adapter, turn))
     except AdapterError:
-        return  # no evidence; the ledger keeps enqueued/blocked visible
-    if not matched:
+        return False  # no evidence; the ledger keeps enqueued/blocked visible
+
+
+def record_consumed_in_transaction(
+    con, *, shell_id, run_id, conversation_message_id, body
+):
+    """Settle the wake facts of a message a running turn read.
+
+    Called by the transaction that ends ``run_id``: for its trigger when
+    ``native_consumed`` proved the prompt read, and for each message steered
+    into it whose input the turn's own record (or live input item) showed
+    read (decision #496). The fact's turn is that run.
+    """
+    if "## wake_message #" not in body:
         return
-    con = store.connect()
-    try:
-        with db_driver.write_transaction(con, "runs.native_consumed"):
-            for message_id in re.findall(r"## wake_message #(\d+) ", run.body):
-                row = con.execute(
-                    "SELECT message_id,body FROM wake_message "
-                    "WHERE receiver_shell_id=? AND message_id=? AND sprint_id IS NULL "
-                    "AND declared_type='re-enter'",
-                    (run.shell_id, int(message_id)),
-                ).fetchone()
-                if row is None or row["body"] not in run.body:
-                    continue
-                # The broker may finish before record_enqueue commits its
-                # receipt. Upsert here so that race cannot lose consumption.
-                con.execute(
-                    "INSERT INTO engine_wake_receipts(message_id,conversation_message_id,settled_at) "
-                    "VALUES(?,?,datetime('now')) ON CONFLICT(message_id) DO UPDATE SET "
-                    "settled_at=excluded.settled_at,retry_at=NULL,last_error=NULL,blocked_reason=NULL",
-                    (row["message_id"], run.message_id),
-                )
-                con.execute(
-                    "UPDATE runs SET wake_state='consumed',turn_run_id=?,last_error=NULL WHERE message_id=?",
-                    (run.run_id, row["message_id"]),
-                )
-    finally:
-        con.close()
+    _record_consumed(
+        con,
+        SimpleNamespace(shell_id=shell_id, run_id=run_id),
+        conversation_message_id,
+        body,
+    )
+
+
+def _record_consumed(con, run, conversation_message_id, body):
+    for message_id in re.findall(r"## wake_message #(\d+) ", body):
+        row = con.execute(
+            "SELECT message_id,body FROM wake_message "
+            "WHERE receiver_shell_id=? AND message_id=? AND sprint_id IS NULL "
+            "AND declared_type='re-enter'",
+            (run.shell_id, int(message_id)),
+        ).fetchone()
+        if row is None or row["body"] not in body:
+            continue
+        # The broker may finish before record_enqueue commits its
+        # receipt. Upsert here so that race cannot lose consumption.
+        con.execute(
+            "INSERT INTO engine_wake_receipts(message_id,conversation_message_id,settled_at) "
+            "VALUES(?,?,datetime('now')) ON CONFLICT(message_id) DO UPDATE SET "
+            "settled_at=excluded.settled_at,retry_at=NULL,last_error=NULL,blocked_reason=NULL",
+            (row["message_id"], conversation_message_id),
+        )
+        con.execute(
+            "UPDATE runs SET wake_state='consumed',turn_run_id=?,last_error=NULL WHERE message_id=?",
+            (run.run_id, row["message_id"]),
+        )

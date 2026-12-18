@@ -347,6 +347,57 @@ class InterruptResult:
     detail: str | None = None
 
 
+# The three answers to a live steer (decision #496). ``accepted``: the
+# harness took the text for the exact running turn. That only reserves it:
+# the turn reads it at its next model request, and a turn that ends first
+# never does, so only the turn's record (or the harness reporting the input
+# item) proves it was read. ``declined``: the harness refused it, or the
+# adapter never sent it, so the message can safely wait for the next turn.
+# ``uncertain``: it may have been sent and the answer was lost or did not
+# name the turn; only the turn's record can say.
+STEER_ACCEPTED = "accepted"
+STEER_DECLINED = "declined"
+STEER_UNCERTAIN = "uncertain"
+
+
+@dataclass(frozen=True)
+class SteerResult:
+    outcome: str
+    detail: str | None = None
+    # True when the refusal says the harness has no steering at all, not
+    # that this one turn could not take the message.
+    unsupported: bool = False
+
+
+@dataclass(frozen=True)
+class SteerTaken:
+    """Stream marker: the running turn read the input sent as ``client_ref``.
+
+    Yielded by ``stream`` in native order, only for a client reference this
+    adapter steered into the turn. It is never persisted as an event.
+    """
+
+    client_ref: str
+
+
+@dataclass(frozen=True)
+class TurnInputs:
+    """The user inputs the harness's own record holds for one exact turn.
+
+    ``inputs`` lists (client reference or None, text) in record order.
+    ``status`` is the native turn status; ``full`` says the record lists
+    every item rather than a summary; ``latest`` says no later turn exists;
+    ``elsewhere`` holds client references other turns of the session
+    recorded. Absence proves nothing unless the record is complete.
+    """
+
+    status: str | None
+    full: bool
+    latest: bool
+    inputs: tuple[tuple[str | None, str], ...]
+    elsewhere: frozenset[str] = frozenset()
+
+
 @dataclass(frozen=True)
 class SessionInspection:
     session_ref: str
@@ -392,6 +443,11 @@ class ConversationAdapter(abc.ABC):
     # harness's trigger in ``ConversationContext.compact_window``. The
     # others get nothing and are compacted by the engine between turns.
     compact_window_native = False
+    # True when the harness can add input to its running turn on request
+    # (decision #496). The broker then offers a queued message to ``steer``
+    # instead of holding it for the next turn; every other adapter keeps the
+    # queue.
+    live_steering = False
 
     def __init__(self, manifest: Mapping[str, Any]) -> None:
         self.manifest = dict(manifest)
@@ -460,6 +516,32 @@ class ConversationAdapter(abc.ABC):
     @abc.abstractmethod
     def interrupt(self, turn: NativeTurn) -> InterruptResult:
         raise NotImplementedError
+
+    def steer(
+        self,
+        turn: NativeTurn,
+        message: str,
+        *,
+        client_ref: str,
+    ) -> SteerResult:
+        """Add ``message`` to the exact running ``turn``; never start one."""
+        return SteerResult(
+            STEER_DECLINED,
+            f"{self.harness} has no live steering",
+            unsupported=True,
+        )
+
+    def turn_inputs(
+        self,
+        turn: NativeTurn,
+        context: ConversationContext,
+    ) -> TurnInputs | None:
+        """What the harness recorded as the exact ``turn``'s user inputs.
+
+        None when the harness cannot say; the caller then has no evidence
+        either way.
+        """
+        return None
 
     @abc.abstractmethod
     def inspect(

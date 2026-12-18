@@ -207,7 +207,9 @@
     ".super-coder/migrations/0301_remove_repo_map.sql",
     ".super-coder/migrations/0302_reseed_repo_map_removal_skills.sql",
     ".super-coder/scripts/wake_seat.py",
-    "tests/test_wake_seat.py"
+    "tests/test_wake_seat.py",
+    ".super-coder/migrations/0303_conversation_live_steers.sql",
+    "tests/test_conversation_live_steer.py"
   ],
   "baseline_migration_ledger": {
     "count": 142,
