@@ -1307,7 +1307,7 @@ class RecoveryTest(ClaudeSteerCase):
                 stream.write(json.dumps({"sessionId": run["session"],
                                          "cwd": str(self.worktree.resolve()), **raw}) + "\n")
 
-    def _attach_to_exit(self, run_id: int, adapter: ClaudeAdapter, state: str):
+    def _attach_to_exit(self, run_id: int, adapter: ClaudeAdapter, state: str, then=None):
         real = conversation_broker.active_chat_registry.process_identity
         alive = threading.Event()
         alive.set()
@@ -1323,6 +1323,8 @@ class RecoveryTest(ClaudeSteerCase):
              mock.patch.object(adapter, "attach", wraps=adapter.attach) as attach:
             broker = self.start_broker(lambda _h: adapter, recovery_seconds=1)
             wait_for(lambda: attach.call_count == 1, message="attached")
+            if then is not None:
+                then()
             # The live process reads the transcript to its end, then exits.
             time.sleep(0.3)
             alive.clear()
@@ -1366,6 +1368,196 @@ class RecoveryTest(ClaudeSteerCase):
         self.assertEqual(self.message_state(steered), "failed")
         self.assertEqual(self.run_count(conversation), 1)
 
+
+class AttachOrderTest(RecoveryTest):
+    """Flag #841: a broker restart re-attaches to a live turn that read a
+    late input after its first reply. The read lands between the replies,
+    and output stored before a recorded read is never replayed under it."""
+
+    SESSION = "77777777-7777-4777-8777-000000000841"
+
+    def scene(self, bodies: tuple[str, ...], *, delivered: int = 0):
+        """A live run whose transcript holds the trigger and reply 2; the
+        first ``delivered`` steers' reads (and reply 2) are already stored."""
+        conversation, _trigger, run_id = self.add_live_run(
+            state="running", session_after=self.SESSION,
+            runner_ref=f"claude-{uuid.uuid4()}", harness="claude")
+        messages = [self.prompt(conversation, body) for body in bodies]
+        refs = [str(uuid.uuid4()) for _ in bodies]
+        con = self.connect()
+        for message, ref in zip(messages, refs):
+            con.execute(
+                "UPDATE conversation_outbox SET state='claimed',claim_owner='dead',"
+                "claimed_at='2026-07-29 00:00:00',lease_expires_at='2026-07-29 00:00:30' "
+                "WHERE message_id=?", (message,))
+            con.execute(
+                "INSERT INTO conversation_steers (message_id,conversation_id,run_id,"
+                "state,client_ref) VALUES (?,?,?,'acknowledged',?)",
+                (message, conversation, run_id, ref))
+        con.commit()
+        con.close()
+        adapter = self.claude("claude")
+        adapter.attach_poll_seconds = 0.05
+        transcript = adapter._session_path(self.SESSION, self.worktree.resolve())
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text(self.line({"type": "user", "uuid": str(uuid.uuid4()),
+                                         "message": {"content": "earlier"}}))
+        offset = transcript.stat().st_size
+        with transcript.open("a") as stream:
+            stream.write(self.line({"type": "user", "uuid": str(uuid.uuid4()), "message": {
+                "content": [{"type": "text", "text": "trigger"}]}}) + self.reply("response 2"))
+        self.name_live_process(conversation, run_id, pid=4194399, start_ticks=9001,
+                               transcript_path=str(transcript), transcript_offset=offset)
+        if delivered:
+            # What the live worker stored before the restart: reply 2, then
+            # the read, in the same ordered persistence.
+            stored: list = [conversation_broker.NormalizedEvent(
+                "assistant.delta", {"text": "response 2"}, "text_delta")]
+            for message, ref in list(zip(messages, refs))[:delivered]:
+                stored.append(conversation_broker.SteerRead(run_id, message))
+            conversation_broker.BrokerStore(self.db_path).append_events(run_id, stored)
+        return conversation, run_id, messages, refs, adapter, transcript
+
+    def line(self, raw: dict) -> str:
+        return json.dumps({"sessionId": self.SESSION, "cwd": str(self.worktree.resolve()),
+                           **raw}) + "\n"
+
+    def reply(self, text: str) -> str:
+        return self.line({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": text}]}})
+
+    def late(self, ref: str, text: str) -> str:
+        return self.line({"type": "user", "uuid": ref, "message": {"content": [
+            {"type": "text", "text": text}]}})
+
+    def told(self, conversation: str) -> list:
+        """Replies and reads, in stored order."""
+        told = []
+        for row in self.rows("SELECT event_type,payload,message_id FROM conversation_events "
+                             "WHERE conversation_id=? ORDER BY sequence", conversation):
+            if row["event_type"] == "assistant.delta":
+                told.append(json.loads(row["payload"])["text"])
+            elif row["event_type"] == "message.steered":
+                told.append(("read", row["message_id"]))
+        return told
+
+    def stored_reply(self, conversation: str, text: str):
+        return lambda: text in self.told(conversation)
+
+    def appender(self, transcript: Path, data: str, after=None):
+        def then() -> None:
+            if after is not None:
+                wait_for(after, message="first drain stored")
+            with transcript.open("a") as stream:
+                stream.write(data)
+        return then
+
+    def test_an_unrecorded_read_lands_between_the_replies(self) -> None:
+        conversation, run_id, [late], [ref], adapter, transcript = self.scene(("late",))
+        self._attach_to_exit(run_id, adapter, "succeeded", then=self.appender(
+            transcript, self.late(ref, "late") + self.reply("response 3"),
+            after=self.stored_reply(conversation, "response 2")))
+        self.assertEqual(self.told(conversation),
+                         ["response 2", ("read", late), "response 3"])
+        self.assertEqual(self.steer_state(late), "delivered")
+        self.assertEqual(self.message_state(late), "completed")
+        self.assertEqual(self.run_count(conversation), 1)
+
+    def test_an_unrecorded_read_with_no_reply_yet_fails_after_the_first(self) -> None:
+        conversation, run_id, [late], [ref], adapter, transcript = self.scene(("late",))
+        self._attach_to_exit(run_id, adapter, "failed", then=self.appender(
+            transcript, self.late(ref, "late"),
+            after=self.stored_reply(conversation, "response 2")))
+        self.assertEqual(self.told(conversation), ["response 2", ("read", late)])
+        self.assertEqual(self.steer_state(late), "delivered")
+        self.assertEqual(self.message_state(late), "failed")
+
+    def recorded_read(self, *, final: bool) -> None:
+        conversation, run_id, [late], [ref], adapter, transcript = self.scene(
+            ("late",), delivered=1)
+        with transcript.open("a") as stream:
+            stream.write(self.late(ref, "late"))
+        self._attach_to_exit(
+            run_id, adapter, "succeeded" if final else "failed",
+            then=self.appender(transcript, self.reply("response 3")) if final else None)
+        expected = ["response 2", ("read", late)] + (["response 3"] if final else [])
+        self.assertEqual(self.told(conversation), expected)
+        self.assertEqual(self.steer_state(late), "delivered")
+        self.assertEqual(self.message_state(late), "completed" if final else "failed")
+        self.assertEqual(self.event_types(conversation).count("message.steered"), 1)
+        self.assertEqual(self.run_count(conversation), 1)
+
+    def test_a_recorded_read_and_its_reply_follow_the_stored_reply_once(self) -> None:
+        self.recorded_read(final=True)
+
+    def test_a_recorded_read_with_no_reply_yet_replays_nothing_under_it(self) -> None:
+        self.recorded_read(final=False)
+
+    def test_equal_texts_are_told_apart_by_their_ids(self) -> None:
+        conversation, run_id, [first, second], [ref_a, ref_b], adapter, transcript = self.scene(
+            ("same", "same"), delivered=1)
+        with transcript.open("a") as stream:
+            stream.write(self.late(ref_a, "same") + self.reply("response 3"))
+        self._attach_to_exit(run_id, adapter, "succeeded", then=self.appender(
+            transcript, self.late(ref_b, "same") + self.reply("response 4"),
+            after=self.stored_reply(conversation, "response 3")))
+        self.assertEqual(self.told(conversation), [
+            "response 2", ("read", first), "response 3", ("read", second), "response 4"])
+        for message in (first, second):
+            self.assertEqual(self.steer_state(message), "delivered")
+            self.assertEqual(self.message_state(message), "completed")
+
+    def test_a_split_entry_is_read_once_it_is_whole(self) -> None:
+        conversation, run_id, [late], [ref], adapter, transcript = self.scene(("late",))
+        entry = self.late(ref, "late")
+        with transcript.open("a") as stream:
+            stream.write(entry[:25])
+        self._attach_to_exit(run_id, adapter, "succeeded", then=self.appender(
+            transcript, entry[25:] + self.reply("response 3"),
+            after=self.stored_reply(conversation, "response 2")))
+        self.assertEqual(self.told(conversation),
+                         ["response 2", ("read", late), "response 3"])
+
+    def test_a_second_recovery_resumes_after_the_read_the_first_stored(self) -> None:
+        conversation, run_id, [late], [ref], adapter, transcript = self.scene(("late",))
+        real = conversation_broker.active_chat_registry.process_identity
+        alive = threading.Event()
+        alive.set()
+
+        def identity(pid):
+            if str(pid) == "4194399":
+                return (4194399, 9001) if alive.is_set() else None
+            return real(pid)
+
+        with mock.patch.object(conversation_broker.active_chat_registry,
+                               "process_identity", side_effect=identity):
+            first = self.start_broker(lambda _h: adapter, recovery_seconds=1)
+            wait_for(self.stored_reply(conversation, "response 2"), message="reply 2")
+            with transcript.open("a") as stream:
+                stream.write(self.late(ref, "late"))
+            wait_for(lambda: self.steer_state(late) == "delivered", message="read stored")
+            # The broker goes away; the turn lives on.
+            first.stop()
+            self.assertTrue(first.wait_idle(3))
+            self.assertEqual(self.row("SELECT state FROM conversation_runs WHERE run_id=?",
+                                      run_id)["state"], "running")
+            con = self.connect()
+            con.execute("UPDATE conversation_runs SET lease_expires_at='2000-01-01 00:00:00' "
+                        "WHERE run_id=?", (run_id,))
+            con.commit()
+            con.close()
+            second = self.start_broker(lambda _h: adapter, recovery_seconds=1)
+            with transcript.open("a") as stream:
+                stream.write(self.reply("response 3"))
+            wait_for(self.stored_reply(conversation, "response 3"), message="reply 3")
+            alive.clear()
+            self.wait_run_state(run_id, "succeeded", timeout=6)
+            self.assertTrue(second.wait_idle(3))
+        self.assertEqual(self.told(conversation),
+                         ["response 2", ("read", late), "response 3"])
+        self.assertEqual(self.message_state(late), "completed")
+        self.assertEqual(self.runner.processes, [])
+        self.assertEqual(self.run_count(conversation), 1)
 
 class AdapterSteerTest(unittest.TestCase):
     def setUp(self) -> None:

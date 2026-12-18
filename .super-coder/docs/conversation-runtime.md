@@ -209,10 +209,13 @@ written and what proves it was read (Claude Code 2.1.352, jobs 605/606).
   uuid in `user_message_uuids` (live), or when the run's transcript slice
   holds a `queued_command` attachment with that `source_uuid` or a user entry
   with that uuid. The slice starts at the run's launch offset; an attach after
-  a broker restart reads with its own cursor and leaves that offset. An
-  attached run completes only if the slice's last user or assistant entry is
-  assistant text with no tool call: an earlier reply followed by an unanswered
-  input, or a reply that only calls tools, fails it.
+  a broker restart reads with its own cursor and leaves that offset. It
+  reports a read not yet recorded at that input's entry, before what follows
+  it, and starts after the entry of the last read already recorded, since
+  everything before it was stored first. An attached run completes only if the
+  slice's last user or assistant entry is assistant text with no tool call: an
+  earlier reply followed by an unanswered input, or a reply that only calls
+  tools, fails it.
 - **The turn's end.** At the turn's `result` the stdin is closed: Claude
   finishes what it accepted and exits. A line accepted just too late then runs
   as the extra native turn, read by the same run. That turn owes its own

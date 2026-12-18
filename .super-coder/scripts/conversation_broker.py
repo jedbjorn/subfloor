@@ -3581,6 +3581,18 @@ class ConversationBroker(threading.Thread):
                 )
                 return
             attach = self._attach_metadata(run)
+            steers: list[OpenSteer] = []
+            if attach:
+                # The live turn's steers: an attach reports the reads it
+                # finds in order, and resumes past those already recorded.
+                persisted, found = self._retry_busy(
+                    partial(self.store.open_steers, run.run_id),
+                    wait=True,
+                )
+                steers = found if persisted and found else []
+                active.steer_refs.update(
+                    {steer.client_ref: steer.message_id for steer in steers}
+                )
             active.turn = NativeTurn(
                 harness=run.harness,
                 session_ref=session_ref,
@@ -3594,6 +3606,16 @@ class ConversationBroker(threading.Thread):
                     **({"compaction": True} if run.compaction else {}),
                     **self._transcript_metadata(run),
                     **attach,
+                    **(
+                        {
+                            "attach_steers": {
+                                steer.client_ref: steer.state == "delivered"
+                                for steer in steers
+                            }
+                        }
+                        if steers
+                        else {}
+                    ),
                 },
             )
             active.runner_ref = run.runner_ref

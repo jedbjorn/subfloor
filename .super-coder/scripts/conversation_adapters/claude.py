@@ -1299,14 +1299,59 @@ class ClaudeAdapter(ConversationAdapter):
             return None
         return text
 
+    @staticmethod
+    def _input_ref(raw: Mapping[str, Any]) -> str | None:
+        """The input uuid a transcript entry records, if any.
+
+        A ``queued_command`` attachment names an input a request took mid
+        turn (``source_uuid``); a ``user`` entry carries its own ``uuid``.
+        """
+        attachment = raw.get("attachment")
+        if isinstance(attachment, dict) and attachment.get("type") == "queued_command":
+            ref = attachment.get("source_uuid")
+            return ref if isinstance(ref, str) else None
+        if raw.get("type") == "user" and isinstance(raw.get("uuid"), str):
+            return raw["uuid"]
+        return None
+
+    @classmethod
+    def _past_inputs(cls, path: Path, offset: int, refs: set[str]) -> int:
+        """Where the last whole line recording one of ``refs`` ends.
+
+        ``offset`` itself when no whole line from there records one.
+        """
+        if not refs:
+            return offset
+        try:
+            with path.open("rb") as stream:
+                stream.seek(offset)
+                data = stream.read()
+        except OSError:
+            return offset
+        position = boundary = offset
+        for line in data.split(b"\n")[:-1]:
+            position += len(line) + 1
+            try:
+                raw = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(raw, dict) and cls._input_ref(raw) in refs:
+                boundary = position
+        return boundary
+
     def _drain_transcript(
         self,
         path: Path,
         offset: int,
-    ) -> tuple[int, list[NormalizedEvent], Mapping[str, Any] | None]:
+        inputs: set[str] | None = None,
+    ) -> tuple[
+        int, list[NormalizedEvent | SteerTaken], Mapping[str, Any] | None
+    ]:
         """Consume only whole lines, so a half-written entry is read next.
 
-        Also returns the last conversation entry read (None if none was).
+        An entry recording one of ``inputs`` (steered uuids not yet read)
+        puts a ``SteerTaken`` in its place and leaves ``inputs``. Also
+        returns the last conversation entry read (None if none was).
         """
         try:
             with path.open("rb") as stream:
@@ -1323,7 +1368,7 @@ class ClaudeAdapter(ConversationAdapter):
         end = data.rfind(b"\n")
         if end < 0:
             return offset, [], None
-        events: list[NormalizedEvent] = []
+        events: list[NormalizedEvent | SteerTaken] = []
         last: Mapping[str, Any] | None = None
         for line in data[: end + 1].decode("utf-8", "replace").splitlines():
             if not line.strip():
@@ -1334,13 +1379,22 @@ class ClaudeAdapter(ConversationAdapter):
                 continue
             if not isinstance(raw, dict):
                 continue
+            ref = self._input_ref(raw) if inputs else None
+            if ref in (inputs or ()):
+                # Read here: before anything the turn said after it.
+                inputs.discard(ref)
+                events.append(SteerTaken(ref))
             entry_events, _text = self._transcript_events(raw)
             if any(event.type == "context.compacted" for event in entry_events):
                 # Readings from before this boundary are stale. On a replay
                 # the boundary itself may already be recorded and be dropped
                 # by the store; re-recording the older readings after it
                 # would leave the meter on a pre-compaction figure.
-                events = [event for event in events if event.type != "usage"]
+                events = [
+                    event
+                    for event in events
+                    if isinstance(event, SteerTaken) or event.type != "usage"
+                ]
             events.extend(entry_events)
             if self._is_conversation_entry(raw):
                 last = raw
@@ -1458,8 +1512,16 @@ class ClaudeAdapter(ConversationAdapter):
         offset = turn.metadata.get("transcript_offset")
         return path, offset if isinstance(offset, int) and offset > 0 else 0
 
-    def attach(self, turn: NativeTurn) -> Iterator[NormalizedEvent]:
-        """Re-observe a live turn through the session file it keeps writing."""
+    def attach(self, turn: NativeTurn) -> Iterator[NormalizedEvent | SteerTaken]:
+        """Re-observe a live turn through the session file it keeps writing.
+
+        ``attach_steers`` (uuid -> read already recorded) are the inputs
+        steered into the turn. One not yet recorded as read is reported
+        where its entry stands. Everything before the entry of one already
+        recorded was stored before that record, so it is not replayed under
+        it: this attach reads on from there. ``transcript_offset`` stays
+        the run's start, for its evidence.
+        """
         transcript = turn.metadata.get("transcript_path")
         if not transcript or not self._identity_alive(turn):
             raise AdapterError(
@@ -1469,6 +1531,12 @@ class ClaudeAdapter(ConversationAdapter):
         path = Path(str(transcript))
         offset = int(turn.metadata.get("transcript_offset") or 0)
         run_offset = offset
+        steers = turn.metadata.get("attach_steers")
+        steers = steers if isinstance(steers, Mapping) else {}
+        unread = {str(ref) for ref, read in steers.items() if not read}
+        offset = self._past_inputs(
+            path, offset, {str(ref) for ref, read in steers.items() if read}
+        )
         yield NormalizedEvent(
             "session.started",
             {
@@ -1485,7 +1553,7 @@ class ClaudeAdapter(ConversationAdapter):
         while True:
             # Liveness is read first so the final drain always follows exit.
             alive = self._identity_alive(turn)
-            offset, events, entry = self._drain_transcript(path, offset)
+            offset, events, entry = self._drain_transcript(path, offset, unread)
             yield from events
             if entry is not None:
                 last_text = self._final_reply(entry)
