@@ -1381,10 +1381,18 @@ class FallbackTest(LiveSteerCase):
         self.assertEqual(len(self.server.calls("turn/start")), 2)
 
     def test_other_harnesses_have_no_live_steering(self) -> None:
+        # Codex and Claude steer (Claude only on a verified build, between
+        # tool calls: tests/test_conversation_claude_steer.py).
         self.assertTrue(CodexAdapter.live_steering)
-        for adapter in (ClaudeAdapter, KimiAdapter, OpenCodeAdapter):
+        self.assertTrue(ClaudeAdapter.live_steering)
+        for adapter in (KimiAdapter, OpenCodeAdapter):
             self.assertFalse(adapter.live_steering, adapter.__name__)
         self.assertFalse(getattr(FakeAdapter(), "live_steering", False))
+        # The shared hooks default to Codex's behaviour.
+        codex = CodexAdapter(rpc=self.server)
+        self.assertTrue(codex.steer_window(None))
+        self.assertFalse(codex.steer_pending(None))
+        self.assertTrue(codex.steer_ref(7).startswith("subfloor-steer-7-"))
 
     def test_non_steering_adapter_queues_normally(self) -> None:
         conversation = self.add_conversation()

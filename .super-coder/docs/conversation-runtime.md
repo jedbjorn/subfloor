@@ -78,9 +78,10 @@ left to the reaper. Closing is unconditional: a live turn does not block it, and
 Decision #496. There is no setting: a message queued while a Codex turn runs
 is delivered into that turn with the app-server's `turn/steer`
 (`threadId`, `expectedTurnId` = the run's native turn, `input`,
-`clientUserMessageId`), instead of waiting for the next turn. Nothing is
-interrupted or cancelled; Stop and Close are unchanged. Other harnesses have
-no `live_steering` capability and keep the queue.
+`clientUserMessageId`), instead of waiting for the next turn. A Claude turn
+takes it too, written into its stdin while it runs a tool (see *Claude*
+below). Nothing is interrupted or cancelled; Stop and Close are unchanged.
+Other harnesses have no `live_steering` capability and keep the queue.
 
 - **Who sends it.** A commit wake only raises a flag on each live run; the
   run's own worker reads the queue and calls the harness, outside any
@@ -174,6 +175,56 @@ no `live_steering` capability and keep the queue.
   and replayed past the sequence the window reaches, so a reply that ends
   during the read still shows its last text and its turn still ends; more
   than that reopens the stream from the window.
+
+### Claude
+
+Claude has no steering request, so a Claude browser turn reads its input as
+stream-json from a stdin the worker holds, and a steer is one more user line
+written there. The ledger, the candidate rules, receipts, transcript order
+and Stop/Close above are the same; what differs is when a line may be
+written and what proves it was read (Claude Code 2.1.352, jobs 605/606).
+
+- **Which turns.** Only a fresh or resumed turn this broker launched and
+  streams, on a build `adapters/claude/adapter.json` `conversation.live_steering`
+  verifies (`claude --version` at launch, probed once per installed binary,
+  and the turn's own `system.init`). Any other build, an unreadable version, a
+  `/compact` run and a recovered or attached turn keep the plain `-p <prompt>`
+  launch and the queue, exactly as before.
+- **When.** Claude takes a written line into its next model request after
+  the tool calls in flight finish. A line written while the turn's last
+  request is already generating runs as one more native turn in the same
+  process. So a line is written only while top-level tool calls are
+  outstanding: after an assistant message ends with `stop_reason: tool_use`,
+  until its last `tool_result`, and never after the turn's `result`, a Stop,
+  an in-turn compaction, a trigger no request named, or a write that was cut
+  short. While that window is shut nothing is claimed or declined; the
+  message waits, in its place, for the next opening or the next turn. A
+  window that shuts between the broker's look and the write sends nothing
+  (`deferred`): the claim is undone and the message is offered again.
+- **Ids.** A steer's `client_ref` is the exact uuid of its input line, and
+  the trigger's uuid is the run reference (`claude-<uuid>`). Repeated text is
+  told apart by uuid.
+- **Accepted is not read.** `command_lifecycle` `queued` only acknowledges
+  a line. It is read when a `system.status` `requesting` or a `result` names
+  its uuid in `user_message_uuids` (live), or when the run's transcript slice
+  holds a `queued_command` attachment with that `source_uuid` or a user entry
+  with that uuid.
+- **The turn's end.** At the turn's `result` the stdin is closed: Claude
+  finishes what it accepted and exits. A line accepted just too late then
+  runs as the extra native turn, read by the same run, which is not finished
+  early as lingering while such a line is owed. Absence is proven only when
+  the whole stdout was read to its end and the process exited after a result,
+  and no other trace names the uuid (a lifecycle past `queued` other than
+  `discarded` with no request naming it, a write cut short, or a mention in
+  the transcript); then the message goes back to the queue once. Anything
+  weaker leaves it in doubt: failed visibly, never resent. Stop (SIGINT)
+  during a tool ends the process without the unread lines (`aborted_tools`,
+  exit 0, each line `discarded`), so they return to the queue once.
+- **Writes.** Every write is non-blocking and bounded (2 s for a steer, 30 s
+  for the trigger). A refused write with nothing sent declines (the message
+  starts the next turn); a partial one is in doubt and shuts the window. A
+  stream the broker stops reading (reconcile) has its input ended so the
+  process drains and exits instead of waiting.
 
 ## A lingering process is background work, not a bug
 

@@ -18,6 +18,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Protocol
@@ -358,6 +359,10 @@ class InterruptResult:
 STEER_ACCEPTED = "accepted"
 STEER_DECLINED = "declined"
 STEER_UNCERTAIN = "uncertain"
+# ``deferred``: nothing was sent, and the turn cannot take input at this
+# moment but may later in the same turn (Claude between tool calls). The
+# claim is released as if it never happened, and steering stays open.
+STEER_DEFERRED = "deferred"
 
 
 @dataclass(frozen=True)
@@ -530,6 +535,27 @@ class ConversationAdapter(abc.ABC):
             f"{self.harness} has no live steering",
             unsupported=True,
         )
+
+    def steer_ref(self, message_id: int) -> str:
+        """A fresh client reference for one steer of ``message_id``.
+
+        Stored durably before anything is sent and used once. It is the id
+        the harness's own record names the input by.
+        """
+        return f"subfloor-steer-{message_id}-{uuid.uuid4().hex[:12]}"
+
+    def steer_window(self, turn: NativeTurn) -> bool:
+        """Whether ``turn`` can take input now; checked before any claim.
+
+        A closed window claims nothing and declines nothing, so a later
+        opening in the same turn is not lost.
+        """
+        return True
+
+    def steer_pending(self, turn: NativeTurn) -> bool:
+        """Whether input written into ``turn`` may still be read by its
+        living process, so the turn is not over even after a result."""
+        return False
 
     def turn_inputs(
         self,
@@ -767,6 +793,8 @@ class UrlHttpTransport:
 
 
 class ProcessRunner(Protocol):
+    # ``stdin_pipe=True`` is passed only by a launch that writes its input
+    # (Claude stream-json); every other launch calls without it.
     def spawn(
         self,
         argv: list[str],
@@ -850,12 +878,13 @@ class SubprocessRunner:
         *,
         cwd: Path,
         env: Mapping[str, str],
+        stdin_pipe: bool = False,
     ) -> subprocess.Popen[str]:
         process = subprocess.Popen(
             argv,
             cwd=cwd,
             env=dict(env),
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if stdin_pipe else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
