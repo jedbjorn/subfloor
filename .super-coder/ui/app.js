@@ -8470,7 +8470,8 @@ async function chatRenderOpen(
         reconcileTranscript();
         return;
       }
-      if (!assistant) {
+      const created = !assistant;
+      if (created) {
         assistant = {
           item_id: itemId,
           kind: "assistant",
@@ -8490,9 +8491,13 @@ async function chatRenderOpen(
         transcriptState.items.set(itemId, assistant);
         chatTrackLiveTranscriptItem(transcriptState, itemId);
       }
-      assistant.text += event.payload?.text || "";
-      assistant.last_sequence = sequence;
-      transcriptState.dirty.add(itemId);
+      // A page read after this event (an older page loaded while a resumed
+      // stream catches up) already carries its text: only later text is new.
+      if (created || !(Number(assistant.last_sequence) >= sequence)) {
+        assistant.text += event.payload?.text || "";
+        assistant.last_sequence = sequence;
+        transcriptState.dirty.add(itemId);
+      }
     } else if (type === "usage") {
       const runId = event.run_id;
       const assistant = [...transcriptState.order].reverse()
@@ -8525,7 +8530,8 @@ async function chatRenderOpen(
       "compaction.not_reported",
       "message.reground",
       "message.steer.failed",
-    ].includes(type)) {
+    ].includes(type) && !transcriptState.items.has(`event:${sequence}`)) {
+      // An activity line a loaded page already shows stays on that page.
       const itemId = `event:${sequence}`;
       const activity = {
         item_id: itemId,

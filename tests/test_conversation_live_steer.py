@@ -2167,8 +2167,9 @@ const types = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css
           }
           await settle(`emit ${phase}`);
         } else if (step.resume) {
-          // A reopened stream: the server sends every event after the
-          // sequence it was opened from.
+          // A reopened stream: the server, now at its latest phase, sends
+          // every event after the sequence it was opened from.
+          phase = fixture.phases[session.scenario].length - 1;
           const url = await page.evaluate(() => window.__streams.at(-1).url);
           const after = Number(new URL(url, 'http://subfloor.test').searchParams.get('after'));
           const seen = new Set();
@@ -2561,6 +2562,129 @@ class LiveBrowserTest(LiveSteerCase):
         streams = {c["label"]: c for c in results["overflow"]["checks"]}["resumed"]["streams"]
         self.assertEqual(len(streams), 2, streams)
         self.assertIn(f"after={live['fresh']['through_sequence']}", streams[-1])
+
+    def test_a_resumed_stream_adds_nothing_an_older_page_already_shows(self) -> None:
+        """Review 644: past the held-event bound the stream resumes from the
+        fresh window, and an older page loaded first can already show what it
+        resends (a second notice's reply and activity, whole or in part)."""
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "long task")
+        broker = self.start()
+        host = self.running_turn(first)
+        _wake, notice = self.pr_notice(7)
+        _wake, second = self.pr_notice(8)
+        followups = [self.prompt(conversation, f"follow-up {n}") for n in range(21)]
+        broker.notify()
+        wait_for(
+            lambda: all(self.steer_state(m) == "delivered" for m in followups),
+            timeout=15,
+            message="every follow-up read",
+        )
+        deltas = lambda: self.event_types(conversation).count("assistant.delta")
+        wait_for(lambda: deltas() == 22, message="host replies")
+        opened = self.api_phase(conversation, 10**9)
+        cursor = opened["fresh"]["older_cursor"]
+        self.server.finish()
+        self.wait_run_state(host, "succeeded")
+        run = self.running_turn(notice)
+        wait_for(lambda: deltas() == 23, message="the first notice's reply begins")
+        live = self.api_phase(conversation, opened["fresh"]["through_sequence"], [cursor])
+        cursors = [cursor, live["fresh"]["older_cursor"]]
+        self.server.emit("item/agentMessage/delta", {
+            "turnId": self.server.active, "delta": " first notice done"})
+        wait_for(lambda: deltas() == 24, message="the first notice's last text")
+        self.server.finish()
+        self.wait_run_state(run, "succeeded")
+        later = self.running_turn(second)
+        wait_for(lambda: deltas() == 25, message="the second notice's reply begins")
+        turn = self.server.active
+        self.server.emit("item/started", {"turnId": turn, "item": {
+            "type": "contextCompaction", "id": "compact-1"}})
+        self.server.emit("item/completed", {"turnId": turn, "item": {
+            "type": "contextCompaction", "id": "compact-1"}})
+        # The next item records the finished compaction.
+        self.server.emit("item/started", {"turnId": turn, "item": {
+            "type": "commandExecution", "id": "cmd-1"}})
+        self.server.emit("item/completed", {"turnId": turn, "item": {
+            "type": "commandExecution", "id": "cmd-1", "status": "completed"}})
+        wait_for(
+            lambda: "context.compacted" in self.event_types(conversation),
+            message="the second notice's activity",
+        )
+        self.server.emit("item/agentMessage/delta", {
+            "turnId": turn, "delta": "second notice"})
+        wait_for(lambda: deltas() == 26, message="the second notice's answer begins")
+        partial = self.api_phase(conversation, live["fresh"]["through_sequence"], cursors)
+        self.server.emit("item/agentMessage/delta", {"turnId": turn, "delta": " done"})
+        wait_for(lambda: deltas() == 27, message="the second notice's last text")
+        self.server.finish()
+        self.wait_run_state(later, "succeeded")
+        self.assertTrue(broker.wait_idle(3))
+        done = self.api_phase(conversation, live["fresh"]["through_sequence"], cursors)
+
+        def on_older_page(phase: dict, kind: str) -> dict:
+            page = phase["pages"][live["fresh"]["older_cursor"]]
+            return [i for i in page["items"]
+                    if i["kind"] == kind and i["run_id"] == later][-1]
+
+        reply = on_older_page(done, "assistant")
+        activity = on_older_page(done, "activity")
+        self.assertEqual(reply["text"], "second notice done")
+        # The partial page has the activity and the start of the last reply;
+        # the resumed stream still owes the reply's last text.
+        self.assertEqual(on_older_page(partial, "activity")["item_id"], activity["item_id"])
+        started = on_older_page(partial, "assistant")
+        self.assertEqual(
+            (started["item_id"], started["text"]), (reply["item_id"], "second notice")
+        )
+        self.assertLess(started["last_sequence"], reply["last_sequence"])
+        steps = [{"emit": 1}, {"loadOlder": "recover"}, {"check": "paged"},
+                 {"resume": True}, {"check": "after"}]
+        results = self.drive(
+            {"whole": [opened, live, done], "partial": [opened, live, partial, done]},
+            [
+                {"name": "whole", "scenario": "whole", "overtake": 1,
+                 "replayLimit": 1, "steps": steps},
+                {"name": "partial", "scenario": "partial", "overtake": 1,
+                 "replayLimit": 1, "steps": steps},
+                # Within the bound the held events replay before any older
+                # page is loaded; the second notice's reply is then live too,
+                # so the recovery's own page read is retried once.
+                {"name": "replayed", "scenario": "whole", "overtake": 1,
+                 "steps": [{"emit": 1}, {"loadOlder": "recover"},
+                           {"loadOlder": "retry"}, {"check": "after"}]},
+            ],
+        )
+        self.evidence("live_browser_resumed_overlap", results)
+        texts = {
+            i["item_id"]: i["text"].strip()
+            for page in (done["fresh"], *done["pages"].values()) for i in page["items"]
+            if i["kind"] == "assistant"
+        }
+        for name, session in results.items():
+            self.assertEqual(session["errors"], [], name)
+            checks = {c["label"]: c for c in session["checks"]}
+            check = checks["after"]
+            ids = [item["id"] for item in check["items"]]
+            self.assertEqual(len(ids), len(set(ids)), name)
+            self.assertEqual(ids, self.expected(done), name)
+            self.assertEqual(
+                [c for c in check["children"] if c.startswith(("message:", "run:", "event:"))],
+                ids, name,
+            )
+            # Every reply reads as the API has it: nothing repeated or lost.
+            for item in check["items"]:
+                if item["id"] in texts:
+                    self.assertEqual(item["text"], texts[item["id"]], (name, item["id"]))
+            self.assertEqual(ids.count(activity["item_id"]), 1, name)
+            self.assertEqual(check["state"], "idle", name)
+            self.assertIsNone(check["history"], name)
+            if "paged" in checks:
+                self.assertEqual(len(checks["paged"]["streams"]), 2, name)
+                self.assertIn(
+                    f"after={live['fresh']['through_sequence']}",
+                    checks["paged"]["streams"][-1],
+                )
 
     def test_steered_messages_read_together_keep_the_turns_order(self) -> None:
         """Review 639: messages the turn read in one request move together,
