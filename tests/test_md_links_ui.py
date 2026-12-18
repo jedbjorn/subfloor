@@ -95,7 +95,10 @@ def test_code_citations_web_engine_and_anchor_links_are_left_alone():
     hrefs = ["/repo/app.py:42", "/repo/notes.md", "/repo/report.html:12",
              "file:///repo/app.py", "https://example.com/a.png", "/api/runs",
              "/_sc/mem", "/vendor/x.svg", "//cdn.example/x.png", "#flags",
-             "/index.html#flags", "/signin.html", "mailto:a@b.c"]
+             "/index.html#flags", "/signin.html", "mailto:a@b.c",
+             # A `/` inside the query is not a directory.
+             "/signin.html?next=/index.html", "/?next=/repo/x.png",
+             "/api/x?p=/repo/y.png"]
     got = run_js(f"console.log(JSON.stringify({json.dumps(hrefs)}.map(localFileHref)));")
     assert got == hrefs
 

@@ -50,19 +50,22 @@ const unlinkedLast = (entries) =>
 const LOCAL_FILE_SUFFIX = /\.(html?|png|jpe?g|gif|webp|avif|svg|mp4|webm|mov|pdf)$/i;
 const ENGINE_PATH = /^\/(api|_sc|vendor)(\/|$)/;
 function localFileRoute(url) {
-  let path = url;
-  if (/^file:\/\//i.test(path)) path = path.replace(/^file:\/\/(localhost)?/i, "");
-  else if (!/^\/[^/]+\/./.test(path) || ENGINE_PATH.test(path)) return null;
+  let path = url.replace(/^file:\/\/(localhost)?/i, "");
   try { path = decodeURIComponent(path); } catch { /* keep it as written */ }
   if (!path.startsWith("/") || !LOCAL_FILE_SUFFIX.test(path)) return null;
   return "/api/local-file" + path.split("/").map(encodeURIComponent).join("/");
 }
-// A `#` or `?` is URI syntax when the part before it is a served file
-// (`report.pdf#page=2`), and part of the filename when only the whole is
-// (`shots/a#1.png`).
+// Whether a link is a disk path at all is decided on the part before any
+// `#`/`?` — a `/` inside a query (`/signin.html?next=/index.html`) is not a
+// directory. Then a `#` or `?` is URI syntax when the part before it is a
+// served file (`report.pdf#page=2`), and part of the filename when only the
+// whole is (`shots/a#1.png`).
 function localFileHref(href) {
   const tailAt = href.search(/[?#]/);
-  const split = tailAt < 0 ? null : localFileRoute(href.slice(0, tailAt));
+  const head = tailAt < 0 ? href : href.slice(0, tailAt);
+  const isFileUrl = /^file:\/\//i.test(head);
+  if (!isFileUrl && (!/^\/[^/]+\/./.test(head) || ENGINE_PATH.test(head))) return href;
+  const split = tailAt < 0 ? null : localFileRoute(head);
   if (split) return split + href.slice(tailAt);
   return localFileRoute(href) || href;
 }
