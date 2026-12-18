@@ -17,12 +17,13 @@ PLAYWRIGHT = Path(__file__).resolve().parents[1] / ".super-coder/browser/node_mo
 CHROMIUM = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
 
 # Browser start-up and the drawer scenario get separate budgets. On GitHub
-# runners the first test in a shard to start a real Chromium has taken
-# 12-44 s, while later Chromium tests in the same shard take 1.5-4 s and this
-# scenario alone runs well under 1 s. This test is shard 3's first Chromium
-# start, and its single 25 s budget killed the driver with nothing on stdout
-# or stderr.
-SETUP_MS = 60_000      # node + Playwright load, launch, page, first paint
+# runners the first test in a shard to start a real Chromium is slow and
+# varies: one run took 45 s just to open its page and was still navigating
+# to the local fixture file when a 60 s setup budget ran out, while later
+# Chromium tests in the same shard take 1.5-4 s and this scenario alone runs
+# well under 1 s. Setup gets 120 s, about twice the slowest start seen; the
+# scenario keeps its own tight limits.
+SETUP_MS = 120_000     # node + Playwright load, launch, page, navigation, first paint
 SCENARIO_MS = 20_000   # every drawer step after setup, together
 STEP_MS = 4_000        # each drawer step: a click, a repaint, an evaluate
 CLOSE_MS = 5_000       # browser.close()
