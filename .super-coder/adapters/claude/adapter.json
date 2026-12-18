@@ -58,6 +58,11 @@
     "minimum_cli_version": "2.1.304",
     "maximum_cli_version_exclusive": "2.2.0",
     "verified_cli_version": "2.1.322",
+    "live_steering": {
+      "minimum_cli_version": "2.1.352",
+      "verified_cli_version": "2.1.352",
+      "input": "stream-json stdin, written only while top-level tool calls run"
+    },
     "driver": "claude-print",
     "session_ref": { "source": "system.init", "field": "session_id" },
     "start": {

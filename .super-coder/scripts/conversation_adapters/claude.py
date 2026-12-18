@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
+import shutil
 import signal
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -16,6 +19,11 @@ import active_chat_registry
 import route_transport
 
 from .base import (
+    SEMVER_TOKEN,
+    STEER_ACCEPTED,
+    STEER_DECLINED,
+    STEER_DEFERRED,
+    STEER_UNCERTAIN,
     TERMINAL_EVENTS,
     AdapterError,
     ConversationAdapter,
@@ -27,7 +35,10 @@ from .base import (
     ProcessRunner,
     ReconcileResult,
     SessionInspection,
+    SteerResult,
+    SteerTaken,
     SubprocessRunner,
+    TurnInputs,
     command_version,
     compaction_event,
     ensure_exact_session,
@@ -39,6 +50,7 @@ from .base import (
     terminal_outcome,
     token_count,
     usage_event,
+    version_tuple,
 )
 
 # Claude reads its auto-compact window from this variable before it reads the
@@ -52,6 +64,260 @@ INPUT_SIDE_KEYS = (
     "cache_creation_input_tokens",
 )
 
+# Live steering (decision #496). A browser turn on a verified build reads its
+# input as stream-json from a held stdin, so a message can be written into
+# the running turn. Claude queues a written message and takes it into its
+# next model request: after the tool calls in flight finish, in the same
+# turn (2.1.352, jobs 605/606). Accepted (``command_lifecycle`` queued) is not
+# read; ``requesting``/``result`` ``user_message_uuids`` name what a request
+# carried. A message written while the turn's last request is generating runs
+# as one more native turn in the same process, so writes happen only while
+# top-level tools are outstanding. Stop (SIGINT) before the read ends the
+# process without it.
+STEER_INPUT_FLAGS = ("--input-format", "stream-json", "--replay-user-messages")
+STEER_WRITE_SECONDS = 2.0
+TRIGGER_WRITE_SECONDS = 30.0
+_STATUS_OF_TERMINAL = {
+    "run.completed": "completed",
+    "run.interrupted": "interrupted",
+    "run.failed": "failed",
+}
+# ``claude --version`` per installed binary (path, inode, size, mtime): a
+# replaced binary is probed again, an unchanged one never.
+_BUILDS: dict[tuple[str, int, int, int], str | None] = {}
+_BUILDS_LOCK = threading.Lock()
+
+
+def installed_build(executable: str, env: Mapping[str, str]) -> str | None:
+    """The ``--version`` output of the binary a launch would run, or None."""
+    found = shutil.which(executable, path=env.get("PATH"))
+    if found is None:
+        return None
+    try:
+        real = os.path.realpath(found)
+        stat = os.stat(real)
+    except OSError:
+        return None
+    key = (real, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    with _BUILDS_LOCK:
+        if key in _BUILDS:
+            return _BUILDS[key]
+    try:
+        observed: str | None = command_version([real, "--version"])
+    except AdapterError:
+        observed = None
+    with _BUILDS_LOCK:
+        _BUILDS[key] = observed
+    return observed
+
+
+class _SteerInput:
+    """The held stdin of one stream-json turn and what its stream showed.
+
+    Shared by the stream (reader) and ``steer`` (writer) under one lock.
+    Every write is bounded and non-blocking. Proofs come only from the
+    native stream (or transcript): a uuid a request or result carried was
+    read; absence counts only once the whole stdout was read to its end
+    and the process exited.
+    """
+
+    def __init__(
+        self,
+        stdin: Any,
+        *,
+        trigger_ref: str,
+        trigger_text: str,
+        session_ref: str,
+        supported: Callable[[Any], bool],
+    ) -> None:
+        self.lock = threading.Lock()
+        self._stdin = stdin
+        self._fd: int | None = None
+        try:
+            self._fd = stdin.fileno()
+            os.set_blocking(self._fd, False)
+        except (AttributeError, OSError, ValueError):
+            self._fd = None
+        self.trigger_ref = trigger_ref
+        self.trigger_text = trigger_text
+        self.session_ref = session_ref
+        self._supported = supported
+        self.open = self._fd is not None
+        self.build_ok = False
+        self.trigger_requested = False
+        self.compacted = False
+        self.interrupted = False
+        self.results = 0
+        self.stdout_ended = False
+        self._current_tools: set[str] = set()
+        self.outstanding: set[str] = set()
+        # uuid -> text for every input this turn was sent, in send order.
+        self.sent: dict[str, str] = {}
+        self.partial: set[str] = set()
+        self.read: list[str] = []
+        # Read inputs whose native turn has ended with a result. A line read
+        # after a result starts one more native turn, which owes its own.
+        self.finished: set[str] = set()
+        # Inputs Claude dequeued (lifecycle past ``queued``) with no request
+        # naming them yet. ``discarded`` is Claude dropping a line it never
+        # read (2.1.352 on Stop), not a dequeue.
+        self.dequeued: set[str] = set()
+        # Inputs Claude reported dropping unread (``discarded``).
+        self.discarded: set[str] = set()
+        # Claude started a sent input after a result: a later native turn
+        # began, so that result is not the run's end. Not a read.
+        self.reopened = False
+
+    def write_line(self, line: str, seconds: float) -> int:
+        """Write ``line`` within ``seconds``; return the bytes written.
+
+        Raises OSError (with ``written`` set) when the pipe fails.
+        """
+        if self._fd is None or not self.open:
+            raise BrokenPipeError("stdin is closed")
+        data = memoryview(line.encode("utf-8"))
+        written = 0
+        deadline = time.monotonic() + seconds
+        while written < len(data):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                _r, ready, _x = select.select([], [self._fd], [], remaining)
+                if not ready:
+                    continue
+                written += os.write(self._fd, data[written:])
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                exc.written = written  # type: ignore[attr-defined]
+                raise
+        return written
+
+    def close(self) -> None:
+        """End the input: Claude finishes the work it accepted, then exits."""
+        if not self.open:
+            return
+        self.open = False
+        try:
+            self._stdin.close()
+        except OSError:
+            pass
+
+    def window(self) -> bool:
+        return bool(
+            self.open
+            and self.build_ok
+            and self.trigger_requested
+            and self.outstanding
+            and not self.partial
+            and not self.compacted
+            and not self.interrupted
+            and not self.results
+        )
+
+    def _take(self, refs: Any) -> list[str]:
+        if not isinstance(refs, list):
+            return []
+        taken = []
+        for ref in refs:
+            if ref == self.trigger_ref:
+                self.trigger_requested = True
+            elif ref in self.sent and ref not in self.read:
+                self.read.append(ref)
+                taken.append(ref)
+        return taken
+
+    def observe(self, raw: Mapping[str, Any]) -> list[str]:
+        """Follow one stdout record; return steered uuids it shows read."""
+        kind = raw.get("type")
+        top = raw.get("parent_tool_use_id") is None
+        with self.lock:
+            if kind == "system":
+                subtype = raw.get("subtype")
+                if subtype == "init" and not self.build_ok and not self.results:
+                    self.build_ok = self._supported(raw.get("claude_code_version"))
+                    if not self.build_ok:
+                        self.close()
+                elif subtype == "status" and raw.get("status") == "requesting":
+                    return self._take(raw.get("user_message_uuids"))
+                elif subtype == "compact_boundary":
+                    self.compacted = True
+                return []
+            if kind == "command_lifecycle":
+                ref = raw.get("command_uuid")
+                state = raw.get("state")
+                if ref in self.sent and state == "discarded":
+                    self.discarded.add(str(ref))
+                if ref in self.sent and state not in {"queued", "discarded"}:
+                    self.dequeued.add(str(ref))
+                    if state == "started" and self.results and ref not in self.finished:
+                        self.reopened = True
+                return []
+            if kind == "result":
+                taken = self._take(raw.get("user_message_uuids"))
+                if not ClaudeAdapter._is_resume_preamble(raw):
+                    # The trigger's turn is over: input ends here, so the
+                    # process drains what it accepted and exits.
+                    self.results += 1
+                    self.finished.update(self.read)
+                    self.outstanding.clear()
+                    self.close()
+                return taken
+            if not top:
+                return []
+            if kind == "stream_event":
+                event = raw.get("event")
+                if not isinstance(event, dict):
+                    return []
+                if event.get("type") == "message_start":
+                    self._current_tools = set()
+                    self.outstanding = set()
+                elif event.get("type") == "content_block_start":
+                    block = event.get("content_block")
+                    if (
+                        isinstance(block, dict)
+                        and block.get("type") == "tool_use"
+                        and isinstance(block.get("id"), str)
+                    ):
+                        self._current_tools.add(block["id"])
+                elif event.get("type") == "message_delta":
+                    delta = event.get("delta")
+                    if (
+                        isinstance(delta, dict)
+                        and delta.get("stop_reason") == "tool_use"
+                    ):
+                        # The message is complete and its tools now run:
+                        # input written now is taken after they finish.
+                        self.outstanding |= self._current_tools
+                return []
+            if kind == "user":
+                content = (raw.get("message") or {}).get("content")
+                for part in content if isinstance(content, list) else []:
+                    if isinstance(part, dict) and part.get("type") == "tool_result":
+                        self.outstanding.discard(part.get("tool_use_id"))
+            return []
+
+    def take_reopened(self) -> bool:
+        with self.lock:
+            reopened, self.reopened = self.reopened, False
+            return reopened
+
+    def unaccounted(self) -> bool:
+        """An input sent that no result followed and Claude did not drop."""
+        with self.lock:
+            return any(
+                ref not in self.finished and ref not in self.discarded
+                for ref in self.sent
+            )
+
+    def unresolved(self) -> bool:
+        """An input the process may still read, or read with no result yet."""
+        with self.lock:
+            return not self.stdout_ended and any(
+                ref not in self.finished for ref in self.sent
+            )
+
 
 class ClaudeAdapter(ConversationAdapter):
     harness = "claude"
@@ -64,6 +330,9 @@ class ClaudeAdapter(ConversationAdapter):
     compact_window_native = True
     AUTOCOMPACT_MIN = 100_000
     AUTOCOMPACT_MAX = 1_000_000
+    # A message written into the running turn's stdin while its tools run
+    # (decision #496); only on a build ``conversation.live_steering`` names.
+    live_steering = True
 
     def __init__(
         self,
@@ -74,8 +343,19 @@ class ClaudeAdapter(ConversationAdapter):
         attach_poll_seconds: float = 0.5,
         sleep: Callable[[float], None] = time.sleep,
         signal_group: Callable[[int, signal.Signals], None] = os.killpg,
+        installed: Callable[[Mapping[str, str]], str | None] | None = None,
     ) -> None:
         super().__init__(manifest or load_manifest(self.harness))
+        # The build a launch would run, for live steering. An injected
+        # runner spawns no real binary, so it has none unless also given.
+        if installed is None:
+            executable = self.manifest["headless"]["launch"][0]
+            installed = (
+                (lambda env: installed_build(executable, env))
+                if runner is None
+                else (lambda _env: None)
+            )
+        self.installed = installed
         self.runner = runner or SubprocessRunner()
         self.config_dir = config_dir
         self.attach_poll_seconds = attach_poll_seconds
@@ -104,6 +384,26 @@ class ClaudeAdapter(ConversationAdapter):
             return None
         return window
 
+    def steering_build(self, observed: Any) -> bool:
+        """Whether a ``--version`` (or ``system.init``) names a build whose
+        stream-json input steering was verified. Anything else, including a
+        prerelease or an unreadable answer, keeps the plain prompt launch."""
+        conversation = self.manifest.get("conversation") or {}
+        spec = conversation.get("live_steering")
+        if not isinstance(spec, dict) or not isinstance(observed, str):
+            return False
+        match = SEMVER_TOKEN.search(observed.strip())
+        if match is None or match.group(1) != match.group(2):
+            return False
+        try:
+            return (
+                version_tuple(str(spec["minimum_cli_version"]))
+                <= version_tuple(match.group(2))
+                < version_tuple(str(conversation["maximum_cli_version_exclusive"]))
+            )
+        except (AdapterError, KeyError):
+            return False
+
     def _command(
         self,
         *,
@@ -111,13 +411,20 @@ class ClaudeAdapter(ConversationAdapter):
         message: str,
         session_ref: str,
         resume: bool,
+        steer_input: bool = False,
     ) -> list[str]:
         hcfg = self.manifest["headless"]
         command = list(hcfg["launch"])
         command.extend(managed_mcp_launch_args(self.manifest, context))
         prompt_flag = hcfg.get("prompt_flag", "-p")
-        command.extend([prompt_flag, message])
+        if steer_input:
+            # The prompt is the first stream-json line on stdin, not argv.
+            command.append(prompt_flag)
+        else:
+            command.extend([prompt_flag, message])
         command.extend(self.manifest["conversation"]["start"]["stream_flags"])
+        if steer_input:
+            command.extend(STEER_INPUT_FLAGS)
         session = self.manifest["conversation"][
             "resume" if resume else "start"
         ]["session_flag"]
@@ -178,11 +485,17 @@ class ClaudeAdapter(ConversationAdapter):
                 "Claude print mode cannot bridge interactive permissions",
             )
         message = ensure_nonempty_message(message)
+        env = merged_env(self.manifest, context)
+        if self._autocompact(context) is not None:
+            env.pop(AUTO_COMPACT_WINDOW_ENV, None)
+        # A ``/compact`` run never takes steers and keeps its plain launch.
+        steer_input = not compaction and self.steering_build(self.installed(env))
         command = self._command(
             context=context,
             message=message,
             session_ref=session_ref,
             resume=resume,
+            steer_input=steer_input,
         )
         # The transcript position is read before the spawn: anything the child
         # appends belongs to this turn and must survive a lost pipe.
@@ -190,29 +503,256 @@ class ClaudeAdapter(ConversationAdapter):
         transcript_offset = (
             transcript.stat().st_size if transcript.is_file() else 0
         )
-        env = merged_env(self.manifest, context)
-        if self._autocompact(context) is not None:
-            env.pop(AUTO_COMPACT_WINDOW_ENV, None)
         process = self.runner.spawn(
             command,
             cwd=worktree,
             env=env,
+            **({"stdin_pipe": True} if steer_input else {}),
         )
         pid = getattr(process, "pid", None)
+        # The trigger's own input uuid: the run reference names it, so a
+        # request or record carrying it is this turn's.
+        trigger_ref = str(uuid.uuid4())
+        metadata: dict[str, Any] = {
+            "command": command,
+            "resumed": resume,
+            "transcript_path": str(transcript),
+            "transcript_offset": transcript_offset,
+            **({"compaction": True} if compaction else {}),
+        }
+        if steer_input:
+            channel = _SteerInput(
+                getattr(process, "stdin", None),
+                trigger_ref=trigger_ref,
+                trigger_text=message,
+                session_ref=session_ref,
+                supported=self.steering_build,
+            )
+            line = self._input_line(trigger_ref, session_ref, message)
+            with channel.lock:
+                try:
+                    written = channel.write_line(line, TRIGGER_WRITE_SECONDS)
+                except OSError:
+                    written = -1
+                if written != len(line.encode("utf-8")):
+                    # No whole prompt: end the input so the process exits;
+                    # the stream then reports it ended without a result.
+                    channel.close()
+            metadata["steer_input"] = channel
         return NativeTurn(
             harness=self.harness,
             session_ref=session_ref,
-            run_ref=f"claude-{uuid.uuid4()}",
+            run_ref=f"claude-{trigger_ref}",
             worktree=worktree,
             process_ref=str(pid) if pid is not None else None,
-            metadata={
-                "command": command,
-                "resumed": resume,
-                "transcript_path": str(transcript),
-                "transcript_offset": transcript_offset,
-                **({"compaction": True} if compaction else {}),
-            },
+            metadata=metadata,
             opaque=process,
+        )
+
+    @staticmethod
+    def _input_line(ref: str, session_ref: str, text: str) -> str:
+        """One stream-json user message, identified by its own uuid."""
+        return json.dumps(
+            {
+                "type": "user",
+                "uuid": ref,
+                "session_id": session_ref,
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": text}],
+                },
+                "parent_tool_use_id": None,
+            },
+            # ASCII only: no character of the text can end the line early.
+            ensure_ascii=True,
+        ) + "\n"
+
+    @staticmethod
+    def _channel(turn: NativeTurn) -> _SteerInput | None:
+        channel = turn.metadata.get("steer_input")
+        return channel if isinstance(channel, _SteerInput) else None
+
+    def steer_ref(self, message_id: int) -> str:
+        """The exact uuid the input line carries and Claude reports back."""
+        return str(uuid.uuid4())
+
+    def steer_window(self, turn: NativeTurn) -> bool:
+        channel = self._channel(turn)
+        if channel is None:
+            return False
+        with channel.lock:
+            return channel.window()
+
+    def steer_pending(self, turn: NativeTurn) -> bool:
+        channel = self._channel(turn)
+        return channel is not None and channel.unresolved()
+
+    def steer(
+        self,
+        turn: NativeTurn,
+        message: str,
+        *,
+        client_ref: str,
+    ) -> SteerResult:
+        """Write ``message`` into the running turn while its tools run.
+
+        Accepted only reserves it: the turn takes it into its next model
+        request, and the stream names it (``SteerTaken``). A window that
+        closed since the broker looked sends nothing (``deferred``). A write
+        that failed before any byte left refuses; one cut short is in doubt.
+        """
+        channel = self._channel(turn)
+        if channel is None:
+            return SteerResult(STEER_DECLINED, "this Claude turn takes no input")
+        try:
+            uuid.UUID(client_ref)
+        except ValueError:
+            return SteerResult(STEER_DECLINED, "Claude input ids are uuids")
+        text = ensure_nonempty_message(message)
+        line = self._input_line(client_ref, turn.session_ref, text)
+        size = len(line.encode("utf-8"))
+        with channel.lock:
+            if not channel.window():
+                return SteerResult(
+                    STEER_DEFERRED, "no tool call of the turn is in flight"
+                )
+            # Known before the write: the stream can report it first.
+            channel.sent[client_ref] = text
+            try:
+                written = channel.write_line(line, STEER_WRITE_SECONDS)
+                failure = None
+            except OSError as exc:
+                written = getattr(exc, "written", 0)
+                failure = exc
+            if written == size:
+                return SteerResult(STEER_ACCEPTED)
+            if written == 0:
+                del channel.sent[client_ref]
+                if failure is not None:
+                    channel.close()
+                return SteerResult(
+                    STEER_DECLINED,
+                    f"Claude did not read its input: {failure or 'timed out'}",
+                )
+            channel.partial.add(client_ref)
+            return SteerResult(
+                STEER_UNCERTAIN,
+                f"Claude input write cut short after {written} of {size} bytes",
+            )
+
+    def _recorded_inputs(
+        self,
+        turn: NativeTurn,
+        context: ConversationContext,
+    ) -> tuple[dict[str, str], str]:
+        """User inputs this run's transcript slice records, by uuid.
+
+        A ``queued_command`` attachment names the input a request took mid
+        turn (``source_uuid``); a ``user`` entry names one that started a
+        native turn. Also returns the slice's text, for any other mention.
+        """
+        try:
+            path, offset = self._run_transcript(turn, context)
+            with path.open("rb") as stream:
+                stream.seek(offset)
+                data = stream.read(16 * 1024 * 1024)
+        except (AdapterError, OSError):
+            return {}, ""
+        text = data.decode("utf-8", "replace")
+        found: dict[str, str] = {}
+
+        def joined(prompt: Any) -> str:
+            if isinstance(prompt, str):
+                return prompt
+            return "".join(
+                part["text"]
+                for part in (prompt if isinstance(prompt, list) else [])
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
+
+        for line in text.splitlines():
+            try:
+                raw = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            attachment = raw.get("attachment")
+            if (
+                isinstance(attachment, dict)
+                and attachment.get("type") == "queued_command"
+                and isinstance(attachment.get("source_uuid"), str)
+            ):
+                found[attachment["source_uuid"]] = joined(attachment.get("prompt"))
+            elif raw.get("type") == "user" and isinstance(raw.get("uuid"), str):
+                message = raw.get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+                if isinstance(content, str) or (
+                    isinstance(content, list)
+                    and any(
+                        isinstance(part, dict) and part.get("type") == "text"
+                        for part in content
+                    )
+                ):
+                    found.setdefault(raw["uuid"], joined(content))
+        return found, text
+
+    def turn_inputs(
+        self,
+        turn: NativeTurn,
+        context: ConversationContext,
+    ) -> TurnInputs | None:
+        """What this turn took, from its own stream and transcript.
+
+        Read: a request or result named the uuid, or the transcript holds it.
+        Absence is proof only when the whole stdout was read to its end, the
+        process exited after a result, and nothing else mentions the uuid
+        (dequeued, cut short, or named in the transcript some other way):
+        those stay in doubt. A turn this adapter did not stream (recovered)
+        gives positive evidence only.
+        """
+        recorded, text = self._recorded_inputs(turn, context)
+        channel = self._channel(turn)
+        if channel is None:
+            if not recorded:
+                return None
+            return TurnInputs(
+                status=None,
+                full=False,
+                latest=False,
+                inputs=tuple(recorded.items()),
+            )
+        returncode = turn.metadata.get("returncode")
+        with channel.lock:
+            read = list(channel.read)
+            sent = dict(channel.sent)
+            doubtful = channel.partial | channel.dequeued
+            complete = channel.stdout_ended and channel.results > 0
+            if returncode != 0:
+                # A process that died may have taken an input and lost the
+                # record: only one it dropped (``discarded``) is proven unread.
+                doubtful |= {
+                    ref
+                    for ref in sent
+                    if ref not in channel.finished and ref not in channel.discarded
+                }
+        read.extend(ref for ref in sent if ref in recorded and ref not in read)
+        doubtful |= {ref for ref in sent if ref not in read and ref in text}
+        terminal = turn.metadata.get("terminal")
+        complete = (
+            complete
+            and isinstance(returncode, int)
+            and terminal in _STATUS_OF_TERMINAL
+        )
+        return TurnInputs(
+            status=_STATUS_OF_TERMINAL.get(str(terminal)) if complete else None,
+            full=complete,
+            latest=complete,
+            inputs=(
+                (channel.trigger_ref, channel.trigger_text),
+                *((ref, sent[ref]) for ref in read),
+            ),
+            elsewhere=frozenset(ref for ref in sent if ref not in read and ref in doubtful),
         )
 
     def start(self, context: ConversationContext, message: str) -> NativeTurn:
@@ -597,7 +1137,7 @@ class ClaudeAdapter(ConversationAdapter):
             return events
         return []
 
-    def stream(self, turn: NativeTurn) -> Iterator[NormalizedEvent]:
+    def stream(self, turn: NativeTurn) -> Iterator[NormalizedEvent | SteerTaken]:
         process = turn.opaque
         stdout = getattr(process, "stdout", None)
         if stdout is None:
@@ -618,54 +1158,94 @@ class ClaudeAdapter(ConversationAdapter):
         compacting = bool(turn.metadata.get("compaction"))
         compacted = False
         refusal: str | None = None
-        for line in stdout:
-            if not line.strip():
-                continue
-            try:
-                raw = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise AdapterError(
-                    "HARNESS_PROTOCOL_ERROR",
-                    "Claude emitted invalid stream JSON",
-                ) from exc
-            native_session = self._session_from(raw)
-            if native_session:
-                ensure_exact_session(turn.session_ref, native_session)
-            if compacting and isinstance(raw, dict):
-                refusal = self._compact_refusal(raw) or refusal
-            for event in self._normalize(raw):
-                if compacting and event.type == "context.compacted":
-                    compacted = True
-                if (
-                    compacting
-                    and event.type == "run.completed"
-                    and refusal
-                    and not compacted
-                ):
-                    event = NormalizedEvent(
-                        "run.failed",
-                        {
-                            "status": "failed",
-                            "error": "HARNESS_COMPACT_REFUSED",
-                            "detail": refusal,
-                        },
-                        event.native_type,
-                    )
-                if event.type in TERMINAL_EVENTS:
-                    terminal = True
-                    turn.metadata["terminal"] = event.type
-                    if event.interrupt_evidence:
-                        turn.metadata["interrupt_evidence"] = (
-                            event.interrupt_evidence
+        # A stream-json turn's held input (decision #496), else None.
+        channel = self._channel(turn)
+        ended = False
+        try:
+            for line in stdout:
+                if not line.strip():
+                    continue
+                try:
+                    raw = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise AdapterError(
+                        "HARNESS_PROTOCOL_ERROR",
+                        "Claude emitted invalid stream JSON",
+                    ) from exc
+                native_session = self._session_from(raw)
+                if native_session:
+                    ensure_exact_session(turn.session_ref, native_session)
+                if channel is not None and isinstance(raw, dict):
+                    taken = channel.observe(raw)
+                    if channel.take_reopened() or (terminal and taken):
+                        # Started or read after the result: a later native
+                        # turn, which ends with its own result or none.
+                        # Reconcile must not fall back on the earlier one.
+                        terminal = False
+                        turn.metadata.pop("terminal", None)
+                        turn.metadata.pop("interrupt_evidence", None)
+                        turn.metadata["result_voided"] = True
+                    # A read lands before what that request produced.
+                    for ref in taken:
+                        yield SteerTaken(ref)
+                if compacting and isinstance(raw, dict):
+                    refusal = self._compact_refusal(raw) or refusal
+                for event in self._normalize(raw):
+                    if compacting and event.type == "context.compacted":
+                        compacted = True
+                    if (
+                        compacting
+                        and event.type == "run.completed"
+                        and refusal
+                        and not compacted
+                    ):
+                        event = NormalizedEvent(
+                            "run.failed",
+                            {
+                                "status": "failed",
+                                "error": "HARNESS_COMPACT_REFUSED",
+                                "detail": refusal,
+                            },
+                            event.native_type,
                         )
-                yield event
+                    if event.type in TERMINAL_EVENTS:
+                        terminal = True
+                        turn.metadata["terminal"] = event.type
+                        turn.metadata.pop("result_voided", None)
+                        if event.interrupt_evidence:
+                            turn.metadata["interrupt_evidence"] = (
+                                event.interrupt_evidence
+                            )
+                    yield event
+            ended = True
+        finally:
+            if channel is not None:
+                with channel.lock:
+                    # Only a stdout read to its end can prove an absence;
+                    # the input ends before the wait, so nothing waits on it.
+                    channel.stdout_ended = ended
+                    channel.close()
         returncode = process.wait()
         turn.metadata["returncode"] = returncode
+        error = "stream ended without a terminal result"
+        if (
+            terminal
+            and channel is not None
+            and turn.metadata.get("terminal") == "run.completed"
+            and returncode != 0
+            and channel.unaccounted()
+        ):
+            # The process died after its result with input it was sent and
+            # never answered: whether it began on it is unknown (its record
+            # may be lost or cut), so that result is not the run's end.
+            terminal = False
+            turn.metadata["result_voided"] = True
+            error = "Claude exited after its result with input it was sent unanswered"
         if not terminal:
             event = NormalizedEvent(
                 "run.failed",
                 {
-                    "error": "stream ended without a terminal result",
+                    "error": error,
                     "exit_code": returncode,
                 },
                 "process.exit",
@@ -740,12 +1320,80 @@ class ClaudeAdapter(ConversationAdapter):
                 )
         return events, text
 
+    def _final_reply(self, raw: Mapping[str, Any]) -> str | None:
+        """The reply text when conversation entry ``raw`` ends a turn.
+
+        Assistant text with no tool call after it. A synthetic API-error
+        entry is assistant text too, and is not a reply; neither is a user
+        entry (a prompt or input still unanswered, or a tool result).
+        """
+        if raw.get("type") != "assistant" or raw.get("isApiErrorMessage"):
+            return None
+        events, text = self._transcript_events(raw)
+        if text is None or any(event.type == "tool.started" for event in events):
+            return None
+        return text
+
+    @staticmethod
+    def _input_ref(raw: Mapping[str, Any]) -> str | None:
+        """The input uuid a transcript entry records, if any.
+
+        A ``queued_command`` attachment names an input a request took mid
+        turn (``source_uuid``); a ``user`` entry carries its own ``uuid``.
+        """
+        attachment = raw.get("attachment")
+        if isinstance(attachment, dict) and attachment.get("type") == "queued_command":
+            ref = attachment.get("source_uuid")
+            return ref if isinstance(ref, str) else None
+        if raw.get("type") == "user" and isinstance(raw.get("uuid"), str):
+            return raw["uuid"]
+        return None
+
+    @classmethod
+    def _past_inputs(
+        cls, path: Path, offset: int, refs: set[str]
+    ) -> tuple[int, set[str]]:
+        """Where the last whole line recording one of ``refs`` ends, and
+        which of ``refs`` whole lines from ``offset`` record.
+
+        ``offset`` itself when no whole line from there records one.
+        """
+        if not refs:
+            return offset, set()
+        try:
+            with path.open("rb") as stream:
+                stream.seek(offset)
+                data = stream.read()
+        except OSError:
+            return offset, set()
+        position = boundary = offset
+        found: set[str] = set()
+        for line in data.split(b"\n")[:-1]:
+            position += len(line) + 1
+            try:
+                raw = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            ref = cls._input_ref(raw) if isinstance(raw, dict) else None
+            if ref in refs:
+                boundary = position
+                found.add(ref)
+        return boundary, found
+
     def _drain_transcript(
         self,
         path: Path,
         offset: int,
-    ) -> tuple[int, list[NormalizedEvent], str | None]:
-        """Consume only whole lines, so a half-written entry is read next."""
+        inputs: set[str] | None = None,
+    ) -> tuple[
+        int, list[NormalizedEvent | SteerTaken], Mapping[str, Any] | None
+    ]:
+        """Consume only whole lines, so a half-written entry is read next.
+
+        An entry recording one of ``inputs`` (steered uuids not yet read)
+        puts a ``SteerTaken`` in its place and leaves ``inputs``. Also
+        returns the last conversation entry read (None if none was).
+        """
         try:
             with path.open("rb") as stream:
                 stream.seek(offset)
@@ -761,8 +1409,8 @@ class ClaudeAdapter(ConversationAdapter):
         end = data.rfind(b"\n")
         if end < 0:
             return offset, [], None
-        events: list[NormalizedEvent] = []
-        text: str | None = None
+        events: list[NormalizedEvent | SteerTaken] = []
+        last: Mapping[str, Any] | None = None
         for line in data[: end + 1].decode("utf-8", "replace").splitlines():
             if not line.strip():
                 continue
@@ -772,17 +1420,26 @@ class ClaudeAdapter(ConversationAdapter):
                 continue
             if not isinstance(raw, dict):
                 continue
-            entry_events, entry_text = self._transcript_events(raw)
+            ref = self._input_ref(raw) if inputs else None
+            if ref in (inputs or ()):
+                # Read here: before anything the turn said after it.
+                inputs.discard(ref)
+                events.append(SteerTaken(ref))
+            entry_events, _text = self._transcript_events(raw)
             if any(event.type == "context.compacted" for event in entry_events):
                 # Readings from before this boundary are stale. On a replay
                 # the boundary itself may already be recorded and be dropped
                 # by the store; re-recording the older readings after it
                 # would leave the meter on a pre-compaction figure.
-                events = [event for event in events if event.type != "usage"]
+                events = [
+                    event
+                    for event in events
+                    if isinstance(event, SteerTaken) or event.type != "usage"
+                ]
             events.extend(entry_events)
-            if entry_text is not None:
-                text = entry_text
-        return offset + end + 1, events, text
+            if self._is_conversation_entry(raw):
+                last = raw
+        return offset + end + 1, events, last
 
     _LOCAL_COMMAND_OUTPUT = re.compile(
         r"<local-command-(stdout|stderr)>(.*?)</local-command-\1>", re.DOTALL
@@ -896,8 +1553,16 @@ class ClaudeAdapter(ConversationAdapter):
         offset = turn.metadata.get("transcript_offset")
         return path, offset if isinstance(offset, int) and offset > 0 else 0
 
-    def attach(self, turn: NativeTurn) -> Iterator[NormalizedEvent]:
-        """Re-observe a live turn through the session file it keeps writing."""
+    def attach(self, turn: NativeTurn) -> Iterator[NormalizedEvent | SteerTaken]:
+        """Re-observe a live turn through the session file it keeps writing.
+
+        ``attach_steers`` (uuid -> read already recorded) are the inputs
+        steered into the turn. One not yet recorded as read is reported
+        where its entry stands. Everything before the entry of one already
+        recorded was stored before that record, so it is not replayed under
+        it: this attach reads on from there. ``transcript_offset`` stays
+        the run's start, for its evidence.
+        """
         transcript = turn.metadata.get("transcript_path")
         if not transcript or not self._identity_alive(turn):
             raise AdapterError(
@@ -907,6 +1572,13 @@ class ClaudeAdapter(ConversationAdapter):
         path = Path(str(transcript))
         offset = int(turn.metadata.get("transcript_offset") or 0)
         run_offset = offset
+        steers = turn.metadata.get("attach_steers")
+        steers = steers if isinstance(steers, Mapping) else {}
+        unread = {str(ref) for ref, read in steers.items() if not read}
+        # Inputs whose read is already stored. Nothing is read on until the
+        # entry of every one of them is whole: the last one's end is where
+        # what was stored before those reads stops.
+        durable = {str(ref) for ref, read in steers.items() if read}
         yield NormalizedEvent(
             "session.started",
             {
@@ -917,22 +1589,45 @@ class ClaudeAdapter(ConversationAdapter):
             "transcript-attach",
         )
         yield NormalizedEvent("run.started", {"status": "running"}, "transcript-attach")
+        # The reply of the slice's last conversation entry: an earlier reply
+        # followed by an unanswered input or a tool call answers nothing.
         last_text: str | None = None
         while True:
             # Liveness is read first so the final drain always follows exit.
             alive = self._identity_alive(turn)
-            offset, events, text = self._drain_transcript(path, offset)
-            yield from events
-            if text is not None:
-                last_text = text
+            if durable:
+                boundary, found = self._past_inputs(path, run_offset, durable)
+                if found == durable:
+                    offset, durable = boundary, set()
+            if not durable:
+                offset, events, entry = self._drain_transcript(
+                    path, offset, unread
+                )
+                yield from events
+                if entry is not None:
+                    last_text = self._final_reply(entry)
             if not alive:
                 break
             self.sleep(self.attach_poll_seconds)
-        turn.metadata["transcript_offset"] = offset
+        # ``transcript_offset`` stays where the run began: settlement and
+        # reconcile read the run's whole slice, not this attach's cursor.
         # The identity check is the attach lane's process.wait(): the broker
         # clears the run's process identity on this evidence exactly as it
         # does on a returncode, so the reaper never has to record the exit.
         turn.metadata["process_exited"] = True
+        if durable:
+            # A read is stored but its entry never became whole: nothing in
+            # the slice can be placed after it, and no reply is proven.
+            yield NormalizedEvent(
+                "run.failed",
+                {
+                    "error": "HARNESS_TRANSCRIPT_INCOMPLETE",
+                    "detail": "Claude exited before its transcript recorded "
+                    "an input whose read is already stored",
+                },
+                "process.exit",
+            )
+            return
         if turn.metadata.get("compaction"):
             # A ``/compact`` run writes no reply. What it did is in what it
             # appended: a boundary (already passed on above), or its reason.
@@ -971,6 +1666,12 @@ class ClaudeAdapter(ConversationAdapter):
         )
 
     def interrupt(self, turn: NativeTurn) -> InterruptResult:
+        channel = self._channel(turn)
+        if channel is not None:
+            # Stop is never a steer: nothing more is written into the turn.
+            # Input it accepted but did not read yet ends with the process.
+            with channel.lock:
+                channel.interrupted = True
         process = turn.opaque
         if process is None:
             # An attached turn has no pipe; its recorded group is the handle.
@@ -1075,12 +1776,8 @@ class ClaudeAdapter(ConversationAdapter):
         # line: 2.1.322 writes bookkeeping after the reply. A synthetic
         # API-error entry is assistant text too, and is not a reply.
         terminal: str | None = None
-        if last is not None and not last.get("isApiErrorMessage"):
-            events, text = self._transcript_events(last)
-            if text is not None and not any(
-                event.type == "tool.started" for event in events
-            ):
-                terminal = "run.completed"
+        if last is not None and self._final_reply(last) is not None:
+            terminal = "run.completed"
         return SessionInspection(
             session_ref,
             seen_session or path.is_file(),
@@ -1098,8 +1795,22 @@ class ClaudeAdapter(ConversationAdapter):
         turn: NativeTurn,
         context: ConversationContext,
     ) -> ReconcileResult:
+        channel = self._channel(turn)
+        if channel is not None:
+            # Nobody reads this turn's stream any more: end its input so the
+            # process finishes what it accepted and exits rather than wait.
+            with channel.lock:
+                channel.close()
         terminal = turn.metadata.get("terminal")
-        if terminal in TERMINAL_EVENTS:
+        # A success read from a stream that broke off, with input sent and
+        # never answered, may be stale: decided only once the process exits.
+        stale = bool(
+            channel is not None
+            and terminal == "run.completed"
+            and not channel.stdout_ended
+            and channel.unaccounted()
+        )
+        if terminal in TERMINAL_EVENTS and not stale:
             outcome = terminal_outcome(terminal)
             return ReconcileResult(
                 outcome,
@@ -1118,6 +1829,18 @@ class ClaudeAdapter(ConversationAdapter):
                 True,
                 "Claude process is still running",
             )
+        if (turn.metadata.get("result_voided") or stale) and process is not None:
+            # Input started after the turn's result, or sent and unaccounted
+            # for when the stream broke off, and the process exited with no
+            # later result. The transcript's last reply may be the earlier
+            # one, so it proves nothing.
+            detail = (
+                f"Claude exited ({process.poll()}) with no result for input "
+                "sent after or beside its earlier result"
+            )
+            if channel is not None and channel.interrupted:
+                return ReconcileResult("cancelled", True, detail, "operator")
+            return ReconcileResult("failed", True, detail)
         if turn.metadata.get("compaction"):
             # A ``/compact`` run writes no reply, so the reply test below
             # cannot settle it: its boundary or its reason does.
@@ -1141,12 +1864,37 @@ class ClaudeAdapter(ConversationAdapter):
         # restart the previous turn's reply is still the file's last message
         # if the process died before writing anything.
         offset = turn.metadata.get("transcript_offset")
-        inspection = self._inspect_since(
-            turn.session_ref,
-            context,
-            offset if isinstance(offset, int) and offset > 0 else 0,
+        since = offset if isinstance(offset, int) and offset > 0 else 0
+        found: set[str] = set()
+        steers = turn.metadata.get("attach_steers")
+        durable = (
+            {str(ref) for ref, read in steers.items() if read}
+            if isinstance(steers, Mapping)
+            else set()
         )
+        if durable:
+            # Inputs whose read is already stored: a reply before the entry
+            # of any of them answers none, and one missing or split leaves
+            # the turn unproven. Only a reply after the last one counts.
+            path = self._session_path(turn.session_ref, context.checked_worktree())
+            since, found = self._past_inputs(path, since, durable)
+        inspection = self._inspect_since(turn.session_ref, context, since)
         transcript_terminal = inspection.metadata.get("terminal")
+        if durable and (
+            found != durable or transcript_terminal not in TERMINAL_EVENTS
+        ):
+            if self._identity_alive(turn):
+                return ReconcileResult(
+                    "running",
+                    True,
+                    "Claude process is still running",
+                )
+            return ReconcileResult(
+                "failed",
+                True,
+                "Claude exited with no whole transcript entry for an input "
+                "it read, or no reply after it",
+            )
         if transcript_terminal in TERMINAL_EVENTS:
             outcome = terminal_outcome(str(transcript_terminal))
             return ReconcileResult(

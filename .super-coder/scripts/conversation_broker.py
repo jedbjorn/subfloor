@@ -47,6 +47,7 @@ from conversation_adapters import (
 from conversation_adapters.base import (
     STEER_ACCEPTED,
     STEER_DECLINED,
+    STEER_DEFERRED,
     STEER_UNCERTAIN,
     TERMINAL_EVENTS,
     SteerResult,
@@ -285,6 +286,10 @@ class _ActiveRun:
     # Client reference -> message id for inputs this worker steered, so the
     # stream's ``SteerTaken`` marker names its message.
     steer_refs: dict[str, int] = field(default_factory=dict)
+    # Client references sent into the turn whose read this worker has not
+    # yet consumed from the stream. The process still owes the run that
+    # work, so a held result cannot finish it early (``_lingers``).
+    steer_unread: set[str] = field(default_factory=set)
     # What this worker proved each steered message's fate to be (message id
     # -> read). Kept until the run ends, which applies any the store could
     # not yet write (busy writer), so a proof is never lost to contention.
@@ -2049,6 +2054,37 @@ class BrokerStore:
         finally:
             con.close()
 
+    def release_steer(self, run_id: int, message_id: int) -> bool:
+        """Undo a claim the harness was never sent (``deferred``).
+
+        Nothing reached the turn, so the steer row is removed rather than
+        declined: the message is offered again when the turn can take it,
+        in its place in the queue. A claim already answered, or a message
+        the chat's close cancelled, is left as it is.
+        """
+        con = self.connect()
+        try:
+            with db_driver.write_transaction(con, "conversation.broker.steer_released"):
+                if (
+                    con.execute(
+                        "DELETE FROM conversation_steers WHERE message_id=? "
+                        "AND run_id=? AND state='sending'",
+                        (message_id, run_id),
+                    ).rowcount
+                    != 1
+                ):
+                    return False
+                require_transition("outbox", "claimed", "pending")
+                con.execute(
+                    "UPDATE conversation_outbox SET state='pending',"
+                    "claim_owner=NULL,claimed_at=NULL,lease_expires_at=NULL "
+                    "WHERE message_id=? AND state='claimed'",
+                    (message_id,),
+                )
+                return True
+        finally:
+            con.close()
+
     def open_steers(self, run_id: int) -> list[OpenSteer]:
         """Messages sent into ``run_id`` whose fate the turn's end settles."""
         con = self.connect()
@@ -2573,9 +2609,27 @@ class ConversationBroker(threading.Thread):
                 return False
         return True
 
-    def _lingers(self, turn: NativeTurn, silent_since: float) -> bool:
-        """True when the harness reported a result but its process runs on."""
+    def _lingers(
+        self,
+        active: _ActiveRun,
+        adapter: ConversationAdapter,
+        turn: NativeTurn,
+        silent_since: float,
+    ) -> bool:
+        """True when the harness reported a result but its process runs on.
+
+        Not while input steered into the turn may still be read: the process
+        then still owes this run that work (a Claude steer written as the
+        turn's last request began runs as one more native turn). Judged on
+        the reads this worker consumed, which the adapter's own reader may
+        be ahead of, and on the adapter's view.
+        """
         if time.monotonic() - silent_since < self.linger_grace_seconds:
+            return False
+        if active.steer_unread:
+            return False
+        steer_pending = getattr(adapter, "steer_pending", None)
+        if callable(steer_pending) and steer_pending(turn):
             return False
         process = turn.opaque
         return process is not None and process.poll() is None
@@ -2722,6 +2776,11 @@ class ConversationBroker(threading.Thread):
                 or turn.metadata.get("terminal")
             ):
                 return
+            if not adapter.steer_window(turn):
+                # Nothing is claimed while the turn cannot take input; the
+                # next opening offers the same message.
+                active.steer_wanted = True
+                return
             persisted, candidate = self._retry_busy(
                 partial(
                     self.store.steer_candidate,
@@ -2739,9 +2798,7 @@ class ConversationBroker(threading.Thread):
             if candidate.engine and self._cli_recipient(candidate):
                 active.steer_closed = True
                 return
-            client_ref = (
-                f"subfloor-steer-{candidate.message_id}-{uuid.uuid4().hex[:12]}"
-            )
+            client_ref = adapter.steer_ref(candidate.message_id)
             persisted, claim = self._retry_busy(
                 partial(
                     self.store.claim_steer,
@@ -2763,6 +2820,8 @@ class ConversationBroker(threading.Thread):
                 result = adapter.steer(turn, claim.body, client_ref=client_ref)
             except Exception as exc:  # noqa: BLE001 - the send may have happened
                 result = SteerResult(STEER_UNCERTAIN, type(exc).__name__)
+            if result.outcome in {STEER_ACCEPTED, STEER_UNCERTAIN}:
+                active.steer_unread.add(client_ref)
             if result.outcome == STEER_ACCEPTED:
                 persisted, recorded = self._retry_busy(
                     partial(
@@ -2776,6 +2835,25 @@ class ConversationBroker(threading.Thread):
                     continue
                 # Still ``sending`` (the turn's end resolves it) or settled
                 # by someone else: nothing more is offered to this turn.
+                active.steer_closed = True
+                return
+            if result.outcome == STEER_DEFERRED:
+                # Nothing was sent: the window closed between the check and
+                # the send. The claim is undone and the turn may still take
+                # the message at its next opening.
+                active.steer_refs.pop(client_ref, None)
+                persisted, released = self._retry_busy(
+                    partial(
+                        self.store.release_steer,
+                        active.run_id,
+                        claim.message_id,
+                    ),
+                    wait=True,
+                )
+                if persisted and released:
+                    active.steer_wanted = True
+                    return
+                # Still ``sending``: the turn's end proves it unread.
                 active.steer_closed = True
                 return
             active.steer_closed = True
@@ -2807,6 +2885,7 @@ class ConversationBroker(threading.Thread):
         committed before it, however long a busy writer delays it, and the
         run's end applies it if it never could be written.
         """
+        active.steer_unread.discard(taken.client_ref)
         message_id = active.steer_refs.get(taken.client_ref)
         if message_id is None:
             return False
@@ -3012,6 +3091,10 @@ class ConversationBroker(threading.Thread):
                         active.runner_ref = adopted
 
                 if isinstance(item, SteerTaken):
+                    # Read after a result: one more native turn in the same
+                    # process, so that result is not this run's end. Its
+                    # own result, or the exit without one, ends it.
+                    pending_terminal = None
                     # What the turn said before reading the input lands
                     # first; the input then joins the transcript.
                     silent_since = time.monotonic()
@@ -3045,6 +3128,8 @@ class ConversationBroker(threading.Thread):
                     # Nothing may be written until a continuation run exists.
                     continue
                 if pending_terminal is not None and self._lingers(
+                    active,
+                    adapter,
                     turn,
                     silent_since,
                 ):
@@ -3068,6 +3153,7 @@ class ConversationBroker(threading.Thread):
                     and pending_terminal is None
                     and time.monotonic() >= active.steer_retry_at
                     and self._steerable(active, adapter, turn, source)
+                    and adapter.steer_window(turn)
                 ):
                     # What the turn said before the message lands first.
                     if self._flush_all(active, pending):
@@ -3122,7 +3208,12 @@ class ConversationBroker(threading.Thread):
                 return True
             if not self._flush_all(active, pending):
                 return False
-            if pending_terminal is not None:
+            if pending_terminal is not None and (
+                stream_error is None or not active.steer_unread
+            ):
+                # A broken stream after a held result settles nothing while
+                # an input sent into the turn is unread: the process may
+                # have started it as a later turn. Reconcile decides.
                 self._settle_steers(active, adapter, turn)
                 returncode = turn.metadata.get("returncode")
                 return self._finish_adapter_event(
@@ -3490,6 +3581,17 @@ class ConversationBroker(threading.Thread):
                 )
                 return
             attach = self._attach_metadata(run)
+            # The turn's steers, live process or not: an attach reports the
+            # reads it finds in order and resumes past those already
+            # recorded; a reconcile needs a reply after each recorded read.
+            persisted, found = self._retry_busy(
+                partial(self.store.open_steers, run.run_id),
+                wait=True,
+            )
+            steers: list[OpenSteer] = found if persisted and found else []
+            active.steer_refs.update(
+                {steer.client_ref: steer.message_id for steer in steers}
+            )
             active.turn = NativeTurn(
                 harness=run.harness,
                 session_ref=session_ref,
@@ -3503,6 +3605,16 @@ class ConversationBroker(threading.Thread):
                     **({"compaction": True} if run.compaction else {}),
                     **self._transcript_metadata(run),
                     **attach,
+                    **(
+                        {
+                            "attach_steers": {
+                                steer.client_ref: steer.state == "delivered"
+                                for steer in steers
+                            }
+                        }
+                        if steers
+                        else {}
+                    ),
                 },
             )
             active.runner_ref = run.runner_ref
