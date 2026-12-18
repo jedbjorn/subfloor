@@ -208,11 +208,16 @@ written and what proves it was read (Claude Code 2.1.352, jobs 605/606).
   a line. It is read when a `system.status` `requesting` or a `result` names
   its uuid in `user_message_uuids` (live), or when the run's transcript slice
   holds a `queued_command` attachment with that `source_uuid` or a user entry
-  with that uuid.
+  with that uuid. The slice starts at the run's launch offset; an attach
+  after a broker restart reads with its own cursor and leaves that offset.
 - **The turn's end.** At the turn's `result` the stdin is closed: Claude
-  finishes what it accepted and exits. A line accepted just too late then
-  runs as the extra native turn, read by the same run, which is not finished
-  early as lingering while such a line is owed. Absence is proven only when
+  finishes what it accepted and exits. A line accepted just too late then runs
+  as the extra native turn, read by the same run. That turn owes its own
+  result: the first `result` stops being the run's end once the line is read
+  after it, in the stream and in the broker. The run is not finished early as
+  lingering while any accepted line is unread by the broker or read with no
+  later result. The extra turn's result ends the run, Stop during it cancels
+  the run, and an exit with no result fails it. Absence is proven only when
   the whole stdout was read to its end and the process exited after a result,
   and no other trace names the uuid (a lifecycle past `queued` other than
   `discarded` with no request naming it, a write cut short, or a mention in

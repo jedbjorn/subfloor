@@ -286,6 +286,10 @@ class _ActiveRun:
     # Client reference -> message id for inputs this worker steered, so the
     # stream's ``SteerTaken`` marker names its message.
     steer_refs: dict[str, int] = field(default_factory=dict)
+    # Client references sent into the turn whose read this worker has not
+    # yet consumed from the stream. The process still owes the run that
+    # work, so a held result cannot finish it early (``_lingers``).
+    steer_unread: set[str] = field(default_factory=set)
     # What this worker proved each steered message's fate to be (message id
     # -> read). Kept until the run ends, which applies any the store could
     # not yet write (busy writer), so a proof is never lost to contention.
@@ -2607,6 +2611,7 @@ class ConversationBroker(threading.Thread):
 
     def _lingers(
         self,
+        active: _ActiveRun,
         adapter: ConversationAdapter,
         turn: NativeTurn,
         silent_since: float,
@@ -2615,9 +2620,13 @@ class ConversationBroker(threading.Thread):
 
         Not while input steered into the turn may still be read: the process
         then still owes this run that work (a Claude steer written as the
-        turn's last request began runs as one more native turn).
+        turn's last request began runs as one more native turn). Judged on
+        the reads this worker consumed, which the adapter's own reader may
+        be ahead of, and on the adapter's view.
         """
         if time.monotonic() - silent_since < self.linger_grace_seconds:
+            return False
+        if active.steer_unread:
             return False
         steer_pending = getattr(adapter, "steer_pending", None)
         if callable(steer_pending) and steer_pending(turn):
@@ -2811,6 +2820,8 @@ class ConversationBroker(threading.Thread):
                 result = adapter.steer(turn, claim.body, client_ref=client_ref)
             except Exception as exc:  # noqa: BLE001 - the send may have happened
                 result = SteerResult(STEER_UNCERTAIN, type(exc).__name__)
+            if result.outcome in {STEER_ACCEPTED, STEER_UNCERTAIN}:
+                active.steer_unread.add(client_ref)
             if result.outcome == STEER_ACCEPTED:
                 persisted, recorded = self._retry_busy(
                     partial(
@@ -2874,6 +2885,7 @@ class ConversationBroker(threading.Thread):
         committed before it, however long a busy writer delays it, and the
         run's end applies it if it never could be written.
         """
+        active.steer_unread.discard(taken.client_ref)
         message_id = active.steer_refs.get(taken.client_ref)
         if message_id is None:
             return False
@@ -3079,6 +3091,10 @@ class ConversationBroker(threading.Thread):
                         active.runner_ref = adopted
 
                 if isinstance(item, SteerTaken):
+                    # Read after a result: one more native turn in the same
+                    # process, so that result is not this run's end. Its
+                    # own result, or the exit without one, ends it.
+                    pending_terminal = None
                     # What the turn said before reading the input lands
                     # first; the input then joins the transcript.
                     silent_since = time.monotonic()
@@ -3112,6 +3128,7 @@ class ConversationBroker(threading.Thread):
                     # Nothing may be written until a continuation run exists.
                     continue
                 if pending_terminal is not None and self._lingers(
+                    active,
                     adapter,
                     turn,
                     silent_since,

@@ -126,6 +126,14 @@ class FakeClaude:
         self.trigger: str | None = None
         self.round = 0
         self.extra_turn_pause = 0.0
+        # An extra native turn: inputs it takes at most (None: all queued),
+        # a gate held after its request (slow first token), and an exit code
+        # it dies with before any result (None: it replies).
+        self.extra_batch: int | None = None
+        self.extra_hold: threading.Event | None = None
+        self.extra_exit: int | None = None
+        self.extra_unheld = 0
+        self.extra_requested = threading.Event()
         self.stdin_closed = threading.Event()
         if stdin_pipe:
             read, write = os.pipe()
@@ -326,8 +334,8 @@ class FakeClaude:
             with self.lock:
                 if self.phase != "idle":
                     return
-                batch = list(self.queued)
-                self.queued.clear()
+                batch = list(self.queued[: self.extra_batch])
+                del self.queued[: len(batch)]
                 if not batch:
                     done = self.eof or self.stdin is None
                     if done:
@@ -348,6 +356,17 @@ class FakeClaude:
             self.emit({"type": "system", "subtype": "init", "claude_code_version": self.version})
             refs = [ref for ref, _ in batch]
             self._request(refs)
+            self.extra_requested.set()
+            held = self.extra_unheld <= 0
+            self.extra_unheld -= 1
+            if self.extra_hold is not None and held:
+                assert self.extra_hold.wait(15)
+                with self.lock:
+                    if self.phase != "extra":
+                        return  # stopped while held
+            if self.extra_exit is not None:
+                self.exit(self.extra_exit)
+                return
             self._reply("extra reply")
             self.emit({"type": "result", "subtype": "success", "is_error": False,
                        "terminal_reason": "completed", "num_turns": 1, "stop_reason": "end_turn",
@@ -358,7 +377,7 @@ class FakeClaude:
     def _interrupt(self) -> None:
         with self.lock:
             phase = self.phase
-            if phase not in {"tool", "generating"}:
+            if phase not in {"tool", "generating", "extra"}:
                 return
             self.phase = "aborted"
             dropped = list(self.queued)
@@ -370,6 +389,10 @@ class FakeClaude:
                  "content": "The user doesn't want to proceed with this tool use."}]}})
             reason = "aborted_tools"
             refs = [self.trigger]
+        elif phase == "extra":
+            # Stop during an extra native turn ends that turn's request.
+            reason = "aborted_streaming"
+            refs = list(self.requests[-1])
         else:
             reason = "aborted_streaming"
             refs = list(dict.fromkeys(r for request in self.requests for r in request))
@@ -454,6 +477,9 @@ class ClaudeSteerCase(LiveSteerCase):
         return run_id, native
 
     def finish_native(self, native: FakeClaude) -> None:
+        # Its prompt may be read before its tool round starts.
+        wait_for(lambda: native.tool_waiting.is_set() or native.exited.is_set(),
+                 message="native tool or exit")
         if native.phase == "tool":
             native.release_tool()
         wait_for(native.exited.is_set, message="native exit")
@@ -709,6 +735,211 @@ class BoundaryTest(ClaudeSteerCase):
         self.assertTrue(broker.wait_idle(3))
 
 
+class _ReaderAheadAdapter(ClaudeAdapter):
+    """Its reader already saw every steered input through to a result,
+    lines the broker has not consumed yet: only the broker's own reads may
+    keep the run open."""
+
+    def steer_pending(self, turn: NativeTurn) -> bool:
+        return False
+
+
+class LateTurnTest(ClaudeSteerCase):
+    """A steer written as the turn's last request began runs as one more
+    native turn after the first result (native QA 657). That result is not
+    the run's end: only the extra turn's own result, or the exit without
+    one, is."""
+
+    GRACE = 0.3
+
+    def race(self, broker, native: FakeClaude, make) -> list[int]:
+        """Release the tool and have ``make`` queue messages while the
+        native has drained its queue but its result is not out yet."""
+        hold, drained = threading.Event(), threading.Event()
+        releaser = threading.Thread(
+            target=native.release_tool, kwargs={"hold": hold, "drained": drained},
+            daemon=True)
+        releaser.start()
+        assert drained.wait(5)
+        messages = make()
+        broker.notify()
+        wait_for(lambda: all(self.steer_state(m) == "acknowledged" for m in messages),
+                 message="written")
+        hold.set()
+        # The releasing thread goes on into the extra turns: not joined.
+        return messages
+
+    def run_state(self, run_id: int) -> str:
+        return self.row("SELECT state FROM conversation_runs WHERE run_id=?", run_id)["state"]
+
+    def wake(self, wake: int):
+        return self.row("SELECT wake_state,turn_run_id FROM runs WHERE message_id=?", wake)
+
+    def test_a_silent_extra_turn_past_the_grace_keeps_the_run_and_its_wake_open(self) -> None:
+        conversation = self.chat()
+        first = self.prompt(conversation, "one tool")
+        broker = self.start(linger_grace_seconds=self.GRACE)
+        run_id, native = self.tool_turn(first)
+        native.extra_hold = threading.Event()
+        wakes: list[int] = []
+
+        def job() -> list[int]:
+            wake, message = self.job_wake(conversation)
+            wakes.append(wake)
+            return [message]
+
+        try:
+            [late] = self.race(broker, native, job)
+            wait_for(native.extra_requested.is_set, message="extra request")
+            wait_for(lambda: self.steer_state(late) == "delivered", message="read")
+            time.sleep(self.GRACE * 4)
+            # The extra request read the wake and has no result yet.
+            self.assertIsNone(native.poll())
+            self.assertEqual(self.run_state(run_id), "running")
+            self.assertEqual(self.message_state(first), "running")
+            self.assertEqual(self.message_state(late), "running")
+            self.assertNotEqual(self.wake(wakes[0])["wake_state"], "consumed")
+        finally:
+            native.extra_hold.set()
+        self.wait_run_state(run_id, "succeeded")
+        self.assertEqual(self.message_state(late), "completed")
+        ledger = self.wake(wakes[0])
+        self.assertEqual((ledger["wake_state"], ledger["turn_run_id"]), ("consumed", run_id))
+        self.assertTrue(broker.wait_idle(3))
+        self.assertEqual(len(self.runner.processes), 1)
+        self.assertEqual(self.run_count(conversation), 1)
+        self.assertNotIn("run.resumed", self.event_types(conversation))
+        # Both native replies land in the one run, the read between them.
+        order = [item for item in self.ordered(conversation)
+                 if item[0] in {"message.steered", "assistant.delta", "run.completed"}]
+        self.assertEqual(order, [("assistant.delta", first), ("message.steered", late),
+                                 ("assistant.delta", first), ("run.completed", first)])
+
+    def test_stop_in_the_extra_turn_past_the_grace_cancels_the_run(self) -> None:
+        conversation = self.chat()
+        first = self.prompt(conversation, "one tool")
+        broker = self.start(linger_grace_seconds=self.GRACE)
+        run_id, native = self.tool_turn(first)
+        native.extra_hold = threading.Event()
+        try:
+            [late] = self.race(broker, native, lambda: [self.prompt(conversation, "late")])
+            wait_for(lambda: self.steer_state(late) == "delivered", message="read")
+            time.sleep(self.GRACE * 4)
+            self.assertEqual(self.run_state(run_id), "running")
+            broker.interrupt(run_id)
+            self.wait_run_state(run_id, "cancelled")
+        finally:
+            native.extra_hold.set()
+        self.assertEqual(native.signals, [signal.SIGINT])
+        self.assertEqual(self.message_state(first), "cancelled")
+        self.assertEqual(self.message_state(late), "cancelled")
+        self.assertEqual(self.steer_state(late), "delivered")
+        self.assertIn("run.interrupted", self.event_types(conversation))
+        self.assertTrue(broker.wait_idle(3))
+        time.sleep(0.3)
+        # Read, so never replayed.
+        self.assertEqual(len(self.runner.processes), 1)
+        self.assertEqual(self.run_count(conversation), 1)
+        self.assertEqual([text for _r, text in native.inputs], ["one tool", "late"])
+
+    def test_an_extra_turn_that_exits_without_a_result_fails_the_run(self) -> None:
+        conversation = self.chat()
+        first = self.prompt(conversation, "one tool")
+        broker = self.start(linger_grace_seconds=self.GRACE)
+        run_id, native = self.tool_turn(first)
+        native.extra_exit = 1
+        [late] = self.race(broker, native, lambda: [self.prompt(conversation, "late")])
+        self.wait_run_state(run_id, "failed")
+        row = self.row("SELECT exit_code FROM conversation_runs WHERE run_id=?", run_id)
+        self.assertEqual(row["exit_code"], 1)
+        self.assertEqual(self.steer_state(late), "delivered")
+        self.assertEqual(self.message_state(late), "failed")
+        self.assertEqual(self.message_state(first), "failed")
+        self.assertTrue(broker.wait_idle(3))
+        time.sleep(0.3)
+        self.assertEqual(len(self.runner.processes), 1)
+        self.assertEqual(self.run_count(conversation), 1)
+        self.assertNotIn("run.resumed", self.event_types(conversation))
+
+    def test_inputs_read_by_successive_extra_turns_wait_for_the_last_result(self) -> None:
+        conversation = self.chat()
+        first = self.prompt(conversation, "one tool")
+        broker = self.start(linger_grace_seconds=self.GRACE)
+        run_id, native = self.tool_turn(first)
+        # One input per extra turn; the second one is slow.
+        native.extra_batch = 1
+        native.extra_unheld = 1
+        native.extra_hold = threading.Event()
+        try:
+            a, b = self.race(broker, native, lambda: [
+                self.prompt(conversation, "same text"), self.prompt(conversation, "same text")])
+            wait_for(lambda: self.steer_state(b) == "delivered", message="second read")
+            time.sleep(self.GRACE * 4)
+            # The second extra turn's result is still owed.
+            self.assertEqual(self.run_state(run_id), "running")
+            self.assertEqual((self.message_state(a), self.message_state(b)),
+                             ("running", "running"))
+        finally:
+            native.extra_hold.set()
+        self.wait_run_state(run_id, "succeeded")
+        refs = {row["message_id"]: row["client_ref"] for row in self.rows(
+            "SELECT message_id,client_ref FROM conversation_steers")}
+        self.assertEqual(native.requests[-2:], [[refs[a]], [refs[b]]])
+        for message in (a, b):
+            self.assertEqual(self.steer_state(message), "delivered")
+            self.assertEqual(self.message_state(message), "completed")
+        self.assertTrue(broker.wait_idle(3))
+        self.assertEqual(len(self.runner.processes), 1)
+        self.assertEqual(self.run_count(conversation), 1)
+
+    def reader_ahead(self) -> None:
+        self.claude = lambda _h: _ReaderAheadAdapter(
+            runner=self.runner, config_dir=self.config_dir, installed=lambda _env: self.build)
+
+    def test_the_broker_waits_for_reads_it_consumed_not_the_adapter_reader(self) -> None:
+        self.reader_ahead()
+        conversation = self.chat()
+        first = self.prompt(conversation, "one tool")
+        broker = self.start(linger_grace_seconds=self.GRACE)
+        run_id, native = self.tool_turn(first)
+        # The extra turn reads only after the grace; until the broker sees
+        # that read, the first result stays held.
+        native.extra_turn_pause = self.GRACE * 6
+        [late] = self.race(broker, native, lambda: [self.prompt(conversation, "late")])
+        wait_for(lambda: native.phase == "extra", message="first result out")
+        time.sleep(self.GRACE * 3)
+        self.assertEqual(self.run_state(run_id), "running")
+        self.assertEqual(self.steer_state(late), "acknowledged")
+        self.wait_run_state(run_id, "succeeded")
+        self.assertEqual(self.steer_state(late), "delivered")
+        self.assertEqual(self.message_state(late), "completed")
+        self.assertTrue(broker.wait_idle(3))
+        self.assertEqual(self.run_count(conversation), 1)
+        self.assertNotIn("run.resumed", self.event_types(conversation))
+
+    def test_a_read_the_broker_consumed_voids_the_held_result(self) -> None:
+        self.reader_ahead()
+        conversation = self.chat()
+        first = self.prompt(conversation, "one tool")
+        broker = self.start(linger_grace_seconds=self.GRACE)
+        run_id, native = self.tool_turn(first)
+        native.extra_hold = threading.Event()
+        try:
+            [late] = self.race(broker, native, lambda: [self.prompt(conversation, "late")])
+            wait_for(lambda: self.steer_state(late) == "delivered", message="read")
+            time.sleep(self.GRACE * 4)
+            # The first result came before the read: it ends nothing.
+            self.assertEqual(self.run_state(run_id), "running")
+            self.assertEqual(self.message_state(late), "running")
+        finally:
+            native.extra_hold.set()
+        self.wait_run_state(run_id, "succeeded")
+        self.assertEqual(self.message_state(late), "completed")
+        self.assertTrue(broker.wait_idle(3))
+        self.assertEqual(self.run_count(conversation), 1)
+        self.assertNotIn("run.resumed", self.event_types(conversation))
+
+
 class StopTest(ClaudeSteerCase):
     def test_stop_before_the_read_returns_the_message_once(self) -> None:
         conversation = self.chat()
@@ -927,6 +1158,37 @@ class RecoveryTest(ClaudeSteerCase):
         time.sleep(0.3)
         self.assertEqual(self.runner.processes, [])
 
+    def test_attach_keeps_the_run_slice_for_settlement(self) -> None:
+        conversation, run_id, steered, adapter = self._orphaned(recorded=True)
+        real = conversation_broker.active_chat_registry.process_identity
+        alive = threading.Event()
+        alive.set()
+
+        def identity(pid):
+            if str(pid) == "4194399":
+                return (4194399, 9001) if alive.is_set() else None
+            return real(pid)
+
+        adapter.attach_poll_seconds = 0.05
+        with mock.patch.object(conversation_broker.active_chat_registry,
+                               "process_identity", side_effect=identity), \
+             mock.patch.object(adapter, "attach", wraps=adapter.attach) as attach:
+            broker = self.start_broker(lambda _h: adapter, recovery_seconds=1)
+            wait_for(lambda: attach.call_count == 1, message="attached")
+            # The live process reads the transcript to its end, then exits.
+            time.sleep(0.3)
+            alive.clear()
+            self.wait_run_state(run_id, "succeeded", timeout=6)
+            self.assertTrue(broker.wait_idle(3))
+        self.assertEqual(attach.call_count, 1)
+        # The input and the reply were recorded before the attach cursor
+        # passed them: the run's own slice still proves the read, once.
+        self.assertEqual(self.steer_state(steered), "delivered")
+        self.assertEqual(self.message_state(steered), "completed")
+        self.assertEqual(self.event_types(conversation).count("message.steered"), 1)
+        self.assertEqual(self.runner.processes, [])
+        self.assertEqual(self.run_count(conversation), 1)
+
 
 class AdapterSteerTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -1078,12 +1340,71 @@ class AdapterSteerTest(unittest.TestCase):
             channel.observe({"type": "system", "subtype": "status", "status": "requesting",
                              "user_message_uuids": [channel.trigger_ref, ref]}),
             [ref])
-        self.assertFalse(adapter.steer_pending(turn))
+        # Read, but its native turn owes a result yet.
+        self.assertTrue(adapter.steer_pending(turn))
         # The reader is gone: nothing could be written, so it is refused.
         reader.close()
         result = adapter.steer(turn, "y", client_ref=str(uuid.uuid4()))
         self.assertEqual(result.outcome, STEER_DECLINED)
         self.assertFalse(channel.open)
+        self.assertTrue(adapter.steer_pending(turn))
+        channel.observe({"type": "result", "subtype": "success", "num_turns": 2,
+                         "stop_reason": "end_turn",
+                         "user_message_uuids": [channel.trigger_ref, ref]})
+        self.assertFalse(adapter.steer_pending(turn))
+
+    def test_a_read_after_the_result_voids_it_until_its_own_ends(self) -> None:
+        adapter, turn, _reader = self.pipe_turn()
+        channel = turn.metadata["steer_input"]
+        self.open_window(channel)
+        late, again = str(uuid.uuid4()), str(uuid.uuid4())
+        for ref in (late, again):
+            self.assertEqual(adapter.steer(turn, "late", client_ref=ref).outcome, STEER_ACCEPTED)
+
+        def result(refs):
+            return {"type": "result", "subtype": "success", "num_turns": 1,
+                    "stop_reason": "end_turn", "result": "r", "user_message_uuids": refs}
+
+        def requesting(refs):
+            return {"type": "system", "subtype": "status", "status": "requesting",
+                    "user_message_uuids": refs}
+
+        def run(lines, code):
+            process = mock.Mock()
+            process.stdout = [json.dumps(raw) + "\n" for raw in lines]
+            process.wait.return_value = code
+            fresh = claude_module._SteerInput(
+                None, trigger_ref=channel.trigger_ref, trigger_text="trigger",
+                session_ref="s", supported=adapter.steering_build)
+            fresh.sent = dict(channel.sent)
+            fresh.build_ok = True
+            metadata = {"steer_input": fresh}
+            native = NativeTurn("claude", "s", turn.run_ref, self.worktree,
+                                metadata=metadata, opaque=process)
+            items = []
+            for item in adapter.stream(native):
+                items.append(item if isinstance(item, SteerTaken) else item.type)
+                if getattr(item, "type", None) == "run.completed":
+                    # Between the results the extra input is still owed.
+                    items.append(("pending", adapter.steer_pending(native)))
+            return items, metadata
+
+        user_tool = {"type": "user", "parent_tool_use_id": None, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1"}]}}
+        first = [user_tool, requesting([channel.trigger_ref]), result([channel.trigger_ref])]
+        # The extra turn reads both, then the process exits 1 with no result.
+        items, metadata = run([*first, requesting([late, again])], 1)
+        self.assertEqual(items[items.index("run.completed"):], [
+            "run.completed", ("pending", True), SteerTaken(late), SteerTaken(again),
+            "run.failed"])
+        self.assertEqual(metadata["terminal"], "run.failed")
+        self.assertEqual(metadata["returncode"], 1)
+        # Its own result ends it instead; a read with no request first too.
+        items, metadata = run([*first, result([late, again])], 0)
+        self.assertEqual(items[items.index("run.completed"):], [
+            "run.completed", ("pending", True), SteerTaken(late), SteerTaken(again),
+            "run.completed", ("pending", False)])
+        self.assertEqual(metadata["terminal"], "run.completed")
 
     def test_a_write_cut_short_is_in_doubt_and_ends_writing(self) -> None:
         adapter, turn, _reader = self.pipe_turn()

@@ -155,6 +155,9 @@ class _SteerInput:
         self.sent: dict[str, str] = {}
         self.partial: set[str] = set()
         self.read: list[str] = []
+        # Read inputs whose native turn has ended with a result. A line read
+        # after a result starts one more native turn, which owes its own.
+        self.finished: set[str] = set()
         # Inputs Claude dequeued (lifecycle past ``queued``) with no request
         # naming them yet. ``discarded`` is Claude dropping a line it never
         # read (2.1.352 on Stop), not a dequeue.
@@ -247,6 +250,7 @@ class _SteerInput:
                     # The trigger's turn is over: input ends here, so the
                     # process drains what it accepted and exits.
                     self.results += 1
+                    self.finished.update(self.read)
                     self.outstanding.clear()
                     self.close()
                 return taken
@@ -285,9 +289,10 @@ class _SteerInput:
             return []
 
     def unresolved(self) -> bool:
+        """An input the process may still read, or read with no result yet."""
         with self.lock:
             return not self.stdout_ended and any(
-                ref not in self.read for ref in self.sent
+                ref not in self.finished for ref in self.sent
             )
 
 
@@ -1141,6 +1146,12 @@ class ClaudeAdapter(ConversationAdapter):
                 if channel is not None and isinstance(raw, dict):
                     # A read lands before what that request produced.
                     for ref in channel.observe(raw):
+                        if terminal:
+                            # Read after the result: a later native turn,
+                            # which ends with its own result or none.
+                            terminal = False
+                            turn.metadata.pop("terminal", None)
+                            turn.metadata.pop("interrupt_evidence", None)
                         yield SteerTaken(ref)
                 if compacting and isinstance(raw, dict):
                     refusal = self._compact_refusal(raw) or refusal
@@ -1447,7 +1458,8 @@ class ClaudeAdapter(ConversationAdapter):
             if not alive:
                 break
             self.sleep(self.attach_poll_seconds)
-        turn.metadata["transcript_offset"] = offset
+        # ``transcript_offset`` stays where the run began: settlement and
+        # reconcile read the run's whole slice, not this attach's cursor.
         # The identity check is the attach lane's process.wait(): the broker
         # clears the run's process identity on this evidence exactly as it
         # does on a returncode, so the reaper never has to record the exit.
