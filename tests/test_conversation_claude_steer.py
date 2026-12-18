@@ -133,6 +133,11 @@ class FakeClaude:
         self.extra_hold: threading.Event | None = None
         self.extra_exit: int | None = None
         self.extra_unheld = 0
+        # Dies with this code after starting an extra turn, before its
+        # request (held first by ``extra_hold``), optionally before the
+        # input reaches the transcript (``extra_unrecorded``).
+        self.extra_exit_before_request: int | None = None
+        self.extra_unrecorded = False
         self.extra_requested = threading.Event()
         self.stdin_closed = threading.Event()
         if stdin_pipe:
@@ -351,9 +356,15 @@ class FakeClaude:
                 time.sleep(self.extra_turn_pause)
             for ref, text in batch:
                 self.emit({"type": "command_lifecycle", "command_uuid": ref, "state": "started"})
-                self.record({"type": "user", "uuid": ref, "message": {"role": "user", "content": [
-                    {"type": "text", "text": text}]}})
+                if not self.extra_unrecorded:
+                    self.record({"type": "user", "uuid": ref, "message": {"role": "user", "content": [
+                        {"type": "text", "text": text}]}})
             self.emit({"type": "system", "subtype": "init", "claude_code_version": self.version})
+            if self.extra_exit_before_request is not None:
+                if self.extra_hold is not None:
+                    assert self.extra_hold.wait(15)
+                self.exit(self.extra_exit_before_request)
+                return
             refs = [ref for ref, _ in batch]
             self._request(refs)
             self.extra_requested.set()
@@ -861,6 +872,49 @@ class LateTurnTest(ClaudeSteerCase):
         self.assertEqual(self.run_count(conversation), 1)
         self.assertNotIn("run.resumed", self.event_types(conversation))
 
+    def started_then_exit(self, *, recorded: bool) -> tuple[str, int, int, FakeClaude]:
+        conversation = self.chat()
+        first = self.prompt(conversation, "one tool")
+        broker = self.start(linger_grace_seconds=self.GRACE)
+        run_id, native = self.tool_turn(first)
+        native.extra_exit_before_request = 1
+        native.extra_unrecorded = not recorded
+        native.extra_hold = threading.Event()
+        try:
+            [late] = self.race(broker, native, lambda: [self.prompt(conversation, "late")])
+            wait_for(lambda: native.phase == "extra", message="extra turn started")
+            time.sleep(self.GRACE * 4)
+            # Started is not read, but the first result no longer ends it.
+            self.assertEqual(self.run_state(run_id), "running")
+            self.assertEqual(self.steer_state(late), "acknowledged")
+        finally:
+            native.extra_hold.set()
+        self.wait_run_state(run_id, "failed")
+        self.assertTrue(broker.wait_idle(3))
+        time.sleep(0.3)
+        row = self.row("SELECT exit_code FROM conversation_runs WHERE run_id=?", run_id)
+        self.assertEqual(row["exit_code"], 1)
+        self.assertEqual(self.message_state(first), "failed")
+        # Never replayed: one process, one run, the input written once.
+        self.assertEqual(len(self.runner.processes), 1)
+        self.assertEqual(self.run_count(conversation), 1)
+        self.assertEqual([text for _r, text in native.inputs], ["one tool", "late"])
+        self.assertEqual(native.requests[-1], [native.inputs[0][0]])
+        return conversation, first, late, native
+
+    def test_an_extra_turn_started_and_recorded_then_exiting_fails_and_delivers(self) -> None:
+        _conversation, _first, late, _native = self.started_then_exit(recorded=True)
+        # The transcript's user entry with the exact uuid proves the read.
+        self.assertEqual(self.steer_state(late), "delivered")
+        self.assertEqual(self.message_state(late), "failed")
+
+    def test_an_extra_turn_started_but_unrecorded_then_exiting_stays_in_doubt(self) -> None:
+        conversation, _first, late, _native = self.started_then_exit(recorded=False)
+        # Started alone proves nothing either way: failed visibly, not resent.
+        self.assertEqual(self.steer_state(late), "unknown")
+        self.assertEqual(self.message_state(late), "failed")
+        self.assertIn("message.steer.failed", self.event_types(conversation))
+
     def test_inputs_read_by_successive_extra_turns_wait_for_the_last_result(self) -> None:
         conversation = self.chat()
         first = self.prompt(conversation, "one tool")
@@ -1158,8 +1212,15 @@ class RecoveryTest(ClaudeSteerCase):
         time.sleep(0.3)
         self.assertEqual(self.runner.processes, [])
 
-    def test_attach_keeps_the_run_slice_for_settlement(self) -> None:
-        conversation, run_id, steered, adapter = self._orphaned(recorded=True)
+    def _append(self, run_id: int, *entries: dict) -> None:
+        run = self.row("SELECT transcript_path,harness_session_after AS session "
+                       "FROM conversation_runs WHERE run_id=?", run_id)
+        with Path(run["transcript_path"]).open("a") as stream:
+            for raw in entries:
+                stream.write(json.dumps({"sessionId": run["session"],
+                                         "cwd": str(self.worktree.resolve()), **raw}) + "\n")
+
+    def _attach_to_exit(self, run_id: int, adapter: ClaudeAdapter, state: str):
         real = conversation_broker.active_chat_registry.process_identity
         alive = threading.Event()
         alive.set()
@@ -1178,15 +1239,44 @@ class RecoveryTest(ClaudeSteerCase):
             # The live process reads the transcript to its end, then exits.
             time.sleep(0.3)
             alive.clear()
-            self.wait_run_state(run_id, "succeeded", timeout=6)
+            self.wait_run_state(run_id, state, timeout=6)
             self.assertTrue(broker.wait_idle(3))
         self.assertEqual(attach.call_count, 1)
+        self.assertEqual(self.runner.processes, [])
+
+    def test_attach_keeps_the_run_slice_for_settlement(self) -> None:
+        conversation, run_id, steered, adapter = self._orphaned(recorded=True)
+        self._attach_to_exit(run_id, adapter, "succeeded")
         # The input and the reply were recorded before the attach cursor
         # passed them: the run's own slice still proves the read, once.
         self.assertEqual(self.steer_state(steered), "delivered")
         self.assertEqual(self.message_state(steered), "completed")
         self.assertEqual(self.event_types(conversation).count("message.steered"), 1)
         self.assertEqual(self.runner.processes, [])
+        self.assertEqual(self.run_count(conversation), 1)
+
+    def test_attach_never_completes_an_unanswered_input_from_an_earlier_reply(self) -> None:
+        conversation, run_id, steered, adapter = self._orphaned(recorded=False)
+        ref = self.row("SELECT client_ref FROM conversation_steers WHERE message_id=?",
+                       steered)["client_ref"]
+        # The late input started its own native turn after the first reply,
+        # then the process died before answering it.
+        self._append(run_id, {"type": "user", "uuid": ref, "message": {
+            "content": [{"type": "text", "text": "in doubt"}]}},
+            {"type": "last-prompt", "lastPrompt": "in doubt"})
+        self._attach_to_exit(run_id, adapter, "failed")
+        self.assertEqual(self.steer_state(steered), "delivered")
+        self.assertEqual(self.message_state(steered), "failed")
+        self.assertEqual(self.run_count(conversation), 1)
+
+    def test_attach_never_completes_a_turn_whose_last_reply_only_calls_tools(self) -> None:
+        conversation, run_id, steered, adapter = self._orphaned(recorded=True)
+        self._append(run_id, {"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "let me look"},
+            {"type": "tool_use", "id": "toolu_9", "name": "Read", "input": {}}]}})
+        self._attach_to_exit(run_id, adapter, "failed")
+        self.assertEqual(self.steer_state(steered), "delivered")
+        self.assertEqual(self.message_state(steered), "failed")
         self.assertEqual(self.run_count(conversation), 1)
 
 

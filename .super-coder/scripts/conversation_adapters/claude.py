@@ -162,6 +162,9 @@ class _SteerInput:
         # naming them yet. ``discarded`` is Claude dropping a line it never
         # read (2.1.352 on Stop), not a dequeue.
         self.dequeued: set[str] = set()
+        # Claude started a sent input after a result: a later native turn
+        # began, so that result is not the run's end. Not a read.
+        self.reopened = False
 
     def write_line(self, line: str, seconds: float) -> int:
         """Write ``line`` within ``seconds``; return the bytes written.
@@ -241,8 +244,11 @@ class _SteerInput:
                 return []
             if kind == "command_lifecycle":
                 ref = raw.get("command_uuid")
-                if ref in self.sent and raw.get("state") not in {"queued", "discarded"}:
+                state = raw.get("state")
+                if ref in self.sent and state not in {"queued", "discarded"}:
                     self.dequeued.add(str(ref))
+                    if state == "started" and self.results and ref not in self.finished:
+                        self.reopened = True
                 return []
             if kind == "result":
                 taken = self._take(raw.get("user_message_uuids"))
@@ -287,6 +293,11 @@ class _SteerInput:
                     if isinstance(part, dict) and part.get("type") == "tool_result":
                         self.outstanding.discard(part.get("tool_use_id"))
             return []
+
+    def take_reopened(self) -> bool:
+        with self.lock:
+            reopened, self.reopened = self.reopened, False
+            return reopened
 
     def unresolved(self) -> bool:
         """An input the process may still read, or read with no result yet."""
@@ -1144,14 +1155,15 @@ class ClaudeAdapter(ConversationAdapter):
                 if native_session:
                     ensure_exact_session(turn.session_ref, native_session)
                 if channel is not None and isinstance(raw, dict):
+                    taken = channel.observe(raw)
+                    if channel.take_reopened() or (terminal and taken):
+                        # Started or read after the result: a later native
+                        # turn, which ends with its own result or none.
+                        terminal = False
+                        turn.metadata.pop("terminal", None)
+                        turn.metadata.pop("interrupt_evidence", None)
                     # A read lands before what that request produced.
-                    for ref in channel.observe(raw):
-                        if terminal:
-                            # Read after the result: a later native turn,
-                            # which ends with its own result or none.
-                            terminal = False
-                            turn.metadata.pop("terminal", None)
-                            turn.metadata.pop("interrupt_evidence", None)
+                    for ref in taken:
                         yield SteerTaken(ref)
                 if compacting and isinstance(raw, dict):
                     refusal = self._compact_refusal(raw) or refusal
@@ -1270,12 +1282,29 @@ class ClaudeAdapter(ConversationAdapter):
                 )
         return events, text
 
+    def _final_reply(self, raw: Mapping[str, Any]) -> str | None:
+        """The reply text when conversation entry ``raw`` ends a turn.
+
+        Assistant text with no tool call after it. A synthetic API-error
+        entry is assistant text too, and is not a reply; neither is a user
+        entry (a prompt or input still unanswered, or a tool result).
+        """
+        if raw.get("type") != "assistant" or raw.get("isApiErrorMessage"):
+            return None
+        events, text = self._transcript_events(raw)
+        if text is None or any(event.type == "tool.started" for event in events):
+            return None
+        return text
+
     def _drain_transcript(
         self,
         path: Path,
         offset: int,
-    ) -> tuple[int, list[NormalizedEvent], str | None]:
-        """Consume only whole lines, so a half-written entry is read next."""
+    ) -> tuple[int, list[NormalizedEvent], Mapping[str, Any] | None]:
+        """Consume only whole lines, so a half-written entry is read next.
+
+        Also returns the last conversation entry read (None if none was).
+        """
         try:
             with path.open("rb") as stream:
                 stream.seek(offset)
@@ -1292,7 +1321,7 @@ class ClaudeAdapter(ConversationAdapter):
         if end < 0:
             return offset, [], None
         events: list[NormalizedEvent] = []
-        text: str | None = None
+        last: Mapping[str, Any] | None = None
         for line in data[: end + 1].decode("utf-8", "replace").splitlines():
             if not line.strip():
                 continue
@@ -1302,7 +1331,7 @@ class ClaudeAdapter(ConversationAdapter):
                 continue
             if not isinstance(raw, dict):
                 continue
-            entry_events, entry_text = self._transcript_events(raw)
+            entry_events, _text = self._transcript_events(raw)
             if any(event.type == "context.compacted" for event in entry_events):
                 # Readings from before this boundary are stale. On a replay
                 # the boundary itself may already be recorded and be dropped
@@ -1310,9 +1339,9 @@ class ClaudeAdapter(ConversationAdapter):
                 # would leave the meter on a pre-compaction figure.
                 events = [event for event in events if event.type != "usage"]
             events.extend(entry_events)
-            if entry_text is not None:
-                text = entry_text
-        return offset + end + 1, events, text
+            if self._is_conversation_entry(raw):
+                last = raw
+        return offset + end + 1, events, last
 
     _LOCAL_COMMAND_OUTPUT = re.compile(
         r"<local-command-(stdout|stderr)>(.*?)</local-command-\1>", re.DOTALL
@@ -1447,14 +1476,16 @@ class ClaudeAdapter(ConversationAdapter):
             "transcript-attach",
         )
         yield NormalizedEvent("run.started", {"status": "running"}, "transcript-attach")
+        # The reply of the slice's last conversation entry: an earlier reply
+        # followed by an unanswered input or a tool call answers nothing.
         last_text: str | None = None
         while True:
             # Liveness is read first so the final drain always follows exit.
             alive = self._identity_alive(turn)
-            offset, events, text = self._drain_transcript(path, offset)
+            offset, events, entry = self._drain_transcript(path, offset)
             yield from events
-            if text is not None:
-                last_text = text
+            if entry is not None:
+                last_text = self._final_reply(entry)
             if not alive:
                 break
             self.sleep(self.attach_poll_seconds)
@@ -1612,12 +1643,8 @@ class ClaudeAdapter(ConversationAdapter):
         # line: 2.1.322 writes bookkeeping after the reply. A synthetic
         # API-error entry is assistant text too, and is not a reply.
         terminal: str | None = None
-        if last is not None and not last.get("isApiErrorMessage"):
-            events, text = self._transcript_events(last)
-            if text is not None and not any(
-                event.type == "tool.started" for event in events
-            ):
-                terminal = "run.completed"
+        if last is not None and self._final_reply(last) is not None:
+            terminal = "run.completed"
         return SessionInspection(
             session_ref,
             seen_session or path.is_file(),
