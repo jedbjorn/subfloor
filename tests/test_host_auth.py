@@ -213,8 +213,10 @@ class AuthFixture(base.ServiceFixture):
             lines = errors.read_text(errors="replace").strip().splitlines()
             state = ("still running" if proc.poll() is None
                      else f"exited with status {proc.returncode}")
-            self.fail(f"the restarted service published no port ({state}): "
-                      f"{lines[-1][:200] if lines else 'no output'}")
+            # Raised directly: RateLimitTest's `fail` is a sign-in attempt.
+            raise self.failureException(
+                f"the restarted service published no port ({state}): "
+                f"{lines[-1][:200] if lines else 'no output'}")
         return int(port_file.read_text())
 
     def accepted_by(self, cookie: str) -> tuple[bool, bool]:
