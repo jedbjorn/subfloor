@@ -39,8 +39,8 @@ MANIFEST = ENGINE / "engine.manifest"
 # The ENGINE = system content that propagates to every fork; all of it is safe
 # to materialize from the super-coder remote (it is wholesale-replaced, never
 # fork-edited). The per-instance set is deliberately NOT listed, so a materialize
-# never touches it: `.sc-state/` (this fork's content.sql + map tuning + engine
-# pin), shell_db.db* (gitignored), instance.json (gitignored). assets/seed/ is
+# never touches it: `.sc-state/` (this fork's content.sql + engine pin),
+# shell_db.db* (gitignored), instance.json (gitignored). assets/seed/ is
 # super-coder-only (stripped on install); assets/shells/ is empty/vestigial.
 # Lives here (not update.py) so install.py can write the first manifest without
 # a circular import. update.py re-exports it as the installed fallback while
@@ -49,7 +49,6 @@ ENGINE_PATHS = [
     "sc",
     ".super-coder/Dockerfile",
     ".super-coder/schema.sql",
-    ".super-coder/map_schema.sql",
     ".super-coder/ecosystem.config.cjs",
     ".super-coder/README.md",
     ".super-coder/docs",

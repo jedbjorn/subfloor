@@ -96,9 +96,7 @@ Two things that look like API families and are not: `sc vm` and `sc remote`
 reach the host **vm-broker over a unix socket**
 (`scripts/vm.py`, `scripts/remote.py`) and never touch this server — the
 `/api/vm` routes here only read and write the `vm` block in `instance.json`
-and run single validation checks for the Interface tab. `sc map-sql` /
-`sc map-schema` open the map DB directly with `sqlite3`; the only map route is
-the GUI's `/api/map` summary.
+and run single validation checks for the Interface tab.
 
 ## `/_sc/mem` — control-plane memory
 
@@ -202,7 +200,7 @@ the last column. Every write additionally needs this origin's `Origin`.
 | `/api/documents/{id}` | session | full document row |
 | `/api/documents/{id}/open` | session | `302` to a rendered-markdown URL |
 | `/api/flags` | session | `#view-flags` |
-| `/api/map` | session | repo-map summary. `#view-map` |
+| `/api/dependencies` | session | dependencies declared in the project's tracked `package.json`, `requirements.txt`, `pyproject.toml`, `go.mod` and `Cargo.toml` files, read on each request; nothing is indexed. A configured `work_repo` the server cannot reach (for example one outside the Docker sandbox's mounts) returns `error` naming the path, with no rows and no fallback. `#view-dependencies` |
 | `/api/analytics/{sessions,tokens,usage,filters}` | session | `#view-analytics`; all take the shared filter query |
 | `/api/analytics/quota` | session | one entry per provider — `{providers:[{provider,status,detail,captured_at,windows}], ttl_seconds, probed, notes}`. Probes only when this process's last probe *attempt* is older than the TTL; never at boot, never on a timer. Carries no operator identity by design |
 | `/api/scripts`, `/api/services` | session | `#view-scripts`, including broker/sidecar configured/running/persistent state |

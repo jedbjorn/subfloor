@@ -7,7 +7,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 ENGINE = Path(__file__).resolve().parents[1] / '.super-coder'
 sys.path.insert(0, str(ENGINE / 'scripts'))
@@ -189,8 +188,7 @@ class ProbeGuidanceTest(unittest.TestCase):
                 con.execute("UPDATE shells SET system_prompt=? WHERE shell_id=1", (template,))
                 shell = con.execute('SELECT * FROM shells WHERE shell_id=1').fetchone()
                 user = con.execute('SELECT * FROM users WHERE user_id=1').fetchone()
-                with mock.patch.object(compose, 'open_map_ro', return_value=None):
-                    boot = compose.compose_boot(con, shell, user, 'test', 1, work_dir=Path(tmp), seat='gui')
+                boot = compose.compose_boot(con, shell, user, 'test', 1, work_dir=Path(tmp), seat='gui')
                 self.assertIn(block, boot)
                 flat = ' '.join(boot.split())
                 # The role prompt says what to watch; the GUI SEAT says how.

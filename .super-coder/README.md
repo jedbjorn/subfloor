@@ -22,7 +22,7 @@ local skill bodies do not. A fresh clone creates a new instance.
 | Backups | Same private root, `db_backups/` | Lifecycle recovery evidence |
 | Instance configuration | Gitignored `instance.json` | Opaque instance identity, runtime and ports |
 | Fork provenance | `.sc-state/engine.ref`, `.sc-state/engine.source` | Tracked dependency pin and source |
-| Local visibility | Ignored `.sc-state/local/` | Map configuration, skill retirement and generated renders |
+| Local visibility | Ignored `.sc-state/local/` | Skill retirement and generated renders |
 | Boot and skill mirrors | Ignored harness-native files | Derived context for the selected shell |
 
 [`scripts/instance_state.py`](scripts/instance_state.py) owns path resolution.
@@ -44,15 +44,13 @@ does not grant a Dev shell direct live-state maintenance authority. See
 [`scripts/execution_view.py`](scripts/execution_view.py) and
 [`scripts/engine_identity.py`](scripts/engine_identity.py).
 
-The fork application's own data remains distinct from engine memory. The
-`dr_*` repository catalogue describes project files; it is neither engine
-memory nor the application's database.
+The fork application's own data remains distinct from engine memory.
 
 ## Lifecycle owners
 
 | Source | Responsibility |
 |---|---|
-| `scripts/install.py`, `scripts/init_fork.py` | Install the selected runtime and seed the ten-shell roster |
+| `scripts/install.py`, `scripts/init_fork.py` | Install the selected runtime and seed the nine-shell roster |
 | `scripts/update.py`, `scripts/state_relocation.py` | Materialize the engine, reconcile migrations and handle guarded relocation |
 | `scripts/rollback.py` | Restore a compatible engine and DB pair |
 | `scripts/remove.py`, `scripts/eject.py` | Guarded removal or deliberate ownership of engine source |

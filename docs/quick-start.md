@@ -38,9 +38,9 @@ git add -A && git commit --no-verify -m "chore: install subfloor"
 ```
 
 The installer asks for your operator username, installs missing harness CLIs,
-and creates ten shells: two Planners, four Developers, two Reviewers, one
-Admin and one Cartographer. Six flavors are available; DevOps can be added when
-needed. Optional primary-shell customization is described by `./sc install --help`.
+and creates nine shells: two Planners, four Developers, two Reviewers and one
+Admin. Five flavors are available; DevOps can be added when needed. The
+installer also wires the engine's git hooks. Optional primary-shell customization is described by `./sc install --help`.
 
 The bootstrap commit is an operator-owned default-branch exception: installation
 has already enabled the branch guard. Commit before creating shell worktrees.
@@ -84,12 +84,11 @@ or export `SC_GH_TOKEN`; for an SSH `origin`, load a GitHub identity into a
 running `ssh-agent` and set a token for the API besides. Launch discovers these
 each time and prints what it found — see [GitHub access](README.md#github-access).
 
-## Orient with the Cartographer
+## Enter a shell
 
-Run `subfloor enter`, select the Cartographer, then choose an available harness
-and model. The picker shows route support and supported Thinking levels where
-available. Ask it to orient and map the repository. The **Repo Map** tab displays
-the resulting catalogue; other shells can read it without becoming map owners.
+Run `subfloor enter`, select a shell, then choose an available harness and
+model. The picker shows route support and supported Thinking levels where
+available.
 
 Alternatively, use **Chats → ＋ Chat** for a shell and a supported browser
 route. Even an idle chat holds the shell. To switch to the terminal, select
@@ -119,7 +118,7 @@ For complex work, ask for an independent review of the specification first.
    green checks and a review alone do not authorize a shell to merge.
 6. Ask the Planner to freeze the shipped specification and write the feature
    documentation. The Developer closes cleared flags; the team reconciles its
-   worktrees and the Cartographer refreshes the affected map.
+   worktrees.
 
 The [development loop](README.md#the-loop) explains the role boundaries. In
 Chats, you can return to history and send a message to reopen an eligible

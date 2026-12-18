@@ -12,7 +12,6 @@ import re
 import sqlite3
 import sys
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
@@ -64,11 +63,10 @@ def add_shell(con, shortname: str, flavor: str | None) -> int:
 def boot(con, shell_id: int, seat: str | None, conversion: dict | None = None) -> str:
     shell = con.execute("SELECT * FROM shells WHERE shell_id=?", (shell_id,)).fetchone()
     user = con.execute("SELECT * FROM users WHERE user_id=1").fetchone()
-    with mock.patch.object(compose, "open_map_ro", return_value=None):
-        return compose.compose_boot(
-            con, shell, user, "0001", 1, launch_mode="host",
-            seat=seat, conversion=conversion,
-        )
+    return compose.compose_boot(
+        con, shell, user, "0001", 1, launch_mode="host",
+        seat=seat, conversion=conversion,
+    )
 
 
 def section(text: str, heading: str) -> str:

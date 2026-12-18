@@ -10,7 +10,7 @@ The contract under test:
     assigned Developer, named Reviewer, or an Admin; bounded refusal otherwise;
   • boundaries render usable absolute paths and known walls, never shorthand or
     invented permissions; unavailable facts are absent, not fabricated;
-  • resources describe the map + declared hooks without preloading rows;
+  • resources describe the declared hooks without preloading rows;
   • nothing is written; no body, rationale, or index is embedded;
   • the CLI renders the payload, passes launcher runtime facts, and is
     registered in the dispatcher; guidance and the assignment wake carry the
@@ -39,7 +39,6 @@ sys.path.insert(0, str(ENGINE / "api"))
 sys.path.insert(0, str(ENGINE / "render"))
 sys.path.insert(0, str(ENGINE / "scripts"))
 import compose
-import map_db
 import mem
 import seed_skills
 import server
@@ -216,18 +215,6 @@ def seed_sprint(con, ids, *, lifecycle="armed", disposition="active",
             (sid, participants["planner"], participants["developer"], unit, answered))
     con.commit()
     return out
-
-
-def build_map_db(root="/mapped/host/repo") -> sqlite3.Connection:
-    con = sqlite3.connect(":memory:")
-    con.row_factory = sqlite3.Row
-    con.executescript((ENGINE / "map_schema.sql").read_text())
-    con.execute(
-        "INSERT INTO dr_repo (repo_id,name,root,default_branch,file_count,mapped_at) "
-        "VALUES (1,'repo',?,'main',42,'2026-09-01T10:00:00')", (root,))
-    con.execute("INSERT INTO dr_endpoint (method,path,handler) VALUES ('GET','/x','f:1')")
-    con.commit()
-    return con
 
 
 class ProjectorTest(unittest.TestCase):
@@ -738,7 +725,7 @@ class ProjectorTest(unittest.TestCase):
         lookalike = self.project(task_id=ids["tasks"][1], runtime={
             "worktree": f"{self.root}-other/.sc-worktrees/dev1", "branch": "feat/z"})
         self.assertIsNone(lookalike["boundaries"]["git"]["branch"])
-        unknown = self.project(task_id=ids["tasks"][1], repo_root=None, map_con=None,
+        unknown = self.project(task_id=ids["tasks"][1], repo_root=None,
                                runtime={"worktree": self.worktree, "branch": "feat/z"})
         self.assertIsNone(unknown["boundaries"]["locations"]["worktree"])
         self.assertIsNone(unknown["boundaries"]["git"]["branch"])
@@ -754,7 +741,7 @@ class ProjectorTest(unittest.TestCase):
     # ── boundaries: absent facts stay absent ─────────────────────────────
     def test_unavailable_boundary_data_is_absent_not_invented(self):
         ids = seed_feature(self.con, decisions=False, flags=False)
-        p = self.project(task_id=ids["tasks"][1], runtime={}, repo_root=None, map_con=None)
+        p = self.project(task_id=ids["tasks"][1], runtime={}, repo_root=None)
         bo = p["boundaries"]
         self.assertEqual(bo["locations"], {"worktree": None, "repo_root": None, "shared": None})
         self.assertIsNone(bo["seat"])
@@ -763,7 +750,7 @@ class ProjectorTest(unittest.TestCase):
         self.assertIn("worktree: unavailable", text)
         self.assertIn("shared: unavailable", text)
         self.assertNotIn("`/shared`", text)
-        self.assertIn("repo map: not mapped yet", text)
+        self.assertNotIn("repo map", text)
         self.assertIn("dev hooks: unavailable", text)
 
     def test_worktree_falls_back_to_launch_record_then_convention(self):
@@ -782,29 +769,16 @@ class ProjectorTest(unittest.TestCase):
         self.assertTrue(all(Path(v).is_absolute() for v in admin["locations"].values()))
 
     # ── resources ────────────────────────────────────────────────────────
-    def test_map_resource_prefers_live_root_and_lists_table_purposes(self):
+    def test_resources_carry_no_repository_map(self):
         ids = seed_feature(self.con, decisions=False, flags=False)
-        m = build_map_db()
-        self.addCleanup(m.close)
-        p = self.project(task_id=ids["tasks"][1], map_con=m)
-        r = p["resources"]["map"]
-        self.assertTrue(r["mapped"])
-        self.assertEqual(r["mapped_at"], "2026-09-01T10:00:00")
-        self.assertEqual(r["default_branch"], "main")
-        self.assertEqual(r["file_count"], 42)
-        names = {t["name"] for t in r["tables"]}
-        self.assertIn("dr_filepath", names)
-        self.assertTrue(all(t["purpose"] for t in r["tables"]))
-        self.assertNotIn("dr_endpoint", r["semantic_empty"])
-        self.assertIn("dr_route", r["semantic_empty"])
-        # The map recorded another host's path; Boundaries use the live root.
+        p = self.project(task_id=ids["tasks"][1])
+        self.assertEqual(set(p["resources"]), {"dev_hooks", "dev_hooks_note"})
+        # Boundaries name the live root directly.
         self.assertEqual(p["boundaries"]["locations"]["repo_root"], str(self.root))
         self.assertEqual(p["boundaries"]["locations"]["shared"], f"{self.root}/shared")
         text = tc.render(p)
-        self.assertIn("repo map: /mapped/host/repo · main · mapped 2026-09-01T10:00:00", text)
-        self.assertIn("not a navigation mandate", text)
-        self.assertNotIn("'/x'", text)            # no map rows are dumped
-        self.assertNotIn("GET", text)
+        for gone in ("repo map", "sc map", "dr_"):
+            self.assertNotIn(gone, text)
 
     def test_declared_dev_hooks_are_referenced_compactly(self):
         ids = seed_feature(self.con, decisions=False, flags=False)
@@ -869,12 +843,11 @@ class ApiRouteTest(unittest.TestCase):
         con.row_factory = sqlite3.Row
         return con
 
-    def request(self, path, *, token=None, map_con=None):
+    def request(self, path, *, token=None):
         lines = ["Host: 127.0.0.1:8800", "Content-Length: 0"]
         if token:
             lines.append(f"Authorization: Bearer {token}")
         patches = [mock.patch.object(server, "db", side_effect=self.connect),
-                   mock.patch.object(map_db, "open_ro", return_value=map_con),
                    mock.patch.object(server, "REPO_ROOT", self.root)]
         for p in patches:
             p.start()
@@ -995,20 +968,18 @@ class CliTest(unittest.TestCase):
 
 class GuidanceTest(unittest.TestCase):
     """Boot, role skills, the assignment wake, and the reseed carry the exact
-    command and drop the map-first / anti-grep mandate."""
+    command; nothing points at the removed repository map."""
 
     def skill(self, name):
         return (ENGINE / "assets" / "skills" / name / "SKILL.md").read_text()
 
-    def test_boot_orientation_loads_context_first_without_map_mandate(self):
+    def test_boot_orientation_loads_context_first_without_map(self):
         boot = (ENGINE / "templates" / "boot.md").read_text()
         self.assertIn("`sc context --task <id>`", boot)
         self.assertIn("`sc context --work-unit <id>`", boot)
-        self.assertIn("resource, not a mandate", boot)
         self.assertNotIn("Map first, grep second", boot)
-        header = compose.render_connections(None)
-        self.assertNotIn("grep the tree blind", header)
-        self.assertIn("abbreviated source documentation", header)
+        self.assertFalse(hasattr(compose, "render_connections"))
+        self.assertFalse(hasattr(compose, "open_map_ro"))
 
     def test_developer_prompt_and_role_skills_carry_the_command(self):
         # F72: the spec execution loop lives in the dev flavor's procedure body.
@@ -1034,22 +1005,11 @@ class GuidanceTest(unittest.TestCase):
         for gone in ("Map first, grep second", "NEVER `grep -r`", "BEFORE grepping",
                      "Query it first"):
             self.assertNotIn(gone, text)
-        self.assertIn("not a mandate", text)
-        self.assertIn("sc map-schema", text)
-        self.assertIn("sc map-sql", text)
-        self.assertIn("Keep working from what the map does show", compose.MAP_DISCREPANCY_BLOCK)
-
-    def test_cartographer_description_standard_is_behavioral_and_incremental(self):
-        text = " ".join(
-            (ENGINE / "templates" / "shells" / "cartographer.md").read_text().split()
-        )
-        for needed in ("responsibility the file owns", "mechanism it uses",
-                       "principal input", "observable output", "200-character",
-                       "| Test | the contract, boundary, or failure mode it proves |",
-                       "| Migration |", "| Entrypoint |", "need no bulk rewrite",
-                       "never merely repeat the filename"):
-            self.assertIn(needed, text)
-        self.assertNotIn("<=100 chars", text)
+        self.assertIn("README and docs", text)
+        self.assertIn("The files are the source of truth.", text)
+        for gone in ("sc map", "dr_", "{{map_discrepancy}}", "CONNECTIONS"):
+            self.assertNotIn(gone, text)
+        self.assertFalse(hasattr(compose, "MAP_DISCREPANCY_BLOCK"))
 
     def test_assignment_wake_carries_the_literal_command_only(self):
         body = sprint_domain.assignment_body(

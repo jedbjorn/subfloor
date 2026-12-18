@@ -2,7 +2,7 @@
 # Run from the Subfloor source checkout:
 # vhs docs/demo.tape
 # Requires a running exact-ref sandbox, its fresh Demo roster, an available
-# CART1 shell, and existing Claude host authentication. See the capture record
+# PLN1 shell, and existing Claude host authentication. See the capture record
 # in maintainer/public-documentation-refresh.md. Never simulate boot output.
 Output "docs/demo.gif"
 Set Shell "bash"
@@ -26,8 +26,8 @@ Enter
 Sleep 4s
 Screenshot docs/images/cli-picker.png
 
-# Fresh roster: Admin is 1, Cartographer is 2.
-Type "2"
+# Fresh roster, sorted by flavor: Admin is 1, Dev-01..04 are 2-5, Planner-01 is 6.
+Type "6"
 Enter
 Sleep 3s
 # Harness menu: Claude is 1. Its installed account must already be signed in.

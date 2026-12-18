@@ -41,8 +41,8 @@ class CriticalPhaseRunnerTest(unittest.TestCase):
 
 class EngineInternalChildrenTest(unittest.TestCase):
     def test_every_instance_maintaining_phase_runs_as_the_engine(self) -> None:
-        """map-setup, snapshot and render run with the shell token dropped,
-        exactly as update runs map-setup (review S2)."""
+        """map_setup.py, snapshot and render run with the shell token dropped,
+        exactly as update runs map_setup.py (review S2)."""
         import ast
 
         tree = ast.parse((SCRIPTS / "install.py").read_text())

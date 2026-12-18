@@ -264,7 +264,7 @@ class LivePipeTest(unittest.TestCase):
     def test_real_command_is_silent_on_a_closed_reader(self):
         """A real engine entrypoint that prints and needs no DB — `sc` itself
         runs this one on every invocation."""
-        argv = [sys.executable, str(SCRIPTS / "artifact_policy.py"), "path", "map-db"]
+        argv = [sys.executable, str(SCRIPTS / "artifact_policy.py"), "path", "renders"]
         for label, env in ENVS:
             with self.subTest(env=label):
                 done = _preclosed(argv, env)

@@ -78,7 +78,7 @@ def test_global_header_leads_with_chats_sprints_shells_and_keeps_remaining_order
     nav = INDEX[INDEX.index("<nav>"):INDEX.index("</nav>")]
     names = [
         "interface", "sprints", "shells", "roadmap", "docs", "flags",
-        "worktrees", "map", "analytics", "scripts",
+        "worktrees", "dependencies", "analytics", "scripts",
     ]
     positions = [nav.index(f'data-tab="{name}"') for name in names]
     assert positions == sorted(positions)

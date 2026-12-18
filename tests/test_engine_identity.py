@@ -1,6 +1,6 @@
 """One caller-identity check for every Admin gate (spec #267 D1-D3, G5).
 
-Engine SQL, shared-instance serialization and map-setup's owner bridge all
+Engine SQL, shared-instance serialization and map_setup.py's owner bridge all
 resolve the caller from its bearer token through ``engine_identity``. The
 retired self-declared ``SC_ADMIN=1`` flag must have no effect anywhere.
 """

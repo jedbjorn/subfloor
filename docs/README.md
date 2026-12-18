@@ -47,9 +47,9 @@ value: 5
 label: Coding harnesses
 description: Claude · Codex · OpenCode · Vibe · Kimi
 :::class3
-value: 6
+value: 5
 label: Shell flavors
-description: planner · reviewer · dev · cartographer · admin · devops
+description: planner · reviewer · dev · admin · devops
 :::class2
 value: 10
 label: Review-GUI tabs
@@ -65,7 +65,7 @@ label: Per-repo port band
                       fork (see .super-coder/README.md); tracked only in this
                       source repo, where the engine IS the project
 .sc-state/            fork-owned: tracked engine.ref (the upstream SHA pin)
-                       + ignored local/ (map and flat renders)
+                       + ignored local/ (flat renders)
 .claude/skills/       per-shell skills, rendered at boot — gitignored
 .sc-worktrees/        one git worktree per shell — gitignored (admin excepted;
                       see "How shells share one repo")
@@ -80,9 +80,8 @@ another installation's shells or memory.
 The live engine DB, canonical snapshot and backups use private XDG instance
 state. Ordinary downstream shells cannot inspect that state or use general
 engine SQL: `sc mem` and other granted API commands provide their working
-surface. Admin owns maintenance and recovery. The repository catalogue
-(`sc map-schema`, `sc map-sql`) describes project source and is separate from
-engine memory and the application's own database.
+surface. Admin owns maintenance and recovery. Engine memory is separate from
+the application's own database.
 
 ## Install
 
@@ -90,7 +89,7 @@ engine memory and the application's own database.
 
 Follow the [quick start](quick-start.md#install-from-your-host-terminal) from
 an existing Git repository. Use a host terminal for installation. The
-installer seeds ten shells after asking for your operator
+installer seeds nine shells after asking for your operator
 username. Commit the install before entering a shell worktree.
 
 Use Python 3.14.x with `sqlite3`, Git and curl on Arch Linux (including CachyOS),
@@ -113,7 +112,7 @@ session on the Mac. Harness processes have the launch account's host access.
 ### Installer internals
 
 > [!class2]
-> **UI** Shells · Scripts · **Shells** seeds the starting team — 2×planner · 4×dev · 2×reviewer · admin · cartographer
+> **UI** Shells · Scripts · **Shells** seeds the starting team — 2×planner · 4×dev · 2×reviewer · admin
 
 subfloor installs **alongside** your code — it renders to `_sc` dirs, so it
 never collides with your repo's own `/docs`, `/specs`, or skills. A fork
@@ -168,13 +167,13 @@ subfloor's own per-instance content** (a fork inherits the *system* — schema +
 skill catalogue + render chain — never the memory or roadmap), builds the system
 DB, seeds your fork's **starting team** (your user + a planner-flavor *primary*
 carrying the CC Lineage Seed and its own genesis seed, plus a second `planner`,
-four `dev`, two `reviewer` shells, the `admin` that owns `main`, and the singleton
-**Cartographer** repo-map owner), and renders. So after install
+four `dev`, two `reviewer` shells and the `admin` that owns `main`), wires the
+git hooks, and renders. So after install
 your git surfaces show only your project — the engine no longer appears in
 `git status`. It refuses to run in the subfloor source repo or on an
 already-installed fork (guarding against content loss).
 
-Interactive installation prompts for your **operator username**. The ten-shell
+Interactive installation prompts for your **operator username**. The nine-shell
 roster is seeded automatically; optional flags customize the primary shell. `--flavor` picks
 which roster slot is your primary (default `planner`):
 
@@ -284,12 +283,11 @@ repo config, so it applies to the main checkout and every shell worktree alike.
 | `pre-commit` | the branch-guard backstop — refuses a commit on a protected default branch |
 | `prepare-commit-msg` | appends one `Co-Authored-By: <shell> <shortname@subfloor.local>` trailer when a shell is booted |
 | `post-commit` | prints the shell's `./sc preview` URL after a commit inside a worktree |
-| `post-checkout` · `post-merge` · `post-rewrite` | best-effort `./sc map --auto` refresh of the `dr_*` catalogue: when the event happens in the main checkout it re-scans that checkout (or the declared work repo); in a shell worktree it does nothing |
 
 Only `pre-commit` can block; the rest never fail a git operation.
 
 > [!class4]
-> **`core.hooksPath` is exclusive, and the engine does not chain.** A repo already using husky, lefthook or the `pre-commit` framework has those hooks go dormant at `./sc install` — nothing calls through to `.git/hooks/` or to a previously configured directory. If you need them, invoke them from the matching file in `.super-coder/hooks/`, and re-apply that after an update, which overwrites the engine's own hook files. `./sc remove` unsets `core.hooksPath` again (and leaves a foreign value alone). `./sc map-setup` re-wires it if it is ever lost.
+> **`core.hooksPath` is exclusive, and the engine does not chain.** A repo already using husky, lefthook or the `pre-commit` framework has those hooks go dormant at `./sc install` — nothing calls through to `.git/hooks/` or to a previously configured directory. If you need them, invoke them from the matching file in `.super-coder/hooks/`, and re-apply that after an update, which overwrites the engine's own hook files. `./sc remove` unsets `core.hooksPath` again (and leaves a foreign value alone). `./sc update` re-wires it if it is ever lost.
 
 ## The loop
 
@@ -298,20 +296,19 @@ merge authority. Start with one manual handoff; use [Sprints](#sprints) when
 coordinated lanes can proceed independently.
 
 ```linear
-Map :::class2 -> Spec :::class1 -> Build :::class1 -> Review :::class2 -> Authorize merge :::class4 -> Freeze and document :::class3
+Orient :::class2 -> Spec :::class1 -> Build :::class1 -> Review :::class2 -> Authorize merge :::class4 -> Freeze and document :::class3
 ```
 
 | Role | Owns |
 |---|---|
-| Cartographer | Repository catalogue and map quality |
 | Planner | Scope, specifications, fork-local skills, Sprint preparation and shipped documentation |
 | Developer | Task implementation, affected tests, PRs and fixes |
 | Reviewer | Independent review and Sprint conformance judgments |
 | Admin | Host engine maintenance, private-state recovery and worktree hygiene |
 | DevOps | Declared application runtime and deployment work |
 
-1. Let the Cartographer orient the repository. Other shells consult the map
-   or source as their work requires.
+1. Shells orient from the repository's own docs and source as their work
+   requires.
 2. Work with a Planner on a feature and a specification with clear scope and
    acceptance criteria. Review it before assigning implementation.
 3. Have the Planner send the exact task to a Developer. Enter an available
@@ -329,8 +326,7 @@ Map :::class2 -> Spec :::class1 -> Build :::class1 -> Review :::class2 -> Author
    owning Developer merges its registered PR only after live
    `sc sprint authorize-merge` approval.
 7. The Planner freezes the shipped spec and writes the feature document.
-   Cleared flags close, worktrees reconcile, and the Cartographer refreshes
-   the affected catalogue.
+   Cleared flags close and worktrees reconcile.
 
 Every-session procedures belong to each shell's boot context. Conditional
 procedures belong to skills; exact command syntax belongs to help. These docs
@@ -450,7 +446,7 @@ not the normal successful close. See `sc sprint --help` for exact syntax and
 ## Harnesses & models
 
 > [!class2]
-> **UI** Shells (flavor model defaults) · **Shells** all six flavors
+> **UI** Shells (flavor model defaults) · **Shells** all five flavors
 
 ### Accounts, surfaces and model selection
 
@@ -546,8 +542,8 @@ multi-fork case and why the regression was invisible:
 > [!class2]
 > **UI** Shells · Worktrees · **Shells** all flavors; admin is the only one on `main`
 
-A fork boots a **ten-shell team** out of the box — 2×`planner` · 4×`dev` · 2×`reviewer`
-· `admin` · `cartographer` — and you add or retire shells from the GUI as
+A fork boots a **nine-shell team** out of the box — 2×`planner` · 4×`dev` · 2×`reviewer`
+· `admin` — and you add or retire shells from the GUI as
 needed. They all work the same repo without clobbering each other:
 
 - **Every shell boots into its own git worktree** at
@@ -596,23 +592,6 @@ The `prepare-commit-msg` hook adds the matching
 way that survives an amend. This is set per **boot**, so your `git log` and any
 CI that keys on author identity see one identity per shell; rename a shell and
 its later commits carry the new name.
-
-### Map extractors
-
-`sc map` fills the generic 80% of the catalogue — files, languages, roles,
-dependencies, env vars. The semantic per-repo dimensions it cannot know
-generically — HTTP **endpoints**, the app **DB schema**, UI **routes** — come
-from an *extractor*: a small Python module the Cartographer authors for your
-repo and installs with `sc map-extractor install <file>`, which validates it and
-writes a SHA-256 receipt. That is why `dr_endpoint` (and the app-table and
-route tables) can be **empty on a fork that has never installed one** — empty
-means "no extractor wired", never "this repo has no endpoints".
-
-The engine ships reference plug-ins to adapt, not to run as-is —
-`fastapi_endpoints.py`, `sqlite_schema.py` and `sveltekit_routes.py` under
-[`.super-coder/templates/map_extractors/`](../.super-coder/templates/map_extractors/README.md),
-whose README carries the contract. If you want those columns populated, that is
-a Cartographer task.
 
 ## Browser conversations
 
@@ -982,8 +961,8 @@ dependency — code, schema, migrations, skills; your `.sc-state/`, DB, and
 `.sc-state/engine.ref` (keeping the prior one as `engine.ref.prev`), backs up the
 live DB, **applies pending migrations in place** (never a rebuild-from-snapshot —
 your unsnapshotted in-session writes survive), syncs the skills catalogue
-(id-stable, so grants stay valid), re-grants any new common skills, refreshes the
-repo map, re-installs the `subfloor` shell function for bash, fish and macOS zsh, and
+(id-stable, so grants stay valid), re-grants any new common skills, re-wires the
+git hooks, re-installs the `subfloor` shell function for bash, fish and macOS zsh, and
 re-snapshots the live state. Nothing under `.super-coder/` is
 committed — the engine lands the bumped pin itself (above); you commit only
 deliberately authored project changes. Generated snapshots and `_sc` renders
@@ -1143,7 +1122,7 @@ fits the **fork-owned extension points**, you never touch engine files, and
 | **Flavor overlays** | `.sc-state/flavors/<flavor>.json` — fork identity text (`role`, `mandate`, `focus`, `abbr`); skill assignments use `sc skill grant/revoke` instead |
 | **Skill retire list** | `.sc-state/local/skills_retired.json` (written by `./sc skill retire <name>`) — engine skills this fork has taken out of service, e.g. ones superseded by a fork-local skill. Retired skills leave every surface (boot doc, renders, grants) on ALL shells and stay retired across updates; `unretire` restores them, grants intact |
 | **`instance.json`** | Per-fork config: ports, harness default, the `pg` / `vm` / `ts` opt-in blocks |
-| **`.sc-state/`** | Tracked engine provenance plus ignored local map and renders; memory stays in private instance state |
+| **`.sc-state/`** | Tracked engine provenance plus ignored local renders; memory stays in private instance state |
 | **Per-shell identity** | `current_state`, connections, decisions, seed — all DB rows, all yours |
 | **Your project** | Everything outside `.super-coder/` — the engine never touches it |
 
@@ -1197,7 +1176,7 @@ for exact flags. This table is a route map, not a second full reference.
 | Start or maintain the installation | `launch`, `down`, `restart`, `admin`, `update`, `rollback`, `remove` | [Maintenance](#update-a-fork) |
 | Control sandbox resources | `sandbox-memory`, `docker-cache-gc` | [Resources](#sandbox-resources) |
 | Run project checks | `deps`, `test`, `lint`, `typecheck`, `visual-qa` | [Dev kit](#dev-kit) |
-| Inspect project source | `map-schema`, `map-sql`, `preview` | [Worktrees](#shells--worktrees) |
+| Preview project source | `preview` | [Worktrees](#shells--worktrees) |
 | Use configured infrastructure | `feature`, `browser`, `vm`, `remote`, `pg-init` · `pg-up` · `pg-down`, host broker families, `persist` | [Opt-in features](#opt-in-features) |
 | Curate skills and search | `skill`, `search` | [Customize a fork](#customize-a-fork-vs-diverge-from-it), [Web search](#web-search) |
 | Read spend and reach the GUI | `analytics`, `url`, `ports`, `token` | [Analytics](#token--session-analytics), [Review GUI](#review-gui) |
@@ -1224,8 +1203,8 @@ silently operating on a substitute — run them from the repo root, or through
 
 - `sc engine-ref` — print the 40-character upstream engine SHA this fork is
   pinned to. Read-only and safe from any worktree.
-- `sc artifact-mode` — show where local artifacts live (snapshot, renders, map
-  DB) and confirm there is no Git publication path. Mode *switching* is retired;
+- `sc artifact-mode` — show where local artifacts live (snapshot, renders)
+  and confirm there is no Git publication path. Mode *switching* is retired;
   this verb only inspects.
 
 **Serialize and rebuild**
@@ -1239,7 +1218,7 @@ silently operating on a substitute — run them from the repo root, or through
   refuses while live owners are running.
 - `sc clean-db` — delete the rebuilt `.db` (plus its `-wal`/`-shm`), leaving the
   text serializations intact. The follow-up is always `sc rebuild`.
-- `sc init` — seed a fresh fork's operator and ten-shell roster. Runs once,
+- `sc init` — seed a fresh fork's operator and nine-shell roster. Runs once,
   right after a rebuild on an empty fork, and refuses the moment any shell
   exists.
 
@@ -1266,6 +1245,8 @@ silently operating on a substitute — run them from the repo root, or through
   only upserts. It never retires a name that is merely absent from assets.
 
 ![Subfloor CLI picker showing the available demonstration shells](https://raw.githubusercontent.com/jedbjorn/subfloor/main/docs/images/cli-picker.png)
+
+_Recorded with an earlier roster that included a since-removed map shell; a fresh install now seeds nine shells._
 
 ### Dev kit
 
@@ -1553,7 +1534,7 @@ file.
 ## Review GUI
 
 > [!class2]
-> **UI** this IS the GUI — Chats · Sprints · Shells · Roadmap · Documents · Flags · Worktrees · Repo Map · Analytics · Scripts · **Shells** reviewer (every shell reads it)
+> **UI** this IS the GUI — Chats · Sprints · Shells · Roadmap · Documents · Flags · Worktrees · Dependencies · Analytics · Scripts · **Shells** reviewer (every shell reads it)
 
 A zero-dependency localhost GUI to review the substrate and hold normal browser
 conversations. One stdlib Python server serves the JSON API, static UI, and
@@ -1569,7 +1550,7 @@ the windows the workflow above refers to:
 | **Documents** | Specs and docs, marked by kind and grouped in collapsible work-stream sections. Search by document number, title, feature or work-stream; open in md-converter to read. Unfrozen documents can be edited here. |
 | **Flags** | The blocker / follow-up tracker, grouped by feature, filterable Open/Resolved/All. |
 | **Worktrees** | Live git-hygiene report — dirty worktrees, prunable merged branches, clean trees. |
-| **Repo Map** | The repo catalogue — language mix, file roles, dependencies, env vars — with a re-map button. |
+| **Dependencies** | The dependencies declared in the project's tracked `package.json`, `requirements.txt`, `pyproject.toml`, `go.mod` and `Cargo.toml` files, nested ones included, read fresh each time the tab opens. Nothing is indexed or scheduled; manifests it cannot parse are listed by path. The API server must be able to see the project: with a separate `work_repo` and the server in the Docker sandbox, the repository has to be inside the sandbox's mounts, or the tab says it is unavailable and names the configured path. It never falls back to another repository. |
 | **Analytics** | Two sub-views: **Token Analytics** — per-class spend cards, a local-day graph, and the session history swept from each harness's on-disk usage data — and **Provider Quota**, one card per provider showing how much of each window is left (see [Token & session analytics](#token--session-analytics)). |
 | **Scripts** | Run the maintenance chores (snapshot, render, seed-skills, migrate, rebuild) from a button, configure the VM, Browser and Web Search integrations, and start/stop host services from the Services panel. |
 
@@ -1730,7 +1711,7 @@ Every view is addressable, so you can bookmark or paste a link to exactly what
 you mean: `#sprints/<id>`, `#roadmap-feature-<id>`, `#roadmap-flow`,
 `#analytics-quota`, `#shells-skill-assignments`, `#shells-default-models`, and
 `#interface/<shell>/<conversation>` — with `/diff` appended for Diff mode.
-Bare `#docs`, `#flags`, `#worktrees`, `#map` and `#scripts` work too; anything
+Bare `#docs`, `#flags`, `#worktrees`, `#dependencies` and `#scripts` work too; anything
 unrecognised lands on Shells. Esc closes the topmost modal, and the Analytics
 chart moves point to point with ← and →.
 

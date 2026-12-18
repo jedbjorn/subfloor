@@ -14,11 +14,11 @@ freshness.
 | Contract | Source anchor | Documentation consequence |
 |---|---|---|
 | Five adapters | `.super-coder/adapters/{claude,codex,kimi,opencode,vibe}/adapter.json` | Name all five; read each manifest's `surfaces` before claiming browser or Sprint support. |
-| Six flavors | `.super-coder/templates/shells/{admin,planner,dev,reviewer,devops,cartographer}.json`; `scripts/shell_factory.py` under the engine | Distinguish available flavors from the initial roster; Bespoke is untemplated. |
-| Ten initial shells | `.super-coder/scripts/init_fork.py`, `TEAM_ROSTER` and separate Cartographer creation | Two Planners, four Developers, two Reviewers, one Admin, one Cartographer. DevOps is available but not initially seeded. |
+| Five flavors | `.super-coder/templates/shells/{admin,planner,dev,reviewer,devops}.json`; `scripts/shell_factory.py` under the engine | Distinguish available flavors from the initial roster; Bespoke is untemplated. The Cartographer flavor and the repository map were removed. |
+| Nine initial shells | `.super-coder/scripts/init_fork.py`, `TEAM_ROSTER` | Two Planners, four Developers, two Reviewers, one Admin. DevOps is available but not initially seeded. |
 | Installer interview | `.super-coder/scripts/init_fork.py`, `main`; `.super-coder/scripts/install.py`, `print_help` and seeding phase | Interactive input is the operator username; primary-shell customization is optional via flags. |
 | Worktree examples | `.super-coder/scripts/init_fork.py`, `TEAM_ROSTER`; `.super-coder/assets/skills/git/SKILL.md` | Use a real roster shortname, such as `DEV1`, and `.sc-worktrees/dev1` / `shell/dev1`. Admin is the main-checkout exception. |
-| Ten GUI tabs | `.super-coder/ui/index.html`, header navigation | Chats, Sprints, Shells, Roadmap, Docs, Flags, Worktrees, Repo Map, Analytics, Scripts. No standalone Skills tab. |
+| Ten GUI tabs | `.super-coder/ui/index.html`, header navigation | Chats, Sprints, Shells, Roadmap, Docs, Flags, Worktrees, Dependencies, Analytics, Scripts. No standalone Skills tab. |
 | Merge gate | `.super-coder/scripts/sprint_cli.py`, required `--merge-grant` and `authorize-merge`; decision #325 | Outside an armed Sprint, explicit operator direction names the PR. Arming records that direction for registered Sprint PRs; the owning Developer needs live authorization before merging. |
 | Private state | `.super-coder/scripts/instance_state.py`, `InstanceState`, `_state_home`, `active_database_path`, `active_snapshot_path`, `active_backup_paths` | Fresh bound installs select private XDG instance state. Legacy and relocation handling are recovery concerns, not the current installation layout. Repo-local renders and configuration are separate. |
 | Ordinary shell boundary | `.super-coder/scripts/execution_view.py`, `.super-coder/scripts/engine_identity.py`; decision #427 | Ordinary shells use the API and are not handed engine paths; general engine SQL and shared-instance serialization belong to Admin. Source code visibility does not grant live-state maintenance authority. |
@@ -76,7 +76,8 @@ Admin handoff #1811 cleared flag #616 by preparing harness scratch directories
 inside the disposable container, preserving the private-state masks. Engine
 follow-up #617 tracks provisioning those directories at launch. Do not recreate
 that container before completing this verification. The real terminal capture
-reaches Claude's Cartographer prompt. Its cross-session socket and image-owned
+reaches Claude's Cartographer prompt (recorded before that flavor was removed;
+the next capture boots Planner-01 instead). Its cross-session socket and image-owned
 auto-update warnings remain visible; neither prevented boot or the normal
 Planner conversation. No harness output was fabricated or hidden by image edits.
 
@@ -103,7 +104,7 @@ To reproduce after provisioning the dedicated clone:
 2. Ask it to prepare those two lanes with the assignments above and record the
    merge grant, but explicitly prohibit arming, dispatch, PRs and merges.
 3. From this source checkout run `vhs docs/demo.tape`. The tape deliberately
-   enters `/tmp/subfloor-docs-f73-dos-app`, selects Demo, Cartographer and Claude.
+   enters `/tmp/subfloor-docs-f73-dos-app`, selects Demo, Planner-01 and Claude.
 4. Run `python maintainer/capture_public_docs.py --port 8824 --output <gallery>`
    using the isolated Playwright interpreter. The helper verifies the fixture's
    health identity, waits for real page content, and expands the Board feature.

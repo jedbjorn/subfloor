@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression coverage for home-owned map hook wiring."""
+"""The update seam kept at map_setup.py: bridge + hook wiring, never mapping."""
 from __future__ import annotations
 
 import io
@@ -23,7 +23,7 @@ class HomeHookWiringTest(unittest.TestCase):
             home = Path(td) / "home"
             hooks = home / ".super-coder" / "hooks"
             hooks.mkdir(parents=True)
-            (hooks / "post-checkout").write_text("#!/bin/sh\n")
+            (hooks / "pre-commit").write_text("#!/bin/sh\n")
 
             with mock.patch.object(map_setup, "HOME_ROOT", home), \
                     mock.patch.object(map_setup, "HOOKS_DIR", hooks), \
@@ -47,7 +47,6 @@ class ArgumentPreflightTest(unittest.TestCase):
             with self.subTest(argv=argv), \
                     mock.patch.object(map_setup, "run_update_compat", tripwire), \
                     mock.patch.object(map_setup, "wire_hooks", tripwire), \
-                    mock.patch.object(map_setup.map_repo, "main", tripwire), \
                     mock.patch("sys.stdout"), mock.patch("sys.stderr"):
                 self.assertEqual(code, map_setup.main(argv))
         tripwire.assert_not_called()
@@ -79,7 +78,7 @@ class UpdateBridgeSeatTest(unittest.TestCase):
         )
 
     def test_host_shell_skips_owner_bridge_and_says_why(self):
-        for flavor in ("cartographer", "dev", None):
+        for flavor in ("planner", "dev", None):
             with self.subTest(flavor=flavor), \
                     mock.patch.dict(os.environ, {"SC_API_TOKEN": "shell-token"}, clear=True), \
                     self._flavor(flavor), \
@@ -101,7 +100,7 @@ class UpdateBridgeSeatTest(unittest.TestCase):
     def test_self_declared_admin_flag_does_not_run_the_bridge(self):
         with mock.patch.dict(os.environ, {
             "SC_API_TOKEN": "shell-token", "SC_ADMIN": "1",
-        }, clear=True), self._flavor("cartographer"), \
+        }, clear=True), self._flavor("dev"), \
                 mock.patch.object(map_setup.subprocess, "run") as run:
             map_setup.run_update_compat()
         run.assert_not_called()
@@ -113,7 +112,7 @@ class UpdateBridgeSeatTest(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "compatibility phase failed"):
                 map_setup.run_update_compat()
 
-    def test_host_shell_first_setup_wires_hooks_and_maps_without_bridge(self):
+    def test_host_shell_first_setup_wires_hooks_without_bridge_or_mapping(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             scripts = root / ".super-coder/scripts"
@@ -123,18 +122,17 @@ class UpdateBridgeSeatTest(unittest.TestCase):
             (scripts / "update_compat.py").write_text(
                 "raise PermissionError('cannot read private state owner metadata')\n"
             )
+            # A stray map script must never run: the map is gone.
             (scripts / "map_repo.py").write_text(
                 "from pathlib import Path\n"
-                "def main():\n"
-                "    Path(__file__).parents[2].joinpath('mapped').touch()\n"
-                "    return 0\n"
+                "Path(__file__).parents[2].joinpath('mapped').touch()\n"
             )
             (scripts / "cli_entry.py").write_text(
                 "def run_cli(func, *args): return func(*args)\n"
             )
             hooks = root / ".super-coder/hooks"
             hooks.mkdir()
-            hook = hooks / "post-checkout"
+            hook = hooks / "pre-commit"
             hook.write_text("#!/bin/sh\n")
             hook.chmod(0o644)
             subprocess.run(["git", "init", "-q", str(root)], check=True)
@@ -148,7 +146,9 @@ class UpdateBridgeSeatTest(unittest.TestCase):
             )
 
             self.assertEqual(0, result.returncode, result.stderr)
-            self.assertTrue((root / "mapped").exists())
+            self.assertFalse((root / "mapped").exists())
+            self.assertNotIn("mapping", result.stdout)
+            self.assertFalse((root / ".sc-state").exists())
             self.assertIn("skipped the owner update bridge", result.stdout)
             self.assertTrue(hook.stat().st_mode & 0o111)
             configured = subprocess.run(
@@ -156,6 +156,28 @@ class UpdateBridgeSeatTest(unittest.TestCase):
                 capture_output=True, text=True, check=True,
             )
             self.assertEqual(str(hooks), configured.stdout.strip())
+
+
+
+class LegacyUpdaterSeamTest(unittest.TestCase):
+    def test_main_wires_hooks_and_returns_without_mapping(self):
+        with mock.patch.object(map_setup, "run_update_compat") as bridge, \
+                mock.patch.object(map_setup, "wire_hooks", return_value=True) as wire:
+            self.assertEqual(0, map_setup.main([]))
+        bridge.assert_called_once_with()
+        wire.assert_called_once_with()
+
+    def test_pre_1905_release_path_still_finds_a_successful_map_step(self):
+        # Pre-#1905 updaters call map_setup.map_repo.main() on their macOS
+        # Docker release path; it must succeed without mapping anything.
+        self.assertEqual(0, map_setup.map_repo.main())
+
+    def test_no_map_module_remains_to_import(self):
+        for name in ("map_repo", "map_db", "map_finalize", "map_schema_cli",
+                     "map_extractor_install"):
+            with self.subTest(name=name):
+                self.assertFalse((ENGINE / "scripts" / f"{name}.py").exists())
+        self.assertFalse((ENGINE / "map_schema.sql").exists())
 
 
 if __name__ == "__main__":

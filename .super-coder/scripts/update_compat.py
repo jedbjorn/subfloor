@@ -5,11 +5,11 @@
 a newer ``update.py`` changes the file on disk, but it cannot change the Python
 module already running. The legacy updater does, however, launch the newly
 materialized ``map_setup.py`` in a fresh process. That script invokes this
-bridge before mapping so the first adoption run can perform path repairs that
+bridge before wiring hooks so the first adoption run can perform path repairs that
 otherwise would wait for a second update.
 
 The bridge is needed exactly when the current engine ref contains this file but
-the previous engine ref did not. A local marker prevents manual map-setup runs
+the previous engine ref did not. A local marker prevents repeated map_setup.py runs
 from repeating broker restarts before the next engine update advances the
 previous ref. A separate ref marker makes each newly materialized engine run
 its own managed-skill sweep once, so new tombstones are interpreted by the new

@@ -18,28 +18,8 @@ from pathlib import Path
 ENGINE = Path(__file__).resolve().parents[1]
 TEMPLATE_PATH = ENGINE / "templates" / "boot.md"
 sys.path.insert(0, str(ENGINE / "scripts"))
-import artifact_policy  # noqa: E402
 import run_seat
 
-# Rendered into ORIENTATION for every shell EXCEPT the cartographer (who owns the
-# map and heals discrepancies directly — telling it to report them to itself is
-# nonsense). Mirrors the cartographer skill's "shape:" notice contract, but for a
-# map that is *wrong* rather than newly-grown. Substituted into the
-# `{{map_discrepancy}}` slot in boot.md; stripped clean for the cartographer.
-MAP_DISCREPANCY_BLOCK = (
-    "**If the map is wrong, report it — you don't map.** Open any blocking "
-    "map-quality flag first and retain its numeric ID + display name, tell "
-    "the FnB to boot the Cartographer, and send "
-    "`cartographer` one notice in exactly this shape "
-    "(`sc mem message send cartographer \"…\"`):\n\n"
-    "```text\n"
-    "shape: <what is wrong> — paths: <region/>; ref: <feature/doc/PR>\n"
-    "flags: <numeric_id>=<SC-name>[, <numeric_id>=<SC-name>] | none\n"
-    "curate; verify and close each flag; mark this notice read last.\n"
-    "```\n\n"
-    "Pass = the Cartographer's scoped map checks pass + every named flag is "
-    "resolved + the notice is read. Keep working from what the map does show."
-)
 # PROJECT vs ENGINE renders by repo position (`{{project_vs_engine}}` slot).
 # A fork consumes the engine as a gitignored dependency; the SOURCE repo
 # (origin basename in install.SOURCE_REPO_NAMES — the dogfood repo whose
@@ -68,8 +48,8 @@ PROJECT_VS_ENGINE_SOURCE = (
     "   worktree.** The `floor:` line in ACTIVE SESSION reports that tree's\n"
     "   freshness; yours says nothing about it. Project PATHS differ: project\n"
     "   verbs (`sc test`, `sc context`, `sc job`) resolve from the worktree you\n"
-    "   call them in, and a relative file argument from your current directory\n"
-    "   (`sc map` is the exception: it always indexes the main line).\n"
+    "   call them in, and a relative file argument from your current\n"
+    "   directory.\n"
     "2. **Verify claims about engine code against the remote, not your\n"
     "   tree** — `git show origin/main:<path>`. A stale checkout answers\n"
     "   confidently.\n"
@@ -113,8 +93,7 @@ def render_data_boundaries(
             "## ENGINE MAINTENANCE\n\n"
             f"- **Engine floor:** `{ENGINE}`\n"
             f"- **Private instance state:** {state_text}\n"
-            "- Use `sc mem` for normal identity, planning, document, and message work; "
-            "use `sc map-*` for the separate repository catalogue.\n"
+            "- Use `sc mem` for normal identity, planning, document, and message work.\n"
             "- `sc sql` is read-only diagnosis. Mutations require the named stopped-runtime, "
             "exclusive-lease, backup, verification, and recovery procedure.\n"
             f"{source_note}"
@@ -134,8 +113,6 @@ def render_data_boundaries(
             "- Tracked engine schema and migrations are project source. Edit them on a "
             "feature branch through the engine migration procedure; live instance state "
             "remains Admin-maintained.\n"
-            "- Inspect repository structure with `sc map-schema` and `sc map-sql`; the "
-            "catalogue is separate from control-plane memory.\n"
             "- An unrelated application's data and schema remain that product's concern.\n"
         )
 
@@ -144,7 +121,6 @@ def render_data_boundaries(
         "- Subfloor control-plane state is an opaque service already wired to this shell; "
         "use `sc mem` and other granted `sc` commands. If the API is unavailable, surface "
         "it to the FnB and stop.\n"
-        "- Inspect repository structure with `sc map-schema` and `sc map-sql`.\n"
         "- Change product data and schema through the fork's app code, migrations, declared "
         "dev-kit commands, and app database connection.\n"
         "- The Subfloor dependency is not project source. Engine maintenance variables "
@@ -315,25 +291,6 @@ def render_api_unreachable_guidance(
     )
 
 
-# The repo catalogue (dr_*) lives in its OWN db, separate from shell_db.db.
-# Resolve it through artifact_policy — the same file `sc map` writes. The old
-# hand-built `.sc-state/map.db` only resolved where a legacy symlink survived,
-# so forks without one rendered 'not mapped' against a populated catalogue.
-MAP_DB_PATH = artifact_policy.map_db_path()
-
-def open_map_ro() -> "sqlite3.Connection | None":
-    """Read-only handle to the map DB, or None if the repo isn't mapped yet
-    (callers degrade to an empty CONNECTIONS block / 'not mapped' status)."""
-    if not MAP_DB_PATH.exists():
-        return None
-    try:
-        con = sqlite3.connect(f"file:{MAP_DB_PATH}?mode=ro", uri=True)
-        con.row_factory = sqlite3.Row
-        return con
-    except sqlite3.OperationalError:
-        return None
-
-
 def _cell(v) -> str:
     s = (v or "").strip() if isinstance(v, str) else (v or "")
     return s if s else "—"
@@ -396,57 +353,6 @@ def render_projects(con, shell_id: int) -> str:
     for r in rows:
         role = f" ({r['role']})" if r["role"] else ""
         lines.append(f"- {r['shortname']}{role}: {r['purpose'] or '(no purpose set)'}")
-    return "\n".join(lines)
-
-
-def render_connections(con) -> str:
-    """## CONNECTIONS — the single "where things live" surface (B5). Two layers,
-    top to bottom: a derived header (facts, never authored) and the section index
-    (`dr_section`, prefix-joined to live file counts). The shell sees *where to
-    start* here, then queries one section's leaves on demand. (The old authored
-    `shells.connections` free-text layer was retired — nothing prompted shells to
-    fill it, so it sat empty; the map is the surface now.)
-
-    `con` is the MAP DB (.sc-state/map.db), or None when the repo isn't mapped
-    yet — then only the standing pointer renders."""
-    lines = ["**Need to find something?** The `dr_*` map (`sc map-schema` for "
-             "structure, `sc map-sql` for data) is abbreviated source documentation "
-             "— one option beside grep, direct reads, and repository docs."]
-    if con is None:
-        return "\n".join(lines + ["", "_Repo not mapped yet — the cartographer maps it._"])
-    repo = con.execute(
-        "SELECT root, default_branch, mapped_at FROM dr_repo WHERE repo_id=1").fetchone()
-    if repo and repo["root"]:
-        branch = f" · `{repo['default_branch']}`" if repo["default_branch"] else ""
-        mapped = f" · mapped {repo['mapped_at']}" if repo["mapped_at"] else ""
-        lines.append(f"- Repo root: `{repo['root']}`{branch}{mapped}")
-        lines.append(f"- Shared (scratch / handoff): `{repo['root']}/shared`")
-
-    root_count = con.execute(
-        "SELECT COUNT(*) FROM dr_filepath WHERE instr(path, '/') = 0"
-    ).fetchone()[0]
-    sections = con.execute(
-        "SELECT s.name, s.path_prefix, s.description, "
-        "  (SELECT COUNT(*) FROM dr_filepath f WHERE f.path LIKE s.path_prefix || '%') AS n "
-        "FROM dr_section s ORDER BY s.sort_order, s.name").fetchall()
-    unsectioned = con.execute(
-        "SELECT COUNT(*) FROM dr_filepath f WHERE instr(f.path, '/') > 0 AND NOT EXISTS "
-        "(SELECT 1 FROM dr_section s WHERE f.path LIKE s.path_prefix || '%')"
-    ).fetchone()[0]
-    if root_count or sections or unsectioned:
-        lines += ["", "**Sections** — `name · location · files · what's there`. Query a "
-                  "section's leaves (file names + descriptions) on demand, never all at once:"]
-        if root_count:
-            lines.append(
-                f"- **Repository Root** · `./` · {root_count} files — "
-                "Top-level project entrypoints and metadata"
-            )
-        for s in sections:
-            desc = f" — {s['description']}" if s["description"] else ""
-            lines.append(f"- **{s['name']}** · `{s['path_prefix']}` · {s['n']} files{desc}")
-        if unsectioned:
-            lines.append(f"- _other / unsectioned_ · {unsectioned} files — cartographer worklist")
-
     return "\n".join(lines)
 
 
@@ -661,68 +567,22 @@ def compose_boot(con: sqlite3.Connection, shell, user, session_id: str,
     system_prompt = (shell["system_prompt"] or "").strip().replace("<self>", str(shell_id))
     current_state = (shell["current_state"] or "(none)").strip()
 
-    # Orientation state: has this shell run first-run bootstrap, and is the repo
-    # mapped? Drives the FIRST RUN prompt + the map-status line.
+    # Orientation state: has this shell run first-run bootstrap? Drives the
+    # FIRST RUN prompt.
     bootstrapped = con.execute(
         "SELECT bootstrapped FROM shells WHERE shell_id=?", (shell_id,)).fetchone()[0]
-    # Map-discrepancy protocol: every working shell reports a wrong map (it never
-    # maps); the cartographer owns the fix, so the block is stripped from its boot.
-    if flavor == "cartographer":
-        template = template.replace("\n{{map_discrepancy}}\n", "")
-    else:
-        template = template.replace("{{map_discrepancy}}", MAP_DISCREPANCY_BLOCK)
-    # The repo catalogue lives in its own db now; open it read-only for the
-    # CONNECTIONS block + map status. None when the repo isn't mapped yet.
-    map_con = open_map_ro()
-    map_count = map_con.execute("SELECT COUNT(*) FROM dr_filepath").fetchone()[0] if map_con else 0
-    mapped_at_row = (map_con.execute("SELECT mapped_at FROM dr_repo WHERE repo_id=1").fetchone()
-                     if map_con else None)
-    # Working shells never map — an unmapped repo is the cartographer's to fix.
-    map_status = (f"{map_count} files, mapped {mapped_at_row[0]}"
-                  if map_count and mapped_at_row and mapped_at_row[0]
-                  else "not mapped — cartographer: `./sc map-setup`")
-
-    # Ingest status: INGESTABLE host-repo docs vs how many are in the DB. The
-    # denominator is narrowed (B5) so the ratio stops reading as a false backlog:
-    # exclude the engine + embedded substrate assets (.super-coder/), .github
-    # templates/workflows, and standard meta files (README/CHANGELOG/LICENSE/…)
-    # that `onboard` would never ingest.
-    repo_docs = con.execute(
-        "SELECT COUNT(*) FROM dr_filepath WHERE role='doc' "
-        "AND path NOT LIKE '.super-coder/%' "
-        "AND path NOT LIKE '.github/%' "
-        "AND lower(path) NOT LIKE '%readme.md' "
-        "AND lower(path) NOT LIKE '%changelog%' "
-        "AND lower(path) NOT LIKE '%license%' "
-        "AND lower(path) NOT LIKE '%contributing.md' "
-        "AND lower(path) NOT LIKE '%code_of_conduct.md' "
-        "AND lower(path) NOT LIKE '%security.md'").fetchone()[0]
     ingested = con.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
-    docs_status = f"{ingested} ingested / {repo_docs} ingestable in repo"
-    if repo_docs > ingested:
-        docs_status += " — run the `onboard` skill"
 
     first_run = []
     if not bootstrapped:
-        if flavor == "cartographer":
-            prompt = (
-                "You own the repo map and haven't completed setup. Run FIRST "
-                "BOOT AND HEAL from your system prompt now: inspect with "
-                "`sc map-schema`, configure the local map, wire hooks with "
-                "`sc map-setup`, install worktree-authored extractors through "
-                "`sc map-extractor install`, and act on every `sc map finalize` "
-                "row. Pass = finalization exits 0; then `sc mem state \"…\"` and "
-                "`sc mem oriented`.")
-        else:
-            prompt = (
-                "You have not oriented in this repo yet. Before other work: "
-                "(1) read the repo — the CONNECTIONS sections below, one query "
-                "deep with `sc map-sql` where you need it (you don't map; the "
-                "cartographer keeps the map fresh); (2) read yourself — seed, "
-                "mandate, and role above; (3) skim the plan — `sc mem get roadmap` "
-                "and `sc mem get flags`; (4) replace the install placeholder with "
-                "`sc mem state \"…\"`, then mark yourself oriented with "
-                "`sc mem oriented`.")
+        prompt = (
+            "You have not oriented in this repo yet. Before other work: "
+            "(1) read the repo — its README and docs, then grep and direct "
+            "reads where you need detail; (2) read yourself — seed, mandate, and role "
+            "above; (3) skim the plan — `sc mem get roadmap` and "
+            "`sc mem get flags`; (4) replace the install placeholder with "
+            "`sc mem state \"…\"`, then mark yourself oriented with "
+            "`sc mem oriented`.")
         first_run = ["## FIRST RUN", "", prompt, "", "---", ""]
 
     active_session = [
@@ -761,8 +621,6 @@ def compose_boot(con: sqlite3.Connection, shell, user, session_id: str,
         "", "---", "",
         "## SYSTEM PROMPT", "", system_prompt,
         "", "---", "",
-        "## CONNECTIONS", "", render_connections(map_con),
-        "", "---", "",
         "## CURRENT STATE", "", current_state,
         "", "---", "",
         "## SEED", "", render_seed(con, shell_id),
@@ -782,10 +640,7 @@ def compose_boot(con: sqlite3.Connection, shell, user, session_id: str,
         f"- **L&S:** {render_lns_status(counts)}",
         f"- **Flags:** {counts['flags']} open",
         f"- **Inbox:** {counts['unread']} unread — `sc mem message check` to surface.",
-        f"- **Repo map:** {map_status}",
-        f"- **Docs:** {docs_status}",
+        f"- **Docs:** {ingested} ingested",
         "",
     ]
-    if map_con is not None:
-        map_con.close()
     return "\n".join(parts)

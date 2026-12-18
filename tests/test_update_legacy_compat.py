@@ -423,9 +423,6 @@ class LegacyUpdateCompatTest(unittest.TestCase):
                 "def reconcile_linked_dispatchers(ref): _record('worktrees')\n"
                 "def reconcile_skill_projections(): _record('skills')\n"
             )
-            (scripts / "map_repo.py").write_text(
-                "def main(): return 0\n"
-            )
             (scripts / "cli_entry.py").write_text(
                 "def run_cli(func, *args): return func(*args)\n"
             )

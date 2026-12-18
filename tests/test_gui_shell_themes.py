@@ -31,7 +31,7 @@ THEME = (UI / "theme.js").read_text()
 needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="node is required")
 
 NAV_GROUPS = [["interface", "sprints", "shells"], ["roadmap", "docs", "flags"],
-              ["worktrees", "map"], ["analytics", "scripts"]]
+              ["worktrees", "dependencies"], ["analytics", "scripts"]]
 NAV_TABS = [tab for group in NAV_GROUPS for tab in group]
 DRAWER_MOUNTS = ["drawer-appearance", "drawer-tokens", "drawer-models", "drawer-engine",
                  "drawer-account"]
@@ -77,7 +77,7 @@ def test_navigation_shows_all_ten_views_in_four_groups_with_three_separators():
     assert len(NAV_TABS) == 10 and kinds.count("|") == 3
     assert [label for label in re.findall(r">([^<>]+)</button>", nav)] == [
         "Chats", "Sprints", "Shells", "Roadmap", "Documents", "Flags",
-        "Worktrees", "Repo Map", "Analytics", "Scripts"]
+        "Worktrees", "Dependencies", "Analytics", "Scripts"]
 
 
 def test_the_more_group_is_gone_from_markup_script_and_styles():

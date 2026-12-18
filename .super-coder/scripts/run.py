@@ -53,7 +53,6 @@ import flat  # noqa: E402
 from compose import compose_boot  # noqa: E402
 
 sys.path.insert(0, str(ENGINE / "scripts"))
-import artifact_policy  # noqa: E402
 import callable_floor  # noqa: E402
 import conversation_boot  # noqa: E402
 import db_driver  # noqa: E402
@@ -937,45 +936,6 @@ def ensure_worktree(work_dir: Path, shortname: str) -> None:
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         sys.exit(f"FATAL: could not create worktree at {work_dir}:\n{result.stderr.strip()}")
-
-
-def link_worktree_map(work_dir: Path) -> "str | None":
-    """Point a shell worktree's compatibility map path at the active map DB.
-
-    The dr_* repo map is a single derived cache at the main repo root (built by
-    `./sc map`; read by map_db.py / compose.py via __file__, so writers + the
-    renderer already resolve the root correctly). But boot.md and the map skills
-    tell shells to query `sqlite3 .sc-state/map.db` — a CWD-relative path. From a
-    worktree that file doesn't exist, and the sqlite3 CLI CREATES an empty one on
-    open, which then shadows the root map for that worktree ('no such table:
-    dr_section'). A symlink makes the documented path resolve to the real root DB
-    from every worktree; sqlite keeps its -wal/-shm next to the resolved (root)
-    file, so no stray sidecars land in the worktree. We do NOT commit the cache
-    (it's a derived binary; the authored layer is tracked as map_content.sql).
-
-    Healed every boot: an empty/stale shadow left by a pre-fix session — or stray
-    -wal/-shm sidecars — are cleared and replaced with the symlink. A dangling
-    link (root not mapped yet) is fine: the first query creates the DB at the
-    root, where `./sc map` then populates it."""
-    sc_state = work_dir / ".sc-state"
-    link = sc_state / "map.db"
-    target = artifact_policy.map_db_path()
-    try:
-        sc_state.mkdir(parents=True, exist_ok=True)
-        if link.is_symlink():
-            if link.readlink() == target:
-                return None
-            link.unlink()
-        elif link.exists():
-            link.unlink()  # empty/stale per-worktree shadow — root is canonical
-        for sidecar in ("map.db-wal", "map.db-shm"):
-            p = sc_state / sidecar
-            if p.exists() and not p.is_symlink():
-                p.unlink()
-        link.symlink_to(target)
-    except OSError as e:
-        return f"→ map link: skipped ({e})"
-    return None
 
 
 def trust_codex_worktree(work_dir: Path) -> "str | None":
@@ -1991,7 +1951,6 @@ def prepare_launch(*, shell_id: int, harness: "str | None" = None,
         sync_note = sync_worktree(
             work_dir, chosen["shortname"], chosen["flavor"]
         )
-        link_worktree_map(work_dir)
         if harness == "codex":
             trust_codex_worktree(work_dir)
     # Every shell — including admin at the repo root — is told whether the tree
@@ -2479,7 +2438,6 @@ def main() -> None:
         session_effort = None
 
     feedback = not headless and not os.environ.get("RENDER_ONLY")
-    map_note = None
     trust_note = None
     with style.spinner("sweeping analytics", enabled=feedback) as spinner:
         # Now that the harness is known, resolve THIS flavor's model for it (the
@@ -2545,7 +2503,6 @@ def main() -> None:
             sync_note = sync_worktree(
                 work_dir, chosen["shortname"], chosen["flavor"]
             )
-            map_note = link_worktree_map(work_dir)
             if harness == "codex":
                 trust_note = trust_codex_worktree(work_dir)
         # Read-only floor check for EVERY shell, admin included — see
@@ -2602,8 +2559,6 @@ def main() -> None:
         for name in ("CLAUDE.md", "AGENTS.md"):
             atomic_write(work_dir / name, content)
 
-    if map_note:
-        print(map_note)
     if trust_note:
         print(trust_note)
 

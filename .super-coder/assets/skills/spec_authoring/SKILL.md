@@ -27,8 +27,8 @@ FnB only when several streams fit. Quick fixes need no feature.
 ## Posture, then challenge
 
 Before writing: `sc mem get documents`, `sc mem get decisions`, and the repo's
-own docs (`sc map-sql "SELECT path FROM dr_filepath WHERE role='doc'"`). A
-spec that touches a recorded decision honors it or supersedes it explicitly
+own docs (`git ls-files -- '*.md'` lists them). A spec that touches a
+recorded decision honors it or supersedes it explicitly
 with `sc mem decision "…" --parent <id>`; never silently re-decide.
 Documentation is the preferred account of intended posture; when it is absent,
 ambiguous, or plausibly stale, verify the narrow code path and name that

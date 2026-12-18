@@ -637,8 +637,8 @@ python3 .super-coder/scripts/instance_state.py active-database .super-coder
 Require the printed absolute path to sit under the boot''s private instance
 state. The private directory owns the live `shell_db.db` plus WAL/SHM sidecars,
 local control-plane snapshot, verified backups, relocation receipt, maintenance
-lease, and DB-generation evidence. The repository catalogue remains a separate
-map store; a product database remains the fork application''s concern.
+lease, and DB-generation evidence. A product database remains the fork
+application''s concern.
 
 ## Source and rebuild model
 
@@ -932,7 +932,7 @@ testing environments, and core Subfloor processes.
 
 ## Discover the real capability
 
-Read the repo map, tracked configuration, declared dev-kit hooks, and current
+Read the repository''s docs, tracked configuration, declared dev-kit hooks, and current
 readiness evidence before drafting. Identify:
 
 - the capability and the shells that need it;
@@ -1436,12 +1436,12 @@ real content and the roadmap reflects what''s already there. This is the ONE
 legitimate file→DB direction; after it the DB owns content and the flow is
 DB→flat only — re-importing = drift. `<self>` = your shell_id.
 
-## 1. List what exists — from the map, not a blind walk
-```sql
--- the map is its own db: sc map-sql "<query>"
-SELECT path, lang, lines FROM dr_filepath WHERE role=''doc'' ORDER BY path;
+## 1. List what exists — the tracked docs, not a blind walk
 ```
-These are the repo''s real docs (README, `docs/`, `specs/`, guides). NEVER
+git ls-files -- ''*.md'' ''*.mdx'' ''*.rst''
+```
+These are the repo''s real docs (README, `docs/`, `specs/`, guides); git lists
+only tracked files, so ignored scratch and build output stay out. NEVER
 ingest `_sc` dirs — those are OUR render output.
 
 ## 2. Read + classify, with the FnB
@@ -1746,7 +1746,7 @@ delivery unit here.
    not fork source), pins the new upstream SHA in `.sc-state/engine.ref`
    (prior saved as `engine.ref.prev`), backs up the live DB, applies pending
    migrations in place, syncs the skills catalogue, re-grants common skills,
-   maps the repo, re-snapshots the live state.
+   wires the git hooks, re-snapshots the live state.
    - `sc update --no-fetch` = reconcile against the current working tree
      (offline / dev); engine + `engine.ref` unchanged.
    - Missing-remote error -> `git remote add super-coder <subfloor-url>`.
@@ -1941,8 +1941,8 @@ FnB only when several streams fit. Quick fixes need no feature.
 ## Posture, then challenge
 
 Before writing: `sc mem get documents`, `sc mem get decisions`, and the repo''s
-own docs (`sc map-sql "SELECT path FROM dr_filepath WHERE role=''doc''"`). A
-spec that touches a recorded decision honors it or supersedes it explicitly
+own docs (`git ls-files -- ''*.md''` lists them). A spec that touches a
+recorded decision honors it or supersedes it explicitly
 with `sc mem decision "…" --parent <id>`; never silently re-decide.
 Documentation is the preferred account of intended posture; when it is absent,
 ambiguous, or plausibly stale, verify the narrow code path and name that
@@ -3565,8 +3565,7 @@ reaches a shell, and a sandboxed shell needs no network egress.
 - A fact that changes: a library''s current API, a release note, a CLI flag, a
   version''s known bug, an error message you cannot explain from the code.
 - Before guessing at an external service''s protocol or a package''s behaviour.
-- Never for anything the repo, its catalogue, or your own memory already
-  answers.
+- Never for anything the repo or your own memory already answers.
 
 ## The verb
 

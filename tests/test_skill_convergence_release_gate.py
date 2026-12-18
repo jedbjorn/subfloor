@@ -235,7 +235,7 @@ class SkillConvergenceReleaseGateTest(unittest.TestCase):
             rebuild.migrate_mod, "MIGRATIONS_DIR", MIGRATIONS
         ), mock.patch.object(
             rebuild.seed_skills, "apply_retired", return_value=[]
-        ), mock.patch.object(rebuild.map_repo, "main"):
+        ):
             yield
 
     @contextmanager

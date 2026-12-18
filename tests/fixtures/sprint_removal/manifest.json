@@ -203,6 +203,9 @@
     ".super-coder/migrations/0297_reseed_broker_host_policy_skills.sql",
     ".super-coder/migrations/0298_review_materiality.sql",
     ".super-coder/migrations/0299_pr_discovery_retries.sql",
+    ".super-coder/migrations/0300_retire_cartographer.sql",
+    ".super-coder/migrations/0301_remove_repo_map.sql",
+    ".super-coder/migrations/0302_reseed_repo_map_removal_skills.sql",
     ".super-coder/scripts/wake_seat.py",
     "tests/test_wake_seat.py"
   ],
@@ -970,7 +973,7 @@
         "The instruction depends on the Sprint lifecycle. Inside an armed or paused",
         "Sprint it points at the Sprint's own gate; outside one, a green wake says",
         "[`.super-coder/docs/sprint-pr-watcher.md`](../.super-coder/docs/sprint-pr-watcher.md).",
-        "> **UI** this IS the GUI \u2014 Chats \u00b7 Sprints \u00b7 Shells \u00b7 Roadmap \u00b7 Documents \u00b7 Flags \u00b7 Worktrees \u00b7 Repo Map \u00b7 Analytics \u00b7 Scripts \u00b7 **Shells** reviewer (every shell reads it)",
+        "> **UI** this IS the GUI \u2014 Chats \u00b7 Sprints \u00b7 Shells \u00b7 Roadmap \u00b7 Documents \u00b7 Flags \u00b7 Worktrees \u00b7 Dependencies \u00b7 Analytics \u00b7 Scripts \u00b7 **Shells** reviewer (every shell reads it)",
         "you mean: `#sprints/<id>`, `#roadmap-feature-<id>`, `#roadmap-flow`,",
         "merge or Sprint authority.",
         "is a Sprint. A Claude shell can launch a Codex subagent and the reverse; Kimi",

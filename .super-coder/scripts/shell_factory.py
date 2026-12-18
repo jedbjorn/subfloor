@@ -52,7 +52,7 @@ BESPOKE_TEMPLATE = {
     "focus": (
         "You are a bespoke shell. Treat your granted skills and the operator's "
         "direction as your scope; do not infer a standard planner, dev, reviewer, "
-        "admin, devops, or cartographer role."
+        "admin, or devops role."
     ),
 }
 
@@ -206,9 +206,9 @@ def create_shell(con, *, flavor: str | None, name: str,
     normal factory/API calls intentionally create role-only shells. Returns the
     new shell_id. Caller commits."""
     tpl = load_flavor(flavor) if flavor else BESPOKE_TEMPLATE
-    # Singleton flavors get a friendly factory error before their DB backstop.
+    # Admin is a singleton: a friendly factory error before its DB backstop.
     # Soft-deleted identities remain historical and do not occupy the slot.
-    if flavor in {"admin", "cartographer"} and con.execute(
+    if flavor == "admin" and con.execute(
             "SELECT COUNT(*) FROM shells WHERE flavor=? AND is_deleted=0",
             (flavor,),
     ).fetchone()[0] >= 1:

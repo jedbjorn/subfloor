@@ -35,17 +35,6 @@ class FreshInstallShellContractTest(unittest.TestCase):
         ).read_text()
         self.assertNotIn("./sc mem", dogfood)
 
-    def test_cartographer_targets_canonical_local_map_state(self) -> None:
-        # F72: the cartographer procedure lives in its flavor body.
-        skill = (
-            ROOT / ".super-coder" / "templates" / "shells" / "cartographer.md"
-        ).read_text()
-        self.assertIn("`.sc-state/local/map/config.json`", skill)
-        self.assertIn("`.sc-state/map_extractors/<name>.py`", skill)
-        self.assertNotIn("SC_ROOT", skill)
-        self.assertIn("never a commit", skill)
-        self.assertNotIn("**Commit** the config + hooks", skill)
-
 
 if __name__ == "__main__":
     unittest.main()

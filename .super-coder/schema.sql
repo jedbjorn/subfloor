@@ -44,11 +44,11 @@ CREATE TABLE shells (
     mandate           TEXT,
     system_prompt     TEXT    NOT NULL,
     current_state     TEXT,
-    connections       TEXT,                          -- RETIRED (B5): authored "where things live" layer; nothing prompted shells to fill it so it sat empty — ## CONNECTIONS is now wholly derived from the dr_* map. Unrendered, unauthored, kept to avoid a table rebuild
+    connections       TEXT,                          -- RETIRED (B5): authored "where things live" layer; nothing prompted shells to fill it so it sat empty. Unrendered, unauthored, kept to avoid a table rebuild
     workspace         TEXT,                          -- RETIRED (B5): superseded by connections (itself since retired); unrendered, unauthored, kept to avoid a table rebuild
 
     lineage_seed      TEXT,
-    flavor            TEXT,                          -- dev / planner / reviewer / cartographer (NULL = bespoke, e.g. maintainer); launch defaults in flavor_defaults
+    flavor            TEXT,                          -- admin / planner / dev / reviewer / devops (NULL = bespoke, e.g. maintainer); launch defaults in flavor_defaults
     has_identity      INTEGER NOT NULL DEFAULT 0,
     bootstrapped      INTEGER NOT NULL DEFAULT 0,   -- 1 once the shell has run first-run orientation
 
@@ -57,21 +57,6 @@ CREATE TABLE shells (
     is_shared         INTEGER NOT NULL DEFAULT 0,
     is_deleted        INTEGER NOT NULL DEFAULT 0
 );
-
--- Singleton guard: a fork has exactly one cartographer — it owns the repo map
--- and no other shell maps, so a second one is incoherent. Mirrors the seed/L&S
--- cap triggers (RAISE(ABORT) below the line). is_deleted=0 so a deleted
--- cartographer frees the slot. shell_factory pre-checks for a friendly error;
--- this is the DB backstop that also catches direct writes / the API path.
-CREATE TRIGGER trg_singleton_cartographer
-BEFORE INSERT ON shells
-WHEN NEW.flavor = 'cartographer' AND (
-  SELECT COUNT(*) FROM shells
-  WHERE flavor = 'cartographer' AND is_deleted = 0
-) >= 1
-BEGIN
-  SELECT RAISE(ABORT, 'cartographer is a singleton — this fork already has one');
-END;
 
 -- Per-flavor launch defaults: the harness + model a shell of this flavor boots
 -- with. ADVISORY ONLY — overridable per launch (--harness / -m / the picker);
@@ -362,14 +347,10 @@ CREATE TABLE project_shells (
     UNIQUE (project_id, shell_id)
 );
 
--- ── Repo catalogue (dr_*) — VESTIGIAL, transition-only ──────────────────────
--- The map moved to its OWN db (`.sc-state/map.db`, schema in `map_schema.sql`)
--- so engine memory-schema changes never touch it. These definitions remain in
--- shell_db.db for ONE release purely so a pre-split `.sc-state/content.sql`
--- (which still carries `INSERT INTO dr_section …`) can load on a rebuild without
--- erroring. map_repo no longer writes here; map_db.seed_authored() lifts any
--- rows that land here into map.db on the first post-split map. Remove in a later
--- release once all forks have re-snapshotted (dr_section → map_content.sql).
+-- ── Repo catalogue (dr_*) — REMOVED ─────────────────────────────────────────
+-- The repository map is gone; migration 0301 drops these tables. They stay in
+-- this baseline only because earlier migrations (0003) still rebuild
+-- dr_filepath on the way to 0301.
 
 CREATE TABLE dr_repo (
     repo_id        INTEGER PRIMARY KEY,
@@ -390,14 +371,14 @@ CREATE TABLE dr_filepath (
     role     TEXT,                    -- code / doc / config / test / asset / env
     bytes    INTEGER,
     lines    INTEGER,
-    desc     TEXT                     -- ≤100 chars, cartographer-authored; NULL until described.
+    desc     TEXT                     -- ≤100 chars, authored; NULL until described.
 );                                    -- PRESERVED across the auto-remap (map_repo UPSERT keeps it).
 
 -- Sectioned navigation over the file map (B5). Authored, stable, small (~10-20
 -- rows) — NOT wiped by the remap. Files join to a section by path-prefix at
 -- query/render time (no file ids stored), so a wiped+repopulated dr_filepath
 -- never needs re-stitching and a new file auto-falls into its section. Seeded
--- from top-level dirs on first map; the cartographer renames / merges / curates.
+-- from top-level dirs on first map; authored rows rename / merge / curate them.
 CREATE TABLE dr_section (
     section_id   INTEGER PRIMARY KEY AUTOINCREMENT,
     name         TEXT NOT NULL,          -- "API", "UI", "Docs", "Schema", …

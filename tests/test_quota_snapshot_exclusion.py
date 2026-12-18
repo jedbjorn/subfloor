@@ -26,8 +26,7 @@ throwaway engine DB with real rows in both quota tables, runs the REAL
 put a table into that file, the assertion sees it.
 
 The paths `main()` writes are redirected into a temp dir (the live DB, the
-output content.sql, the legacy-copy cleanup, and the map serializer, which
-otherwise writes the repo's own map_content.sql). The render loop itself —
+output content.sql and the legacy-copy cleanup). The render loop itself —
 `PER_INSTANCE_TABLES`, `dump_table`, `SENSITIVE_COLUMNS`, the row filters — is
 untouched and real.
 
@@ -106,7 +105,6 @@ class QuotaSnapshotExclusionTest(unittest.TestCase):
             OUT_PATH=self.out,
             LEGACY_PATH=self.tmp / "legacy" / "content.sql",
             REPO_ROOT=self.tmp,          # main() prints OUT_PATH.relative_to(REPO_ROOT)
-            snapshot_map=lambda: None,   # else it serializes the REPO's map db
         ), mock.patch.object(
             snapshot.artifact_policy, "prepare_local_state", lambda: []
         ), mock.patch.object(snapshot, "require_admin"):

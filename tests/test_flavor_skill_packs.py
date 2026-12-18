@@ -54,7 +54,6 @@ RATIFIED_OPT_INS = {
         "delegation", "git", "redline_review", "sprint_protocol", "sprint_rev", "wake",
     },
     "devops": {"delegation", "git", "themed_markdown", "wake"},
-    "cartographer": {"delegation", "git", "wake"},
 }
 # The pack matrix 0241 established, proven in isolation by the 0241 fixture
 # below; F72 (0257) retired twelve of these names and added two.

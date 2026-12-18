@@ -111,9 +111,11 @@ def test_every_request_in_the_app_goes_through_the_session_aware_fetch():
     for name in ("api", "chatApi", "reviewObservationApi", "engineOpsRequest"):
         assert "sessionFetch(" in function_source(name), name
     for site in ('sessionFetch("/api/scripts/" + s.key', "sessionFetch(`/api/services/${s.key}/${action}`",
-                 'sessionFetch("/api/vm/validate/" + check', 'sessionFetch("/api/scripts/map"'):
+                 'sessionFetch("/api/vm/validate/" + check'):
         assert site in APP, site
-    assert APP.count("sessionFetch(") == 10, "definition, probe and eight call sites"
+    # The Repo Map tab's re-map call went with the map.
+    assert 'sessionFetch("/api/scripts/map"' not in APP
+    assert APP.count("sessionFetch(") == 9, "definition, probe and seven call sites"
     assert "sessionFetch(" in function_source("probeSession")
     # The one event stream asks about the session when it errors.
     assert APP.count("new EventSource(") == 1

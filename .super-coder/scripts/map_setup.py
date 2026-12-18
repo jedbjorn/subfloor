@@ -1,25 +1,20 @@
 #!/usr/bin/env python3
-"""Wire the auto-remap automation, then map — the cartographer's one-shot.
+"""Update seam kept under its old filename: finish the update, wire git hooks.
 
-The repo map (dr_* catalogue) is kept fresh by tracked git hooks that re-run
-`./sc map` on pull / branch-switch / rebase. The hooks live in
-`.super-coder/hooks/` and fire via `core.hooksPath` — a *per-clone* git setting,
-so a fresh clone needs this run once to point git at them. In an external-work
-install, the hooks always remain on this HOME clone; only the map scan moves to
-the declared project. This:
+The repository map is gone; this file no longer maps anything. It survives
+because ``sc update`` runs the updater already installed in a fork, and every
+updater since the map shipped launches the freshly materialized
+``map_setup.py`` as a fresh process near the end of the update. That launch is
+the one place newly materialized code runs inside an old update, so this file
+keeps exactly two jobs:
 
     1. completes any one-time legacy update bridge materialized by an older
-       updater process
-    2. points `core.hooksPath` at .super-coder/hooks/   (idempotent)
-    3. ensures the hook scripts are executable
-    4. runs an initial map
+       updater process (``update_compat.py``)
+    2. points ``core.hooksPath`` at .super-coder/hooks/ and makes the hooks
+       executable, so the branch guard, commit attribution and preview hooks
+       keep firing (idempotent)
 
-Run by `./sc install` and `./sc update` (so every fork is wired), and by the
-cartographer shell on first boot / when healing. Re-running is safe.
-
-Usage:
-    ./sc map-setup
-    python3 .super-coder/scripts/map_setup.py
+It has no ``sc`` verb. ``./sc install`` and ``./sc update`` run it.
 """
 from __future__ import annotations
 
@@ -27,6 +22,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 ENGINE = Path(__file__).resolve().parents[1]
 HOME_ROOT = ENGINE.parent
@@ -35,18 +31,22 @@ HOOKS_DIR = ENGINE / "hooks"
 # the *current working directory* — which in a linked worktree is the worktree
 # root, where a fork's gitignored .super-coder/ does NOT exist. So a relative
 # value made every git hook (pre-commit guard, post-commit preview URL, the
-# post-checkout/merge/rewrite catalogue remap) silently no-op in exactly the
-# shell worktrees they target. core.hooksPath is a per-clone setting (.git/config,
+# prepare-commit-msg attribution) silently no-op in exactly the shell
+# worktrees they target. core.hooksPath is a per-clone setting (.git/config,
 # uncommitted) re-applied by this script on every install/update, so an absolute
 # host path costs nothing in portability and resolves from every worktree.
 HOOKS_ABS = str(HOOKS_DIR)
 
 sys.path.insert(0, str(ENGINE / "scripts"))
-import map_repo  # noqa: E402
+
+# Updaters before #1905 import this module after materializing and call
+# `map_setup.map_repo.main()` on their macOS Docker release path. Nothing maps
+# any more; answering success lets that old update finish.
+map_repo = SimpleNamespace(main=lambda: 0)
 
 
 def run_update_compat() -> None:
-    """Run the newly materialized update bridge before map setup.
+    """Run the newly materialized update bridge before hook wiring.
 
     A fork updates by executing its currently installed ``update.py`` and then
     replacing the engine files beneath that process. The parent Python module
@@ -56,7 +56,7 @@ def run_update_compat() -> None:
     where newly materialized code can finish that first adoption run.
 
     The bridge reconciles owner-private engine state and host registrations.
-    Cartographer shells only need hook wiring and mapping. Whether the caller
+    Other shells only need hook wiring. Whether the caller
     maintains the instance is resolved from its bearer token by
     ``engine_identity`` (the check engine SQL and serialization share):
     install, update and the host operator carry no shell token and run the
@@ -65,7 +65,7 @@ def run_update_compat() -> None:
     if os.environ.get("SC_SANDBOX"):
         print("map-setup: skipped the owner update bridge — it reconciles "
               "host-owned engine state, which the sandbox does not hold; "
-              "hook wiring and mapping continue.")
+              "hook wiring continues.")
         return
     if os.environ.get("SC_API_TOKEN"):
         import engine_identity
@@ -74,7 +74,7 @@ def run_update_compat() -> None:
             print("map-setup: skipped the owner update bridge — it reconciles "
                   "owner-private engine state that only Admin or the host "
                   "operator maintains, and this launched shell is neither; "
-                  "hook wiring and mapping continue.")
+                  "hook wiring continues.")
             return
     script = ENGINE / "scripts" / "update_compat.py"
     if not script.is_file():
@@ -93,7 +93,7 @@ def _is_git_repo() -> bool:
 def wire_hooks() -> bool:
     """Point git at the tracked hooks dir + ensure the hooks are executable.
     Returns True if the wiring is in place, False if it couldn't be (not a git
-    repo / no hooks dir) — mapping still proceeds either way."""
+    repo / no hooks dir)."""
     if not HOOKS_DIR.is_dir():
         print(f"map-setup: no hooks dir at {HOOKS_ABS} — skipping hook wiring")
         return False
@@ -101,8 +101,7 @@ def wire_hooks() -> bool:
     for h in hooks:
         os.chmod(h, os.stat(h).st_mode | 0o111)
     if not _is_git_repo():
-        print("map-setup: not a git repo — hooks left unwired "
-              "(auto-remap needs git; `./sc map` / rebuild still refresh)")
+        print("map-setup: not a git repo — hooks left unwired")
         return False
     subprocess.run(
         ["git", "-C", str(HOME_ROOT), "config", "core.hooksPath", HOOKS_ABS],
@@ -112,7 +111,8 @@ def wire_hooks() -> bool:
     return True
 
 
-USAGE = "usage: ./sc map-setup — wire the auto-remap git hooks (core.hooksPath) + map"
+USAGE = ("usage: map_setup.py — finish the update bridge and wire the git hooks "
+         "(core.hooksPath); install and update run it")
 
 
 def main(argv: list[str]) -> int:
@@ -125,8 +125,7 @@ def main(argv: list[str]) -> int:
         return 2
     run_update_compat()
     wire_hooks()
-    print("map-setup: mapping the repo")
-    return map_repo.main()
+    return 0
 
 
 if __name__ == "__main__":

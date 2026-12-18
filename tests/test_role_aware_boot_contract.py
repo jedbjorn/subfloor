@@ -51,7 +51,7 @@ class EnforcementTruthTest(unittest.TestCase):
         texts = {"boot.md": compose.TEMPLATE_PATH.read_text()}
         texts["fork"] = compose.PROJECT_VS_ENGINE_FORK
         texts["source"] = compose.PROJECT_VS_ENGINE_SOURCE
-        for flavor in ("dev", "planner", "reviewer", "cartographer", "admin"):
+        for flavor in ("dev", "planner", "reviewer", "admin"):
             for source in (False, True):
                 texts[f"{flavor}/{source}"] = compose.render_data_boundaries(
                     flavor, source, "host", database_path="/x/shell_db.db")
@@ -61,24 +61,14 @@ class EnforcementTruthTest(unittest.TestCase):
                     self.assertNotIn(claim, text.lower())
 
     def test_role_procedures_claim_no_retired_enforcement(self):
-        for flavor in ("dev", "planner", "reviewer", "cartographer", "admin", "devops"):
+        for flavor in ("dev", "planner", "reviewer", "admin", "devops"):
             body = shell_factory.load_procedure(flavor).lower()
             for claim in self.RETIRED_CLAIMS:
                 with self.subTest(flavor=flavor, claim=claim):
                     self.assertNotIn(claim, body)
 
-    def test_cartographer_names_the_real_snapshot_gate_and_map_subject(self):
-        flat = " ".join(shell_factory.load_procedure("cartographer").split())
-        self.assertNotIn("it is refused.", flat)
-        self.assertIn("Serializing the shared instance is an Admin step gated on "
-                      "token identity", flat)
-        # decision #429: the catalogue's subject is the live root, not the worktree
-        self.assertIn("scan and check the live root", flat)
-        self.assertIn("how far it is behind upstream", flat)
-        self.assertIn("no fetch runs", flat)
-        self.assertIn("ask Admin to fast-forward main", flat)
-        self.assertIn("absolute `<live root>/.super-coder/hooks`", flat)
-        self.assertIn("`<live root>/.super-coder/templates/map_extractors/`", flat)
+    def test_retired_cartographer_has_no_procedure_body(self):
+        self.assertEqual(shell_factory.load_procedure("cartographer"), "")
 
     def test_version_control_names_the_rails_and_their_bypass(self):
         body = compose.TEMPLATE_PATH.read_text()
@@ -118,8 +108,7 @@ class BoundaryRenderingTest(unittest.TestCase):
 
         self.assertIn("## DATA BOUNDARIES", rendered)
         self.assertIn("`sc mem`", boundary)
-        self.assertIn("`sc map-schema`", boundary)
-        self.assertIn("`sc map-sql`", boundary)
+        self.assertNotIn("sc map", boundary)
         self.assertIn("app code, migrations", boundary)
         self.assertIn("app database connection", boundary)
         self.assertIn("Engine maintenance variables are not given to this shell; the "
@@ -254,11 +243,11 @@ class StandardPromptRefreshTest(unittest.TestCase):
         self.assertNotIn("\n\n\n", bespoke)
 
     def test_every_standard_flavor_has_a_procedure_body(self):
-        for flavor in ("dev", "reviewer", "planner", "admin", "cartographer", "devops"):
+        for flavor in ("dev", "reviewer", "planner", "admin", "devops"):
             with self.subTest(flavor=flavor):
                 body = shell_factory.load_procedure(flavor)
                 self.assertTrue(body.startswith("## "), flavor)
-        # Worker flavors never see engine internals; admin and cartographer own
+        # Worker flavors never see engine internals; admin owns
         # snapshot/source-repository terms by mandate.
         for flavor in ("dev", "reviewer", "planner", "devops"):
             body = shell_factory.load_procedure(flavor)
@@ -423,17 +412,11 @@ class SkillSplitTest(unittest.TestCase):
 
         dispatch = (ENGINE / "scripts" / "dispatch.sh").read_text()
         self.assertNotIn('sc sql "<query>"', dispatch)
-        self.assertIn('sc map-sql "<query>"', dispatch)
+        self.assertNotIn("sc map", dispatch)
 
         dogfood = (ENGINE / "scripts" / "seed_dogfood.py").read_text()
         self.assertNotIn("shell_db.db", dogfood)
         self.assertNotIn("schema.sql", dogfood)
-        extractor_help = (
-            ENGINE / "templates" / "map_extractors" / "README.md"
-        ).read_text()
-        self.assertNotIn("SC_ROOT", extractor_help)
-        self.assertNotIn("SC_ENGINE_DIR", extractor_help)
-        self.assertNotIn("SC_SHELL_WORKTREE", extractor_help)
 
 
 if __name__ == "__main__":

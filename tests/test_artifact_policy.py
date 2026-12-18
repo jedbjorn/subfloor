@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -103,11 +102,11 @@ class ArtifactPolicyTest(unittest.TestCase):
         ):
             artifact_policy.main(["set", "tracked"])
 
-    def test_path_command_exposes_active_map_db(self):
-        self.write_json(artifact_policy.INSTANCE_CONFIG, {"artifact_mode": "local"})
-        with mock.patch("builtins.print") as output:
-            self.assertEqual(artifact_policy.main(["path", "map-db"]), 0)
-        output.assert_called_once_with(self.state / "local" / "map" / "map.db")
+    def test_path_command_no_longer_offers_map_artifacts(self):
+        for artifact in ("map-db", "map-content", "map-config"):
+            with self.subTest(artifact=artifact), \
+                    self.assertRaisesRegex(artifact_policy.ArtifactPolicyError, "usage"):
+                artifact_policy.main(["path", artifact])
 
     def test_show_reports_a_relocated_snapshot_outside_the_checkout(self):
         """Relocation puts content.sql outside REPO_ROOT; `show` must not raise."""
@@ -131,46 +130,23 @@ class ArtifactPolicyTest(unittest.TestCase):
             self.assertTrue(lock.is_file())
         self.assertTrue(lock.is_file())
 
-    def test_localization_copies_durable_files_and_sqlite_once(self):
+    def test_localization_copies_durable_files_once_and_leaves_map_files(self):
         self.write_json(artifact_policy.INSTANCE_CONFIG, {"artifact_mode": "local"})
         (self.state / "content.sql").write_text("content-v1")
         (self.state / "map_content.sql").write_text("map-v1")
         (self.state / "map.config.json").write_text("{}")
-        db = sqlite3.connect(self.state / "map.db")
-        db.execute("CREATE TABLE marker (value TEXT)")
-        db.execute("INSERT INTO marker VALUES ('kept')")
-        db.commit()
-        db.close()
+        (self.state / "map.db").write_bytes(b"legacy")
 
         copied = artifact_policy.prepare_local_state()
-        self.assertEqual(len(copied), 4)
+        self.assertEqual(copied, [self.state / "local" / "content.sql"])
         self.assertEqual((self.state / "local" / "content.sql").read_text(), "content-v1")
-        local_db = sqlite3.connect(self.state / "local" / "map" / "map.db")
-        self.assertEqual(local_db.execute("SELECT value FROM marker").fetchone()[0], "kept")
-        local_db.close()
+        # The removed map's leftovers are neither copied nor deleted.
+        self.assertFalse((self.state / "local" / "map").exists())
+        self.assertEqual((self.state / "map.db").read_bytes(), b"legacy")
 
         (self.state / "content.sql").write_text("content-v2")
         self.assertEqual(artifact_policy.prepare_local_state(), [])
         self.assertEqual((self.state / "local" / "content.sql").read_text(), "content-v1")
-
-    def test_map_localization_never_resolves_private_engine_state(self):
-        # Sandbox seats cannot read the owner-private namespace; the map's
-        # localizer must not touch it (issue #1454).
-        (self.state / "content.sql").write_text("content-v1")
-        (self.state / "map_content.sql").write_text("map-v1")
-        (self.state / "map.config.json").write_text("{}")
-        denied = artifact_policy.instance_state.InstanceStateError(
-            "cannot read private state owner metadata: [Errno 13] Permission denied")
-        with mock.patch.object(
-                artifact_policy.instance_state, "active_snapshot_path",
-                side_effect=denied) as resolver:
-            copied = artifact_policy.prepare_map_state()
-        resolver.assert_not_called()
-        self.assertEqual(
-            sorted(copied),
-            sorted([self.state / "local" / "map" / "content.sql",
-                    self.state / "local" / "map" / "config.json"]))
-        self.assertFalse((self.state / "local" / "content.sql").exists())
 
 
 class RenderPathContainmentTest(unittest.TestCase):

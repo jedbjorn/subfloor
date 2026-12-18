@@ -20,7 +20,7 @@ ENGINE = ROOT / ".super-coder"
 sys.path.insert(0, str(ENGINE / "api"))
 sys.path.insert(0, str(ENGINE / "scripts"))
 
-import map_repo  # noqa: E402
+import project_dependencies  # noqa: E402
 import model_catalog  # noqa: E402
 import sandbox_devkit  # noqa: E402
 import toml_compat  # noqa: E402
@@ -536,27 +536,21 @@ class OptionalTomlTest(unittest.TestCase):
             self.assertEqual(model_catalog._from_kimi_config({}, mock.Mock()), [])
 
     def test_non_toml_manifests_survive_without_parser(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
-            requirements = root / "requirements.txt"
-            package = root / "package.json"
-            pyproject = root / "pyproject.toml"
-            cargo = root / "Cargo.toml"
-            requirements.write_text("httpx==1.2.3\n")
-            package.write_text('{"dependencies":{"express":"4.0.0"}}')
-            pyproject.write_text('[project]\ndependencies=["ignored"]\n')
-            cargo.write_text('[dependencies]\nserde="1"\n')
-            with mock.patch.object(toml_compat, "AVAILABLE", False):
-                self.assertEqual(
-                    map_repo.deps_requirements(requirements),
-                    [("pip", "httpx", "==1.2.3", "runtime", "requirements.txt")],
-                )
-                self.assertEqual(
-                    map_repo.deps_package_json(package),
-                    [("npm", "express", "4.0.0", "runtime", "package.json")],
-                )
-                self.assertEqual(map_repo.deps_pyproject(pyproject), [])
-                self.assertEqual(map_repo.deps_cargo(cargo), [])
+        deps = project_dependencies
+        with mock.patch.object(toml_compat, "AVAILABLE", False):
+            self.assertEqual(
+                deps.deps_requirements("httpx==1.2.3\n"),
+                [("pip", "httpx", "==1.2.3", "runtime")],
+            )
+            self.assertEqual(
+                deps.deps_package_json('{"dependencies":{"express":"4.0.0"}}'),
+                [("npm", "express", "4.0.0", "runtime")],
+            )
+            # TOML manifests are reported unread, never guessed at.
+            for parser, text in ((deps.deps_pyproject, '[project]\ndependencies=["x"]\n'),
+                                 (deps.deps_cargo, '[dependencies]\nserde="1"\n')):
+                with self.assertRaisesRegex(deps.MalformedManifest, "unavailable"):
+                    parser(text)
 
 
 class Python314SourceContractTest(unittest.TestCase):

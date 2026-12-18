@@ -18,8 +18,8 @@ python3 .super-coder/scripts/instance_state.py active-database .super-coder
 Require the printed absolute path to sit under the boot's private instance
 state. The private directory owns the live `shell_db.db` plus WAL/SHM sidecars,
 local control-plane snapshot, verified backups, relocation receipt, maintenance
-lease, and DB-generation evidence. The repository catalogue remains a separate
-map store; a product database remains the fork application's concern.
+lease, and DB-generation evidence. A product database remains the fork
+application's concern.
 
 ## Source and rebuild model
 

@@ -62,7 +62,8 @@
 /docs_sc/
 /specs_sc/
 /skills_sc/
-# The map DB is a derived cache of the repo (dr_*), rebuilt by `./sc map`.
+# Files left by the retired repo map. Nothing writes them now, but existing
+# checkouts still hold them on disk.
 /.sc-state/map.db
 /.sc-state/map.db-wal
 /.sc-state/map.db-shm

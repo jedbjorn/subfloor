@@ -63,7 +63,6 @@ class SnapshotLiveRuntimeTest(unittest.TestCase):
                  mock.patch.object(snapshot.artifact_policy, "prepare_local_state", return_value=[]), \
                  mock.patch.object(snapshot.db_driver, "connect", return_value=connection), \
                  mock.patch.object(snapshot, "persist_instance") as persist, \
-                 mock.patch.object(snapshot, "snapshot_map"), \
                  mock.patch.object(
                      snapshot.state_relocation,
                      "exclusive_maintenance",

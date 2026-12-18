@@ -1,8 +1,8 @@
 """Who is calling an engine maintenance step: one answer for every Admin gate.
 
 Engine SQL (``engine_sql.py``), shared-instance serialization (``snapshot`` and
-``render flat`` through ``_serialize_guard.py``) and map-setup's owner update
-bridge (``map_setup.py``) all ask the same question through ``resolve``.
+``render flat`` through ``_serialize_guard.py``) and the owner update bridge
+that ``map_setup.py`` runs all ask the same question through ``resolve``.
 
 Identity derives from the launched shell's bearer token, not from a
 self-declared flavor string or an "I am Admin" flag:
