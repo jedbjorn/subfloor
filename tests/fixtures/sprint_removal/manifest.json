@@ -201,7 +201,10 @@
     ".super-coder/migrations/0290_pr_discovery_watermarks.sql",
     ".super-coder/migrations/0293_browser_token_guidance.sql",
     ".super-coder/migrations/0297_reseed_broker_host_policy_skills.sql",
-    ".super-coder/migrations/0298_review_materiality.sql"
+    ".super-coder/migrations/0298_review_materiality.sql",
+    ".super-coder/migrations/0299_pr_discovery_retries.sql",
+    ".super-coder/scripts/wake_seat.py",
+    "tests/test_wake_seat.py"
   ],
   "baseline_migration_ledger": {
     "count": 142,
@@ -983,6 +986,7 @@
         "| [User and operator guide](docs/README.md) | Everyday concepts, Sprints, browser conversations and lifecycle |"
       ],
       "docs/quick-start.md": [
+        "Sprint-managed chats do not offer **Close**.",
         "5. Give an explicit merge directive naming that PR. Outside an armed Sprint,",
         "## Move to Sprints",
         "Once the manual handoff is familiar, ask the Planner to prepare a Sprint for",

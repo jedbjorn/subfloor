@@ -48,6 +48,7 @@ def legacy_dev_kit() -> tuple:
         con.close()
 
 
+@mock.patch.dict("os.environ", SC_SANDBOX="")
 class RebuildIntegrityTest(unittest.TestCase):
     def test_post_snapshot_reconciles_only_untouched_legacy_dev_kit(self):
         legacy = legacy_dev_kit()
@@ -193,6 +194,7 @@ class RebuildIntegrityTest(unittest.TestCase):
 
             with mock.patch.multiple(
                 rebuild,
+                ENGINE=tmp / ".super-coder",
                 DB_PATH=outgoing,
                 REPO_ROOT=tmp,
                 SNAPSHOT=snapshot,

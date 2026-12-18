@@ -235,6 +235,7 @@ class EnsureGitignoreTest(unittest.TestCase):
         self.gitignore.write_text(original)
 
         with (
+            mock.patch.dict("os.environ", SC_SANDBOX=""),
             mock.patch.object(install, "REPO_ROOT", self.root),
             mock.patch.object(install.platform, "system", return_value="Linux"),
             mock.patch.object(install, "is_source_repo", return_value=False),

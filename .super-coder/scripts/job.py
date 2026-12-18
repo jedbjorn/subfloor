@@ -53,6 +53,8 @@ POLL = 2                    # supervisor/wait poll interval (seconds)
 PROBE_TIMEOUT = 3600        # probes always have a finite overall deadline
 WATCH_PR_EVERY = 60         # `watch pr` default delay between reads (seconds)
 AGENT_START_WAIT = 60       # how long `agent` waits for its harness to start
+DEVKIT_WAIT = 5             # include supervisor startup in the GUI hook wait
+DEVKIT_PENDING = 75         # EX_TEMPFAIL, identified by the pending message
 START_WAIT = 30             # how long `start` and `watch` wait for the supervisor
 SETTLED_PR_STATES = frozenset({"green", "red", "merged", "closed"})
 REPOSITORY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_.][A-Za-z0-9_.-]*")
@@ -293,6 +295,8 @@ def supervise(jobdir: Path, notify=send_completion) -> int:
     log = open(jobdir / "log", "ab", buffering=0)
     child_environment = project_root.scrubbed()
     child_environment.pop('SC_DEVKIT_RUN_ID', None)
+    if meta.get('run_id'):
+        child_environment['SC_JOB_EVIDENCE'] = str(jobdir / 'log')
     if meta.get('kind') == 'devkit':
         child_environment['SC_DEVKIT_RUN_ID'] = str(meta['run_id'])
     try:
@@ -317,7 +321,7 @@ def supervise(jobdir: Path, notify=send_completion) -> int:
                 k: meta.get(k) for k in ('pid', 'start_ticks', 'supervisor_pid',
                                         'supervisor_start_ticks', 'boot_id', 'started_at')})
         except (urllib.error.URLError, OSError):
-            pass  # local identity is durable; the runtime pulse recovers it
+            pass  # Without a child check-in, orphan cleanup must fail closed.
 
     timeout = meta.get("timeout")
     deadline = time.monotonic() + timeout if timeout else None
@@ -771,6 +775,11 @@ def cmd_start(args) -> int:
         'timeout': args.timeout, 'started_at': _now(), 'log': str(jobdir / 'log'),
     })
     sup = _detach_supervisor(jobdir)
+    if kind == 'devkit' and os.environ.get('SC_SEAT') == 'gui':
+        return _devkit_result(jobdir, job_id, sup)
+    # The ledger's answer, not this process's guess: the engine routes an
+    # Admin completion to the inbox too.
+    inbox_only = bool(registered.get('inbox_only', inbox_only))
     delivery = ('completion goes to your inbox (sc mem message check)' if inbox_only
                 else 'end your turn; completion wakes you')
     # Only the supervisor writes meta after this point (no lost-update races);
@@ -784,6 +793,29 @@ def cmd_start(args) -> int:
     print(f"job: {job_id} started (supervisor pid {sup.pid}) — "
           f"{delivery}. `sc job status {job_id}`")
     return 0
+
+
+def _devkit_result(jobdir: Path, job_id: str, sup: subprocess.Popen) -> int:
+    """Only a finished hook can let the caller's shell chain advance."""
+    try:
+        sup.wait(timeout=DEVKIT_WAIT)
+    except subprocess.TimeoutExpired:
+        pass  # The supervisor may still be submitting a finished command.
+    meta = read_meta(jobdir)
+    code = meta.get('exit_code')
+    if meta.get('job_id') == job_id and is_finished(meta) and type(code) is int:
+        state = state_of(meta)
+        print(f"job: {job_id} {state} exit={code} — completion wakes you. "
+              f"`sc job status {job_id}` · `sc job tail {job_id}`")
+        if state == 'done':
+            return 0
+        return 128 - code if code < 0 else code or 1
+    if sup.returncode is not None:
+        die(f'{job_id} supervisor exited without a result; inspect `sc job status {job_id}`')
+    print(f"job: {job_id} pending after {DEVKIT_WAIT}s (exit {DEVKIT_PENDING}) — "
+          f"end your turn; completion wakes you. Check `sc job status {job_id}` "
+          "before starting dependent work.")
+    return DEVKIT_PENDING
 
 
 def _await_supervisor(jobdir: Path, job_id: str, sup: subprocess.Popen, ready: str) -> bool:
@@ -1033,10 +1065,14 @@ def _register_watch(args, *, argv, cmd, every, timeout, label, extra) -> int:
     if not (SC_API_TOKEN and SC_API_BASE):
         die('authenticated shell API is required; no watch started')
     cwd = str(project_root.invocation_cwd())
+    # Same hint as `sc job start`; the ledger's answer (which also covers
+    # Admin) decides what is reported below.
+    inbox_only = os.environ.get('SC_SEAT') == 'tui'
     try:
         registered = _api('POST', '/_sc/runs', {
             'registration_key': uuid.uuid4().hex, 'kind': 'probe', 'label': label,
-            'argv': argv, 'cwd': cwd, 'commit': None, 'timeout_seconds': timeout})
+            'argv': argv, 'cwd': cwd, 'commit': None, 'timeout_seconds': timeout,
+            'inbox_only': inbox_only})
     except (urllib.error.URLError, OSError, ValueError) as exc:
         die(f'refused ({_refused(exc)}); no watch started')
     job_id = str(registered['run_id'])
@@ -1048,14 +1084,17 @@ def _register_watch(args, *, argv, cmd, every, timeout, label, extra) -> int:
         'label': label, 'cmd': cmd, 'cwd': cwd, 'every': every, 'timeout': timeout,
         'started_at': _now(), 'log': str(jobdir / 'log'), **extra})
     sup = _detach_supervisor(jobdir)
+    delivery = ('Its result goes to your inbox once (sc mem message check)'
+                if registered.get('inbox_only', inbox_only)
+                else 'End your turn; it wakes you once')
     if not _await_supervisor(jobdir, job_id, sup, 'probe_ready'):
         print(f"job: {job_id} registered — {watch_form(registered)[1]}; its supervisor "
               f"(pid {sup.pid}) is running but had not reported its start after "
-              f"{START_WAIT}s. End your turn; it wakes you once. This watch grants no "
+              f"{START_WAIT}s. {delivery}. This watch grants no "
               f"merge authority. `sc job status {job_id}`")
         return 0
     print(f"job: {job_id} watching — {watch_form(registered)[1]}; ends within {timeout}s. "
-          f"End your turn; it wakes you once. This watch grants no merge authority. "
+          f"{delivery}. This watch grants no merge authority. "
           f"`sc job status {job_id}`")
     return 0
 

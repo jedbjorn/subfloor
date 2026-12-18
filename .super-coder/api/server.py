@@ -86,6 +86,7 @@ _LOG_LOCK = threading.Lock()
 
 sys.path.insert(0, str(ENGINE / "scripts"))
 import active_chat_registry  # noqa: E402  (one-active-chat lookup for shell wakes)
+import wake_seat  # noqa: E402  (CLI recipients never get browser wake turns)
 import artifact_policy  # noqa: E402
 import run_seat
 import seat_conversion
@@ -5049,13 +5050,24 @@ class Handler(BaseHTTPRequestHandler):
         repeat = con.execute(
             "SELECT 1 FROM wake_message WHERE idempotency_key=?", (key,)
         ).fetchone()
-        if repeat is None and active_chat_registry.get(con, to_sid) is None:
+        if repeat is None:
             to_name = con.execute(
                 "SELECT shortname FROM shells WHERE shell_id=?", (to_sid,)
             ).fetchone()[0]
-            return self._send(409, {"error": (
-                f"{to_name} has no active chat — a wake delivers to an active "
-                "chat only; send a normal message instead (drop --wake)")})
+            # Decision #424: a wake never injects into a terminal session and
+            # never starts a browser turn beside one. The seat is read from
+            # the recipient's flavor and live process markers, never the
+            # sender's environment.
+            seat = wake_seat.cli_seat(con, to_sid)
+            if seat is not None:
+                return self._send(409, {"error": (
+                    f"{to_name} is in a CLI session ({seat} seat) — engine "
+                    "wakes never reach a terminal; send a normal message "
+                    "instead (drop --wake)")})
+            if active_chat_registry.get(con, to_sid) is None:
+                return self._send(409, {"error": (
+                    f"{to_name} has no active chat — a wake delivers to an active "
+                    "chat only; send a normal message instead (drop --wake)")})
         sender = con.execute(
             "SELECT shortname FROM shells WHERE shell_id=?", (sid,)
         ).fetchone()[0]

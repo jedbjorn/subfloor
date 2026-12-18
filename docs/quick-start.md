@@ -49,11 +49,15 @@ memory and generated context do not enter Git.
 
 ## Launch and sign in
 
-Open a new terminal to load the installed `subfloor` shell function, then run:
+Open a new bash, fish or macOS zsh session to load the installed `subfloor`
+function, then launch from the repo root.
 
 ```bash
 subfloor launch
 ```
+
+In other shells, including Linux zsh, replace `subfloor` with `./sc` throughout
+this guide. From the repo root, run `./sc launch` now and `./sc enter` after sign-in.
 
 Launch prints the local Review GUI URL; `subfloor url` recalls it. Under the
 sandbox runtime, launch builds the image and starts the container. Under the
@@ -88,8 +92,9 @@ available. Ask it to orient and map the repository. The **Repo Map** tab display
 the resulting catalogue; other shells can read it without becoming map owners.
 
 Alternatively, use **Chats → ＋ Chat** for a shell and a supported browser
-route. Browser and terminal sessions cannot own the same shell at once. Close
-a browser conversation before entering that shell from the terminal.
+route. Even an idle chat holds the shell. To switch to the terminal, select
+the shell's ordinary chat in **Chats** and choose **Close**.
+Sprint-managed chats do not offer **Close**.
 
 ## Plan one bounded change
 

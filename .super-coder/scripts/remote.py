@@ -541,18 +541,21 @@ def run_broker_operation(
             operation, "remote_name_invalid",
             "remote name must match [a-z0-9][a-z0-9-]{0,31}",
         )
+    transfer = None
+    if operation in {"push", "pull"}:
+        transfer, error = vm.client_transfer_body(operation, src, dest, remote=True)
+        if error:
+            return error
     calls = {
         "status": ("GET", f"/remote/{name}/status", None, 30),
         "exec": (
             "POST", f"/remote/{name}/exec", {"command": command}, SSH_TIMEOUT + 15
         ),
         "push": (
-            "POST", f"/remote/{name}/push", {"src": src, "dest": dest},
-            TRANSFER_TIMEOUT + 15,
+            "POST", f"/remote/{name}/push", transfer, TRANSFER_TIMEOUT + 15,
         ),
         "pull": (
-            "POST", f"/remote/{name}/pull", {"src": src, "dest": dest},
-            TRANSFER_TIMEOUT + 15,
+            "POST", f"/remote/{name}/pull", transfer, TRANSFER_TIMEOUT + 15,
         ),
     }
     if operation not in calls:

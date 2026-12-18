@@ -863,6 +863,48 @@ class ApiMemTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("drop --kind", err)
 
+    def test_message_wake_e_refused_for_a_cli_recipient(self):
+        """Decision #424: a wake never reaches a terminal and never starts a
+        browser turn beside one, even when the recipient has an active chat.
+        The seat comes from the recipient, not the sender's environment."""
+        import wake_seat
+
+        self._activate_peer_chat()
+        cases = (
+            ("tui", {"peer": ["tui"]}, None),
+            ("admin", {}, "admin"),
+        )
+        for seat, live, flavor in cases:
+            with self.subTest(seat=seat):
+                body = f"cli wake {seat}"
+                self.write("UPDATE shells SET flavor=? WHERE shell_id=2", flavor)
+                try:
+                    with mock.patch.object(
+                        wake_seat, "live_process_seats",
+                        lambda name, snapshot=None, live=live: live.get(name, []),
+                    ), mock.patch.dict(os.environ, {"SC_SEAT": "gui"}):
+                        rc, _out, err = self.fails(
+                            "message", "send", "peer", body, "--wake")
+                finally:
+                    self.write("UPDATE shells SET flavor=NULL WHERE shell_id=2")
+                self.assertEqual(rc, 1)
+                self.assertIn(f"peer is in a CLI session ({seat} seat)", err)
+                self.assertIn("drop --wake", err)
+                self.assertIsNone(self.q(
+                    "SELECT 1 FROM wake_message WHERE body LIKE ?", f"%{body}%"))
+
+    def test_message_wake_f_gui_recipient_still_queues(self):
+        import wake_seat
+
+        self._activate_peer_chat()
+        with mock.patch.object(
+            wake_seat, "live_process_seats",
+            lambda name, snapshot=None: ["gui"] if name == "peer" else [],
+        ), mock.patch.dict(os.environ, {"SC_SEAT": "tui"}):
+            rc, out = self.run_json("message", "send", "peer", "gui wake", "--wake")
+        self.assertEqual(rc, 0)
+        self.assertIs(out["wake"], True)
+
     # ── engine DB busy → 503 + Retry-After, and the client retries (#331) ─────
     def test_busy_write_maps_to_503_and_client_retries(self):
         real_db, tripped = server.db, {"armed": True}

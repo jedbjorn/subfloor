@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import pty
 import signal
 import subprocess
 import sys
@@ -13,8 +14,79 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / ".super-coder" / "scripts"
+
+
+@pytest.mark.parametrize(("with_tty", "installer_rc"), [(False, 0), (True, 0), (True, 23)])
+def test_managed_codex_update_skips_prompt_and_preserves_failure(tmp_path, with_tty, installer_rc):
+    curl = tmp_path / "curl"
+    curl.write_text("""#!/bin/sh
+[ "$*" = '-fsSL https://chatgpt.com/codex/install.sh' ] || exit 90
+[ -z "${CODEX_NON_INTERACTIVE+x}" ] || exit 91
+cat <<'INSTALLER'
+set -eu
+if ( : </dev/tty ) 2>/dev/null; then
+    touch installer-has-tty
+fi
+if [ "${CODEX_NON_INTERACTIVE:-}" != 1 ]; then
+    echo 'Start Codex now?' >prompt
+    codex
+    exit 92
+fi
+echo 'stub Codex installer reached'
+exit "$STUB_INSTALLER_RC"
+INSTALLER
+""")
+    curl.chmod(0o755)
+    codex = tmp_path / "codex"
+    codex.write_text("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.2.3; else touch launched; fi\n")
+    codex.chmod(0o755)
+    runner = """
+import fcntl, os, sys, termios
+from unittest import mock
+
+import install
+import seat_conversion
+
+if os.isatty(0):
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+with mock.patch.dict(install.HARNESS_INSTALL, {'codex': install.HARNESS_INSTALL['codex']}, clear=True), \\
+     mock.patch.object(install.global_pointer, 'reconcile'), \\
+     mock.patch.object(install, 'report_host_runtime'), \\
+     mock.patch.object(seat_conversion, 'ensure', return_value={'tier': 'fixture'}):
+    sys.exit(install.main(['--update-harnesses']))
+"""
+    env = {
+        "HOME": str(tmp_path),
+        "PATH": f"{tmp_path}:/usr/bin:/bin",
+        "PYTHONPATH": str(SCRIPTS),
+        "STUB_INSTALLER_RC": str(installer_rc),
+    }
+    master, terminal = pty.openpty() if with_tty else (None, subprocess.DEVNULL)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", runner], cwd=tmp_path, env=env,
+            stdin=terminal, capture_output=True, text=True, start_new_session=True,
+            timeout=10, check=False,
+        )
+    finally:
+        if with_tty:
+            os.close(terminal)
+            os.close(master)
+
+    assert (tmp_path / "installer-has-tty").exists() == with_tty
+    assert not (tmp_path / "prompt").exists()
+    assert not (tmp_path / "launched").exists()
+    assert result.returncode == int(installer_rc != 0), result.stdout + result.stderr
+    if installer_rc:
+        assert f"failed (rc={installer_rc})" in result.stdout
+        assert "stub Codex installer reached" in result.stdout
+        assert "one or more harness updates failed" in result.stderr
+    else:
+        assert "✓ codex" in result.stdout
 
 
 def test_installer_keeps_operation_session_and_cannot_read_parent_stdin():

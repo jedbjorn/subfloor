@@ -55,7 +55,7 @@ BACKUP_DIR = rebuild_mod.BACKUP_DIR
 
 
 def latest_db_restore_point() -> Path | None:
-    paired = db_backup_mod.latest_backup(REPO_ROOT, "shell_db.preupdate.*.db")
+    paired = rebuild_mod.latest_preupdate_backup(REPO_ROOT)
     if paired is not None:
         return paired
     return db_backup_mod.latest_backup(REPO_ROOT, "shell_db.prerebuild.*.db")

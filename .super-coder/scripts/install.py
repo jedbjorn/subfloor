@@ -327,7 +327,8 @@ def detect_harness() -> str | None:
 HARNESS_INSTALL = {
     "claude":   "curl -fsSL https://claude.ai/install.sh | bash",
     "opencode": "curl -fsSL https://opencode.ai/install | bash",
-    "codex":    "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+    # The Codex installer can prompt via /dev/tty even with stdin redirected.
+    "codex":    "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh",
     "vibe":     "curl -LsSf https://mistral.ai/vibe/install.sh | bash",
     "kimi":     "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash",
 }
@@ -1253,8 +1254,13 @@ def main(argv: list[str]) -> int:
     # harness/doctor exits so minimal maintenance fixtures and older engines
     # can run those independent commands without the newly added module.
     import sc_wrapper
+    import state_relocation
 
     # 1. Guards ---------------------------------------------------------------
+    try:
+        state_relocation.require_bound_sandbox_state(ENGINE, creating=True)
+    except state_relocation.RelocationError as exc:
+        sys.exit(f"install: {exc}")
     if is_source_repo() and not force:
         sys.exit("install: this is the Subfloor SOURCE repo — the installer is "
                  "for forks. (Run it in a host repo that pulled the engine.) "

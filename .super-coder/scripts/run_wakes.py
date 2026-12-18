@@ -12,7 +12,9 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import conversation_events
 import db_driver
+import wake_seat
 from sprint_participant_chats import SprintConversationError
 
 BACKOFF = (15, 60, 180, 300)
@@ -27,19 +29,31 @@ def record_enqueue(con, message_id, native_ref):
         "conversation-message:"
     ):
         return
+    with db_driver.write_transaction(con, "wake.receipt"):
+        record_enqueue_in_transaction(con, message_id, native_ref)
+
+
+def record_enqueue_in_transaction(con, message_id, native_ref):
     message = con.execute(
         "SELECT sprint_id,declared_type FROM wake_message WHERE message_id=?",
         (message_id,),
     ).fetchone()
     if message["sprint_id"] is not None or message["declared_type"] != "re-enter":
         return
-    with db_driver.write_transaction(con, "wake.receipt"):
-        con.execute(
-            "INSERT INTO engine_wake_receipts(message_id,conversation_message_id) "
-            "VALUES(?,?) ON CONFLICT(message_id) DO UPDATE SET "
-            "conversation_message_id=excluded.conversation_message_id",
-            (message_id, int(native_ref.split(":")[1])),
-        )
+    # A fact's owner only ever moves forward, to a newer turn (a busy retry)
+    # while its receipt is open; a replayed or late binding to an older turn
+    # never overwrites it. Moving also clears the retry schedule that belonged
+    # to the previous turn; the busy counters stay with the fact.
+    con.execute(
+        "INSERT INTO engine_wake_receipts(message_id,conversation_message_id) "
+        "VALUES(?,?) ON CONFLICT(message_id) DO UPDATE SET "
+        "conversation_message_id=excluded.conversation_message_id,"
+        "retry_at=NULL,last_error=NULL "
+        "WHERE engine_wake_receipts.settled_at IS NULL AND ("
+        "engine_wake_receipts.conversation_message_id IS NULL OR "
+        "excluded.conversation_message_id>engine_wake_receipts.conversation_message_id)",
+        (message_id, int(native_ref.split(":")[1])),
+    )
 
 
 def record_transport_failure(con, lease, exc, now):
@@ -131,10 +145,10 @@ def _contains_prompt(path, offset, marker, body):
     return False
 
 
-def reconcile(con, *, now=None):
+def reconcile(con, *, now=None, process_seats=None):
     now = now or datetime.now(timezone.utc)
     rows = con.execute(
-        "SELECT e.*,m.body,c.conversation_id,c.state AS chat_state,r.run_id,r.state AS run_state,"
+        "SELECT e.*,m.body,m.receiver_shell_id,c.conversation_id,c.state AS chat_state,r.run_id,r.state AS run_state,"
         "r.error_code,r.error_detail,r.transcript_path,r.transcript_offset,cm.state AS message_state "
         "FROM engine_wake_receipts e JOIN wake_message m USING(message_id) "
         "JOIN conversation_messages cm ON cm.message_id=e.conversation_message_id "
@@ -143,20 +157,34 @@ def reconcile(con, *, now=None):
         "WHERE cr.trigger_message_id=cm.message_id) WHERE e.settled_at IS NULL"
     ).fetchall()
     retries = []
+    # Batched run outcomes share one turn: its CLI routing is decided once,
+    # for every receipt of that turn, so a batch is never split between the
+    # inbox and a browser replay.
+    routed: dict[int, bool] = {}
     for row in rows:
+        turn = int(row["conversation_message_id"])
         try:
+            if turn not in routed:
+                routed[turn] = _route_cli_turn(con, row, process_seats, now)
+            if routed[turn]:
+                continue
             if _reconcile_receipt(con, row, now):
                 retries.append(row)
         except Exception as exc:  # noqa: BLE001 - isolate untrusted per-turn evidence
             with db_driver.write_transaction(con, "wake.receipt_blocked"):
                 _block_receipt(con, row, _reconcile_error(exc), now)
 
+    _restore_operator_turns(con, process_seats)
+
     # Enqueue can notify the broker; no external work inside a DB transaction.
     db_path = con.execute("PRAGMA database_list").fetchone()[2]
     replayed = set()
     for row in retries:
-        # Batched run outcomes share one turn; replay it once for all of them.
-        if row["conversation_message_id"] in replayed:
+        # Batched run outcomes share one turn; replay it once for all of them,
+        # and never a turn whose wakes went to the CLI inbox.
+        if row["conversation_message_id"] in replayed or routed.get(
+            int(row["conversation_message_id"])
+        ):
             continue
         replayed.add(row["conversation_message_id"])
         try:
@@ -178,6 +206,140 @@ def reconcile(con, *, now=None):
                 for shared in retries:
                     if shared["conversation_message_id"] == row["conversation_message_id"]:
                         _block_receipt(con, shared, _reconcile_error(exc), now)
+
+
+def _route_cli_turn(con, row, process_seats, now):
+    """Settle a contended wake turn for a CLI recipient through its inbox.
+
+    A browser launch that refused the turn for a CLI seat, or a turn that met
+    the CLI slot (SHELL_BUSY) or awaits its retry, is never replayed into a
+    browser chat for a CLI recipient (decision #424): no retry ladder and no
+    later surprise boot. A launch refusal already proved the CLI seat, so it
+    routes to the inbox even when the terminal session has since exited.
+    Every unsettled receipt of the turn moves in one transaction, and the
+    engine-created wake chat is released when it is proven unused.
+    """
+    refused = row["error_code"] == wake_seat.LAUNCH_REFUSAL
+    # Probe only at a decision point: a newly observed SHELL_BUSY, or a due
+    # retry about to be replayed.
+    contended = (
+        row["run_state"] == "failed"
+        and row["error_code"] == "SHELL_BUSY"
+        and row["last_run_id"] != row["run_id"]
+    ) or (row["retry_at"] is not None and row["retry_at"] <= _stamp(now)) or (
+        # A busy retry already queued but not yet claimed by a broker.
+        row["busy_attempts"] > 0
+        and row["message_state"] == "queued"
+        and row["run_id"] is None
+    )
+    if not refused and not contended:
+        return False
+    seat = wake_seat.cli_seat(
+        con, int(row["receiver_shell_id"]), process_seats=process_seats
+    )
+    if seat is None and not refused:
+        return False
+    with db_driver.write_transaction(con, "wake.cli_inbox_receipt"):
+        shared = [
+            int(found[0])
+            for found in con.execute(
+                "SELECT message_id FROM engine_wake_receipts "
+                "WHERE conversation_message_id=? AND settled_at IS NULL "
+                "ORDER BY message_id",
+                (row["conversation_message_id"],),
+            )
+        ]
+        # Later engine wake turns queued behind this one in the same chat
+        # would meet the same CLI seat; withdraw the undispatched ones and
+        # route their facts once, instead of stranding them behind the error.
+        siblings = con.execute(
+            "SELECT e.message_id,e.conversation_message_id FROM engine_wake_receipts e "
+            "JOIN conversation_messages m ON m.message_id=e.conversation_message_id "
+            "WHERE m.conversation_id=? AND e.conversation_message_id<>? "
+            "AND e.settled_at IS NULL ORDER BY e.message_id",
+            (row["conversation_id"], row["conversation_message_id"]),
+        ).fetchall()
+        withdrawn = {
+            int(found[1])
+            for found in siblings
+            if wake_seat.withdraw_engine_turn_in_transaction(con, int(found[1]))
+        }
+        # The turn itself, when it is a busy retry no broker has claimed.
+        if wake_seat.withdraw_engine_turn_in_transaction(
+            con, int(row["conversation_message_id"])
+        ):
+            withdrawn.add(int(row["conversation_message_id"]))
+        shared.extend(int(found[0]) for found in siblings if int(found[1]) in withdrawn)
+        wake_seat.divert_to_inbox_in_transaction(con, shared, seat or "cli")
+        released = wake_seat.release_unused_wake_chat_in_transaction(
+            con, str(row["conversation_id"])
+        )
+    if released or withdrawn:
+        conversation_events.notify(str(row["conversation_id"]))
+    return True
+
+
+# A chat whose latest run is a pre-dispatch CLI wake refusal (no process,
+# never started), whose refused wake is settled, and which still holds an
+# operator turn queued behind it, with no engine wake turn left to send.
+_REFUSED_CHAT_HOLDING_OPERATOR_TURN = (
+    "SELECT c.conversation_id,s.shortname FROM conversations c "
+    "JOIN shells s ON s.shell_id=c.shell_id "
+    "JOIN conversation_runs r ON r.run_id=(SELECT MAX(run_id) FROM conversation_runs "
+    "WHERE conversation_id=c.conversation_id) "
+    "WHERE c.state='error' AND r.state='failed' AND r.error_code=? "
+    "AND r.process_pid IS NULL AND r.started_at IS NULL "
+    "AND NOT EXISTS (SELECT 1 FROM engine_wake_receipts e "
+    "WHERE e.conversation_message_id=r.trigger_message_id AND e.settled_at IS NULL) "
+    "AND EXISTS (SELECT 1 FROM conversation_outbox o JOIN conversation_messages m "
+    "USING (message_id) WHERE o.conversation_id=c.conversation_id "
+    "AND o.state='pending' AND m.state='queued' AND m.sender_kind='user') "
+    "AND NOT EXISTS (SELECT 1 FROM conversation_outbox o JOIN conversation_messages m "
+    "USING (message_id) WHERE o.conversation_id=c.conversation_id "
+    "AND o.state IN ('pending','claimed') AND m.sender_kind='engine') "
+)
+
+
+def _restore_operator_turns(con, process_seats):
+    """Make an operator's prompt dispatchable again once a CLI wake refusal
+    that stood in front of it is settled and no terminal holds the shell.
+
+    The refusal put the chat in ``error`` only because an engine wake met a
+    CLI seat before any process started; the operator's own prompt queued
+    behind it did not fail. While a marked terminal is live the chat stays
+    as it is (no browser turn contends with the terminal); a later pulse
+    restores it after the terminal exits. Any other error, a Stop, or a run
+    that started is never touched.
+    """
+    candidates = con.execute(
+        _REFUSED_CHAT_HOLDING_OPERATOR_TURN, (wake_seat.LAUNCH_REFUSAL,)
+    ).fetchall()
+    restored = []
+    for candidate in candidates:
+        seats = (process_seats or wake_seat.live_process_seats)(
+            str(candidate["shortname"])
+        )
+        if wake_seat.TUI in seats:
+            continue
+        chat = str(candidate["conversation_id"])
+        with db_driver.write_transaction(con, "wake.cli_refusal.restore_operator_turn"):
+            if con.execute(
+                _REFUSED_CHAT_HOLDING_OPERATOR_TURN + "AND c.conversation_id=?",
+                (wake_seat.LAUNCH_REFUSAL, chat),
+            ).fetchone() is None:
+                continue
+            con.execute(
+                "UPDATE conversations SET state='queued',last_activity_at=datetime('now'),"
+                "version=version+1 WHERE conversation_id=? AND state='error'",
+                (chat,),
+            )
+        restored.append(chat)
+    if restored:
+        import conversation_broker
+
+        for chat in restored:
+            conversation_events.notify(chat)
+        conversation_broker.notify_commit()
 
 
 def _reconcile_error(exc):
@@ -300,18 +462,24 @@ def _retry_receipt(con, db_path, row):
         "SELECT body,idempotency_key FROM conversation_messages WHERE message_id=?",
         (row["conversation_message_id"],),
     ).fetchone()
-    native_ref = enqueue_conversation_turn(
+    # The retry carries exactly the facts still open on the busy turn; their
+    # receipts move to it in the transaction that queues it, so no stop in
+    # between can leave a retry turn that nothing accounts for.
+    batch = tuple(
+        int(found[0])
+        for found in con.execute(
+            "SELECT message_id FROM engine_wake_receipts "
+            "WHERE conversation_message_id=? AND settled_at IS NULL ORDER BY message_id",
+            (row["conversation_message_id"],),
+        )
+    )
+    enqueue_conversation_turn(
         db_path,
         row["conversation_id"],
         original["body"],
         f"engine-wake:{row['message_id']}:busy:{row['busy_attempts']}",
+        wake_message_ids=batch,
     )
-    with db_driver.write_transaction(con, "wake.busy_retry"):
-        con.execute(
-            "UPDATE engine_wake_receipts SET conversation_message_id=?,retry_at=NULL,last_error=NULL "
-            "WHERE conversation_message_id=?",
-            (int(native_ref.split(":")[1]), row["conversation_message_id"]),
-        )
 
 
 def _codex_prompts(run, adapter, turn):

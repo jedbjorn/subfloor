@@ -1286,6 +1286,11 @@ manifests, create `.venv`, install packages, or choose pytest/Ruff/mypy/vitest.
 ./sc typecheck     # exact fork-declared typecheck hook
 ```
 
+In GUI shells, direct `test`, `lint` and `typecheck` jobs wait up to five seconds
+after launch. A `pending` message and exit 75 mean to check `sc job status <id>`
+on wake. Fast results return the hook status and still wake you. For a long
+chain, use `./sc job start -- sh -c './sc test && ./sc lint'` for one wake.
+
 Boot reports `no fork dev kit declared` when the file is absent. An absent
 declaration or missing named hook returns exit `78` with no fallback; invalid
 policy exits `64`, an unavailable executable exits `126`, and a started child

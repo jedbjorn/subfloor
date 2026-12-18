@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import io
 import json
 import os
@@ -34,9 +35,11 @@ import job
 import run_wakes
 import runs
 import server
+import shell_liveness
 import sprint_message_delivery as delivery
 import sprint_runtime
 import test_sprint_work_dispatch as sprint_fixture
+import wake_seat
 from conversation_launch import ConversationLaunchPreparer
 from sprint_message_delivery import SprintMessageStore, SprintWakeDeliveryService
 from test_conversation_broker import ConversationBrokerCase, FakeAdapter
@@ -563,30 +566,241 @@ class RunLedgerTest(ApiFixture, unittest.TestCase):
                 launcher.kill()
                 launcher.wait(3)
 
-    def test_supervisor_loss_and_terminal_gap_reconcile_without_token(self):
-        row = self.start_job("sleep 60")
-        meta_path = Path(row["evidence_path"]).with_name("meta.json")
-        meta = job.read_meta(meta_path.parent)
-        os.kill(meta["supervisor_pid"], signal.SIGKILL)
-        wait_for(
-            lambda: (
-                runs.process_alive(
-                    meta["supervisor_pid"],
-                    meta["supervisor_start_ticks"],
-                    meta["boot_id"],
+    def assert_lost_note(self, row, expected):
+        lost = self.store.get(row["run_id"])
+        self.assertEqual(lost["state"], "lost")
+        self.assertIsNone(lost["exit_code"])
+        note = json.loads(lost["terminal_json"])["spawn_error"]
+        self.assertIn(expected, note)
+        for table, key in (("shell_messages", "inbox_message_id"), ("wake_message", "message_id")):
+            body = self.con.execute(
+                f"SELECT body FROM {table} WHERE message_id=?", (lost[key],)
+            ).fetchone()[0]
+            self.assertIn(f"When the run was marked lost: {note}", body)
+        return note
+
+    def test_supervisor_loss_stops_command_group_before_delayed_write(self):
+        for kind in ("job", "devkit"):
+            with self.subTest(kind=kind):
+                row = self.start_job(
+                    f"echo started >> starts; (sleep 1.5; touch {kind}-late) & echo $! > {kind}-pid; wait",
+                    "--kind", kind, "--timeout", "1",
                 )
-                is False
-            )
-        )
-        try:
+                rid = row["run_id"]
+                wait_for(lambda: self.store.get(rid)["start_ticks"])
+                row = self.store.get(rid)
+                child = int(wait_for(lambda: (self.root / f"{kind}-pid").read_text().strip()))
+                ticks = job._start_ticks(child)
+                self.assertIsNotNone(ticks)
+                os.kill(row["supervisor_pid"], signal.SIGKILL)
+                wait_for(lambda: runs.process_alive(
+                    row["supervisor_pid"], row["supervisor_start_ticks"], row["boot_id"]
+                ) is False)
+                try:
+                    self.store.reconcile()
+                    self.store.reconcile()
+                    time.sleep(1.6)
+                    self.assertFalse((self.root / f"{kind}-late").exists())
+                    for pid, start in ((row["pid"], row["start_ticks"]), (child, ticks)):
+                        self.assertFalse(runs.process_alive(pid, start, row["boot_id"]))
+                    self.assert_lost_note(row, "command group")
+                finally:
+                    if runs.process_alive(row["pid"], row["start_ticks"], row["boot_id"]):
+                        os.killpg(row["pid"], signal.SIGKILL)
+        self.assertEqual((self.root / "starts").read_text().splitlines(), ["started"] * 2)
+        self.assertEqual(self.con.execute("SELECT count(*) FROM wake_message").fetchone()[0], 2)
+
+    def test_orphan_command_needs_ledger_identity_and_run_ownership(self):
+        for case in ("unrelated", "recycled", "missing", "metadata"):
+            with self.subTest(case=case):
+                row = self.register(registration_key=case)
+                env = {} if case == "unrelated" else {"SC_JOB_EVIDENCE": row["evidence_path"]}
+                other = subprocess.Popen(["sleep", "60"], cwd=self.root, env=env, start_new_session=True)
+                self.addCleanup(other.wait)
+                self.addCleanup(other.kill)
+                identity = dict(pid=other.pid, start_ticks=job._start_ticks(other.pid))
+                supervisor = dict(supervisor_pid=os.getpid(), supervisor_start_ticks=1,
+                                  boot_id=runs.boot_id())
+                if case == "recycled":
+                    identity["start_ticks"] += 1
+                checked = {} if case in ("metadata", "missing") else identity
+                self.store.running(row["run_id"], 1, {**supervisor, **checked})
+                if case == "metadata":
+                    directory = Path(row["evidence_path"]).parent
+                    directory.mkdir(parents=True)
+                    job.write_meta(directory, dict(run_id=row["run_id"], **identity, **supervisor))
+                    with mock.patch.object(runs, "process_alive", return_value=True):
+                        self.store.reconcile()
+                    self.assertIsNone(self.store.get(row["run_id"])["pid"])
+                self.store.reconcile()
+                self.assertIsNone(other.poll())
+                self.assert_lost_note(row, "may still be running")
+
+    def orphan_command(self, *argv, key="test"):
+        row = self.register(registration_key=key)
+        child = subprocess.Popen(argv, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 start_new_session=True,
+                                 env={"SC_JOB_EVIDENCE": row["evidence_path"]})
+        self.addCleanup(child.stdin.close)
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.store.running(row["run_id"], 1, dict(
+            pid=child.pid, start_ticks=job._start_ticks(child.pid), boot_id=runs.boot_id(),
+            supervisor_pid=os.getpid(), supervisor_start_ticks=1))
+        return row, child
+
+    def individual_pidfds_only(self):
+        real_send = signal.pidfd_send_signal
+
+        def individual_only(fd, sig, siginfo=None, flags=0):
+            if flags:
+                self.assertEqual(flags, runs._PIDFD_SIGNAL_PROCESS_GROUP)
+                raise OSError(errno.EINVAL, "group signal unsupported")
+            return real_send(fd, sig, siginfo, flags)
+
+        return mock.patch.object(signal, "pidfd_send_signal", side_effect=individual_only)
+
+    def assert_individual_warning(self, note):
+        self.assertIn("individually", note)
+        self.assertIn("Children may have started", note)
+        self.assertIn("The command or its children may still be running", note)
+        self.assertNotIn("sent a stop signal to command group", note)
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
+    def test_native_group_signal_keeps_group_outcome(self):
+        row, leader = self.orphan_command("sleep", "60")
+        # Simulate native success even on hosts without the group flag.
+        with mock.patch.object(signal, "pidfd_send_signal") as send:
             self.store.reconcile()
-            lost = self.store.get(row["run_id"])
-            self.assertEqual(lost["state"], "lost")
-            self.assertIsNone(lost["exit_code"])
-            self.assertIsNotNone(lost["wake_id"])
-        finally:
-            if runs.process_alive(meta["pid"], meta["start_ticks"], meta["boot_id"]):
-                os.killpg(meta["pid"], signal.SIGKILL)
+            send.assert_called_once_with(mock.ANY, signal.SIGKILL, None, runs._PIDFD_SIGNAL_PROCESS_GROUP)
+        note = self.assert_lost_note(row, f"sent a stop signal to command group {leader.pid}")
+        self.assertNotIn("may still be running", note)
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
+    def test_unsupported_group_flag_stops_only_owned_command_and_children(self):
+        row, leader = self.orphan_command(
+            "sh", "-c", "trap '' TERM; (sleep 1; touch late) & echo $!; wait")
+        member = int(leader.stdout.readline())
+        ticks = job._start_ticks(member)
+        self.assertIsNotNone(ticks)
+        other = subprocess.Popen(["sleep", "60"], cwd=self.root, start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        with self.individual_pidfds_only() as send, \
+                mock.patch.object(os, "kill") as numeric, mock.patch.object(os, "killpg") as group:
+            self.store.reconcile()
+            numeric.assert_not_called()
+            group.assert_not_called()
+            self.assertEqual(send.call_args_list[0].args[3], runs._PIDFD_SIGNAL_PROCESS_GROUP)
+        time.sleep(1.1)
+        self.assertFalse((self.root / "late").exists())
+        self.assertIsNotNone(leader.poll())
+        self.assertIs(runs.process_alive(member, ticks, runs.boot_id()), False)
+        self.assertIsNone(other.poll())
+        self.assert_individual_warning(self.assert_lost_note(row, "verified members"))
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
+    def test_child_started_after_group_scan_still_requires_a_lost_warning(self):
+        row, leader = self.orphan_command("sh", "-c", "read go; sleep 30 & echo $!; wait")
+        scan = shell_liveness._group_members
+        child_fd = None
+
+        def scan_then_spawn(fd, pid, known):
+            nonlocal child_fd
+            members = scan(fd, pid, known)
+            if child_fd is None:
+                # The first snapshot is complete. Start exactly one child
+                # before the engine signals the still-pinned leader.
+                leader.stdin.write(b"go\n")
+                leader.stdin.flush()
+                late = int(leader.stdout.readline())
+                child_fd = os.pidfd_open(late)
+                self.addCleanup(os.close, child_fd)
+                self.addCleanup(shell_liveness._send, child_fd, signal.SIGKILL)
+                self.assertEqual(os.getpgid(late), leader.pid)
+            return members
+
+        with self.individual_pidfds_only(), \
+                mock.patch.object(shell_liveness, "_group_members", side_effect=scan_then_spawn):
+            self.store.reconcile()
+        self.assertIsNotNone(child_fd)
+        self.assert_individual_warning(self.assert_lost_note(row, "verified members"))
+        self.assertEqual(leader.wait(timeout=3), -signal.SIGKILL)
+        self.assertEqual(shell_liveness._wait_exit([child_fd], 3), [])
+        self.store.reconcile()
+        self.assertEqual(self.con.execute("SELECT count(*) FROM wake_message").fetchone()[0], 1)
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
+    def test_blocked_command_keeps_individual_warning_after_leader_exits(self):
+        row, child = self.orphan_command("sleep", "60")
+        self.con.execute("UPDATE runs SET wake_state='blocked', last_error='reconciliation blocked' "
+                         "WHERE run_id=?", (row["run_id"],))
+        self.con.commit()
+        with self.individual_pidfds_only():
+            self.store.reconcile()
+        child.wait(timeout=3)
+        error = self.store.get(row["run_id"])["last_error"]
+        self.assert_individual_warning(error)
+        self.store.reconcile()
+        after = self.store.get(row["run_id"])
+        self.assertEqual((after["wake_state"], after["last_error"]), ("blocked", error))
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
+    def test_unavailable_group_signal_reports_uncertainty_without_numeric_fallback(self):
+        for errors in ([OSError(errno.EIO, "failed")],
+                       [OSError(errno.EINVAL, "group signal unsupported"), PermissionError()]):
+            with self.subTest(errors=errors):
+                row, child = self.orphan_command("sleep", "60", key=str(errors[0].errno))
+                with mock.patch.object(signal, "pidfd_send_signal", side_effect=errors) as send, \
+                        mock.patch.object(os, "kill") as numeric, mock.patch.object(os, "killpg") as group:
+                    self.store.reconcile()
+                    self.assertEqual(send.call_count, len(errors))
+                    numeric.assert_not_called()
+                    group.assert_not_called()
+                self.assertIsNone(child.poll())
+                self.assert_lost_note(row, "may still be running")
+
+    def test_blocked_command_retains_stop_note_on_later_pulses(self):
+        row, child = self.orphan_command("sleep", "60")
+        self.con.execute("UPDATE runs SET wake_state='blocked', last_error='reconciliation blocked' "
+                         "WHERE run_id=?", (row["run_id"],))
+        self.con.commit()
+        self.store.reconcile()
+        child.wait(timeout=3)
+        stopped = self.store.get(row["run_id"])["last_error"]
+        self.assertIn(f"command group {child.pid}", stopped)
+        self.store.reconcile()
+        self.assertEqual(self.store.get(row["run_id"])["last_error"], stopped)
+
+    def test_no_supervisor_check_in_does_not_imply_a_command_is_running(self):
+        row = self.register()
+        self.con.execute("UPDATE runs SET created_at=datetime('now','-60 seconds') WHERE run_id=?",
+                         (row["run_id"],))
+        self.con.commit()
+        self.store.reconcile()
+        self.assert_lost_note(row, "no supervisor check-in")
+        note = json.loads(self.store.get(row["run_id"])["terminal_json"])["spawn_error"]
+        self.assertNotIn("may still be running", note)
+
+    def test_terminal_write_during_liveness_check_wins_over_orphan_stop(self):
+        row = self.register()
+        path = Path(row["evidence_path"]).parent
+        path.mkdir(parents=True)
+        self.store.running(row["run_id"], 1, dict(
+            supervisor_pid=os.getpid(), supervisor_start_ticks=1, boot_id=runs.boot_id()))
+
+        def finish(*_):
+            job.write_meta(path, dict(run_id=row["run_id"], finished_at=job._now(), exit_code=9))
+            return False
+
+        with mock.patch.object(runs, "process_alive", side_effect=finish), \
+                mock.patch.object(self.store, "_stop_orphan") as stop:
+            self.store.reconcile()
+            stop.assert_not_called()
+        self.assertEqual(self.store.get(row["run_id"])["exit_code"], 9)
+
+    def test_terminal_gap_reconciles_without_token(self):
         row = self.register(registration_key="terminal-gap")
         path = Path(row["evidence_path"]).parent
         path.mkdir(parents=True)
@@ -602,7 +816,7 @@ class RunLedgerTest(ApiFixture, unittest.TestCase):
         self.store.reconcile()
         self.assertEqual(self.store.get(row["run_id"])["exit_code"], 7)
         self.assertEqual(
-            self.con.execute("SELECT count(*) FROM wake_message").fetchone()[0], 2
+            self.con.execute("SELECT count(*) FROM wake_message").fetchone()[0], 1
         )
 
     def test_recycled_pid_boot_and_deleted_owner(self):
@@ -1200,6 +1414,278 @@ class RunContinuationTest(ApiFixture, ConversationBrokerCase):
         self.assertEqual(
             con.execute("SELECT attempts FROM engine_wake_failures").fetchone()[0], 7
         )
+
+
+class _GuardPassed(Exception):
+    """The launch preparer cleared the CLI-seat guard and would prepare."""
+
+
+class CliSeatWakeTest(ApiFixture, ConversationBrokerCase):
+    """Flag #823 / decision #424: an engine wake for a CLI recipient (Admin, or
+    a shell with a live SC_SEAT=tui process) never starts a browser turn; it
+    lands once in the inbox. GUI recipients keep their browser wake."""
+
+    def setUp(self):
+        super().setUp()
+        con = self.connect()
+        con.execute("UPDATE shells SET api_key=? WHERE shell_id=1", (TOKEN,))
+        con.commit()
+        con.close()
+        self.start_api()
+        # Authoritative seat evidence: the launcher's SC_SEAT marker on the
+        # recipient's live processes, stubbed here per shortname.
+        self.seats: dict[str, list[str]] = {}
+        seats = mock.patch.object(
+            wake_seat,
+            "live_process_seats",
+            lambda name, snapshot=None: list(self.seats.get(name, [])),
+        )
+        seats.start()
+        self.addCleanup(seats.stop)
+        # The API service's own environment is never seat evidence.
+        env = mock.patch.dict(os.environ, {"SC_SEAT": "gui"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.busy = {"busy": False}
+        self.con = self.connect()
+        self.addCleanup(self.con.close)
+
+    def preparer(self):
+        native = ConversationLaunchPreparer(
+            self.db_path,
+            prepare_launch=lambda **_: (_ for _ in ()).throw(_GuardPassed()),
+            liveness_retries=0,
+            liveness=lambda: {
+                "supported": True,
+                "processes": [
+                    {"pid": os.getpid(), "shortname": "sh1",
+                     "orphaned": False, "claimed": False}
+                ] if self.busy["busy"] else [],
+            },
+        )
+
+        def prepare(run):
+            try:
+                native(run)
+            except _GuardPassed:
+                return run.context(), None
+            raise AssertionError("the native preparer must refuse or pass")
+
+        return prepare
+
+    def settle(self, broker):
+        broker.notify()
+        self.assertTrue(broker.wait_idle(3))
+
+    def inbox(self):
+        return self.con.execute(
+            "SELECT kind,body,from_shell_id FROM shell_messages "
+            "WHERE to_shell_id=1 ORDER BY message_id"
+        ).fetchall()
+
+    def chat_turns(self, chat):
+        return self.con.execute(
+            "SELECT count(*) FROM conversation_messages WHERE conversation_id=?",
+            (chat,),
+        ).fetchone()[0]
+
+    def pr_wake(self, key="pr-transition:t1:shell:1"):
+        return SprintMessageStore(self.con).send_to_shell(
+            1,
+            message_kind="notification",
+            body="GitHub PR event: repository=acme/repo, number=42, event=green.",
+            idempotency_key=key,
+            declared_type="re-enter",
+        )
+
+    def assert_no_browser_work(self, adapter, chat):
+        self.assertEqual(adapter.started, 0)
+        self.assertEqual(adapter.resumed, 0)
+        self.assertEqual(self.chat_turns(chat), 0)
+        self.assertEqual(
+            self.con.execute("SELECT count(*) FROM conversation_runs").fetchone()[0], 0
+        )
+        self.assertEqual(
+            self.con.execute(
+                "SELECT chat_id FROM active_shell_chats WHERE shell_id=1"
+            ).fetchone()[0],
+            chat,
+        )
+        self.assertEqual(
+            self.con.execute(
+                "SELECT state FROM conversations WHERE conversation_id=?", (chat,)
+            ).fetchone()[0],
+            "idle",
+        )
+        self.assertIsNone(self.registry_pid())
+
+    def test_cli_dev_job_outcome_lands_in_inbox_once_without_browser_turn(self):
+        self.seats = {"sh1": ["tui"]}
+        chat = self.add_conversation(state="idle")
+        # No client-side inbox hint: the engine decides from the recipient.
+        row = self.terminal(self.register())
+        adapter = FakeAdapter()
+        broker = self.start_broker(lambda _: adapter, launch_preparer=self.preparer())
+        runtime = sprint_runtime.SprintRuntimeService(self.db_path)
+
+        runtime.pulse_once()
+        self.settle(broker)
+        runtime.pulse_once()
+        self.settle(broker)
+
+        self.assert_no_browser_work(adapter, chat)
+        result = job.ledger_run(str(row["run_id"]))
+        self.assertEqual(result["wake_state"], "none")
+        self.assertIsNone(result["last_error"])
+        inbox = self.inbox()
+        self.assertEqual(len(inbox), 1)  # the run's own inbox row, no duplicate
+        self.assertEqual(inbox[0]["kind"], "result")
+        self.assertIn(f"Run {row['run_id']}", inbox[0]["body"])
+        outbox = self.con.execute(
+            "SELECT state,last_error FROM sprint_wake_outbox"
+        ).fetchone()
+        self.assertEqual(outbox["state"], "cancelled")
+        self.assertIn("CLI inbox", outbox["last_error"])
+        self.assertEqual(
+            self.con.execute("SELECT count(*) FROM sprint_wake_attempts").fetchone()[0],
+            0,
+        )
+
+    def test_gui_dev_positive_control_still_gets_its_browser_wake(self):
+        self.seats = {"sh1": ["gui"]}
+        os.environ["SC_SEAT"] = "tui"  # still not evidence
+        chat = self.add_conversation(state="idle")
+        self.pr_wake()
+        adapter = FakeAdapter()
+        broker = self.start_broker(lambda _: adapter, launch_preparer=self.preparer())
+
+        sprint_runtime.SprintRuntimeService(self.db_path).pulse_once()
+        broker.notify()
+        wait_for(lambda: adapter.started == 1)
+        self.assertTrue(broker.wait_idle(3))
+
+        self.assertEqual(self.chat_turns(chat), 1)
+        self.assertEqual(self.inbox(), [])
+        self.assertEqual(
+            self.con.execute("SELECT state FROM sprint_wake_outbox").fetchone()[0],
+            "delivered",
+        )
+
+    def test_admin_pr_wake_and_jobs_never_reach_the_browser(self):
+        self.con.execute("UPDATE shells SET flavor='admin' WHERE shell_id=1")
+        self.con.commit()
+        chat = self.add_conversation(state="idle")  # a stale pre-fix chat
+        self.pr_wake()
+        registered = self.register(registration_key="admin-job")
+        self.assertEqual(registered["inbox_only"], 1)
+        finished = self.terminal(registered)
+        self.assertEqual(finished["wake_state"], "none")
+        self.assertIsNone(finished["message_id"])
+        adapter = FakeAdapter()
+        broker = self.start_broker(lambda _: adapter, launch_preparer=self.preparer())
+
+        sprint_runtime.SprintRuntimeService(self.db_path).pulse_once()
+        self.settle(broker)
+
+        self.assert_no_browser_work(adapter, chat)
+        bodies = [r["body"] for r in self.inbox()]
+        self.assertEqual(len(bodies), 2)
+        self.assertTrue(bodies[0].startswith("Run "))
+        self.assertTrue(bodies[1].startswith("GitHub PR event:"))
+        # `sc job start` reports the ledger's routing, not a browser wake.
+        env = {k: v for k, v in self.env.items() if k != "SC_SEAT"}
+        started = self.cli("start", "--label", "adm", "--", "sh", "-c", "exit 0", env=env)
+        self.assertEqual(started.returncode, 0, started.stderr + started.stdout)
+        self.assertIn("completion goes to your inbox", started.stdout)
+        self.assertNotIn("completion wakes you", started.stdout)
+
+    def test_wake_queued_before_a_terminal_opened_is_refused_then_inboxed(self):
+        self.seats = {"sh1": ["gui"]}
+        chat = self.add_conversation(state="idle")
+        sent = self.pr_wake()
+        sprint_runtime.SprintRuntimeService(self.db_path).pulse_once()
+        self.assertEqual(self.chat_turns(chat), 1)  # pending browser work
+        self.seats = {"sh1": ["tui"]}  # the FnB opened a CLI session
+        adapter = FakeAdapter()
+        broker = self.start_broker(lambda _: adapter, launch_preparer=self.preparer())
+        broker.notify()
+        wait_for(lambda: self.con.execute(
+            "SELECT 1 FROM conversation_runs WHERE error_code IS NOT NULL").fetchone())
+        self.assertTrue(broker.wait_idle(3))
+        self.assertEqual(
+            self.con.execute("SELECT error_code FROM conversation_runs").fetchone()[0],
+            wake_seat.LAUNCH_REFUSAL,
+        )
+
+        now = datetime.now(timezone.utc)
+        run_wakes.reconcile(self.con, now=now)
+        self.seats = {}  # the terminal closed: still no delayed browser boot
+        for later in (16, 400, 4000):
+            run_wakes.reconcile(self.con, now=now + timedelta(seconds=later))
+            self.settle(broker)
+
+        self.assertEqual(adapter.started, 0)
+        self.assertEqual(self.chat_turns(chat), 1)
+        self.assertEqual(
+            self.con.execute("SELECT count(*) FROM conversation_runs").fetchone()[0], 1
+        )
+        receipt = self.con.execute(
+            "SELECT settled_at,blocked_reason FROM engine_wake_receipts WHERE message_id=?",
+            (sent.message_id,),
+        ).fetchone()
+        self.assertIsNotNone(receipt["settled_at"])
+        self.assertIsNone(receipt["blocked_reason"])
+        inbox = self.inbox()
+        self.assertEqual(len(inbox), 1)
+        self.assertTrue(inbox[0]["body"].startswith("GitHub PR event:"))
+
+    def test_one_pulse_settles_every_cli_recipient_and_keeps_delivering(self):
+        self.seats = {"sh1": ["tui"], "sh2": ["gui"]}
+        gui_chat = self.add_conversation(shell_id=2, state="idle")
+        self.pr_wake()
+        SprintMessageStore(self.con).send_to_shell(
+            2, message_kind="notification", body="gui fact",
+            idempotency_key="gui-after-cli", declared_type="re-enter",
+        )
+        delivered = []
+        runtime = sprint_runtime.SprintRuntimeService(
+            self.db_path,
+            deliver=lambda chat, _prompt, _key: delivered.append(chat) or "native",
+        )
+        runtime.pulse_once()
+        self.assertEqual(
+            [("cancelled", 1), ("delivered", 2)],
+            [tuple(r) for r in self.con.execute(
+                "SELECT state,receiver_shell_id FROM sprint_wake_outbox ORDER BY wake_id")],
+        )
+        self.assertEqual(delivered, [gui_chat])
+
+    def test_busy_retry_for_a_cli_recipient_is_inboxed_not_replayed(self):
+        self.busy["busy"] = True  # an unmarked holder: plain SHELL_BUSY
+        chat = self.add_conversation(state="idle")
+        row = self.terminal(self.register())
+        adapter = FakeAdapter()
+        broker = self.start_broker(lambda _: adapter, launch_preparer=self.preparer())
+        sprint_runtime.SprintRuntimeService(self.db_path).pulse_once()
+        broker.notify()
+        wait_for(lambda: self.con.execute(
+            "SELECT 1 FROM conversation_runs WHERE error_code IS NOT NULL").fetchone())
+        self.assertTrue(broker.wait_idle(3))
+        now = datetime.now(timezone.utc)
+        run_wakes.reconcile(self.con, now=now)
+        self.assertEqual(job.ledger_run(str(row["run_id"]))["wake_state"], "pending")
+
+        self.seats = {"sh1": ["tui"]}  # the holder is a marked CLI session
+        self.busy["busy"] = False
+        for later in (16, 400):
+            run_wakes.reconcile(self.con, now=now + timedelta(seconds=later))
+            self.settle(broker)
+
+        self.assertEqual(adapter.started, 0)
+        self.assertEqual(self.chat_turns(chat), 1)
+        result = job.ledger_run(str(row["run_id"]))
+        self.assertEqual(result["wake_state"], "none")
+        self.assertEqual(len(self.inbox()), 1)
 
 
 class RunPulseIsolationTest(sprint_fixture.SprintWorkDispatchCase):
