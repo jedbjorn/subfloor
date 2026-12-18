@@ -242,6 +242,60 @@ def _resolve_vendor(rel: str) -> tuple:
         return None, "unresolvable path"
     return candidate, ctype
 
+
+# On-disk files a shell links in chat (`/api/local-file/<absolute path>`): the
+# browser will not follow a `file://` link from an http page, so the GUI
+# rewrites those links to this route. The path is the whole host filesystem,
+# so the SUFFIX is the tenancy gate — what a shell shows the operator (pages,
+# pictures, video, PDF), never configs, keys or text that may hold secrets.
+# The suffix is read off the RESOLVED path, so a symlink named `x.png` that
+# points at a key is refused. The body is buffered by the transport, hence the
+# size cap.
+_LOCAL_FILE_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+    ".svg": "image/svg+xml",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".pdf": "application/pdf",
+}
+_LOCAL_FILE_MAX_BYTES = 256 * 1024 * 1024
+# Same-origin script is operator-equivalent (spec #26), and these files are not
+# the engine's: a page renders with its own images and styles, but no script
+# runs, nothing posts, and it cannot be framed. A script-driven report shows
+# its static markup only.
+_LOCAL_FILE_CSP = (
+    "default-src 'self' data: blob: https:; script-src 'none'; "
+    "style-src 'self' 'unsafe-inline' data: https:; object-src 'none'; "
+    "connect-src 'none'; form-action 'none'; base-uri 'none'; "
+    "frame-ancestors 'none'")
+
+
+def _resolve_local_file(raw: str) -> tuple:
+    """`(Path, content-type)` for one decoded absolute path, or
+    `(None, <the gate that said no>)`."""
+    if not raw.startswith("/"):
+        return None, "not an absolute path"
+    try:
+        candidate = Path(raw).resolve()
+        ctype = _LOCAL_FILE_TYPES.get(candidate.suffix.lower())
+        if ctype is None:
+            return None, "file type not served (html, images, video, pdf only)"
+        if not candidate.is_file():
+            return None, "no such file on the API server's filesystem"
+        if candidate.stat().st_size > _LOCAL_FILE_MAX_BYTES:
+            return None, "file larger than 256 MiB"
+    except (OSError, ValueError):
+        return None, "unresolvable path"
+    return candidate, ctype
+
 # The localhost authorities for the socket sources in the CSP below. No
 # `[::1]`: a CSP host-source has no grammar for a bracketed IPv6 literal, so
 # browsers log it as an invalid source on every page load and ignore it — it
@@ -5765,6 +5819,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._not_modified(headers)
         return self._send(200, data, ctype_or_reason, headers=headers)
 
+    def _serve_local_file(self, path: str):
+        """GET one on-disk file a shell linked in chat (`_LOCAL_FILE_TYPES`).
+        The path after the prefix is absolute, so a page's relative links
+        resolve to its sibling files through this same route."""
+        hit, ctype_or_reason = _resolve_local_file(
+            unquote(path[len("/api/local-file"):]))
+        if hit is None:
+            return self._send(404, ctype_or_reason, "text/plain")
+        return self._send(200, hit.read_bytes(), ctype_or_reason, headers={
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": _LOCAL_FILE_CSP,
+            "X-Content-Type-Options": "nosniff",
+        })
+
     def do_HEAD(self):
         """Vendored assets answer HEAD; everything else keeps the 405.
 
@@ -5827,6 +5895,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._sprint_get(path)
         if not path.startswith("/api/"):
             return self._send(404, {"error": "not found"})
+        if path.startswith("/api/local-file/"):
+            return self._serve_local_file(path)
         # git-hygiene is a live filesystem/git read — no DB, computed on demand
         # (the UI refresh button is the only trigger). `?fetch=1` does the network
         # fetch for accurate behind-counts + fresh PR state; the default skips it

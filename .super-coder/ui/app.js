@@ -39,20 +39,41 @@ const UNLINKED = "— unlinked —";
 const unlinkedLast = (entries) =>
   entries.sort((a, b) => (a[0] === UNLINKED ? 1 : 0) - (b[0] === UNLINKED ? 1 : 0));
 
+// A link or image a shell wrote to a file on disk — `file:///abs/path` or a
+// bare `/abs/path` — becomes the server's `/api/local-file/<abs path>` route:
+// a browser will not follow `file://` from an http page, and a bare path
+// would hit this server's own routes. The engine's routes and protocol-
+// relative URLs are left alone; anything else is returned unchanged.
+const ENGINE_PATH = /^\/(api|_sc|vendor)(\/|$)/;
+function localFileHref(href) {
+  let path;
+  if (/^file:\/\//i.test(href)) path = href.replace(/^file:\/\/(localhost)?/i, "");
+  else if (href.startsWith("/") && !href.startsWith("//") && !ENGINE_PATH.test(href)) path = href;
+  else return href;
+  try { path = decodeURIComponent(path); } catch { /* keep it as written */ }
+  return "/api/local-file" + path.split("/").map(encodeURIComponent).join("/");
+}
+
 // Markdown → sanitized HTML via the vendored marked + DOMPurify (the same
-// pipeline as dos-arch's MarkdownBlock). External links open in a new tab
-// with rel=noopener; the hook is global to the DOMPurify singleton, so it is
-// registered exactly once.
+// pipeline as dos-arch's MarkdownBlock). Every link but an in-app `#` anchor
+// opens in a new tab with rel=noopener; the hook is global to the DOMPurify
+// singleton, so it is registered exactly once.
 marked.setOptions({ gfm: true, breaks: true });
+marked.use({
+  walkTokens(token) {
+    if ((token.type === "link" || token.type === "image") && token.href) {
+      token.href = localFileHref(token.href);
+    }
+  },
+});
 DOMPurify.addHook("afterSanitizeAttributes", (node) => {
   if (node.tagName !== "A" || !node.hasAttribute("href")) return;
-  const href = node.getAttribute("href");
-  if (/^https?:\/\//i.test(href) && !href.startsWith(window.location.origin)) {
-    node.setAttribute("target", "_blank");
-    node.setAttribute("rel", "noopener noreferrer");
-  } else {
+  if (node.getAttribute("href").startsWith("#")) {
     node.removeAttribute("target");
+    return;
   }
+  node.setAttribute("target", "_blank");
+  node.setAttribute("rel", "noopener noreferrer");
 });
 function mdBlock(text) {
   const div = el("div", { className: "md" });
