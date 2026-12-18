@@ -164,11 +164,16 @@ no `live_steering` capability and keep the queue.
   A `message.steer.failed` line stays with its message whatever page the run
   it was sent into is on. The page merges an older page by event order, since
   a steered message sits where its turn read it, between newer items, and
-  moves a drawn message to its new place when a turn takes it. A reply that
-  arrived live for a prompt older than the loaded window is on an older page
-  too: loading it then takes one fresh window, which shows that reply with
-  its prompt, and reloads as many older pages as were open. Any other repeat
-  is refused as a conflict.
+  moves a drawn message to its new place when a turn takes it (moves are
+  placed from the end of the page, so messages one request read together
+  keep their order). A reply that arrived live for a prompt older than the
+  loaded window is on an older page too: loading it then takes one fresh
+  window, which shows that reply with its prompt, and reloads as many older
+  pages as were open. Any other repeat is refused as a conflict. Stream
+  events that arrive while a fresh window is read are held (2048 at most)
+  and replayed past the sequence the window reaches, so a reply that ends
+  during the read still shows its last text and its turn still ends; more
+  than that reopens the stream from the window.
 
 ## A lingering process is background work, not a bug
 

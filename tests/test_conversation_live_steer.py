@@ -2076,7 +2076,12 @@ const types = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css
         if (!url.pathname.startsWith('/api/')) {
           const file = path.join(ui, url.pathname === '/' ? 'index.html' : url.pathname);
           if (!fs.existsSync(file)) return route.fulfill({status: 404, body: ''});
-          return route.fulfill({status: 200, body: fs.readFileSync(file),
+          let body = fs.readFileSync(file);
+          // The held-event bound, made small so a few events exceed it.
+          if (session.replayLimit && url.pathname === '/app.js')
+            body = String(body).replace('const CHAT_RECONCILE_REPLAY_MAX = 2048;',
+              `const CHAT_RECONCILE_REPLAY_MAX = ${session.replayLimit};`);
+          return route.fulfill({status: 200, body,
             contentType: types[path.extname(file)] || 'application/octet-stream'});
         }
         const api = fixture.phases[session.scenario][phase];
@@ -2103,6 +2108,16 @@ const types = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css
             return await reply(route, 200, {items: api.messages, next_cursor: null});
           if (name === `/conversations/${api.conversation.conversation_id}/transcript`) {
             const cursor = url.searchParams.get('cursor');
+            if (!cursor && session.overtake === phase) {
+              // The stream overtakes this read: the next phase arrives and is
+              // drawn before the read answers with the window it took first.
+              phase += 1;
+              await page.evaluate((events) => window.__emit(events),
+                fixture.phases[session.scenario][phase].events);
+              await page.evaluate(() => new Promise((resolve) =>
+                requestAnimationFrame(() => requestAnimationFrame(resolve))));
+              await new Promise((resolve) => setTimeout(resolve, 100));
+            }
             if (!cursor) return await reply(route, 200, api.fresh);
             if (api.pages[cursor]) return await reply(route, 200, api.pages[cursor]);
             return await reply(route, 422, {error: {code: 'CURSOR_INVALID', message: 'unknown cursor'}});
@@ -2142,13 +2157,29 @@ const types = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css
         } else if (step.emit !== undefined) {
           phase = step.emit;
           // One event at a time with frames drawn between them, as a stream
-          // delivers them: each one is painted before the next arrives.
-          for (const event of fixture.phases[session.scenario][phase].events) {
-            await page.evaluate((events) => window.__emit(events), [event]);
+          // delivers them: each one is painted before the next arrives. A
+          // batch arrives within one frame and is drawn once.
+          const events = fixture.phases[session.scenario][phase].events;
+          for (const group of step.batch ? [events] : events.map((event) => [event])) {
+            await page.evaluate((events) => window.__emit(events), group);
             await page.evaluate(() => new Promise((resolve) =>
               requestAnimationFrame(() => requestAnimationFrame(resolve))));
           }
           await settle(`emit ${phase}`);
+        } else if (step.resume) {
+          // A reopened stream: the server sends every event after the
+          // sequence it was opened from.
+          const url = await page.evaluate(() => window.__streams.at(-1).url);
+          const after = Number(new URL(url, 'http://subfloor.test').searchParams.get('after'));
+          const seen = new Set();
+          for (const event of fixture.phases[session.scenario].flatMap((p) => p.events || [])) {
+            if (event.sequence <= after || seen.has(event.sequence)) continue;
+            seen.add(event.sequence);
+            await page.evaluate((events) => window.__emit(events), [event]);
+            await page.evaluate(() => new Promise((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          }
+          await settle('resume');
         } else if (step.loadOlder) {
           const before = requests.length;
           await page.locator('#fixture-chat .chat-transcript-history').click();
@@ -2168,6 +2199,8 @@ const types = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css
                 node.dataset.itemId || node.className),
               history: history ? history.textContent : null,
               historyError: history ? history.title : null,
+              state: transcript.dataset.conversationState,
+              streams: window.__streams.map((stream) => stream.url),
             };
           }))});
         }
@@ -2430,6 +2463,212 @@ class LiveBrowserTest(LiveSteerCase):
         )
         # The working indicator stays the transcript's tail.
         self.assertIn("chat-working-indicator", checks["read"]["children"][-1])
+
+    def test_a_reply_finished_during_the_window_reload_stays_finished(self) -> None:
+        """Review 639: the reply's last text and its turn's end reach the page
+        while the fresh window the history recovery reads is in flight."""
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "long task")
+        broker = self.start()
+        host = self.running_turn(first)
+        _wake, notice = self.pr_notice(7)
+        followups = [self.prompt(conversation, f"follow-up {n}") for n in range(21)]
+        broker.notify()
+        wait_for(
+            lambda: all(self.steer_state(m) == "delivered" for m in followups),
+            timeout=15,
+            message="every follow-up read",
+        )
+        wait_for(
+            lambda: self.event_types(conversation).count("assistant.delta") == 22,
+            message="host replies",
+        )
+        opened = self.api_phase(conversation, 10**9)
+        opened_cursor = opened["fresh"]["older_cursor"]
+        self.server.finish()
+        self.wait_run_state(host, "succeeded")
+        run = self.running_turn(notice)
+        wait_for(
+            lambda: self.event_types(conversation).count("assistant.delta") == 23,
+            message="the notice's reply begins",
+        )
+        live = self.api_phase(
+            conversation, opened["fresh"]["through_sequence"], [opened_cursor]
+        )
+        self.server.emit("item/agentMessage/delta", {
+            "turnId": self.server.active, "delta": " the notice's final words"})
+        wait_for(
+            lambda: self.event_types(conversation).count("assistant.delta") == 24,
+            message="the notice's last text",
+        )
+        self.server.finish()
+        self.wait_run_state(run, "succeeded")
+        self.assertTrue(broker.wait_idle(3))
+        done = self.api_phase(
+            conversation, live["fresh"]["through_sequence"],
+            [opened_cursor, live["fresh"]["older_cursor"]],
+        )
+        reply = next(
+            i for i in done["fresh"]["items"]
+            if i["kind"] == "assistant" and i["run_id"] == run
+        )
+        self.assertTrue(reply["text"].endswith("the notice's final words"))
+        # The stream then stops: nothing after the overtaking events arrives.
+        results = self.drive(
+            {"notice": [opened, live, done]},
+            [
+                {"name": "overtaken", "scenario": "notice", "overtake": 1, "steps": [
+                    {"emit": 1}, {"loadOlder": "recover"}, {"check": "after"},
+                ]},
+                {"name": "in_order", "scenario": "notice", "steps": [
+                    {"emit": 1}, {"loadOlder": "recover"}, {"emit": 2},
+                    {"check": "after"},
+                ]},
+                # More events than the page holds: the stream resumes from the
+                # window instead.
+                {"name": "overflow", "scenario": "notice", "overtake": 1,
+                 "replayLimit": 1, "steps": [
+                    {"emit": 1}, {"loadOlder": "recover"}, {"check": "resumed"},
+                    {"resume": True}, {"check": "after"},
+                ]},
+            ],
+        )
+        self.evidence("live_browser_reply_overtakes_window", results)
+        for name, session in results.items():
+            self.assertEqual(session["errors"], [], name)
+            checks = {c["label"]: c for c in session["checks"]}
+            check = checks["after"]
+            ids = [item["id"] for item in check["items"]]
+            self.assertEqual(len(ids), len(set(ids)), name)
+            self.assertEqual(ids, self.expected(done), name)
+            self.assertEqual(
+                [c for c in check["children"] if c.startswith(("message:", "run:", "event:"))],
+                ids, name,
+            )
+            texts = {item["id"]: item["text"] for item in check["items"]}
+            self.assertEqual(texts[reply["item_id"]], reply["text"].strip(), name)
+            # The turn ended: the chat is idle and nothing still shows working.
+            self.assertEqual(check["state"], "idle", name)
+            self.assertFalse(
+                any("indicator" in c for c in check["children"]), (name, check["children"])
+            )
+            self.assertIsNone(check["history"], name)
+            # One fresh window for the recovery, and no other read of it.
+            reads = [r for r in session["requests"] if "/transcript" in r]
+            self.assertEqual(len([r for r in reads if "cursor=" not in r]), 1, (name, reads))
+        # Held events are replayed: the stream is never reopened for them.
+        self.assertEqual(len(results["overtaken"]["checks"][-1]["streams"]), 1)
+        streams = {c["label"]: c for c in results["overflow"]["checks"]}["resumed"]["streams"]
+        self.assertEqual(len(streams), 2, streams)
+        self.assertIn(f"after={live['fresh']['through_sequence']}", streams[-1])
+
+    def test_steered_messages_read_together_keep_the_turns_order(self) -> None:
+        """Review 639: messages the turn read in one request move together,
+        among the turn's new items, and stay in the API's order."""
+        self.server.auto_read = False
+        conversation = self.add_conversation()
+        first = self.prompt(conversation, "long task")
+        broker = self.start()
+        host = self.running_turn(first)
+        wait_for(
+            lambda: self.event_types(conversation).count("assistant.delta") == 1,
+            message="first reply persisted",
+        )
+        follows = [self.prompt(conversation, f"follow up {n}") for n in "ABC"]
+        broker.notify()
+        wait_for(
+            lambda: all(self.steer_state(m) == "acknowledged" for m in follows),
+            message="every follow-up acknowledged",
+        )
+        opened = self.api_phase(conversation, 10**9)
+        turn = self.server.active
+        self.server.emit("item/started", {"turnId": turn, "item": {
+            "type": "commandExecution", "id": "cmd-1"}})
+        self.server.emit("item/completed", {"turnId": turn, "item": {
+            "type": "commandExecution", "id": "cmd-1", "status": "completed"}})
+        self.server.emit(
+            "item/agentMessage/delta", {"turnId": turn, "delta": "pre-read tool result"}
+        )
+        wait_for(
+            lambda: self.event_types(conversation).count("assistant.delta") == 2,
+            message="pre-read reply",
+        )
+        pre = self.api_phase(conversation, opened["fresh"]["through_sequence"])
+        # One request reads the two oldest; the third stays queued. New tool
+        # work and a reply follow the read in the same stretch of stream.
+        self.assertEqual(self.server.read_input(2), 2)
+        wait_for(
+            lambda: self.event_types(conversation).count("assistant.delta") == 3,
+            message="post-read reply",
+        )
+        self.server.emit("item/started", {"turnId": turn, "item": {
+            "type": "commandExecution", "id": "cmd-2"}})
+        self.server.emit("item/completed", {"turnId": turn, "item": {
+            "type": "commandExecution", "id": "cmd-2", "status": "completed"}})
+        self.server.emit(
+            "item/agentMessage/delta", {"turnId": turn, "delta": "after the second tool"}
+        )
+        wait_for(
+            lambda: self.event_types(conversation).count("assistant.delta") == 4,
+            message="post-tool reply",
+        )
+        read = self.api_phase(conversation, pre["fresh"]["through_sequence"])
+        steered = [
+            e["message_id"] for e in read["events"] if e["event_type"] == "message.steered"
+        ]
+        self.assertEqual(steered, follows[:2])
+        # The turn reads the third before it completes: it moves at the end.
+        self.server.finish()
+        self.wait_run_state(host, "succeeded")
+        self.assertTrue(broker.wait_idle(3))
+        done = self.api_phase(conversation, read["fresh"]["through_sequence"])
+        self.assertEqual(
+            [e["message_id"] for e in done["events"]
+             if e["event_type"] == "message.steered"],
+            follows[2:],
+        )
+        phases = [opened, pre, read, done]
+        results = self.drive(
+            {"steer": phases},
+            [
+                {"name": name, "scenario": "steer", "lateChatReads": 1500, "steps": [
+                    {"emit": 1}, {"check": "pre"},
+                    {"emit": 2, "batch": batch}, {"check": "read"},
+                    {"lateReads": True}, {"check": "refreshed"},
+                    {"emit": 3, "batch": batch}, {"lateReads": True},
+                    {"check": "completed"},
+                ]}
+                for name, batch in (("one_frame", True), ("separate_frames", False))
+            ],
+        )
+        self.evidence("live_browser_steer_batch", results)
+        for name, session in results.items():
+            self.assertEqual(session["errors"], [], name)
+            for check in session["checks"]:
+                label = (name, check["label"])
+                ids = [i["id"] for i in check["items"]]
+                self.assertEqual(ids, self.expected(phases[check["phase"]]), label)
+                self.assertEqual(
+                    [c for c in check["children"]
+                     if c.startswith(("message:", "run:", "event:"))],
+                    ids, label,
+                )
+            checks = {c["label"]: c for c in session["checks"]}
+            read_ids = [i["id"] for i in checks["read"]["items"]]
+            texts = [i["text"] for i in checks["read"]["items"]]
+            # The reply given before the read stays above both messages it
+            # read; the reply after it follows them.
+            for message in follows[:2]:
+                self.assertLess(
+                    texts.index("pre-read tool result"),
+                    read_ids.index(f"message:{message}"), name,
+                )
+                self.assertGreater(
+                    texts.index("after the second tool"),
+                    read_ids.index(f"message:{message}"), name,
+                )
+            self.assertIn("chat-working-indicator", checks["read"]["children"][-1], name)
+            self.assertEqual(checks["completed"]["state"], "idle", name)
 
     @unittest.skipUnless(shutil.which("node"), "node is required")
     def test_only_a_live_item_is_a_recognised_overlap(self) -> None:
