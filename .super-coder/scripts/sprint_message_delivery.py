@@ -36,9 +36,18 @@ MESSAGE_INTENTS = frozenset(
 )
 REPLY_REQUIRED_INTENTS = frozenset({"question", "blocker", "decision"})
 SYSTEM_IDEMPOTENCY_KEY_PREFIX = "_sc:system:"
-# A wake of run outcomes waits for the receiver's other background dev-kit
-# runs so parallel gates wake once; a hung sibling releases it after this.
-RUN_BATCH_HOLD_SECONDS = 600
+# Results of ordinary background runs (dev-kit hooks and `sc job start`
+# commands) gather per receiver across delivery pulses, so a burst wakes once
+# (decision #497). A batch waits RUN_BATCH_QUIET_SECONDS after its latest
+# result; while a dev-kit result is pending it also waits for the receiver's
+# active background dev-kit runs. A lone job result with nothing else running
+# is not held. RUN_BATCH_CAP_SECONDS after the oldest pending result the first
+# pulse at or after that deadline releases the batch, so arrivals never slide it.
+RUN_BATCH_QUIET_SECONDS = 10
+RUN_BATCH_CAP_SECONDS = 60
+RUN_BATCH_KINDS = ("devkit", "job")
+# A batch header counts outcomes in this order.
+_RUN_STATES = ("done", "failed", "timeout", "killed", "lost")
 # runs.RunStore.terminal keys each outcome run-<id>-terminal. Matching the key
 # keeps delivery free of the runs table on schemas that predate it.
 RUN_OUTCOME_KEY_GLOB = "run-[0-9]*-terminal"
@@ -1081,34 +1090,54 @@ class SprintWakeDeliveryService:
             is not None
         )
 
-    def _awaits_sibling_runs(
+    def _holds_run_batch(
         self, wake_id: int, receiver_shell_id: int, now_value: datetime
     ) -> bool:
-        """Hold a run-outcome-only wake while sibling dev-kit runs are active.
+        """Hold a pending wake made only of ordinary run results (#497).
 
-        Their outcomes coalesce into this pending wake and deliver as one turn.
+        Later results coalesce into it and deliver as one turn. Any other
+        message (an agent completion, a watcher or probe, a PR notice, a
+        direct, force-new, operator or Sprint message) releases it at once.
+        The runs table is read only once every message is a run outcome, so
+        other wakes keep no dependency on its schema.
         """
         held = self.con.execute(
             "SELECT count(*) AS total,"
-            "sum(m.idempotency_key GLOB ?) AS outcomes,"
-            "min(m.created_at) AS oldest FROM sprint_wake_messages wm "
+            "sum(m.idempotency_key GLOB ?) AS outcomes FROM sprint_wake_messages wm "
             "JOIN wake_message m USING (message_id) "
             "WHERE wm.wake_id=? AND m.delivered_at IS NULL",
             (RUN_OUTCOME_KEY_GLOB, wake_id),
         ).fetchone()
         if not held["total"] or held["outcomes"] != held["total"]:
             return False
-        age = (now_value - _parse_stamp(str(held["oldest"]))).total_seconds()
-        if age >= RUN_BATCH_HOLD_SECONDS:
+        results = self.con.execute(
+            "SELECT r.kind,m.created_at FROM sprint_wake_messages wm "
+            "JOIN wake_message m USING (message_id) "
+            "LEFT JOIN runs r ON r.message_id=m.message_id "
+            "WHERE wm.wake_id=? AND m.delivered_at IS NULL",
+            (wake_id,),
+        ).fetchall()
+        if any(row["kind"] not in RUN_BATCH_KINDS for row in results):
             return False
-        return (
-            self.con.execute(
-                "SELECT 1 FROM runs WHERE owner_shell_id=? AND kind='devkit' "
-                "AND foreground=0 AND state IN ('registered','running') LIMIT 1",
+        stamps = [_parse_stamp(str(row["created_at"])) for row in results]
+        if (now_value - min(stamps)).total_seconds() >= RUN_BATCH_CAP_SECONDS:
+            return False
+        active = {
+            str(row[0])
+            for row in self.con.execute(
+                "SELECT DISTINCT kind FROM runs WHERE owner_shell_id=? "
+                "AND kind IN ('devkit','job') AND foreground=0 AND inbox_only=0 "
+                "AND state IN ('registered','running')",
                 (receiver_shell_id,),
-            ).fetchone()
-            is not None
-        )
+            )
+        }
+        devkit = any(row["kind"] == "devkit" for row in results)
+        if devkit and "devkit" in active:
+            return True
+        if devkit or len(results) > 1 or active:
+            quiet = (now_value - max(stamps)).total_seconds()
+            return quiet < RUN_BATCH_QUIET_SECONDS
+        return False
 
     def claim_next(self, owner: str, *, lease_seconds: int = 60) -> WakeLease | None:
         owner = owner.strip()
@@ -1147,7 +1176,7 @@ class SprintWakeDeliveryService:
             row = None
             for candidate in candidates:
                 receiver_shell_id = int(candidate["receiver_shell_id"])
-                if candidate["state"] == "pending" and self._awaits_sibling_runs(
+                if candidate["state"] == "pending" and self._holds_run_batch(
                     int(candidate["wake_id"]), receiver_shell_id, now_value
                 ):
                     continue
@@ -1350,7 +1379,12 @@ class SprintWakeDeliveryService:
                     str(message["declared_type"]) for message in sendable
                 ),
                 prompts=tuple(
-                    self._delivery_prompt(route_sprint_id, route_role, turn)
+                    self._delivery_prompt(
+                        route_sprint_id,
+                        route_role,
+                        turn,
+                        self._run_results_summary(turn),
+                    )
                     for turn in turns
                 ),
                 turn_message_ids=tuple(
@@ -1443,16 +1477,82 @@ class SprintWakeDeliveryService:
             (target, *held),
         )
 
+    def _run_results_summary(self, turn: list[sqlite3.Row]) -> str | None:
+        """A header for a turn of several run outcomes: totals first.
+
+        Built only from the runs' immutable terminal facts, and a receipt only
+        for done or failed runs (attached before their terminal result), so a
+        reclaimed wake renders the same prompt under the same turn keys. Each
+        run's own message still follows in full, as consumption proof needs.
+        """
+        if len(turn) < 2 or not all(message["run_outcome"] for message in turn):
+            return None
+        ids = [int(message["message_id"]) for message in turn]
+        rows = self.con.execute(
+            "SELECT run_id,kind,label,state,exit_code,receipt_json FROM runs "
+            "WHERE message_id IN (" + ",".join("?" for _ in ids) + ") "
+            "ORDER BY message_id",
+            ids,
+        ).fetchall()
+        if len(rows) != len(ids):
+            return None
+        counts = [
+            f"{sum(row['state'] == state for row in rows)} {state}"
+            for state in _RUN_STATES
+            if any(row["state"] == state for row in rows)
+        ]
+        open_runs = [
+            f"run {row['run_id']} {row['state']}" for row in rows if row["state"] != "done"
+        ]
+        lines = [
+            f"Run results: {len(rows)} ({', '.join(counts)}). "
+            + (f"Not done: {', '.join(open_runs)}." if open_runs else "All done.")
+        ]
+        for row in rows:
+            exit_code = "unknown" if row["exit_code"] is None else row["exit_code"]
+            line = (
+                f"- Run {row['run_id']} ({row['kind']}: {row['label']}) "
+                f"{row['state']}; exit={exit_code}"
+            )
+            if row["kind"] == "devkit" and row["state"] in {"done", "failed"}:
+                line += "; " + self._receipt_proof(row["receipt_json"])
+            lines.append(line + ".")
+        lines.append(
+            "Each run's own message follows. Use `sc job status <id>` or "
+            "`sc job tail <id>` only for the runs whose detail you need."
+        )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _receipt_proof(receipt_json: str | None) -> str:
+        if not receipt_json:
+            return "no receipt"
+        receipt = json.loads(receipt_json)
+        proof = (
+            f"receipt: {receipt.get('hook', '?')} exit {receipt.get('exit_status')}"
+            f" in {float(receipt.get('duration_s', 0)):.1f}s"
+        )
+        summary = receipt.get("summary")
+        if isinstance(summary, dict):
+            proof += ", pytest " + ", ".join(
+                f"{summary.get(key)} {key}"
+                for key in ("passed", "failed", "errors", "skipped")
+            )
+        return proof
+
     @staticmethod
     def _delivery_prompt(
         sprint_id: int | None,
         role: str | None,
         messages: list[sqlite3.Row],
+        summary: str | None = None,
     ) -> str:
         if sprint_id is not None and role is not None:
             lead = wake_prompt(int(sprint_id), str(role))
         else:
             lead = "Wake-message delivery. Act on every message below."
+        if summary:
+            lead += "\n\n" + summary
         rendered = []
         for message in messages:
             declared = str(message["declared_type"]).title()

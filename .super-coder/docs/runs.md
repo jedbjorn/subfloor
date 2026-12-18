@@ -52,6 +52,23 @@ receipt evidence blocks only that row with a bounded reason; other delivery
 and runtime heartbeats continue. The supervisor bounds spawn-error text in its
 terminal submission while retaining full local evidence.
 
+Results of ordinary background runs (`sc job start` commands and background
+dev-kit hooks) gather per owner across delivery pulses and arrive as one turn
+(decision #497). A dev-kit result, or two or more pending results, wait until
+10 seconds pass without a new one. A dev-kit result also waits while the
+owner has another active background dev-kit run. A lone job result goes out
+on the next pulse unless another of the owner's jobs or background hooks is
+running; a running one adds only the 10-second grace, never a longer wait.
+The first pulse at least 60 seconds after the oldest pending result releases
+the batch, so later arrivals never push it back. Any other wake for the owner
+releases the batch at once, in arrival order: an agent completion, a watcher
+or probe, a PR notice, a direct or force-new wake, or an operator or Sprint
+message. A batched turn opens with a header: the result count per outcome,
+the runs that did not end `done`, and one line per run with kind, label,
+outcome and exit. A done or failed dev-kit run adds its receipt: hook, exit,
+duration and pytest counts. Each run's own message follows unchanged. A CLI
+recipient's batch still settles in its inbox.
+
 A non-Sprint re-enter wake refused before dispatch with `SHELL_BUSY` retries
 at 15, 60, 180 and 300 seconds. It retains the failed conversation attempts and
 uses stable keys for subsequent attempts of the same completion intent.
