@@ -974,6 +974,19 @@ def cmd_state(args) -> int:
                        chars=len(text))
 
 
+def cmd_title(args) -> int:
+    # Names only an untitled chat, so a retry is harmless.
+    r = _api("POST", "/_sc/mem/title", {"title": args.title}, idempotent=True)
+    if r.get("applied"):
+        summary = f"mem: chat titled '{r['title']}'"
+    elif r.get("reason") == "already titled":
+        summary = f"mem: chat already titled '{r.get('title')}' — left unchanged"
+    else:
+        summary = "mem: no active chat — nothing to title"
+    return _finish_api(summary, applied=bool(r.get("applied")),
+                       title=r.get("title"), conversation_id=r.get("conversation_id"))
+
+
 def _insert_identity(args, kind: str, extra: "dict | None" = None) -> int:
     payload = {"body": _text_arg(args.body, args.body_file, f"{kind} body"),
                "entry_date": args.date or str(date.today()),
@@ -1535,6 +1548,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("text", nargs="?")
     sp.add_argument("--body-file", dest="body_file", metavar="PATH|-", help=body_file_help)
     sp.set_defaults(fn=cmd_state)
+
+    sp = sub.add_parser(
+        "title", help="name your active browser chat (max 35 chars; only an "
+                      "untitled chat takes it)")
+    sp.add_argument("title")
+    sp.set_defaults(fn=cmd_title)
 
     for k, fn in (("seed", cmd_seed), ("lns", cmd_lns)):
         sp = sub.add_parser(k, help=f"add a {k} identity entry")

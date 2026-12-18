@@ -46,7 +46,24 @@ def test_explicit_launch_seat_overrides_inherited_seat(flavor, headless, expecte
         assert "`pending` and exit 75" in block
         assert "sc job status <id>" in block
         assert "Do not schedule in-session timers" in block
+        assert 'sc mem title "' in block and "35 chars max" in block
         assert "your own bounded monitors" not in block
+
+
+@pytest.mark.parametrize("receipt,expected", [
+    ({"applied": True, "title": "Auto chat titles"}, "mem: chat titled 'Auto chat titles'"),
+    ({"applied": False, "reason": "already titled", "title": "FnB name"},
+     "mem: chat already titled 'FnB name' — left unchanged"),
+    ({"applied": False, "reason": "no active chat"}, "mem: no active chat — nothing to title"),
+])
+def test_mem_title_posts_and_reports_the_outcome(receipt, expected):
+    out = io.StringIO()
+    args = mem.build_parser().parse_args(["title", "Auto chat titles"])
+    with mock.patch.object(mem, "_api", return_value=receipt) as api, redirect_stdout(out):
+        assert args.fn(args) == 0
+    api.assert_called_once_with(
+        "POST", "/_sc/mem/title", {"title": "Auto chat titles"}, idempotent=True)
+    assert out.getvalue().splitlines()[0] == expected
 
 
 def test_admin_render_ignores_even_explicit_gui_seat():

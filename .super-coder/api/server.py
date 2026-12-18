@@ -5101,6 +5101,14 @@ class Handler(BaseHTTPRequestHandler):
                 con.commit()
                 return self._send(200, {"ok": True})
 
+            if path == "/_sc/mem/title":
+                try:
+                    receipt = conversation_routes.title_active_chat(
+                        con, sid, body.get("title"))
+                except conversation_routes.ApiError as e:
+                    return self._send(400, {"error": e.message})
+                return self._send(200, receipt)
+
             # The curation stamp (migration 0100). Unconditional by design: a
             # sweep that finds a clean set and retires NOTHING still clears the
             # counter, or the advisory would stand forever on a shell that has
