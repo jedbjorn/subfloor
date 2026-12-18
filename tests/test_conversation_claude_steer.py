@@ -140,19 +140,47 @@ class FakeClaude:
         self.extra_unrecorded = False
         self.extra_requested = threading.Event()
         self.stdin_closed = threading.Event()
+        # Every thread the fake starts, so teardown can join them all.
+        self.threads: list[threading.Thread] = []
+        self._reader = None
         if stdin_pipe:
             read, write = os.pipe()
             self.stdin = os.fdopen(write, "w")
             self._reader = os.fdopen(read, "rb")
-            threading.Thread(target=self._read_stdin, daemon=True).start()
+            self._thread(self._read_stdin)
         else:
             self.stdin = None
             prompt = argv[argv.index("-p") + 1]
             self.trigger = f"argv-{uuid.uuid4()}"
             self.inputs.append((self.trigger, prompt))
-            threading.Thread(
-                target=self._begin, args=(self.trigger, prompt), daemon=True
-            ).start()
+            self._thread(self._begin, self.trigger, prompt)
+
+    def _thread(self, target, *args) -> None:
+        thread = threading.Thread(target=target, args=args, daemon=True)
+        with self.lock:
+            self.threads.append(thread)
+        thread.start()
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """Teardown: end the process, its input and every thread it started.
+
+        The end of input is what a real process's exit gives its reader:
+        the stdin reader sees EOF, so nothing is left blocked on the pipe.
+        """
+        self.exit(-9)
+        if self.stdin is not None:
+            self.stdin.close()
+        while True:
+            with self.lock:
+                running = [thread for thread in self.threads if thread.is_alive()]
+            if not running:
+                break
+            for thread in running:
+                thread.join(timeout)
+                if thread.is_alive():
+                    raise AssertionError(f"fake Claude thread {thread.name} did not end")
+        if self._reader is not None:
+            self._reader.close()
 
     # ── process surface ─────────────────────────────────────────────────
 
@@ -212,9 +240,9 @@ class FakeClaude:
                     self.queued.append((ref, text))
                 idle = self.phase == "idle"
             if first:
-                threading.Thread(target=self._begin, args=(ref, text), daemon=True).start()
+                self._thread(self._begin, ref, text)
             elif idle:
-                threading.Thread(target=self._extra_turns, daemon=True).start()
+                self._thread(self._extra_turns)
         with self.lock:
             self.eof = True
             idle = self.phase == "idle"
@@ -1292,9 +1320,10 @@ class AdapterSteerTest(unittest.TestCase):
         self.build = VERIFIED
 
     def tearDown(self) -> None:
+        # Before the directory goes: a launch's own startup may still be
+        # writing its transcript.
         for native in self.runner.processes:
-            if native.returncode is None:
-                native.exit(-9)
+            native.shutdown()
         self.tmp.cleanup()
 
     def adapter(self) -> ClaudeAdapter:
