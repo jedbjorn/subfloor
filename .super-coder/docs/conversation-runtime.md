@@ -97,8 +97,8 @@ no `live_steering` capability and keep the queue.
   never by text: an engine turn whose every wake fact is a `notification`
   keyed `pr-transition:` by the PR watcher. It stays queued until the turn
   ends (#458) and is passed over, so the operator message or job result
-  behind it still joins the running turn. At the boundary the notices run in
-  their own order, each once. Every other message that may not join (a
+  behind it still joins the running turn, however many notices wait. At the
+  boundary the notices run in their own order, each once. Every other message that may not join (a
   manual compact request, a message refused or returned before, a delivery
   in doubt, any other wake) holds every later one back, so order is kept.
 - **Accepted is not read.** Codex answers `turn/steer` as soon as it queues
@@ -140,11 +140,20 @@ no `live_steering` capability and keep the queue.
   the run's finish.
 - **Close.** Close cancels every queued message, held steers included, at
   once; nothing the turn later reads or leaves unread is revived.
+- **Busy writers.** The worker keeps what it proved (read or unread) for
+  each steer until the run ends. A write lost to a busy SQLite writer is
+  applied in the transaction that ends the run, so a proof never turns into
+  a failure, a lost return or a blocked wake.
 - **Wake receipts.** A job result's wake is consumed by the run whose turn
   read it, recorded in the same transaction that ends that run.
 - **Transcript pages.** A reply belongs to the latest user message before it
   in its run (the trigger or a steered message) and appears on that message's
-  page, so a long steered turn's replies are on exactly one page each.
+  page, so a long steered turn's replies are on exactly one page each. Pages
+  stay by message id. A prompt older than the default page's oldest one but
+  run after it (a notice that waited while later messages joined the turn)
+  is shown on the default page with its replies. The cursor names that run
+  range, so older pages leave it out. A `message.steer.failed` line stays
+  with its message whatever page the run it was sent into is on.
 
 ## A lingering process is background work, not a bug
 
