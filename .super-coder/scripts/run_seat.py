@@ -24,6 +24,9 @@ GUI_SEAT = """## SEAT — GUI
 The engine launched you into a browser chat (or a headless `./sc run`). The
 FnB reads your replies in the web UI, and each turn ends when you stop.
 
+- **Chat title.** On a chat's first prompt, name it with
+  `sc mem title "<what this chat is about, 35 chars max>"`. An untitled
+  chat takes the name; a titled one keeps its title.
 - **Background work.** Native background tasks and subagents die when your
   turn ends. Run long work with `sc job start`, subagents with `sc job agent`
   (`delegation` skill), and bounded waits with `sc job start --until`,

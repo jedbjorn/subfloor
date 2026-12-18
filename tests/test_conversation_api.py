@@ -3255,6 +3255,62 @@ class ConversationResourceTest(ConversationApiCase):
         self.assertEqual(event["event_type"], "run.interrupt.requested")
 
 
+class ShellChatTitleTest(ConversationApiCase):
+    """`sc mem title`: a shell names its own untitled active chat."""
+
+    def title(self, shell_id: int, value) -> dict:
+        con = conversation_routes._db()
+        try:
+            return conversation_routes.title_active_chat(con, shell_id, value)
+        finally:
+            con.close()
+
+    def test_untitled_active_chat_takes_the_name_once(self) -> None:
+        created = self.create()
+        conversation_id = created["conversation_id"]
+        receipt = self.title(1, "  Auto chat titles  ")
+        self.assertEqual(receipt, {
+            "applied": True, "conversation_id": conversation_id,
+            "title": "Auto chat titles",
+        })
+        status, _, current = self.request(
+            "GET", f"/api/conversations/{conversation_id}")
+        self.assertEqual(status, 200, current)
+        self.assertEqual(current["title"], "Auto chat titles")
+        self.assertEqual(current["version"], created["version"] + 1)
+        with closing(self.connect()) as con:
+            event = con.execute(
+                "SELECT event_type,payload FROM conversation_events "
+                "WHERE conversation_id=? ORDER BY sequence DESC LIMIT 1",
+                (conversation_id,),
+            ).fetchone()
+        self.assertEqual(event["event_type"], "conversation.renamed")
+        self.assertEqual(json.loads(event["payload"]), {"title": "Auto chat titles"})
+
+        again = self.title(1, "Something else")
+        self.assertFalse(again["applied"])
+        self.assertEqual(again["reason"], "already titled")
+        self.assertEqual(again["title"], "Auto chat titles")
+
+    def test_operator_title_stands(self) -> None:
+        self.create(title="FnB named this")
+        receipt = self.title(1, "Shell guess")
+        self.assertFalse(receipt["applied"])
+        self.assertEqual(receipt["title"], "FnB named this")
+
+    def test_no_active_chat_is_a_reported_no_op(self) -> None:
+        self.create()
+        self.assertEqual(self.title(2, "Review chat"),
+                         {"applied": False, "reason": "no active chat"})
+
+    def test_title_is_nonblank_and_capped(self) -> None:
+        self.create()
+        for bad in ("", "   ", None, "x" * 36):
+            with self.assertRaises(conversation_routes.ApiError):
+                self.title(1, bad)
+        self.assertTrue(self.title(1, "x" * 35)["applied"])
+
+
 class ConversationMessageOrderTest(ConversationApiCase):
     def seed_messages(self, count: int = 105) -> tuple[str, list[int]]:
         with closing(self.connect()) as con:

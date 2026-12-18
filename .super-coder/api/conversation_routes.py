@@ -1880,6 +1880,41 @@ def _list_conversations(con, operator: dict, query):
     )
 
 
+SHELL_TITLE_MAX = 35
+
+
+def title_active_chat(con, shell_id: int, title) -> dict:
+    """Name a shell's active chat from inside it (`sc mem title`).
+
+    Only an untitled chat takes the name, so a title the FnB or the engine
+    already set always stands; a repeat call is a reported no-op.
+    """
+    title = _nonblank(title, "title", maximum=SHELL_TITLE_MAX)
+    with db_driver.write_transaction(con, "conversation.shell_title"):
+        active = active_chat_registry.get(con, shell_id)
+        if active is None:
+            return {"applied": False, "reason": "no active chat"}
+        changed = con.execute(
+            "UPDATE conversations SET version=version+1,title=? "
+            "WHERE conversation_id=? AND (title IS NULL OR trim(title)='')",
+            (title, active.chat_id),
+        ).rowcount
+        if changed != 1:
+            current = con.execute(
+                "SELECT title FROM conversations WHERE conversation_id=?",
+                (active.chat_id,),
+            ).fetchone()["title"]
+            return {
+                "applied": False,
+                "reason": "already titled",
+                "conversation_id": active.chat_id,
+                "title": current,
+            }
+        _append_event(con, active.chat_id, "conversation.renamed", {"title": title})
+    conversation_events.notify(active.chat_id)
+    return {"applied": True, "conversation_id": active.chat_id, "title": title}
+
+
 def _patch_conversation(con, operator: dict, conversation_id: str, body: dict):
     _only_fields(body, {"version", "title", "state", "starred"})
     if "version" not in body:
