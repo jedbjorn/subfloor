@@ -3468,7 +3468,7 @@ async function renderDependencies(root) {
       "No dependencies declared in tracked package.json, requirements.txt, pyproject.toml, go.mod or Cargo.toml files."));
   } else if (!d.dependencies.length) {
     root.append(el("div", { className: "card muted" },
-      "No dependencies could be read: every manifest found is listed under Unread manifests."));
+      "No dependencies could be read. See Unread manifests for details."));
   }
   const bySource = new Map();
   for (const dep of d.dependencies) {

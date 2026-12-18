@@ -324,6 +324,9 @@ class DependenciesViewTest(unittest.TestCase):
             "thrown": "HTTP 500",
             "empty": empty,
             "unreadable": {**empty, "problems": [bad]},
+            "mixed_empty": {**empty, "manifests": ["package.json"],
+                            "problems": [{"source_file": "src/package.json",
+                                          "problem": "invalid JSON"}]},
             "partial": {**empty, "manifests": ["web/package.json"],
                         "dependencies": [dep], "problems": [bad]},
         })
@@ -348,6 +351,18 @@ class DependenciesViewTest(unittest.TestCase):
         self.assertIn("No dependencies could be read", shown["unreadable"])
         self.assertNotIn("No dependencies declared", shown["unreadable"])
         self.assertIn("Unread manifests (1)", shown["unreadable"])
+
+        # One manifest read with no rows, one unreadable: the message must not
+        # claim every manifest failed.
+        mixed = shown["mixed_empty"]
+        self.assertIn("Dependencies (0)", mixed)
+        self.assertIn("manifests|1", mixed)
+        self.assertIn("unread|1", mixed)
+        self.assertIn("No dependencies could be read. See Unread manifests for details.", mixed)
+        self.assertIn("Unread manifests (1)|src/package.json — invalid JSON", mixed)
+        self.assertNotIn("every manifest", mixed)
+        self.assertNotIn("No dependencies declared", mixed)
+        self.assertNotIn("unavailable", mixed)
 
         self.assertIn("Dependencies (1)", shown["partial"])
         self.assertIn("web/package.json (1)", shown["partial"])
