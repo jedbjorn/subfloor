@@ -43,6 +43,7 @@ jobs:
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/venv/bin/pip" install pytest -r requirements.txt
           npm install --global opencode-ai@1.18.9
+          npm install --prefix .super-coder/browser --ignore-scripts --no-audit --no-fund --package-lock=false
       - name: Run Python 3.14 host contract
         run: >-
           python -m unittest -v
