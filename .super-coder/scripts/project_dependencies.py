@@ -8,8 +8,10 @@ project currently tracks in git and returns the rows.
 Scope and safety:
 
 * The project is the declared ``work_repo`` of an external-work install, else
-  the home repo. A declared but missing work repo is reported, never swapped
-  for the home repo.
+  the home repo. A declared work repo this process cannot reach is reported,
+  never swapped for the home repo. Inside the Docker sandbox (``SC_SANDBOX``)
+  only mounted paths are reachable, so the report says the sandbox cannot see
+  the path rather than that it does not exist.
 * Only git-tracked files named like a supported manifest are read, at any
   depth (``web/package.json`` counts).
 * A manifest that is a symlink, or that resolves outside the project, is
@@ -133,7 +135,16 @@ def project_root() -> tuple[Path | None, str | None]:
         return REPO_ROOT, None
     root = Path(declared)
     if not root.is_dir():
-        return None, f"declared work repo {declared} is not a directory"
+        if os.environ.get("SC_SANDBOX"):
+            # The API server runs inside the Docker sandbox here, so a path
+            # that is missing for it may still exist on the host. Say what
+            # this process can see, never that the host path is absent.
+            return None, (
+                f"configured work repo {declared} is not accessible from inside "
+                "the Docker sandbox. The sandbox reads only the paths mounted "
+                "into it; a separate repository can exist on the host and still "
+                "sit outside those mounts.")
+        return None, f"configured work repo {declared} is not an accessible directory here"
     return root, None
 
 

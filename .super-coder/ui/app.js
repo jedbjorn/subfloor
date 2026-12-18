@@ -3437,22 +3437,38 @@ async function openWebSearchModal(onChange) {
 }
 
 // ── Dependencies (read from the project's tracked manifests per request) ────
+// A failed scan shows why it failed, never zero counts: "Dependencies (0)"
+// would read as an empty project. Nothing falls back to another repository.
+function dependenciesUnavailable(root, reason, project) {
+  const c = el("div", { className: "card" });
+  c.append(el("h2", {}, "Dependencies unavailable"));
+  if (project) c.append(el("div", { className: "grid2" },
+    el("span", { className: "k" }, "project"), el("span", { className: "muted" }, project)));
+  c.append(el("div", { className: "muted" }, reason));
+  root.replaceChildren(c);
+}
+
 async function renderDependencies(root) {
-  const d = await api("/dependencies");
+  let d;
+  try { d = await api("/dependencies"); }
+  catch (e) { dependenciesUnavailable(root, "The dependency scan failed: " + e.message); return; }
+  if (d.error) { dependenciesUnavailable(root, d.error, d.root); return; }
   root.replaceChildren();
   const head = el("div", { className: "card" });
   head.append(el("h2", {}, `Dependencies (${d.dependencies.length})`));
-  head.append(el("div", { className: "grid2" },
-    el("span", { className: "k" }, "project"), el("span", { className: "muted" }, d.root || "—"),
-    el("span", { className: "k" }, "manifests"), el("span", {}, String(d.manifests.length))));
+  const facts = [
+    el("span", { className: "k" }, "project"), el("span", { className: "muted" }, d.root),
+    el("span", { className: "k" }, "manifests"), el("span", {}, String(d.manifests.length))];
+  if (d.problems.length) facts.push(
+    el("span", { className: "k" }, "unread"), el("span", {}, String(d.problems.length)));
+  head.append(el("div", { className: "grid2" }, ...facts));
   root.append(head);
-  if (d.error) {
-    root.append(el("div", { className: "card muted" }, d.error));
-    return;
-  }
   if (!d.dependencies.length && !d.problems.length) {
     root.append(el("div", { className: "card muted" },
       "No dependencies declared in tracked package.json, requirements.txt, pyproject.toml, go.mod or Cargo.toml files."));
+  } else if (!d.dependencies.length) {
+    root.append(el("div", { className: "card muted" },
+      "No dependencies could be read: every manifest found is listed under Unread manifests."));
   }
   const bySource = new Map();
   for (const dep of d.dependencies) {

@@ -2,7 +2,9 @@
 """The GUI Dependencies list: read on demand from tracked manifests, no map."""
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -215,6 +217,151 @@ class ProjectRootTest(unittest.TestCase):
     def test_home_repo_without_a_work_repo(self):
         with mock.patch.object(install, "work_repo", return_value=None):
             self.assertEqual(deps.project_root(), (deps.REPO_ROOT, None))
+
+    def test_work_repo_outside_the_sandbox_mounts_is_named_not_called_missing(self):
+        # A separate repo can exist on the host yet be invisible to an API
+        # server in the Docker sandbox. Report what the sandbox can see.
+        host_only = "/srv/host-only/work-repo"
+        with mock.patch.dict(os.environ, {"SC_SANDBOX": "1"}), \
+                mock.patch.object(install, "work_repo", return_value=host_only):
+            payload = deps.scan()
+        self.assertIsNone(payload["root"])
+        self.assertEqual((payload["dependencies"], payload["manifests"],
+                          payload["problems"]), ([], [], []))
+        error = payload["error"]
+        self.assertIn(host_only, error)
+        self.assertIn("not accessible from inside the Docker sandbox", error)
+        self.assertIn("outside those mounts", error)
+        for claim in ("does not exist", "not a directory", "missing"):
+            self.assertNotIn(claim, error)
+
+    def test_unreachable_work_repo_on_the_host_names_the_path(self):
+        env = {k: v for k, v in os.environ.items() if k != "SC_SANDBOX"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(install, "work_repo",
+                                  return_value="/nonexistent/work-repo"):
+            payload = deps.scan()
+        self.assertIsNone(payload["root"])
+        self.assertEqual(payload["error"], "configured work repo "
+                         "/nonexistent/work-repo is not an accessible directory here")
+
+    def test_a_mounted_work_repo_still_reads_in_the_sandbox(self):
+        with tempfile.TemporaryDirectory() as raw:
+            project = make_repo(Path(raw) / "project",
+                                {"package.json": '{"dependencies":{"mounted":"1"}}'})
+            with mock.patch.dict(os.environ, {"SC_SANDBOX": "1"}), \
+                    mock.patch.object(install, "work_repo", return_value=str(project)):
+                payload = deps.scan()
+        self.assertIsNone(payload["error"])
+        self.assertEqual(payload["root"], str(project))
+        self.assertEqual({d["name"] for d in payload["dependencies"]}, {"mounted"})
+
+
+def ui_slice() -> str:
+    app = (ENGINE / "ui" / "app.js").read_text()
+    return (app[app.index("const el ="):app.index("const esc =")]
+            + app[app.index("function dependenciesUnavailable"):app.index("// ── Worktrees")])
+
+
+UI_HARNESS = r"""
+class FakeElement {
+  constructor(tag) { this.tagName = tag; this.nodeType = 1; this.children = []; this.className = ""; }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = [...nodes]; }
+  get textContent() {
+    return this.children.map((c) => c.nodeType === 3 ? c.textContent : c.textContent).join("|");
+  }
+}
+globalThis.document = {
+  createElement: (tag) => new FakeElement(tag),
+  createTextNode: (text) => ({ nodeType: 3, textContent: String(text ?? "") }),
+};
+let RESPONSE;
+async function api() {
+  if (RESPONSE instanceof Error) throw RESPONSE;
+  return RESPONSE;
+}
+(async () => {
+  const out = {};
+  for (const [name, response] of Object.entries(CASES)) {
+    RESPONSE = name === "thrown" ? new Error(response) : response;
+    const root = new FakeElement("div");
+    root.append(new FakeElement("p"));   // stale content must not survive
+    await renderDependencies(root);
+    out[name] = root.textContent;
+  }
+  console.log(JSON.stringify(out));
+})().catch((error) => { console.error(error.stack || error); process.exit(1); });
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class DependenciesViewTest(unittest.TestCase):
+    """The GUI never shows a failed scan as an empty project."""
+
+    def render(self, cases: dict) -> dict:
+        script = (ui_slice() + f"const CASES = {json.dumps(cases)};\n"
+                  + UI_HARNESS)
+        proc = subprocess.run(["node", "-e", script], text=True,
+                              capture_output=True, check=False, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def test_failed_scans_say_unavailable_and_successes_stay_distinct(self):
+        sandbox_error = ("configured work repo /srv/host-only/work-repo is not "
+                         "accessible from inside the Docker sandbox. The sandbox "
+                         "reads only the paths mounted into it; a separate "
+                         "repository can exist on the host and still sit outside "
+                         "those mounts.")
+        empty = {"root": "/repo", "dependencies": [], "manifests": [],
+                 "problems": [], "error": None, "truncated": False}
+        dep = {"manager": "npm", "name": "left-pad", "version": "1",
+               "kind": "runtime", "source_file": "web/package.json"}
+        bad = {"source_file": "pyproject.toml", "problem": "invalid TOML"}
+        shown = self.render({
+            "sandbox": {**empty, "root": None, "error": sandbox_error},
+            "listing": {**empty, "root": "/srv/work", "error": "cannot list tracked files: boom"},
+            "thrown": "HTTP 500",
+            "empty": empty,
+            "unreadable": {**empty, "problems": [bad]},
+            "partial": {**empty, "manifests": ["web/package.json"],
+                        "dependencies": [dep], "problems": [bad]},
+        })
+        for name in ("sandbox", "listing", "thrown"):
+            with self.subTest(case=name):
+                text = shown[name]
+                self.assertTrue(text.startswith("Dependencies unavailable"), text)
+                self.assertNotIn("Dependencies (", text)
+                self.assertNotIn("manifests", text)
+                self.assertNotIn("No dependencies declared", text)
+        self.assertIn(sandbox_error, shown["sandbox"])
+        self.assertNotIn("project", shown["sandbox"])      # no other repo offered
+        self.assertIn("project|/srv/work", shown["listing"])
+        self.assertIn("The dependency scan failed: HTTP 500", shown["thrown"])
+
+        self.assertIn("Dependencies (0)", shown["empty"])
+        self.assertIn("manifests|0", shown["empty"])
+        self.assertIn("No dependencies declared", shown["empty"])
+        self.assertNotIn("unavailable", shown["empty"])
+
+        self.assertIn("unread|1", shown["unreadable"])
+        self.assertIn("No dependencies could be read", shown["unreadable"])
+        self.assertNotIn("No dependencies declared", shown["unreadable"])
+        self.assertIn("Unread manifests (1)", shown["unreadable"])
+
+        self.assertIn("Dependencies (1)", shown["partial"])
+        self.assertIn("web/package.json (1)", shown["partial"])
+        self.assertIn("Unread manifests (1)", shown["partial"])
+        self.assertNotIn("No dependencies", shown["partial"])
+
+
+class DependenciesDocsTest(unittest.TestCase):
+    def test_docs_state_the_visibility_requirement(self):
+        readme = (ROOT / "docs" / "README.md").read_text()
+        api_doc = (ENGINE / "docs" / "http-api.md").read_text()
+        self.assertIn("the repository has to be inside the sandbox's mounts", readme)
+        self.assertIn("It never falls back to another repository.", readme)
+        self.assertIn("outside the Docker sandbox's mounts", api_doc)
 
 
 if __name__ == "__main__":
