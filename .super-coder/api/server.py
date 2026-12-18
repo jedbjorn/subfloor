@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -278,9 +279,17 @@ _LOCAL_FILE_CSP = (
     "frame-ancestors 'none'")
 
 
-def _resolve_local_file(raw: str) -> tuple:
-    """`(Path, content-type)` for one decoded absolute path, or
-    `(None, <the gate that said no>)`."""
+def _read_local_file(raw: str) -> tuple:
+    """`(bytes, content-type)` for one decoded absolute path, or
+    `(None, <the gate that said no>)`.
+
+    The containment check and the read must be about the SAME file: a check
+    on the path followed by a plain open lets a directory be swapped for a
+    symlink out of the root in between. So the read walks down from the root
+    one component at a time with `O_NOFOLLOW` — the resolved path has no
+    symlinks left, so meeting one means the tree changed under us — and the
+    type and size are taken from the open descriptor, with a bounded read.
+    """
     if not raw.startswith("/"):
         return None, "not an absolute path"
     root = os.path.realpath(REPO_ROOT)
@@ -290,18 +299,36 @@ def _resolve_local_file(raw: str) -> tuple:
         return None, "unresolvable path"
     if not resolved.startswith(root + os.sep):
         return None, "outside the Subfloor directory"
-    candidate = Path(resolved)
-    ctype = _LOCAL_FILE_TYPES.get(candidate.suffix.lower())
+    ctype = _LOCAL_FILE_TYPES.get(Path(resolved).suffix.lower())
     if ctype is None:
         return None, "file type not served (html, images, video, pdf only)"
+    parts = resolved[len(root) + 1:].split(os.sep)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = -1
     try:
-        if not candidate.is_file():
+        fd = os.open(root, flags | os.O_DIRECTORY)
+        for i, part in enumerate(parts):
+            last = i == len(parts) - 1
+            nxt = os.open(part, flags | (os.O_NONBLOCK if last else os.O_DIRECTORY),
+                          dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             return None, "no such file on the API server's filesystem"
-        if candidate.stat().st_size > _LOCAL_FILE_MAX_BYTES:
+        if info.st_size > _LOCAL_FILE_MAX_BYTES:
             return None, "file larger than 256 MiB"
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(_LOCAL_FILE_MAX_BYTES + 1)
     except (OSError, ValueError):
-        return None, "unresolvable path"
-    return candidate, ctype
+        return None, "no such file on the API server's filesystem"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > _LOCAL_FILE_MAX_BYTES:
+        return None, "file larger than 256 MiB"
+    return data, ctype
 
 # The localhost authorities for the socket sources in the CSP below. No
 # `[::1]`: a CSP host-source has no grammar for a bracketed IPv6 literal, so
@@ -5830,11 +5857,11 @@ class Handler(BaseHTTPRequestHandler):
         """GET one on-disk file a shell linked in chat (`_LOCAL_FILE_TYPES`).
         The path after the prefix is absolute, so a page's relative links
         resolve to its sibling files through this same route."""
-        hit, ctype_or_reason = _resolve_local_file(
+        data, ctype_or_reason = _read_local_file(
             unquote(path[len("/api/local-file"):]))
-        if hit is None:
+        if data is None:
             return self._send(404, ctype_or_reason, "text/plain")
-        return self._send(200, hit.read_bytes(), ctype_or_reason, headers={
+        return self._send(200, data, ctype_or_reason, headers={
             "Cache-Control": "no-store",
             "Content-Security-Policy": _LOCAL_FILE_CSP,
             "X-Content-Type-Options": "nosniff",

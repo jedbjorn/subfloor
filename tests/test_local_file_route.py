@@ -9,6 +9,7 @@ Run:
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from unittest import mock
@@ -132,3 +133,42 @@ class LocalFileRouteTest(ServedAssetTestCase):
         status, _, body = self.get(self.url(self.files / "shot.png"))
         self.assertEqual(status, 404)
         self.assertNotIn(b"CANARY", body)
+
+    # -- check and read are about the same file ------------------------------
+
+    def test_a_directory_swapped_for_a_symlink_after_the_check_is_refused(self):
+        """The race: the path is resolved and found inside the root, then a
+        directory on it is replaced by a symlink out before the read. Stand
+        in for the swap by having resolution see the pre-swap tree."""
+        (self.outside / "report.html").write_text(CANARY)
+        (self.root / "swapped").symlink_to(self.outside)
+        real = os.path.realpath
+        pre_swap = str(self.root / "swapped" / "report.html")
+
+        def stale(p):
+            return pre_swap if os.fspath(p) == pre_swap else real(p)
+
+        with mock.patch.object(server.os.path, "realpath", side_effect=stale):
+            data, reason = server._read_local_file(pre_swap)
+        self.assertIsNone(data)
+        self.assertNotIn("CANARY", reason)
+
+    def test_a_file_that_grows_past_the_cap_after_the_check_is_refused(self):
+        (self.files / "rec.mp4").write_bytes(b"0123456789")
+        real = os.fstat
+
+        def small(fd):
+            st = list(real(fd))
+            st[6] = 1  # st_size as it was when checked
+            return os.stat_result(st)
+
+        with mock.patch.object(server, "_LOCAL_FILE_MAX_BYTES", 5), \
+                mock.patch.object(server.os, "fstat", side_effect=small):
+            data, reason = server._read_local_file(str(self.files / "rec.mp4"))
+        self.assertIsNone(data)
+        self.assertEqual(reason, "file larger than 256 MiB")
+
+    def test_a_fifo_is_refused_without_blocking(self):
+        os.mkfifo(self.files / "pipe.mp4")
+        data, _ = server._read_local_file(str(self.files / "pipe.mp4"))
+        self.assertIsNone(data)

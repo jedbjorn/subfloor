@@ -39,32 +39,38 @@ const UNLINKED = "— unlinked —";
 const unlinkedLast = (entries) =>
   entries.sort((a, b) => (a[0] === UNLINKED ? 1 : 0) - (b[0] === UNLINKED ? 1 : 0));
 
-// A link or image a shell wrote to a file on disk — `file:///abs/path` or a
-// bare `/abs/path` — becomes the server's `/api/local-file/<abs path>` route:
-// a browser will not follow `file://` from an http page, and a bare path
-// would hit this server's own routes. The engine's routes and protocol-
-// relative URLs are left alone; anything else is returned unchanged.
+// A link or image a shell wrote to a page, picture, video or PDF on disk —
+// `file:///abs/path` or `/dir/abs/path` — becomes the server's
+// `/api/local-file/<abs path>` route (decision #498): a browser will not follow
+// `file://` from an http page, and a bare path would hit this server's own
+// routes. Only the suffixes that route serves are rewritten (keep this list in
+// step with `_LOCAL_FILE_TYPES` in api/server.py), so a code citation such as
+// `/repo/app.py:42` still reaches the chat source viewer. A root-relative path
+// needs a directory, which leaves the engine's own `/index.html` alone; a
+// `#fragment` or `?query` rides along unencoded.
+const LOCAL_FILE_SUFFIX = /\.(html?|png|jpe?g|gif|webp|avif|svg|mp4|webm|mov|pdf)$/i;
 const ENGINE_PATH = /^\/(api|_sc|vendor)(\/|$)/;
 function localFileHref(href) {
-  let path;
-  if (/^file:\/\//i.test(href)) path = href.replace(/^file:\/\/(localhost)?/i, "");
-  else if (href.startsWith("/") && !href.startsWith("//") && !ENGINE_PATH.test(href)) path = href;
-  else return href;
+  const tailAt = href.search(/[?#]/);
+  let path = tailAt < 0 ? href : href.slice(0, tailAt);
+  const tail = tailAt < 0 ? "" : href.slice(tailAt);
+  if (/^file:\/\//i.test(path)) path = path.replace(/^file:\/\/(localhost)?/i, "");
+  else if (!/^\/[^/]+\/./.test(path) || ENGINE_PATH.test(path)) return href;
   try { path = decodeURIComponent(path); } catch { /* keep it as written */ }
-  return "/api/local-file" + path.split("/").map(encodeURIComponent).join("/");
+  if (!path.startsWith("/") || !LOCAL_FILE_SUFFIX.test(path)) return href;
+  return "/api/local-file" + path.split("/").map(encodeURIComponent).join("/") + tail;
 }
 
 // Markdown → sanitized HTML via the vendored marked + DOMPurify (the same
-// pipeline as dos-arch's MarkdownBlock). Every link but an in-app `#` anchor
-// opens in a new tab with rel=noopener; the hook is global to the DOMPurify
-// singleton, so it is registered exactly once.
+// pipeline as dos-arch's MarkdownBlock). The hooks are global to the DOMPurify
+// singleton, so they are registered exactly once. Disk links are rewritten
+// before DOMPurify validates the URL (it drops `file:`), which covers raw HTML
+// `<a>`/`<img>` as well as markdown. Every link but an in-app `#` anchor opens
+// in a new tab with rel=noopener.
 marked.setOptions({ gfm: true, breaks: true });
-marked.use({
-  walkTokens(token) {
-    if ((token.type === "link" || token.type === "image") && token.href) {
-      token.href = localFileHref(token.href);
-    }
-  },
+DOMPurify.addHook("uponSanitizeAttribute", (_node, data) => {
+  if (data.attrName === "href" || data.attrName === "src")
+    data.attrValue = localFileHref(data.attrValue);
 });
 DOMPurify.addHook("afterSanitizeAttributes", (node) => {
   if (node.tagName !== "A" || !node.hasAttribute("href")) return;
@@ -5982,8 +5988,8 @@ function chatCollapseOtherReasoning(disclosure) {
 
 function chatLocalFileTarget(anchor) {
   const href = anchor.getAttribute("href") || "";
-  if (!href.startsWith("/") || href.startsWith("//") || /[?#]/.test(href))
-    return null;
+  if (!href.startsWith("/") || href.startsWith("//") || /[?#]/.test(href)
+    || href.startsWith("/api/")) return null;
   let decoded;
   try { decoded = decodeURIComponent(href); } catch { return null; }
   const cited = decoded.match(/^(.*?):([1-9]\d*)(?::([1-9]\d*))?$/);
