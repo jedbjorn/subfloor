@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -241,6 +242,93 @@ def _resolve_vendor(rel: str) -> tuple:
         # loud, not a 404 claiming it was never there.
         return None, "unresolvable path"
     return candidate, ctype
+
+
+# On-disk files a shell links in chat (`/api/local-file/<absolute path>`): the
+# browser will not follow a `file://` link from an http page, so the GUI
+# rewrites those links to this route. Two gates, both on the RESOLVED path so a
+# symlink cannot launder its target (decision #499): the file must sit inside
+# the directory this Subfloor runs from (`REPO_ROOT` — the checkout, its
+# worktrees and state), and its suffix must be something a shell shows the
+# operator (pages, pictures, video, PDF), never configs, keys or text that may
+# hold secrets. The body is buffered by the transport, hence the size cap.
+_LOCAL_FILE_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+    ".svg": "image/svg+xml",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".pdf": "application/pdf",
+}
+_LOCAL_FILE_MAX_BYTES = 256 * 1024 * 1024
+# Same-origin script is operator-equivalent (spec #26), and these files are not
+# the engine's: a page renders with its own images and styles, but no script
+# runs, nothing posts, and it cannot be framed. A script-driven report shows
+# its static markup only.
+_LOCAL_FILE_CSP = (
+    "default-src 'self' data: blob: https:; script-src 'none'; "
+    "style-src 'self' 'unsafe-inline' data: https:; object-src 'none'; "
+    "connect-src 'none'; form-action 'none'; base-uri 'none'; "
+    "frame-ancestors 'none'")
+
+
+def _read_local_file(raw: str) -> tuple:
+    """`(bytes, content-type)` for one decoded absolute path, or
+    `(None, <the gate that said no>)`.
+
+    The containment check and the read must be about the SAME file: a check
+    on the path followed by a plain open lets a directory be swapped for a
+    symlink out of the root in between. So the read walks down from the root
+    one component at a time with `O_NOFOLLOW` — the resolved path has no
+    symlinks left, so meeting one means the tree changed under us — and the
+    type and size are taken from the open descriptor, with a bounded read.
+    """
+    if not raw.startswith("/"):
+        return None, "not an absolute path"
+    root = os.path.realpath(REPO_ROOT)
+    try:
+        resolved = os.path.realpath(raw)
+    except (OSError, ValueError):
+        return None, "unresolvable path"
+    if not resolved.startswith(root + os.sep):
+        return None, "outside the Subfloor directory"
+    ctype = _LOCAL_FILE_TYPES.get(Path(resolved).suffix.lower())
+    if ctype is None:
+        return None, "file type not served (html, images, video, pdf only)"
+    parts = resolved[len(root) + 1:].split(os.sep)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = -1
+    try:
+        fd = os.open(root, flags | os.O_DIRECTORY)
+        for i, part in enumerate(parts):
+            last = i == len(parts) - 1
+            nxt = os.open(part, flags | (os.O_NONBLOCK if last else os.O_DIRECTORY),
+                          dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None, "no such file on the API server's filesystem"
+        if info.st_size > _LOCAL_FILE_MAX_BYTES:
+            return None, "file larger than 256 MiB"
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(_LOCAL_FILE_MAX_BYTES + 1)
+    except (OSError, ValueError):
+        return None, "no such file on the API server's filesystem"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > _LOCAL_FILE_MAX_BYTES:
+        return None, "file larger than 256 MiB"
+    return data, ctype
 
 # The localhost authorities for the socket sources in the CSP below. No
 # `[::1]`: a CSP host-source has no grammar for a bracketed IPv6 literal, so
@@ -5765,6 +5853,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._not_modified(headers)
         return self._send(200, data, ctype_or_reason, headers=headers)
 
+    def _serve_local_file(self, path: str):
+        """GET one on-disk file a shell linked in chat (`_LOCAL_FILE_TYPES`).
+        The path after the prefix is absolute, so a page's relative links
+        resolve to its sibling files through this same route."""
+        data, ctype_or_reason = _read_local_file(
+            unquote(path[len("/api/local-file"):]))
+        if data is None:
+            return self._send(404, ctype_or_reason, "text/plain")
+        return self._send(200, data, ctype_or_reason, headers={
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": _LOCAL_FILE_CSP,
+            "X-Content-Type-Options": "nosniff",
+        })
+
     def do_HEAD(self):
         """Vendored assets answer HEAD; everything else keeps the 405.
 
@@ -5827,6 +5929,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._sprint_get(path)
         if not path.startswith("/api/"):
             return self._send(404, {"error": "not found"})
+        if path.startswith("/api/local-file/"):
+            return self._serve_local_file(path)
         # git-hygiene is a live filesystem/git read — no DB, computed on demand
         # (the UI refresh button is the only trigger). `?fetch=1` does the network
         # fetch for accurate behind-counts + fresh PR state; the default skips it

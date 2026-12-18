@@ -589,7 +589,8 @@ def test_interface_is_a_first_class_reload_safe_view():
 
 
 def test_chat_local_file_links_open_the_scoped_source_viewer():
-    parser = APP[
+    engine_path = re.search(r"^const ENGINE_PATH = .*$", APP, re.MULTILINE).group(0)
+    parser = engine_path + "\n" + APP[
         APP.index("function chatLocalFileTarget"):
         APP.index("async function openChatSourceModal")
     ]
@@ -601,6 +602,10 @@ console.log(JSON.stringify({
   encoded: chatLocalFileTarget(anchor("/tmp/my%20work/app.py:9")),
   external: chatLocalFileTarget(anchor("https://example.com/file.py:2")),
   network: chatLocalFileTarget(anchor("//example.com/file.py:2")),
+  root: chatLocalFileTarget(anchor("/")),
+  page: chatLocalFileTarget(anchor("/index.html")),
+  vendor: chatLocalFileTarget(anchor("/vendor/marked.umd.js")),
+  route: chatLocalFileTarget(anchor("/api/local-file/tmp/a.html")),
 }));
 """
     result = run_js(script)
@@ -610,6 +615,10 @@ console.log(JSON.stringify({
         "encoded": {"path": "/tmp/my work/app.py", "line": 9, "column": None},
         "external": None,
         "network": None,
+        "root": None,
+        "page": None,
+        "vendor": None,
+        "route": None,
     }
     assert "/source?path=${encodeURIComponent(target.path)}" in APP
     assert "event.preventDefault()" in APP

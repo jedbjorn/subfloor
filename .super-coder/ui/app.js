@@ -39,20 +39,56 @@ const UNLINKED = "— unlinked —";
 const unlinkedLast = (entries) =>
   entries.sort((a, b) => (a[0] === UNLINKED ? 1 : 0) - (b[0] === UNLINKED ? 1 : 0));
 
+// A link or image a shell wrote to a page, picture, video or PDF on disk —
+// `file:///abs/path` or `/dir/abs/path` — becomes the server's
+// `/api/local-file/<abs path>` route (decision #498): a browser will not follow
+// `file://` from an http page, and a bare path would hit this server's own
+// routes. Only the suffixes that route serves are rewritten (keep this list in
+// step with `_LOCAL_FILE_TYPES` in api/server.py), so a code citation such as
+// `/repo/app.py:42` still reaches the chat source viewer. A root-relative path
+// needs a directory, which leaves the engine's own `/index.html` alone.
+const LOCAL_FILE_SUFFIX = /\.(html?|png|jpe?g|gif|webp|avif|svg|mp4|webm|mov|pdf)$/i;
+const ENGINE_PATH = /^\/(api|_sc|vendor)(\/|$)/;
+function localFileRoute(url) {
+  let path = url.replace(/^file:\/\/(localhost)?/i, "");
+  try { path = decodeURIComponent(path); } catch { /* keep it as written */ }
+  if (!path.startsWith("/") || !LOCAL_FILE_SUFFIX.test(path)) return null;
+  return "/api/local-file" + path.split("/").map(encodeURIComponent).join("/");
+}
+// Whether a link is a disk path at all is decided on the part before any
+// `#`/`?` — a `/` inside a query (`/signin.html?next=/index.html`) is not a
+// directory. Then a `#` or `?` is URI syntax when the part before it is a
+// served file (`report.pdf#page=2`), and part of the filename when only the
+// whole is (`shots/a#1.png`).
+function localFileHref(href) {
+  const tailAt = href.search(/[?#]/);
+  const head = tailAt < 0 ? href : href.slice(0, tailAt);
+  const isFileUrl = /^file:\/\//i.test(head);
+  if (!isFileUrl && (!/^\/[^/]+\/./.test(head) || ENGINE_PATH.test(head))) return href;
+  const split = tailAt < 0 ? null : localFileRoute(head);
+  if (split) return split + href.slice(tailAt);
+  return localFileRoute(href) || href;
+}
+
 // Markdown → sanitized HTML via the vendored marked + DOMPurify (the same
-// pipeline as dos-arch's MarkdownBlock). External links open in a new tab
-// with rel=noopener; the hook is global to the DOMPurify singleton, so it is
-// registered exactly once.
+// pipeline as dos-arch's MarkdownBlock). The hooks are global to the DOMPurify
+// singleton, so they are registered exactly once. Disk links are rewritten
+// before DOMPurify validates the URL (it drops `file:`), which covers raw HTML
+// `<a>`/`<img>` as well as markdown. Every link but an in-app `#` anchor opens
+// in a new tab with rel=noopener.
 marked.setOptions({ gfm: true, breaks: true });
+DOMPurify.addHook("uponSanitizeAttribute", (_node, data) => {
+  if (data.attrName === "href" || data.attrName === "src")
+    data.attrValue = localFileHref(data.attrValue);
+});
 DOMPurify.addHook("afterSanitizeAttributes", (node) => {
   if (node.tagName !== "A" || !node.hasAttribute("href")) return;
-  const href = node.getAttribute("href");
-  if (/^https?:\/\//i.test(href) && !href.startsWith(window.location.origin)) {
-    node.setAttribute("target", "_blank");
-    node.setAttribute("rel", "noopener noreferrer");
-  } else {
+  if (node.getAttribute("href").startsWith("#")) {
     node.removeAttribute("target");
+    return;
   }
+  node.setAttribute("target", "_blank");
+  node.setAttribute("rel", "noopener noreferrer");
 });
 function mdBlock(text) {
   const div = el("div", { className: "md" });
@@ -5961,7 +5997,9 @@ function chatCollapseOtherReasoning(disclosure) {
 
 function chatLocalFileTarget(anchor) {
   const href = anchor.getAttribute("href") || "";
-  if (!href.startsWith("/") || href.startsWith("//") || /[?#]/.test(href))
+  // The engine's own pages and routes are links, not sources: a path with no
+  // directory (`/`, `/index.html`) or under `/api/`, `/_sc/`, `/vendor/`.
+  if (!/^\/[^/]+\/./.test(href) || /[?#]/.test(href) || ENGINE_PATH.test(href))
     return null;
   let decoded;
   try { decoded = decodeURIComponent(href); } catch { return null; }
