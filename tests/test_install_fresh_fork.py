@@ -658,7 +658,7 @@ class FreshForkInstallTest(unittest.TestCase):
         phases = {
             "rebuild.py": "Building the system DB (schema + migrations)",
             "init_fork.py": "Seeding this fork's starting team",
-            "map_setup.py": "Wiring map automation + mapping the repo",
+            "map_setup.py": "Wiring the git hooks",
             "snapshot.py": "Serializing the installed state",
             "render.py": "Rendering installed shell surfaces",
         }
