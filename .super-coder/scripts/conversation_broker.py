@@ -3208,7 +3208,12 @@ class ConversationBroker(threading.Thread):
                 return True
             if not self._flush_all(active, pending):
                 return False
-            if pending_terminal is not None:
+            if pending_terminal is not None and (
+                stream_error is None or not active.steer_unread
+            ):
+                # A broken stream after a held result settles nothing while
+                # an input sent into the turn is unread: the process may
+                # have started it as a later turn. Reconcile decides.
                 self._settle_steers(active, adapter, turn)
                 returncode = turn.metadata.get("returncode")
                 return self._finish_adapter_event(

@@ -138,6 +138,8 @@ class FakeClaude:
         # input reaches the transcript (``extra_unrecorded``).
         self.extra_exit_before_request: int | None = None
         self.extra_unrecorded = False
+        # Its init line is cut off part-way (the stream breaks off there).
+        self.extra_truncated = False
         self.extra_requested = threading.Event()
         self.stdin_closed = threading.Event()
         # Every thread the fake starts, so teardown can join them all.
@@ -387,7 +389,11 @@ class FakeClaude:
                 if not self.extra_unrecorded:
                     self.record({"type": "user", "uuid": ref, "message": {"role": "user", "content": [
                         {"type": "text", "text": text}]}})
-            self.emit({"type": "system", "subtype": "init", "claude_code_version": self.version})
+            if self.extra_truncated:
+                self.stdout._items.put('{"type": "system", "subtype": "init", "tools": [')
+            else:
+                self.emit({"type": "system", "subtype": "init",
+                           "claude_code_version": self.version})
             if self.extra_exit_before_request is not None:
                 if self.extra_hold is not None:
                     assert self.extra_hold.wait(15)
@@ -942,6 +948,59 @@ class LateTurnTest(ClaudeSteerCase):
         self.assertEqual(self.steer_state(late), "unknown")
         self.assertEqual(self.message_state(late), "failed")
         self.assertIn("message.steer.failed", self.event_types(conversation))
+
+    def truncated_then_exit(self, *, recorded: bool, stop: bool = False):
+        conversation = self.chat()
+        first = self.prompt(conversation, "one tool")
+        broker = self.start(linger_grace_seconds=self.GRACE, recovery_seconds=0.2)
+        run_id, native = self.tool_turn(first)
+        native.extra_exit_before_request = -signal.SIGKILL
+        native.extra_truncated = True
+        native.extra_unrecorded = not recorded
+        native.extra_hold = threading.Event()
+        try:
+            [late] = self.race(broker, native, lambda: [self.prompt(conversation, "late")])
+            wait_for(lambda: native.phase == "extra", message="extra turn started")
+            time.sleep(self.GRACE * 4)
+            # The stream broke off on a cut line while the child lives: the
+            # run neither ends on the earlier result nor drops the child.
+            self.assertEqual(self.run_state(run_id), "running")
+            self.assertIsNone(native.poll())
+            self.assertEqual(native.signals, [])
+            if stop:
+                broker.interrupt(run_id)
+                wait_for(lambda: native.signals, message="stop delivered")
+        finally:
+            native.extra_hold.set()
+        self.wait_run_state(run_id, "cancelled" if stop else "failed")
+        self.assertTrue(broker.wait_idle(3))
+        time.sleep(0.3)
+        self.assertEqual(len(self.runner.processes), 1)
+        self.assertEqual(self.run_count(conversation), 1)
+        self.assertEqual([text for _r, text in native.inputs], ["one tool", "late"])
+        self.assertEqual(native.requests[-1], [native.inputs[0][0]])
+        return conversation, run_id, first, late
+
+    def test_a_cut_line_after_a_recorded_start_fails_the_run_and_delivers(self) -> None:
+        _conversation, run_id, first, late = self.truncated_then_exit(recorded=True)
+        row = self.row("SELECT error_detail FROM conversation_runs WHERE run_id=?", run_id)
+        self.assertIn("exited (-9)", row["error_detail"])
+        self.assertEqual(self.message_state(first), "failed")
+        self.assertEqual(self.steer_state(late), "delivered")
+        self.assertEqual(self.message_state(late), "failed")
+
+    def test_a_cut_line_after_an_unrecorded_start_fails_the_run_in_doubt(self) -> None:
+        conversation, _run_id, first, late = self.truncated_then_exit(recorded=False)
+        self.assertEqual(self.message_state(first), "failed")
+        self.assertEqual(self.steer_state(late), "unknown")
+        self.assertEqual(self.message_state(late), "failed")
+        self.assertIn("message.steer.failed", self.event_types(conversation))
+
+    def test_stop_after_a_cut_line_cancels_the_run(self) -> None:
+        _conversation, _run_id, first, late = self.truncated_then_exit(recorded=True, stop=True)
+        self.assertEqual(self.message_state(first), "cancelled")
+        self.assertEqual(self.steer_state(late), "delivered")
+        self.assertEqual(self.message_state(late), "cancelled")
 
     def test_inputs_read_by_successive_extra_turns_wait_for_the_last_result(self) -> None:
         conversation = self.chat()

@@ -1159,9 +1159,11 @@ class ClaudeAdapter(ConversationAdapter):
                     if channel.take_reopened() or (terminal and taken):
                         # Started or read after the result: a later native
                         # turn, which ends with its own result or none.
+                        # Reconcile must not fall back on the earlier one.
                         terminal = False
                         turn.metadata.pop("terminal", None)
                         turn.metadata.pop("interrupt_evidence", None)
+                        turn.metadata["result_voided"] = True
                     # A read lands before what that request produced.
                     for ref in taken:
                         yield SteerTaken(ref)
@@ -1188,6 +1190,7 @@ class ClaudeAdapter(ConversationAdapter):
                     if event.type in TERMINAL_EVENTS:
                         terminal = True
                         turn.metadata["terminal"] = event.type
+                        turn.metadata.pop("result_voided", None)
                         if event.interrupt_evidence:
                             turn.metadata["interrupt_evidence"] = (
                                 event.interrupt_evidence
@@ -1688,6 +1691,17 @@ class ClaudeAdapter(ConversationAdapter):
                 True,
                 "Claude process is still running",
             )
+        if turn.metadata.get("result_voided") and process is not None:
+            # Input started after the turn's result, and the process exited
+            # with no later result (the stream broke off). The transcript's
+            # last reply may be the earlier one, so it proves nothing.
+            detail = (
+                f"Claude exited ({process.poll()}) before a result for input "
+                "it started after its earlier result"
+            )
+            if channel is not None and channel.interrupted:
+                return ReconcileResult("cancelled", True, detail, "operator")
+            return ReconcileResult("failed", True, detail)
         if turn.metadata.get("compaction"):
             # A ``/compact`` run writes no reply, so the reply test below
             # cannot settle it: its boundary or its reason does.
