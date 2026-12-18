@@ -162,6 +162,8 @@ class _SteerInput:
         # naming them yet. ``discarded`` is Claude dropping a line it never
         # read (2.1.352 on Stop), not a dequeue.
         self.dequeued: set[str] = set()
+        # Inputs Claude reported dropping unread (``discarded``).
+        self.discarded: set[str] = set()
         # Claude started a sent input after a result: a later native turn
         # began, so that result is not the run's end. Not a read.
         self.reopened = False
@@ -245,6 +247,8 @@ class _SteerInput:
             if kind == "command_lifecycle":
                 ref = raw.get("command_uuid")
                 state = raw.get("state")
+                if ref in self.sent and state == "discarded":
+                    self.discarded.add(str(ref))
                 if ref in self.sent and state not in {"queued", "discarded"}:
                     self.dequeued.add(str(ref))
                     if state == "started" and self.results and ref not in self.finished:
@@ -298,6 +302,14 @@ class _SteerInput:
         with self.lock:
             reopened, self.reopened = self.reopened, False
             return reopened
+
+    def unaccounted(self) -> bool:
+        """An input sent that no result followed and Claude did not drop."""
+        with self.lock:
+            return any(
+                ref not in self.finished and ref not in self.discarded
+                for ref in self.sent
+            )
 
     def unresolved(self) -> bool:
         """An input the process may still read, or read with no result yet."""
@@ -710,17 +722,26 @@ class ClaudeAdapter(ConversationAdapter):
                 latest=False,
                 inputs=tuple(recorded.items()),
             )
+        returncode = turn.metadata.get("returncode")
         with channel.lock:
             read = list(channel.read)
             sent = dict(channel.sent)
             doubtful = channel.partial | channel.dequeued
             complete = channel.stdout_ended and channel.results > 0
+            if returncode != 0:
+                # A process that died may have taken an input and lost the
+                # record: only one it dropped (``discarded``) is proven unread.
+                doubtful |= {
+                    ref
+                    for ref in sent
+                    if ref not in channel.finished and ref not in channel.discarded
+                }
         read.extend(ref for ref in sent if ref in recorded and ref not in read)
         doubtful |= {ref for ref in sent if ref not in read and ref in text}
         terminal = turn.metadata.get("terminal")
         complete = (
             complete
-            and isinstance(turn.metadata.get("returncode"), int)
+            and isinstance(returncode, int)
             and terminal in _STATUS_OF_TERMINAL
         )
         return TurnInputs(
@@ -1206,11 +1227,25 @@ class ClaudeAdapter(ConversationAdapter):
                     channel.close()
         returncode = process.wait()
         turn.metadata["returncode"] = returncode
+        error = "stream ended without a terminal result"
+        if (
+            terminal
+            and channel is not None
+            and turn.metadata.get("terminal") == "run.completed"
+            and returncode != 0
+            and channel.unaccounted()
+        ):
+            # The process died after its result with input it was sent and
+            # never answered: whether it began on it is unknown (its record
+            # may be lost or cut), so that result is not the run's end.
+            terminal = False
+            turn.metadata["result_voided"] = True
+            error = "Claude exited after its result with input it was sent unanswered"
         if not terminal:
             event = NormalizedEvent(
                 "run.failed",
                 {
-                    "error": "stream ended without a terminal result",
+                    "error": error,
                     "exit_code": returncode,
                 },
                 "process.exit",
@@ -1315,29 +1350,35 @@ class ClaudeAdapter(ConversationAdapter):
         return None
 
     @classmethod
-    def _past_inputs(cls, path: Path, offset: int, refs: set[str]) -> int:
-        """Where the last whole line recording one of ``refs`` ends.
+    def _past_inputs(
+        cls, path: Path, offset: int, refs: set[str]
+    ) -> tuple[int, set[str]]:
+        """Where the last whole line recording one of ``refs`` ends, and
+        which of ``refs`` whole lines from ``offset`` record.
 
         ``offset`` itself when no whole line from there records one.
         """
         if not refs:
-            return offset
+            return offset, set()
         try:
             with path.open("rb") as stream:
                 stream.seek(offset)
                 data = stream.read()
         except OSError:
-            return offset
+            return offset, set()
         position = boundary = offset
+        found: set[str] = set()
         for line in data.split(b"\n")[:-1]:
             position += len(line) + 1
             try:
                 raw = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if isinstance(raw, dict) and cls._input_ref(raw) in refs:
+            ref = cls._input_ref(raw) if isinstance(raw, dict) else None
+            if ref in refs:
                 boundary = position
-        return boundary
+                found.add(ref)
+        return boundary, found
 
     def _drain_transcript(
         self,
@@ -1534,9 +1575,10 @@ class ClaudeAdapter(ConversationAdapter):
         steers = turn.metadata.get("attach_steers")
         steers = steers if isinstance(steers, Mapping) else {}
         unread = {str(ref) for ref, read in steers.items() if not read}
-        offset = self._past_inputs(
-            path, offset, {str(ref) for ref, read in steers.items() if read}
-        )
+        # Inputs whose read is already stored. Nothing is read on until the
+        # entry of every one of them is whole: the last one's end is where
+        # what was stored before those reads stops.
+        durable = {str(ref) for ref, read in steers.items() if read}
         yield NormalizedEvent(
             "session.started",
             {
@@ -1553,10 +1595,17 @@ class ClaudeAdapter(ConversationAdapter):
         while True:
             # Liveness is read first so the final drain always follows exit.
             alive = self._identity_alive(turn)
-            offset, events, entry = self._drain_transcript(path, offset, unread)
-            yield from events
-            if entry is not None:
-                last_text = self._final_reply(entry)
+            if durable:
+                boundary, found = self._past_inputs(path, run_offset, durable)
+                if found == durable:
+                    offset, durable = boundary, set()
+            if not durable:
+                offset, events, entry = self._drain_transcript(
+                    path, offset, unread
+                )
+                yield from events
+                if entry is not None:
+                    last_text = self._final_reply(entry)
             if not alive:
                 break
             self.sleep(self.attach_poll_seconds)
@@ -1566,6 +1615,19 @@ class ClaudeAdapter(ConversationAdapter):
         # clears the run's process identity on this evidence exactly as it
         # does on a returncode, so the reaper never has to record the exit.
         turn.metadata["process_exited"] = True
+        if durable:
+            # A read is stored but its entry never became whole: nothing in
+            # the slice can be placed after it, and no reply is proven.
+            yield NormalizedEvent(
+                "run.failed",
+                {
+                    "error": "HARNESS_TRANSCRIPT_INCOMPLETE",
+                    "detail": "Claude exited before its transcript recorded "
+                    "an input whose read is already stored",
+                },
+                "process.exit",
+            )
+            return
         if turn.metadata.get("compaction"):
             # A ``/compact`` run writes no reply. What it did is in what it
             # appended: a boundary (already passed on above), or its reason.
@@ -1740,7 +1802,15 @@ class ClaudeAdapter(ConversationAdapter):
             with channel.lock:
                 channel.close()
         terminal = turn.metadata.get("terminal")
-        if terminal in TERMINAL_EVENTS:
+        # A success read from a stream that broke off, with input sent and
+        # never answered, may be stale: decided only once the process exits.
+        stale = bool(
+            channel is not None
+            and terminal == "run.completed"
+            and not channel.stdout_ended
+            and channel.unaccounted()
+        )
+        if terminal in TERMINAL_EVENTS and not stale:
             outcome = terminal_outcome(terminal)
             return ReconcileResult(
                 outcome,
@@ -1759,13 +1829,14 @@ class ClaudeAdapter(ConversationAdapter):
                 True,
                 "Claude process is still running",
             )
-        if turn.metadata.get("result_voided") and process is not None:
-            # Input started after the turn's result, and the process exited
-            # with no later result (the stream broke off). The transcript's
-            # last reply may be the earlier one, so it proves nothing.
+        if (turn.metadata.get("result_voided") or stale) and process is not None:
+            # Input started after the turn's result, or sent and unaccounted
+            # for when the stream broke off, and the process exited with no
+            # later result. The transcript's last reply may be the earlier
+            # one, so it proves nothing.
             detail = (
-                f"Claude exited ({process.poll()}) before a result for input "
-                "it started after its earlier result"
+                f"Claude exited ({process.poll()}) with no result for input "
+                "sent after or beside its earlier result"
             )
             if channel is not None and channel.interrupted:
                 return ReconcileResult("cancelled", True, detail, "operator")

@@ -140,6 +140,10 @@ class FakeClaude:
         self.extra_unrecorded = False
         # Its init line is cut off part-way (the stream breaks off there).
         self.extra_truncated = False
+        # What stdout shows of an extra turn's start before it dies:
+        # ``whole`` lifecycle records, ``absent`` (nothing) or ``cut`` (a
+        # lifecycle line broken off).
+        self.extra_lifecycle = "whole"
         self.extra_requested = threading.Event()
         self.stdin_closed = threading.Event()
         # Every thread the fake starts, so teardown can join them all.
@@ -385,11 +389,17 @@ class FakeClaude:
             if self.extra_turn_pause:
                 time.sleep(self.extra_turn_pause)
             for ref, text in batch:
-                self.emit({"type": "command_lifecycle", "command_uuid": ref, "state": "started"})
+                if self.extra_lifecycle == "whole":
+                    self.emit({"type": "command_lifecycle", "command_uuid": ref, "state": "started"})
+                elif self.extra_lifecycle == "cut":
+                    self.stdout._items.put(
+                        '{"type": "command_lifecycle", "command_uuid": "%s", "sta' % ref)
                 if not self.extra_unrecorded:
                     self.record({"type": "user", "uuid": ref, "message": {"role": "user", "content": [
                         {"type": "text", "text": text}]}})
-            if self.extra_truncated:
+            if self.extra_lifecycle != "whole":
+                pass  # died before its init
+            elif self.extra_truncated:
                 self.stdout._items.put('{"type": "system", "subtype": "init", "tools": [')
             else:
                 self.emit({"type": "system", "subtype": "init",
@@ -1002,6 +1012,76 @@ class LateTurnTest(ClaudeSteerCase):
         self.assertEqual(self.steer_state(late), "delivered")
         self.assertEqual(self.message_state(late), "cancelled")
 
+    def unaccounted_exit(self, *, lifecycle: str, recorded: bool, stop: bool = False):
+        """The late input's extra turn dies (-9) before its request, with
+        stdout showing none (``absent``) or part (``cut``) of its start."""
+        conversation = self.chat()
+        first = self.prompt(conversation, "one tool")
+        broker = self.start(linger_grace_seconds=self.GRACE, recovery_seconds=0.2)
+        run_id, native = self.tool_turn(first)
+        native.extra_lifecycle = lifecycle
+        native.extra_unrecorded = not recorded
+        native.extra_exit_before_request = -signal.SIGKILL
+        native.extra_hold = threading.Event()
+        try:
+            [late] = self.race(broker, native, lambda: [self.prompt(conversation, "late")])
+            wait_for(lambda: native.phase == "extra", message="extra turn started")
+            time.sleep(self.GRACE * 4)
+            # Only the earlier success is on stdout: nothing ends the run
+            # while the process lives.
+            self.assertEqual(self.run_state(run_id), "running")
+            self.assertIsNone(native.poll())
+            self.assertEqual(native.signals, [])
+            if stop:
+                broker.interrupt(run_id)
+                wait_for(lambda: native.signals, message="stop delivered")
+        finally:
+            native.extra_hold.set()
+        self.wait_run_state(run_id, "cancelled" if stop else "failed")
+        self.assertTrue(broker.wait_idle(3))
+        time.sleep(0.3)
+        self.assertEqual(len(self.runner.processes), 1)
+        self.assertEqual(self.run_count(conversation), 1)
+        self.assertEqual([text for _r, text in native.inputs], ["one tool", "late"])
+        self.assertEqual(native.requests[-1], [native.inputs[0][0]])
+        return conversation, run_id, first, late
+
+    def test_a_clean_eof_after_a_crash_with_the_input_recorded_fails_and_delivers(self) -> None:
+        _conversation, run_id, first, late = self.unaccounted_exit(lifecycle="absent", recorded=True)
+        row = self.row("SELECT exit_code FROM conversation_runs WHERE run_id=?", run_id)
+        self.assertEqual(row["exit_code"], -signal.SIGKILL)
+        self.assertEqual(self.message_state(first), "failed")
+        self.assertEqual(self.steer_state(late), "delivered")
+        self.assertEqual(self.message_state(late), "failed")
+
+    def test_a_clean_eof_after_a_crash_with_no_record_leaves_the_input_in_doubt(self) -> None:
+        conversation, _run_id, first, late = self.unaccounted_exit(lifecycle="absent", recorded=False)
+        self.assertEqual(self.message_state(first), "failed")
+        # Absent from a crashed turn's stream is no proof it went unread.
+        self.assertEqual(self.steer_state(late), "unknown")
+        self.assertEqual(self.message_state(late), "failed")
+        self.assertIn("message.steer.failed", self.event_types(conversation))
+
+    def test_a_cut_lifecycle_line_with_the_input_recorded_fails_and_delivers(self) -> None:
+        _conversation, _run_id, first, late = self.unaccounted_exit(lifecycle="cut", recorded=True)
+        self.assertEqual(self.message_state(first), "failed")
+        self.assertEqual(self.steer_state(late), "delivered")
+        self.assertEqual(self.message_state(late), "failed")
+
+    def test_a_cut_lifecycle_line_with_no_record_leaves_the_input_in_doubt(self) -> None:
+        conversation, _run_id, first, late = self.unaccounted_exit(lifecycle="cut", recorded=False)
+        self.assertEqual(self.message_state(first), "failed")
+        self.assertEqual(self.steer_state(late), "unknown")
+        self.assertEqual(self.message_state(late), "failed")
+        self.assertIn("message.steer.failed", self.event_types(conversation))
+
+    def test_stop_after_a_cut_lifecycle_line_cancels_the_run(self) -> None:
+        _conversation, _run_id, first, late = self.unaccounted_exit(
+            lifecycle="cut", recorded=True, stop=True)
+        self.assertEqual(self.message_state(first), "cancelled")
+        self.assertEqual(self.steer_state(late), "delivered")
+        self.assertEqual(self.message_state(late), "cancelled")
+
     def test_inputs_read_by_successive_extra_turns_wait_for_the_last_result(self) -> None:
         conversation = self.chat()
         first = self.prompt(conversation, "one tool")
@@ -1376,7 +1456,7 @@ class AttachOrderTest(RecoveryTest):
 
     SESSION = "77777777-7777-4777-8777-000000000841"
 
-    def scene(self, bodies: tuple[str, ...], *, delivered: int = 0):
+    def scene(self, bodies: tuple[str, ...], *, delivered: int = 0, stored: list | None = None):
         """A live run whose transcript holds the trigger and reply 2; the
         first ``delivered`` steers' reads (and reply 2) are already stored."""
         conversation, _trigger, run_id = self.add_live_run(
@@ -1408,14 +1488,16 @@ class AttachOrderTest(RecoveryTest):
                 "content": [{"type": "text", "text": "trigger"}]}}) + self.reply("response 2"))
         self.name_live_process(conversation, run_id, pid=4194399, start_ticks=9001,
                                transcript_path=str(transcript), transcript_offset=offset)
-        if delivered:
-            # What the live worker stored before the restart: reply 2, then
-            # the read, in the same ordered persistence.
-            stored: list = [conversation_broker.NormalizedEvent(
-                "assistant.delta", {"text": "response 2"}, "text_delta")]
-            for message, ref in list(zip(messages, refs))[:delivered]:
-                stored.append(conversation_broker.SteerRead(run_id, message))
-            conversation_broker.BrokerStore(self.db_path).append_events(run_id, stored)
+        if delivered and stored is None:
+            stored = ["response 2", *range(delivered)]
+        if stored:
+            # What the live worker stored before the restart, in its order:
+            # a reply text, or the read of steer number i.
+            conversation_broker.BrokerStore(self.db_path).append_events(run_id, [
+                conversation_broker.SteerRead(run_id, messages[item]) if isinstance(item, int)
+                else conversation_broker.NormalizedEvent(
+                    "assistant.delta", {"text": item}, "text_delta")
+                for item in stored])
         return conversation, run_id, messages, refs, adapter, transcript
 
     def line(self, raw: dict) -> str:
@@ -1517,6 +1599,61 @@ class AttachOrderTest(RecoveryTest):
             after=self.stored_reply(conversation, "response 2")))
         self.assertEqual(self.told(conversation),
                          ["response 2", ("read", late), "response 3"])
+
+    def polled(self, adapter: ClaudeAdapter, times: int):
+        """Patch the boundary search; ``then`` waits for ``times`` polls."""
+        calls = mock.patch.object(adapter, "_past_inputs", wraps=adapter._past_inputs)
+        return calls, lambda search: wait_for(lambda: search.call_count >= times,
+                                              message=f"{times} attach polls")
+
+    def late_entry(self, *, split: bool) -> None:
+        conversation, run_id, [late], [ref], adapter, transcript = self.scene(
+            ("late",), delivered=1)
+        entry = self.late(ref, "late")
+        head = entry[:25] if split else ""
+        with transcript.open("a") as stream:
+            stream.write(head)
+        patch, polls = self.polled(adapter, 3)
+        with patch as search:
+            def then() -> None:
+                polls(search)
+                with transcript.open("a") as stream:
+                    stream.write(entry[len(head):] + self.reply("response 3"))
+            self._attach_to_exit(run_id, adapter, "succeeded", then=then)
+        self.assertEqual(self.told(conversation), ["response 2", ("read", late), "response 3"])
+        self.assertEqual(self.message_state(late), "completed")
+
+    def test_a_stored_read_whose_entry_is_absent_at_first_replays_nothing_before_it(self) -> None:
+        self.late_entry(split=False)
+
+    def test_a_stored_read_whose_entry_is_split_at_first_replays_nothing_before_it(self) -> None:
+        self.late_entry(split=True)
+
+    def test_a_stored_read_whose_entry_never_comes_fails_and_replays_nothing(self) -> None:
+        conversation, run_id, [late], [_ref], adapter, _transcript = self.scene(
+            ("late",), delivered=1)
+        self._attach_to_exit(run_id, adapter, "failed")
+        self.assertEqual(self.told(conversation), ["response 2", ("read", late)])
+        self.assertEqual(self.row("SELECT error_code FROM conversation_runs WHERE run_id=?",
+                                  run_id)["error_code"], "HARNESS_TRANSCRIPT_INCOMPLETE")
+        self.assertEqual(self.steer_state(late), "delivered")
+        self.assertEqual(self.message_state(late), "failed")
+
+    def test_attach_waits_for_the_entry_of_every_stored_read(self) -> None:
+        conversation, run_id, [first, second], [ref_a, ref_b], adapter, transcript = self.scene(
+            ("same", "same"), stored=["response 2", 0, "response 3", 1])
+        with transcript.open("a") as stream:
+            stream.write(self.late(ref_a, "same") + self.reply("response 3"))
+        patch, polls = self.polled(adapter, 3)
+        with patch as search:
+            def then() -> None:
+                polls(search)
+                with transcript.open("a") as stream:
+                    stream.write(self.late(ref_b, "same") + self.reply("response 4"))
+            self._attach_to_exit(run_id, adapter, "succeeded", then=then)
+        self.assertEqual(self.told(conversation), [
+            "response 2", ("read", first), "response 3", ("read", second), "response 4"])
+        self.assertEqual(self.event_types(conversation).count("message.steered"), 2)
 
     def test_a_second_recovery_resumes_after_the_read_the_first_stored(self) -> None:
         conversation, run_id, [late], [ref], adapter, transcript = self.scene(("late",))

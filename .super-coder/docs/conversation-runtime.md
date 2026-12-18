@@ -212,7 +212,9 @@ written and what proves it was read (Claude Code 2.1.352, jobs 605/606).
   a broker restart reads with its own cursor and leaves that offset. It
   reports a read not yet recorded at that input's entry, before what follows
   it, and starts after the entry of the last read already recorded, since
-  everything before it was stored first. An attached run completes only if the
+  everything before it was stored first. It reads nothing on until the entry
+  of every recorded read is whole; if the process exits first, the run fails
+  and nothing earlier is replayed. An attached run completes only if the
   slice's last user or assistant entry is assistant text with no tool call: an
   earlier reply followed by an unanswered input, or a reply that only calls
   tools, fails it.
@@ -224,14 +226,19 @@ written and what proves it was read (Claude Code 2.1.352, jobs 605/606).
   (stream; started alone is not a read). The run is not finished early as
   lingering while any accepted line is unread by the broker or read with no
   later result. The extra turn's result ends the run, Stop during it cancels
-  the run, and an exit with no result fails it. Absence is proven only when
-  the whole stdout was read to its end and the process exited after a result,
-  and no other trace names the uuid (a lifecycle past `queued` other than
-  `discarded` with no request naming it, a write cut short, or a mention in
-  the transcript); then the message goes back to the queue once. Anything
-  weaker leaves it in doubt: failed visibly, never resent. Stop (SIGINT)
-  during a tool ends the process without the unread lines (`aborted_tools`,
-  exit 0, each line `discarded`), so they return to the queue once.
+  the run, and an exit with no result fails it. A process that exits
+  abnormally (a nonzero exit, or a stdout that broke off) while an input it
+  was sent has no result after it and was not `discarded` cannot end in its
+  earlier success, whatever stdout showed of that input: the run fails, or is
+  cancelled after a Stop, once the exit is verified. Absence from such a
+  turn's stream proves nothing. Absence is proven only when the whole stdout
+  was read to its end and the process exited after a result, and no other
+  trace names the uuid (a lifecycle past `queued` other than `discarded` with
+  no request naming it, a write cut short, or a mention in the transcript);
+  then the message goes back to the queue once. Anything weaker leaves it in
+  doubt: failed visibly, never resent. Stop (SIGINT) during a tool ends the
+  process without the unread lines (`aborted_tools`, exit 0, each line
+  `discarded`), so they return to the queue once.
 - **Writes.** Every write is non-blocking and bounded (2 s for a steer, 30 s
   for the trigger). A refused write with nothing sent declines (the message
   starts the next turn); a partial one is in doubt and shuts the window. A
