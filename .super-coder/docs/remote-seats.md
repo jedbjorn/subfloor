@@ -387,9 +387,37 @@ under `~/.config/subfloor` or `~/.ssh` is mounted.
 ./sc vm adopt --domain D [--ssh-user U] [--ssh-host H] [--snapshot NAME] [--libvirt-uri URI]
               [--password-file P] [--bootstrap-url URL] [--no-provision] [--wait SECONDS] [--json]
 ./sc vm init [--no-verify]|status|start|stop [--force]|restart|snapshot list|create NAME|delete NAME|bake [NAME]|reset [NAME] (--off|--running)|push SRC [DEST]|pull SRC DEST|exec -- CMD|capture|mcp status|up|down
+./sc vm lease status | take TASK [--for MINUTES] | give [--note TEXT]
 ./sc remote add NAME --host H --user U --key-path /abs [--port N] [--known-hosts-path /abs] [--no-verify] | remove NAME | list | status NAME | exec NAME -- CMD | push NAME SRC DEST | pull NAME SRC DEST
 ./sc vm-mcp-relay up|down|status      TCP 127.0.0.1:<vm_mcp_port> → the broker's vm-mcp.sock (run by `./sc vm mcp up`)
 ```
+
+## Sharing one VM across forks
+
+Forks whose `vm` blocks name the same libvirt domain share one host-wide lease
+(`$XDG_STATE_HOME/subfloor/vm-lease/<domain>.lease`, or `$SC_VM_LEASE_DIR`).
+Every broker verb that can change the guest (`start`, `stop`, `restart`,
+`exec`, `push`, `pull`, `capture`, `reset`, `bake`, snapshot changes and
+`mcp up`) first claims it for this fork. The broker sets the owner to the
+fork's directory name, not the caller. Each claim extends the lease to at
+least 60 minutes from now. `mcp up` and `lease take` default to 120 minutes.
+A verb from another fork while the lease is held returns `vm_leased`, names
+the holder and runs nothing.
+
+`stop`, `reset --off` and `bake` release the lease when they succeed, and so
+does `./sc vm lease give`. A lease that nobody extends expires, so a crashed
+session blocks the other forks for its remaining time at most. Take a lease
+explicitly for long GUI or MCP work that makes no broker calls:
+
+```
+./sc vm lease take "revit add-in QA" --for 180
+./sc vm lease status
+./sc vm lease give --note "clean"
+```
+
+Host tools can share the lease by reading and writing the same JSON file
+(`guest`, `owner`, `task`, `since`, `expires`) under the directory's
+`.mutex` flock. Each change is appended to `lease.log` in that directory.
 
 `./sc vm bake [NAME]` is the broker route and the one shells use.
 `./sc vm-bake [NAME]` is the same operation run HOST-DIRECT against libvirt in

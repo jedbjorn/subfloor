@@ -3006,6 +3006,13 @@ def run_mcp_operation(action: str) -> dict:
 
 
 def _broker_failure(operation: str, response: dict) -> dict:
+    if response.get("error") == "vm_leased":
+        return operation_error(
+            operation,
+            "vm_leased",
+            str(response.get("output") or "another fork holds the VM lease"),
+            {"holder": response.get("holder")},
+        )
     if response.get("error") == "vm_busy":
         return operation_error(
             operation,
@@ -3197,7 +3204,7 @@ def run_operation(operation: str, *, command: str | None = None,
             {},
         )
 
-    if response.get("error") == "vm_busy":
+    if response.get("error") in {"vm_busy", "vm_leased"}:
         return _broker_failure(operation, response)
     if operation == "exec" and response.get("ran") is True:
         exit_code = response.get("exit")
@@ -3632,6 +3639,33 @@ def verify_init(config: dict) -> dict:
     )
 
 
+def run_lease(action: str, task: str | None = None, minutes: int | None = None,
+              note: str | None = None) -> dict:
+    """Read, claim or release the host-wide lease this fork shares with others."""
+    operation = f"lease_{action}"
+    calls = {
+        "status": ("GET", "/lease", None),
+        "take": ("POST", "/lease/take",
+                 {"task": task or "sc vm lease take",
+                  **({"minutes": minutes} if minutes else {})}),
+        "give": ("POST", "/lease/give", {"note": note or ""}),
+    }
+    method, path, body = calls[action]
+    try:
+        response = broker_call(method, path, body, timeout=DEFAULT_CLIENT_TIMEOUT)
+    except (BrokerConnectionError, BrokerResponseError):
+        return broker_unreachable_error(operation)
+    if not response.get("ok"):
+        if response.get("error") == "vm_not_linked":
+            return broker_unreachable_error(operation)
+        return _broker_failure(operation, response)
+    return operation_success(operation, {
+        "domain": response.get("domain"),
+        "owner": response.get("owner"),
+        "lease": response.get("lease"),
+    })
+
+
 def _human_result(value: dict) -> str:
     if not value["ok"]:
         error = value["error"]
@@ -3644,6 +3678,15 @@ def _human_result(value: dict) -> str:
         return head
     operation = value["operation"]
     result = value["result"]
+    if operation.startswith("lease_"):
+        lease = result["lease"]
+        if not lease or lease.get("expired"):
+            return f"{result['domain']} is free (this fork: {result['owner']})"
+        mine = " (this fork)" if lease["owner"] == result["owner"] else ""
+        return (
+            f"{result['domain']} held by {lease['owner']}{mine}: {lease['task']}"
+            f" · since {lease['since']} · until {lease['expires']}"
+        )
     if operation == "status":
         ssh = "ready" if result["ssh"]["ready"] else "not ready"
         mcp = (
@@ -3876,6 +3919,32 @@ def client_main(argv: list[str]) -> int:
     restart.add_argument(
         "--json", action="store_true", help="print one JSON result object"
     )
+    lease = commands.add_parser(
+        "lease",
+        help="share the VM with other forks: status, take, give",
+        description=(
+            "Forks that share one VM domain share one host-wide lease. Verbs "
+            "that change the guest claim it automatically and extend it; take "
+            "a longer lease for a manual or MCP session, and give it back when "
+            "done. stop and reset --off release it."
+        ),
+    )
+    lease_commands = lease.add_subparsers(dest="lease_action", required=True)
+    lease_status = lease_commands.add_parser("status", help="who holds the VM")
+    lease_take = lease_commands.add_parser(
+        "take", help="claim or extend the lease for this fork"
+    )
+    lease_take.add_argument("task", help="what this fork is doing, in a few words")
+    lease_take.add_argument(
+        "--for", dest="minutes", type=int, default=None,
+        help="minutes to hold it (default 120, at most 480)",
+    )
+    lease_give = lease_commands.add_parser("give", help="release this fork's lease")
+    lease_give.add_argument("--note", help="what is left on the guest, if anything")
+    for command_parser in (lease_status, lease_take, lease_give):
+        command_parser.add_argument(
+            "--json", action="store_true", help="print one JSON result object"
+        )
     snapshot = commands.add_parser("snapshot", help="list, create, or delete snapshots")
     snapshot_commands = snapshot.add_subparsers(dest="snapshot_action", required=True)
     snapshot_list = snapshot_commands.add_parser("list", help="list snapshots")
@@ -4143,6 +4212,13 @@ def client_main(argv: list[str]) -> int:
         value = run_mcp_operation(args.mcp_action)
     elif args.operation == "stop":
         value = run_operation("stop", force=args.force)
+    elif args.operation == "lease":
+        value = run_lease(
+            args.lease_action,
+            task=getattr(args, "task", None),
+            minutes=getattr(args, "minutes", None),
+            note=getattr(args, "note", None),
+        )
     elif args.operation == "snapshot":
         value = run_operation(
             f"snapshot_{args.snapshot_action}",
