@@ -3805,7 +3805,10 @@ class ConversationBroker(threading.Thread):
         while not self._stop_event.is_set():
             due = min(next_heartbeat, next_recovery)
             signalled = self._wake.wait(max(0.0, due - time.monotonic()))
-            self._wake.clear()
+            if signalled:
+                # Only consume a wake this cycle will dispatch. A commit can
+                # notify after a timer wait times out, before we get here.
+                self._wake.clear()
             now = time.monotonic()
             try:
                 if now >= next_heartbeat:

@@ -849,10 +849,194 @@ Earlier free-page remnants, filesystem snapshots, external copies and storage
 device recovery are outside that SQLite guarantee.
 
 The policy covers the engine-owned data and upload tree. The native harness
-stores, derived analytics/title copies, managed backup and restore, and older
-generated snapshots need their own retention passes using the same cutoff
-and ownership evidence. Retired session evidence and upload creation records
+stores use the ownership interface below. Derived analytics/title copies,
+managed backup and restore, and older generated snapshots need their own
+retention passes using the same cutoff and ownership evidence. Retired session evidence and upload creation records
 are included in the normal instance snapshot table order; transient upload
 sweep fences are excluded. Existing snapshots and backups may still contain
 pre-expiry bytes until their lifecycle owner handles them. Retention is
 inactive while the server is offline. No database or worktree is wiped.
+
+### Native session store retention
+
+`scripts/native_session_retention.py` runs a separate indexed pass in the
+retention worker. It can remove an exclusively allocated native session family
+at the inclusive UTC cutoff. The disposable store includes that family's
+nested agents, archives, session indexes and sidecars. A private OpenCode store
+must contain only the bound root session and its descendants. No shared native
+database is edited. The worker retires an exact browser binding through the
+engine transaction before deleting its bytes. It preserves newer engine
+messages and the historical run/session identity. Subagent continuation
+admission also checks the oldest launch clock in the original `run_agents`
+continuation lineage, including legacy references.
+
+The ownership index is local to the validated instance state directory, under
+`native-session-stores/ownership.sqlite`. It holds identity and time metadata,
+with durable retirement status and no transcript text. A store is an empty
+directory minted by `NativeStores.allocate()` before its first native launch.
+It cannot be adopted from a home path, encoded project path, analytics row,
+mtime, or historical run reference. The launch owner must use the following
+contract before the worker can dispose of any store.
+
+- Allocate against the canonical instance state and the observed, verified
+  harness build. Use the conversation ID, original agent run ID, or a minted
+  terminal/headless launch identity as the owner. Route a single native session
+  family into the new private store. The effective native home and any storage
+  overrides must stay inside the disposable directory. Shared credentials,
+  settings, skills and unrelated sessions cannot be copied into it.
+- Hold `NativeStores.lease()` for every launch, resume and compaction. Carry
+  the lease descriptor through any process that can outlive its supervisor,
+  or hold it until every descendant is proved gone. Resume with the exact
+  store ID, owner, harness build and session reference. A failed unbound
+  initial launch cannot reuse that store for a second session. Retired and
+  over-age stores refuse new leases, even if an old reference still exists.
+- Once the native session reports its identity, call `bind()` under that
+  lease with the observed primary native artifact path and native content
+  creation timestamp. Whole-second rounding at allocation and observation is
+  accepted, with the original native timestamp retained. Creation can be
+  bound once. Neither activity nor a filesystem timestamp can refresh it.
+  The recognized paths are Claude's
+  `projects/<project>/<id>.jsonl`, Codex's rollout under `sessions` or
+  `archived_sessions`, Kimi's `sessions/wd_*/<id>/state.json`, Vibe's
+  `logs/session/<id>/meta.json`, and OpenCode's `opencode/opencode.db` in a
+  dedicated data home. Paths outside the leased inode and unknown layouts or
+  builds cannot establish disposal authority. Claude 2.1.383 and Codex
+  0.178.0 additionally require the matching native ID and creation timestamp
+  in the primary JSONL metadata at bind time. This verifies the actual store
+  layout independently of browser adapter protocol compatibility.
+
+A crash before `bind()` can be recovered after the exclusive lease is free.
+Recovery is limited to the exact previously minted directory. A single
+primary artifact must identify the session and its creation time from native
+metadata. The worker checks the same engine reference and owner liveness
+fences before removal, even when the owner never reported a reference. An
+empty failed launch can retire from its allocation clock. Missing or invalid
+birth metadata, multiple possible primaries, and conflicting owners defer
+removal. A recovered birth still inside the retention window is indexed at
+its original expiry. An exact recovered reference can be leased while fresh,
+using its original store and owner identity. Empty recovered stores and
+retired stores refuse further launch leases.
+The ownership index upgrades locally from schema 1, 2 or 3 to schema 4 on its
+next writable open. Existing rows and tombstones remain intact. Read-only dry
+runs can inspect any of those schemas. First-use initialization
+is serialized by a lock on the private store directory. The schema and its
+version are committed in one SQLite transaction in a uniquely named staging
+database. After closing and syncing it, Linux and Darwin publish it through
+an atomic, no-replace rename. An interruption before publication leaves the
+staged artifact for inspection; the next allocation can initialize a fresh
+stage. An interruption after publication leaves a complete canonical index.
+The legacy zero-byte `ownership.sqlite` placeholder can be recovered only
+with its original owner-only permissions, single-link inode and a pristine
+namespace free of store directories, canonical sidecars and unknown files.
+It is relocated under a reserved empty-placeholder name, preserving its inode.
+Existing nonempty indexes are never reinitialized. Unknown schemas, corrupt
+files and foreign provenance defer without replacing the index. The lock is
+released before ordinary lease bodies so nested binding can proceed.
+Index-lock acquisition retries for at most one second. A busy index defers
+the native pass without waiting indefinitely for another allocator, and an
+absent database alongside existing stores is reported as missing provenance.
+Schema 4 adds the surface and owner index used by launch lookup and allocation,
+including historical tombstones. New agent allocations use root registration
+identity alongside the run ID. Numeric owner records are preserved; their
+legacy receipt and reference fences still apply. The engine retention fence
+checks the stable registration identity whenever a store has one.
+Mixed-instance allocation checks use two covering index range probes,
+including historical tombstones. Foreign rows are reported without occupying
+the local deletion batch or receiving retry mutations.
+
+A restored engine database can predate an explicitly bound private store.
+After the original age reaches the cutoff, the independent instance index,
+recorded primary layout, verified build, original minted inode and exclusive
+lease can authorize expiry if the owning chat or agent row is absent. The
+engine writer transaction still checks current, historical, retired and
+dangling native references and live/lingering owner links. An agent run ID can
+be reissued after rollback. Its old explicitly bound store may expire if the
+replacement has a verified registration timestamp more than one second after
+both the old allocation and native birth, and is a distinct job, devkit or
+probe run without agent facts or children, or an agent with a distinct native
+reference and verified later continuations of that same reference. Legacy
+native and unknown run kinds defer removal. The fence rejects explicit links
+to the old store or reference in commands, paths or linked chat turns.
+An unrelated replacement can remain active under its own identity and lease;
+the orphan cleanup changes only the old store. Same-reference reuse, pending
+or dangling continuation identities, uncertain timestamps and conflicting
+references defer removal. Reused chat IDs still defer. An orphan retirement
+marker is durable before byte removal. Each partial-deletion retry repeats
+the fence, including the replacement proof, and defers if the former owner
+reappears. Unbound or recovered-only stores with an absent owner remain
+deferred because they lack the original explicit binding.
+
+Migration 0307 adds reference-first indexes for current and retired chat
+references, turn references before and after execution, agent references,
+and live or lingering chat turns. Native retention combines exact reference
+lookups before checking chat ownership and liveness. Dangling reference checks
+also use indexed probes. The native fence pins the exact lookup indexes,
+reference-first join order and live-turn index for both dry-run and retirement
+checks, including when planner statistics estimate low selectivity. A ledger
+without migration 0307 defers native retirement until upgraded. Large histories
+of the same reference or continuation family can still exhaust that budget and
+defer.
+
+The pass checks the engine's exact current and retired chat references, live
+and lingering process links, and agent run and continuation ledgers. A
+conflicting reference, unproven exit, held lease, replaced store inode, link,
+mount boundary, unknown build or missing receipt defers removal. Deletion
+walks the leased directory by descriptor. Recovery reads only bounded birth
+metadata and never emits native content. Linux checks mount IDs through
+descriptor metadata. Darwin uses `fstatfs` filesystem and mount identities,
+nonblocking no-follow file opens, and `F_GETPATH` with checked directory and
+SQLite artifact identities. SQLite connections use the checked private
+directory under the cooperating launch lease. The Darwin implementation is
+covered by synthetic platform mocks on Linux and still requires an Apple
+Silicon validation of the ABI, filesystem mount and WAL/locking behavior.
+
+The worker checks up to four indexed due stores per minute. Fresh/progress
+work and deferred retries use separate indexed lanes, with at least one slot
+for each when both have eligible work. Repeated ambiguous deferrals back off
+from one hour up to 24 hours; transient lease, process and database contention
+retain the hourly retry. The ledger reference-query budget starts only after
+the writer transaction is acquired. Before retirement
+it streams the tree with bounded memory and a depth limit of 32, outside the
+engine writer transaction. Removal advances in batches of at most 4,096
+entries with descriptor identity and mount checks on every entry. Large
+OpenCode families are counted through a read-only recursive SQLite query
+with disk-backed temporary storage, including disconnected-cycle detection.
+Progress retries on the next sweep. A crash
+after retirement leaves the same store tombstone for retry, and further
+batches recheck engine liveness and conflicting references. The small empty
+retired directory and identity record remain to fence subsequent access.
+
+`NativeStores.sweep(con, dry_run=True, now=...)` reports the total due and
+ready/deferred counts for a bounded candidate batch, with reason codes. It
+takes the same nonblocking lease and does not remove files or retire bindings.
+`legacy_deferrals(con, stores, now=...)` audits retired chat references and
+old root agent references lacking an allocation, by harness. It counts ledger
+evidence rows, not native files, and runs at startup and daily in the worker.
+Logs contain only counts and reason codes. Native paths and transcripts are
+never printed.
+
+**Launch integration still required.** Existing browser launches record exact
+Claude transcript paths using the effective launch environment, the native
+Codex rollout path when reported, and Kimi wire paths. The current managed
+OpenCode server uses a shared native DB. These paths and native IDs do not
+prove exclusive store ownership. Current browser, terminal, one-shot and
+`sc job agent` launches still use their existing native homes and have no
+exclusive-store lease. They therefore remain deferred for physical deletion,
+even after a browser pointer or an agent continuation has expired. Vibe is
+terminal-only in the shipped adapter. There is no complete inventory of old
+terminal/headless references, so the audit cannot count their native bytes.
+
+The launch owners must provision the isolated native homes with supported
+harness settings, preserve authentication and configuration independently,
+and perform the allocation, lease and binding above. Browser recovery must
+reuse the exact store ID (including host/container identity) and keep the
+lease across lingering processes. Job launch/continue must retain the origin
+run's store ID with its existing `run_agents.session_ref` and pass the lease
+through the supervisor. Terminal/headless launchers must capture the native
+identity and creation clock and prevent unleased resume. A shared OpenCode
+server needs per-family isolation or a supported exact-session deletion
+mechanism with durable ownership and equivalent liveness fencing. Native
+stores already created in shared homes need a proven migration or supported
+per-session purge; they cannot be retroactively claimed from cwd. Backup and
+restore must preserve provenance and retirement status without making old
+native bytes resumable. No isolated native home is enabled by this layer alone.

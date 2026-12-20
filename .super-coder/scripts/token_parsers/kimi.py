@@ -22,10 +22,10 @@ upsert refreshes in place).
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from . import in_repo, iso_utc, norm_iso, row
+from ._records import SCALAR, document, records
 
 HARNESS = "kimi"
 PARSER_VERSION = "2"
@@ -37,6 +37,10 @@ USAGE_MAP = {  # wire.jsonl usage.record field → row key, 1:1
     "inputCacheRead": "cache_read_tokens",
     "inputCacheCreation": "cache_write_tokens",
 }
+
+_WIRE_FIELDS = {"type": SCALAR, "model": SCALAR,
+                "usage": {key: SCALAR for key in USAGE_MAP}}
+_STATE_FIELDS = {key: SCALAR for key in ("workDir", "cwd", "title", "createdAt", "updatedAt")}
 
 
 def _ts(value) -> str | None:
@@ -63,8 +67,12 @@ def sweep(repo_root, since_epoch, log, cache=None) -> list[dict]:
         if last is not None and newest <= last:
             continue
         try:
-            state = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
-        except (json.JSONDecodeError, OSError) as e:
+            with state_path.open("rb") as fh:
+                state = document(fh, _STATE_FIELDS)
+            if not isinstance(state, dict):
+                log(f"kimi: unreadable {sess_dir.name}/state.json: invalid JSON object — skipped")
+                continue
+        except OSError as e:
             log(f"kimi: unreadable {sess_dir.name}/state.json: {e} — skipped")
             continue
         cwd = state.get("workDir") or state.get("cwd")
@@ -73,16 +81,12 @@ def sweep(repo_root, since_epoch, log, cache=None) -> list[dict]:
         per_model: dict[str, dict] = {}
         for wire in wires:
             try:
-                fh = open(wire, encoding="utf-8", errors="replace")
+                fh = open(wire, "rb")
             except OSError as e:
                 log(f"kimi: unreadable {sess_dir.name}/{wire.parent.name}/wire.jsonl: {e}")
                 continue
             with fh:
-                for line in fh:
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
+                for rec, _, _ in records(fh, _WIRE_FIELDS):
                     if not isinstance(rec, dict):
                         continue
                     if rec.get("type") == "usage.record":

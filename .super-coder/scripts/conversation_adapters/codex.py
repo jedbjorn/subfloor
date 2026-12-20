@@ -471,6 +471,13 @@ class CodexAdapter(ConversationAdapter):
         # ``estimate`` marks Codex's post-compaction figure (no input side).
         self._reading: tuple[int, int, bool] | None = None
         self._compaction: dict[str, Any] | None = None
+        self._transcript_path: str | None = None
+
+    def _capture_thread_path(self, thread: Mapping[str, Any]) -> None:
+        # The app-server reports the rollout path of the exact native
+        # thread. Preserve that evidence without guessing a host CODEX_HOME.
+        path = thread.get("path")
+        self._transcript_path = path if isinstance(path, str) and Path(path).is_absolute() else None
 
     @staticmethod
     def _compact_launch_args(context: ConversationContext) -> list[str]:
@@ -600,7 +607,7 @@ class CodexAdapter(ConversationAdapter):
                 if isinstance(pid, int) and pid > 0
                 else f"app-server:{run_ref}"
             ),
-            metadata={"resumed": resumed},
+            metadata={"resumed": resumed, "transcript_path": self._transcript_path},
         )
 
     def start(self, context: ConversationContext, message: str) -> NativeTurn:
@@ -615,6 +622,7 @@ class CodexAdapter(ConversationAdapter):
                 "HARNESS_PROTOCOL_ERROR",
                 "Codex thread/start returned no thread id",
             )
+        self._capture_thread_path(thread)
         return self._start_turn(
             rpc,
             session_ref,
@@ -661,6 +669,7 @@ class CodexAdapter(ConversationAdapter):
         thread = resumed.get("thread") if isinstance(resumed, dict) else None
         actual = thread.get("id") if isinstance(thread, dict) else None
         ensure_exact_session(session_ref, actual)
+        self._capture_thread_path(thread)
         stored_cwd = thread.get("cwd") if isinstance(thread, dict) else None
         if stored_cwd is not None and Path(stored_cwd).resolve() != (
             context.checked_worktree()
@@ -702,7 +711,7 @@ class CodexAdapter(ConversationAdapter):
                 if isinstance(pid, int) and pid > 0
                 else f"app-server:{run_ref}"
             ),
-            metadata={"resumed": True, "compaction": True},
+            metadata={"resumed": True, "compaction": True, "transcript_path": self._transcript_path},
         )
 
     @staticmethod

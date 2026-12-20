@@ -2779,6 +2779,16 @@ def main() -> None:
     os.chdir(work_dir)
     command = shell_view.command(cmd)
     print(f"→ exec {' '.join(cmd)}\n")
+    if harness == "vibe" and not headless:
+        # Vibe 2.22.0's session-directory override leaves prompt history and
+        # plans in the shared home, and native metadata can include secrets.
+        # Keep the native exec and its settings intact until a complete,
+        # credential-free storage route is proven for the terminal owner.
+        print(
+            "→ Vibe native history uses shared storage; automatic 30-day "
+            "native expiry unavailable (shared prompt history and credential-bearing metadata)",
+            file=sys.stderr, flush=True,
+        )
     os.execvpe(command[0], command, env)
 
 

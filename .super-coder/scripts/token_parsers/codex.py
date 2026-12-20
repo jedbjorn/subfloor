@@ -16,17 +16,28 @@ message that isn't scaffolding (codex injects AGENTS.md instructions and
 """
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 
 from . import in_repo, norm_iso, row
+from ._records import SCALAR, Prompt, records, title_text
 
 HARNESS = "codex"
 PARSER_VERSION = "2"  # 2: validate title provenance, same usage counts as 1
 TITLE_ONLY_PREVIOUS_VERSION = "1"
 DATA_DIR = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
 TITLE_CAP = 500
+_FIELDS = {
+    "type": SCALAR, "timestamp": SCALAR,
+    "payload": {
+        "type": SCALAR, "cwd": SCALAR, "model_provider": SCALAR,
+        "model": SCALAR, "role": SCALAR, "content": Prompt(TITLE_CAP, typed_blocks=False),
+        "info": {"total_token_usage": {
+            key: SCALAR for key in ("input_tokens", "cached_input_tokens",
+                                    "output_tokens", "reasoning_output_tokens")
+        }},
+    },
+}
 
 
 def _title_from(payload: dict) -> "str | None":
@@ -34,12 +45,10 @@ def _title_from(payload: dict) -> "str | None":
     if isinstance(content, list):
         content = next((b.get("text") for b in content
                         if isinstance(b, dict) and b.get("text")), None)
-    if not isinstance(content, str):
-        return None
-    text = content.strip()
+    text = title_text(content, TITLE_CAP)
     if not text or text[0] in "<#":  # injected instructions / env context
         return None
-    return text[:TITLE_CAP]
+    return text
 
 
 def _parse_file(path: Path, log, repo_root) -> "dict | None":
@@ -53,16 +62,12 @@ def _parse_file(path: Path, log, repo_root) -> "dict | None":
     title_at = None
     ts_first = ts_last = None
     try:
-        fh = open(path, encoding="utf-8", errors="replace")
+        fh = open(path, "rb")
     except OSError as e:
         log(f"codex: unreadable {path.name}: {e}")
         return None
     with fh:
-        for line in fh:
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        for rec, _, _ in records(fh, _FIELDS):
             if not isinstance(rec, dict):
                 continue
             ts = rec.get("timestamp")

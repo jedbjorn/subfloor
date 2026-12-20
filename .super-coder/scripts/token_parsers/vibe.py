@@ -11,14 +11,21 @@ parser-level default "mistral" otherwise (vibe is Mistral's CLI).
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from . import in_repo, norm_iso, row
+from ._records import SCALAR, document
 
 HARNESS = "vibe"
 PARSER_VERSION = "1"
 DATA_DIR = Path.home() / ".vibe/logs/session"
+_FIELDS = {
+    "title": SCALAR, "start_time": SCALAR, "end_time": SCALAR,
+    "environment": {"working_directory": SCALAR},
+    "stats": {"session_prompt_tokens": SCALAR, "session_completion_tokens": SCALAR},
+    "config": {"active_model": SCALAR,
+               "models": [{"name": SCALAR, "alias": SCALAR, "provider": SCALAR}]},
+}
 
 
 def _provider(cfg: dict, model: "str | None") -> str:
@@ -40,8 +47,12 @@ def sweep(repo_root, since_epoch, log, cache=None) -> list[dict]:
         if last is not None and meta_path.stat().st_mtime <= last:
             continue
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
-        except (json.JSONDecodeError, OSError) as e:
+            with meta_path.open("rb") as fh:
+                meta = document(fh, _FIELDS)
+            if not isinstance(meta, dict):
+                log(f"vibe: unreadable {meta_path.parent.name}/meta.json: invalid JSON object — skipped")
+                continue
+        except OSError as e:
             log(f"vibe: unreadable {meta_path.parent.name}/meta.json: {e} — skipped")
             continue
         cwd = (meta.get("environment") or {}).get("working_directory")

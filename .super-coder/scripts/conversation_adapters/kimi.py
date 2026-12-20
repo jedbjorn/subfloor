@@ -1042,6 +1042,10 @@ class KimiAdapter(ConversationAdapter):
                 "resumed": resumed,
                 "session_path": str(session_dir),
                 "wire_path": str(wire),
+                # Durable broker run evidence uses the common transcript
+                # columns, even though Kimi has a whole session family.
+                "transcript_path": str(wire),
+                "transcript_offset": prompt_offset,
                 "prompt_offset": prompt_offset,
                 "prompt_time": prompt_time,
                 # A manual compaction's run is bounded by its
