@@ -1565,7 +1565,11 @@ case "$cmd" in
                      sc_persist ;;
   # ── session-surviving local jobs: detached supervised one-shots whose
   # completion posts a result row to the starting shell's inbox ──
-  job)               sc_project_env; exec "$PY" "$S/job.py" "$@" ;;
+  job)               if [ "${1:-}" = native-candidate ] && ! sc_help_form "$@"; then
+                       sc_refuse_linked "job native-candidate" "the shared native history candidate"
+                       sc_refuse_sandbox "job native-candidate"
+                     fi
+                     sc_project_env; exec "$PY" "$S/job.py" "$@" ;;
   # Advisory viewport screenshots for fork apps (CI + local capture + init).
   # It captures the CALLER checkout's app and writes that checkout's gallery.
   visual-qa)         sc_project_env; exec "$PY" "$S/visual_qa.py" "$@" ;;

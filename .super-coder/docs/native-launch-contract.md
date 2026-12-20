@@ -4,7 +4,9 @@ Scope #854 wires the `sc job agent` and `sc job continue` supervisor to a
 shared native launch lifecycle. Browser, terminal and other headless owners
 can use the same helper. They have their own integration work ahead of them.
 The 30 UTC day cutoff is inclusive and measured from original native creation.
-The parent retention worker remains the sole deletion owner.
+The parent retention worker owns isolated-store deletion. The host-only Codex
+offline procedure below uses the official native deletion RPC for a narrow
+shared-home lane.
 
 ## Callable contract
 
@@ -121,7 +123,9 @@ its immutable receipt names that exact store, subject to all normal fences.
 An uncertain legacy allocation or conflicting native reference refuses a resume.
 Existing registration also checks the
 oldest lineage clock. Native birth evidence can shorten the admission window.
-No shell code connects to the engine DB.
+Normal job launch and continuation continue to use the authenticated API.
+The offline host maintenance command opens the canonical ledger read-only
+under the exclusive instance maintenance lease.
 
 The `native_launch` receipt has `mode`, `owner_ref`, `harness`, `version`,
 `session_ref`, `native_path`, `created_at`, `store_id`, `reason`, and `uncovered`.
@@ -278,8 +282,9 @@ indefinitely. This assessment uses public source and synthetic tests.
 The upstream app-server `thread/delete` obtains the spawned subtree, checks
 references, stops writers and deletes rollout variants, materialized history
 rows and name index entries. It operates on shared storage. SQLite row deletion
-also cannot establish reclamation of all old bytes in pages and WALs. This
-exceeds the private-store deletion contract and #854's shared-write restriction.
+also cannot establish reclamation of all old bytes in pages and WALs. The original private-store investigation excluded this route. The follow-up
+#854 assignment permits official native deletion for positively proven owners
+and adds the offline procedure below.
 [RPC handler](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server/src/request_processors/thread_delete.rs#L34-L111),
 [local deletion](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/thread-store/src/local/delete_thread.rs#L258-L370).
 
@@ -292,9 +297,8 @@ namespace would require its own platform and writer lifetime design, including
 access by telemetry and the retention worker. Shared path manipulation or
 intercepting file opens cannot supply the needed ownership proof.
 
-The smallest supported direction is a reviewed upstream release, or explicit
-approval to maintain a Codex build with a process-level native storage root
-separate from `codex_home`. The local store and `RolloutConfigView` already
+A separate-storage direction would require a reviewed upstream release with a
+process-level native storage root separate from `codex_home`. The local store and `RolloutConfigView` already
 centralize part of the routing. The new root must cover creation, exact resume,
 archives, compression, name indexes and locks, state backfill and thread
 history DBs, logs and sidecars. It must preserve effective managed config,
@@ -326,6 +330,177 @@ ambiguous ownership and unsafe filesystems. It provides bounded, retryable
 deletion of eligible stores. Changing that contract is outside this launch
 investigation.
 
+## Codex 0.178.0 official offline retirement
+
+The follow-up to PR #1946 expands the authorized implementation to official
+native deletion on a shared home. It adds `sc job native-candidate <run-id>`
+with the required `--offline-quiescent` flag and an explicit `--apply` option.
+The default performs an offline inspection. Apply sends one exact
+`thread/delete` request for a positively proven, expired leaf root. Neither
+operation belongs in the autonomous retention worker.
+
+### New launch provenance
+
+`job.supervise_agent` observes only fresh original Codex exec launches in shared
+mode on Linux, at version 0.178.0. The independent instance-private receipt
+binds the original registration digest to the actual direct ELF executable
+and observed SQLite route, canonical engine database inode, home inode, exact
+root UUIDv7, UTC millisecond birth, rollout path and file identity, and a digest
+of the first native metadata record. A bounded filename inventory precedes
+spawn. The original CLI's `thread.started` output, fresh UUIDv7 clock, native
+`exec`/`codex_exec` root metadata, and successful process exit provide positive
+birth evidence. The witness verifies the actual process executable and open
+state, logs, goals, memories and queue DB descriptors under the same home. It
+also pins the presence and inode of optional history and v2 memory databases.
+It records no conversation text or credentials. A receipt is published once
+with a private no-follow exclusive create. Missing evidence leaves normal job
+execution and native resume admission in place.
+
+The candidate lane intentionally excludes legacy receipts, wrappers (including
+npm launch shims), other platforms/builds, moved/updated binaries or databases,
+relocated SQLite/log routes, changed/archived/compressed rollouts, histories
+with missing or changed optional database identity, imported IDs, uncertain
+birth, any continuation registration, and any native spawned descendant,
+attachment, fork or alias. It also excludes failed or interrupted launches.
+A real supported route is a direct official Linux release binary on the shared
+home with all eager DBs already in their ordinary root. The code observes the
+reported version and same executable inode/size/timestamps; the installation
+operator supplies the authentic upstream release. No custom build is required.
+
+### Host operator procedure and fences
+
+The command is available from the main host checkout. The operator must stop
+and exclude **all** engine supervisors and external Codex clients/writers for
+the entire operation, including remote clients, scheduled restarts, other
+installations sharing the home, and any service that can import/restore or
+mutate a thread graph. The attestation includes no known intervening restore,
+no replacement of the original storage, and no startup integration capable of
+launching independent Codex writers. The exclusive instance maintenance lease
+also excludes participating engine runtimes and other maintenance commands.
+Subfloor has no universal cross-process lock over external Codex clients. An
+online or unattended invocation would violate the procedure.
+
+```text
+sc job native-candidate <original-run-id> --offline-quiescent
+sc job native-candidate <original-run-id> --offline-quiescent --apply
+```
+
+Inspection and apply both check the independent witness against the canonical
+ledger, require terminal success and proven-gone supervisor and native process
+incarnations, reject any other agent/conversation/owned-store reference and any
+registered continuation (even before it reports a session), and compare birth
+inclusively with `now - 30 UTC days`. The engine database inode and registration
+digest reject replaced databases and reused numeric registrations. In-place
+restores that preserve all observable identities cannot be distinguished from
+unchanged storage by these checks. Such restores are outside the operator's
+attested lane.
+
+Before opening the app-server, the command verifies all native DBs have no
+WAL/SHM/journal files and inspects a checkpointed `state_5.sqlite` via SQLite
+`mode=ro&immutable=1`, which ignores WAL and creates no sidecars. It checks the
+exact `threads` path and millisecond birth, completed backfill, and absence of
+any inbound or outbound `thread_spawn_edges` for the root. It also checks the
+complete bounded plain-rollout inventory, including header IDs, session IDs,
+parent, fork, history-base references and filename aliases. This is necessary
+because the official ancestor list joins spawn edges to thread rows and can
+omit an orphan edge or attached row. The delete handler traverses the actual
+spawn graph, including edges without thread metadata. The graph schema has no
+foreign key requiring matching child metadata. [Graph schema](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/state/migrations/0021_thread_spawn_edges.sql),
+[descendant query and metadata join](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/state/src/runtime/threads.rs#L255-L305),
+[thread manager graph traversal](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/thread_manager.rs#L1554-L1588).
+
+The command launches the recorded executable with a private stdio transport
+(`--listen stdio://`) and original `CODEX_HOME`. This transport is local to the
+child pipes under the caller's OS authority; the command does not use a remote
+websocket, account token, server proxy or arbitrary RPC supplied by the
+operator. It negotiates `initialize` with `experimentalApi: true` and sends
+`initialized`. The root delete method itself is stable in this build. The
+ancestor/attachment list filters are experimental and require negotiation.
+`thread/read` requests metadata only (`includeTurns: false`), checks exact ID,
+root session, path, source, cwd, version, birth seconds and `notLoaded`, and
+repeats the read. The live loaded list must be empty. Both archived and current
+relations must return empty, unpaginated results. No saved side-chat IDs are
+sent. [Protocol](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server-protocol/src/protocol/common.rs#L635-L644),
+[delete params](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L809-L820),
+[list filters](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L1522-L1615),
+[stdio CLI](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/cli/src/main.rs#L571-L635).
+
+App-server startup is an upstream stateful operation. It can initialize and
+migrate SQLite stores, create lock files and diagnostic log rows, perform
+background SQLite reclamation, refresh plugin/config state, and move damaged
+SQLite files into recovery backups. A completed backfill is required before
+startup to avoid inducing a shared rollout metadata backfill. The temporary
+server pins SQLite and diagnostic log DB locations to the witnessed root,
+disables analytics, compression, background rollout migration, memory/import,
+plugin/apps and remote control features with runtime flags, and uses the pinned
+remote-control disabled-start environment marker. Apply checks the config and
+managed feature requirements returned through the official API, and refuses
+startup warnings or changed actual DB identity. These temporary process
+settings do not rewrite the operator's config or auth. The upstream startup
+and configured telemetry exporters can still have side effects. An operator
+must accept normal upstream startup/recovery behavior even for inspection.
+[Startup and log layer](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server/src/lib.rs#L675-L789),
+[corruption recovery](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server/src/lib.rs#L1406-L1468),
+[backfill gate](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/rollout/src/state_db.rs#L113-L163),
+[remote control startup flag](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server-transport/src/transport/remote_control/mod.rs#L90-L99).
+
+Apply additionally requires the existing analytics capture for the exact
+rollout path, current parser version, original run and owner, a capture clock
+at or after final rollout mtime, and the durable run usage aggregate. This is
+only a telemetry fence; it grants no ownership. The parser keys Codex usage by
+rollout pathname and derives cumulative totals from the last token count.
+After rechecking the ledger, file and native RPC identity, apply checks the
+checkpointed graph again while its sole private app-server is open. An absent
+or zero-byte WAL and stable database identity and timestamps are mandatory
+because immutable SQLite queries ignore WAL frames. The process must still
+have no loaded threads. A private fsynced attempt marker prevents any retry by
+ID. The graph is rechecked immediately before the single `thread/delete` RPC.
+If the operator cannot establish exclusive shared-home quiescence, the RPC's
+lack of a compare-and-delete condition makes apply unsafe. The command never
+uses direct native SQL writes or raw shared unlink.
+
+The client has a 30-second RPC deadline and an aggregate 2 MiB response limit;
+header lookups are capped at 1 MiB per line, 16 MiB per inventory, 4096 entries
+and bounded traversal depth and cooperative deadlines. The witness observes
+process descriptors only in a bounded initial window. The receipt namespace
+admits at most 4096 launch receipts (one attempt per witnessed registration).
+Native operations and filesystem calls can block beyond cooperative limits;
+there is no claim of a hard Rust process memory bound. On a timeout, RPC
+error, forced shutdown, partial result or failed postcheck the result is
+indeterminate. No automatic retry is authorized; the operator can investigate
+with the attempt marker and native tools. A successful response `{}` is
+followed by clean server exit, checkpoint and exact rollout/state/graph absence
+checks. An earlier successful apply cannot be repeated by ID.
+
+### Native deletion coverage and residual history
+
+The pinned handler computes the root plus spawned subtree, preflights attached
+and fork references, stops local removal writers, and calls the thread store.
+Only the proven leaf is eligible in this implementation. The store acquires
+cross-process writer locks, scans both rollout directories, removes associated
+plain and compressed rollout variants, and deletes materialized thread-history
+rows and session-name index entries. It deletes state after rollout removal,
+including exact thread-tagged diagnostic log rows, queued messages, goal and
+versioned memory rows, dynamic tools, spawn edges, model-session state, read
+receipts and thread rows. The upstream code may partially succeed before an
+error and expects retries in some cases; this caller deliberately withholds
+retry authority on ambiguous state. [Handler](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server/src/request_processors/thread_delete.rs#L34-L111),
+[writer ownership](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/rollout/src/writer_lock.rs),
+[local store deletion](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/thread-store/src/local/delete_thread.rs#L151-L370),
+[strict state cleanup](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/state/src/runtime/threads.rs#L1229-L1282),
+[history DB cleanup](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/thread-store/src/local/thread_history.rs#L340-L375).
+
+The status `native_logical_deleted` means the official RPC succeeded and the
+specified root rollout and native state row are absent. It provides logical
+coverage, without proving forensic reclamation of SQLite free pages, WAL/SHM
+or rollback journals, filesystem snapshots, recovery backups, untagged logs,
+file logs, global interactive history, exported memories/traces, telemetry
+exports or separate engine evidence. The parent engine retention policy remains
+responsible for its own data. The general automatic 30-day byte cap, continued
+and child-bearing families, other storage routes, and historical shared data
+remain unresolved. Synthetic fake-writer and stdio tests exercise this path;
+no installed Codex or live native data was used for this implementation.
+
 ## Synthetic integration and remaining acceptance
 
 The four real job launch/continue commands use the helper in shared mode.
@@ -353,6 +528,7 @@ the current safe behavior and parent byte expiry, without claiming native
 Codex storage isolation or a production byte cap.
 
 Full automatic 30-day removal for the four real job harnesses remains open.
+The explicit Codex offline leaf lane above is a limited logical retirement path.
 The storage/auth and telemetry separation in the table is a dependency of
 activating private storage routes. Browser and terminal launch owners require
 separate integration, including their server/child-process lifetime checks.

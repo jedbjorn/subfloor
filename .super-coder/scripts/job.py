@@ -369,6 +369,7 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
     worktree), so no harness process outlives its run. Without native process
     observations only the group is signalled.
     """
+    import codex_retirement
     import job_agent as agent
     import native_launch
 
@@ -431,6 +432,7 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
     errors = open(jobdir / agent.STDERR_FILE, 'ab', buffering=0)
     launch = None
     native_receipt = None
+    witness = None
     with ExitStack() as stack:
         try:
             try:
@@ -454,6 +456,11 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
                 write_meta(jobdir, meta)
                 with (open(brief, 'rb') if brief else open(os.devnull, 'rb')) as stdin:
                     check_startup()
+                    if not continues:
+                        witness = codex_retirement.LaunchWitness.begin(
+                            launch, argv, origin['ownership_ref'], jobdir.parents[2],
+                            cancelled=startup_cancelled)
+                    check_startup()
                     # The brief is attached before the process starts. Standard
                     # output is the harness's report and goes to the log alone, so
                     # it can be parsed; standard error is appended when the run ends.
@@ -468,6 +475,8 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
                 if stopped_by:
                     rc = -stopped_by[0]
             if child is not None:
+                if witness is not None:
+                    witness.observe(child.pid)
                 meta['pid'] = child.pid
                 meta['start_ticks'] = _start_ticks(child.pid)
                 write_meta(jobdir, meta)
@@ -481,6 +490,8 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
                 deadline = time.monotonic() + timeout if timeout else None
                 strays: dict[int, int] = {}
                 while True:
+                    if witness is not None:
+                        witness.observe(child.pid)
                     if startup_cancelled() or timed_out:
                         strays = _descendants(child.pid)
                         _kill_group(child.pid, child)
@@ -519,6 +530,8 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
                                       reason='session_identity_mismatch')
             session = agent.usable_session(native_receipt['session_ref'])
             native_receipt['session_ref'] = session
+            if witness is not None and not mismatched and not startup_cancelled():
+                witness.finish(native_receipt, reported, rc)
     result_bytes = agent.write_result(jobdir, message)
     stderr_path = jobdir / agent.STDERR_FILE
     if stderr_path.stat().st_size:
@@ -1070,6 +1083,31 @@ def cmd_continue(args) -> int:
         resume_session=facts['session_ref'])
 
 
+def cmd_native_candidate(args) -> int:
+    """Host operator only, with the instance and all Codex writers stopped."""
+    from datetime import UTC
+
+    import codex_retirement
+    import instance_state
+    import native_session_retention as native
+
+    if not args.offline_quiescent or args.id <= 0:
+        die('native candidate inspection requires a positive run id and offline quiescence')
+    if os.environ.get("SC_SANDBOX") or project_root.project_root() != ENGINE.parent:
+        die('native candidate inspection requires the main host checkout')
+    try:
+        state = instance_state.resolve(instance_config=ENGINE / 'instance.json', create=False)
+        result = codex_retirement.inspect_candidate(
+            ENGINE, native.NativeStores(state), args.id, now=datetime.now(UTC),
+            offline_quiescent=args.offline_quiescent, env=os.environ, apply=args.apply)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError, TypeError, AttributeError) as exc:
+        # Do not publish native RPC errors, transcript excerpts or config.
+        reason = str(exc) if isinstance(exc, native.StoreRefusal) else 'candidate_unverified'
+        die(f'native candidate refused ({reason})')
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def cmd_result(args) -> int:
     _agent_row(args.id)
     try:
@@ -1557,6 +1595,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("id")
     brief_arguments(sp)
     sp.set_defaults(fn=cmd_continue)
+
+    sp = sub.add_parser("native-candidate", help="inspect a proven expired Codex root offline")
+    sp.add_argument("id", type=int, help="original agent run id")
+    sp.add_argument("--offline-quiescent", action="store_true", required=True,
+                    help="attest all engine and Codex writers are stopped and excluded; permits native server startup")
+    sp.add_argument("--apply", action="store_true", help="request official native logical deletion after all offline fences pass")
+    sp.set_defaults(fn=cmd_native_candidate)
 
     sp = sub.add_parser("result", help="a subagent's final message and recorded facts")
     sp.add_argument("id")
