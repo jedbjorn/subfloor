@@ -192,19 +192,54 @@ _LAUNCHER = (
     "sys.path.insert(0, api)\n"
     "import auth_sessions\n"
     "auth_sessions.DIR = Path(sessions)\n"
+)
+
+_EMPTY_PR_DISCOVERY = (
+    "import threading\n"
+    "sys.path.insert(0, str(Path(api).with_name('scripts')))\n"
+    "import sprint_pr_watcher\n"
+    "from github_pull_requests import GitHubReadError\n"
+    "discovered = threading.Event()\n"
+    "class EmptyPRReader:\n"
+    "    def list(self):\n"
+    "        discovered.set()\n"
+    "        return []\n"
+    "    def get(self, number):\n"
+    "        raise GitHubReadError('fresh fork fixture has no PRs')\n"
+    "start_watcher = sprint_pr_watcher.start_service\n"
+    "def start_empty_pr_watcher(*args, **kwargs):\n"
+    "    service = start_watcher(\n"
+    "        *args, reader_factory=lambda repository: EmptyPRReader(), **kwargs)\n"
+    "    if not discovered.wait(timeout=10):\n"
+    "        service.stop()\n"
+    "        raise RuntimeError('fresh fork fixture did not run PR discovery')\n"
+    "    return service\n"
+    "sprint_pr_watcher.start_service = start_empty_pr_watcher\n"
+)
+
+_RUN_SERVER = (
     "sys.argv = [script] + sys.argv[4:]\n"
     "runpy.run_path(script, run_name='__main__')\n"
 )
 
 
-def server_argv(repo: Path, sessions_dir: Path, *args: str) -> list[str]:
+def server_argv(
+    repo: Path, sessions_dir: Path, *args: str, empty_pr_discovery: bool = False,
+) -> list[str]:
     """argv that runs `repo`'s review server reading sessions from
     `sessions_dir`.
 
     The verifier takes its directory in code, never from the environment, so
     a test that runs the server as another process sets it in that process
     before the server starts. Publish there with `sign_in(directory=...)`.
+
+    For a synthetic fresh fork, the empty PR reader still runs the real
+    watcher service. Readiness waits for its first discovery without launching
+    an independently owned GitHub CLI process.
     """
     api = Path(repo) / ".super-coder" / "api"
-    return [sys.executable, "-c", _LAUNCHER, str(api), str(sessions_dir),
+    launcher = (
+        _LAUNCHER + (_EMPTY_PR_DISCOVERY if empty_pr_discovery else "") + _RUN_SERVER
+    )
+    return [sys.executable, "-c", launcher, str(api), str(sessions_dir),
             str(api / "server.py"), *args]
