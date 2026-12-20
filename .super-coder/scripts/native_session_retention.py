@@ -990,7 +990,7 @@ _AGENT_FAMILY = "WITH RECURSIVE family(id) AS (SELECT ? UNION SELECT a.run_id FR
 
 
 def _distinct_replacement(engine, row, root_id, now) -> bool:
-    """Prove a reissued ID belongs to an unrelated later job/agent family.
+    """Prove a reissued ID belongs to an unrelated later run or agent family.
 
     This is only used after the old native ref has been checked across the
     engine ledgers and the private store has passed its ownership/lease fence.
@@ -1021,7 +1021,10 @@ def _distinct_replacement(engine, row, root_id, now) -> bool:
         or replacement["connected"] != 0
     ):
         return False
-    if replacement["kind"] == "job" and replacement["agent_id"] is None:
+    if (
+        replacement["kind"] in {"job", "devkit", "probe"}
+        and replacement["agent_id"] is None
+    ):
         return (
             engine.execute(
                 "SELECT 1 FROM run_agents WHERE continues_run_id=? LIMIT 1", (root_id,)
@@ -1397,7 +1400,7 @@ class NativeStores:
             )
             if orphaned or not matching_root:
                 # A rolled back AUTOINCREMENT may reissue the owner ID. A
-                # later positively distinct job/agent family is equivalent
+                # later positively distinct run or agent family is equivalent
                 # to absence for this old bound store, never for its new data.
                 reason = (
                     "reused_agent_owner"
