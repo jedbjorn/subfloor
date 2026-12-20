@@ -70,6 +70,8 @@ def native_artifact(home: Path, harness: str, ref: str) -> Path:
                 "INSERT INTO message VALUES('child','synthetic transcript content')"
             )
             con.commit()
+    elif harness == "vibe":
+        path.write_text(json.dumps({"session_id": ref, "start_time": BIRTH.isoformat()}))
     else:
         path.write_text("synthetic transcript content")
     return path
@@ -87,7 +89,10 @@ def allocate(
         owner_ref=owner,
         now=birth,
     ) as lease:
-        path = native_artifact(lease.path, harness, ref)
+        path = (
+            write_birth(lease.path, harness, ref, birth, VERSIONS[harness])
+            if harness == "vibe" else native_artifact(lease.path, harness, ref)
+        )
         stores.bind(lease, ref, path, created_at=birth, now=birth)
     return store_id, path
 
@@ -502,7 +507,7 @@ def write_birth(home, harness, ref, birth, version):
     elif harness == "kimi":
         path.write_text(json.dumps({"createdAt": int(birth.timestamp() * 1000)}))
     elif harness == "vibe":
-        path.write_text(json.dumps({"start_time": birth.isoformat()}))
+        path.write_text(json.dumps({"session_id": ref, "start_time": birth.isoformat()}))
     else:
         with closing(sqlite3.connect(path)) as con:
             con.execute("ALTER TABLE session ADD COLUMN time_created INTEGER")
@@ -793,6 +798,79 @@ def test_ambiguous_unbound_root_cannot_be_adopted(floor):
         two = write_birth(lease.path, "codex", "two", BIRTH, version)
     assert stores.sweep(engine, now=NOW)["ambiguous_unbound_family"] == 1
     assert one.exists() and two.exists()
+
+
+def test_vibe_directory_name_cannot_supply_native_reference(floor):
+    engine, stores = floor
+    store = stores.allocate("vibe", VERSIONS["vibe"], "terminal", "launch", now=BIRTH)
+    with stores.lease(
+        store, harness="vibe", version=VERSIONS["vibe"], surface="terminal",
+        owner_ref="launch", now=BIRTH,
+    ) as lease:
+        path = native_artifact(lease.path, "vibe", "named")
+        path.write_text(json.dumps({"start_time": BIRTH.isoformat()}))
+        with pytest.raises(native.StoreRefusal, match="unverified_native_layout"):
+            stores.bind(lease, "named", path, created_at=BIRTH, now=BIRTH)
+    assert stores.sweep(engine, now=NOW)["invalid_native_path"] == 1
+    assert path.exists()
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_vibe_multiple_roots_defer_even_with_exact_reference(floor, bound):
+    engine, stores = floor
+    store = stores.allocate("vibe", VERSIONS["vibe"], "terminal", "launch", now=BIRTH)
+    with stores.lease(
+        store, harness="vibe", version=VERSIONS["vibe"], surface="terminal",
+        owner_ref="launch", now=BIRTH,
+    ) as lease:
+        first = write_birth(lease.path, "vibe", "first", BIRTH, VERSIONS["vibe"])
+        if bound:
+            stores.bind_observed(lease, "first", now=BIRTH)
+        second = write_birth(lease.path, "vibe", "second", BIRTH, VERSIONS["vibe"])
+        pointer = lease.path / "logs/session/.last_session/tty-1"
+        pointer.parent.mkdir()
+        pointer.write_text("second\n")
+        with pytest.raises(native.StoreRefusal, match="ambiguous_unbound_family"):
+            stores.bind_observed(lease, "first", now=BIRTH)
+    assert stores.sweep(engine, now=NOW)["ambiguous_unbound_family"] == 1
+    assert first.exists() and second.exists() and pointer.exists()
+
+
+def test_vibe_bound_metadata_change_defers_expiry(floor):
+    engine, stores = floor
+    _, path = allocate(stores, "vibe", "named")
+    path.write_text(json.dumps({"session_id": "different", "start_time": BIRTH.isoformat()}))
+    assert stores.sweep(engine, now=NOW)["session_identity_mismatch"] == 1
+    assert path.exists()
+
+
+def test_vibe_partial_second_root_defers_bound_store(floor):
+    engine, stores = floor
+    _, path = allocate(stores, "vibe", "named")
+    incomplete = path.parent.parent / "partial" / "messages.jsonl"
+    incomplete.parent.mkdir()
+    incomplete.write_text("synthetic partial session")
+    assert stores.sweep(engine, now=NOW)["ambiguous_unbound_family"] == 1
+    assert path.exists() and incomplete.exists()
+
+
+def test_vibe_pointer_is_not_a_primary(floor):
+    engine, stores = floor
+    _, path = allocate(stores, "vibe", "named")
+    pointer = path.parent.parent / ".last_session" / "meta.json"
+    pointer.parent.mkdir()
+    pointer.write_text("named\n")
+    assert stores.sweep(engine, now=NOW)["removed"] == 1
+    assert not path.exists() and not pointer.exists()
+
+
+def test_vibe_colliding_native_references_defer_both_stores(floor):
+    engine, stores = floor
+    _, first = allocate(stores, "vibe", "same-ref", owner="first")
+    _, second = allocate(stores, "vibe", "same-ref", owner="second")
+    counts = stores.sweep(engine, now=NOW)
+    assert counts["conflicting_store_reference"] == 2
+    assert first.exists() and second.exists()
 
 
 def test_v1_ownership_index_upgrades_without_refreshing_birth(floor):

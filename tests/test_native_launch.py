@@ -623,6 +623,12 @@ def test_vibe_route_and_subprocess_lease(tmp_path):
             ),
         ):
             pytest.fail("an inherited writer lease was lost")
+        birth = datetime.fromisoformat(receipt["created_at"])
+        with closing(sqlite3.connect(":memory:")) as engine:
+            apply_schema(engine)
+            assert stores.sweep(
+                engine, now=birth + policy.MAX_AGE, dry_run=True
+            )["live_lease"] == 1
     finally:
         lingering.terminate()
         lingering.wait(timeout=10)
