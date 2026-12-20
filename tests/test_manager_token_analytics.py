@@ -629,3 +629,42 @@ def test_manager_expiry_runs_before_next_collection(history):
         assert h.manager.seconds_until_due() > 5 * 3600
     finally:
         h.manager.close()
+
+
+@pytest.mark.parametrize("retry", ["expiry", "manual", "scheduled", "startup"])
+def test_manager_retries_wal_after_reader_releases(tmp_path, retry):
+    manager = Analytics(tmp_path, list)
+    db = manager.database
+    wal = db.with_name(db.name + "-wal")
+    title = "old-vibe-manager-wal-sentinel"
+    old = (datetime.now(UTC) - timedelta(days=31)).isoformat()
+    with closing(sqlite3.connect(db)) as keeper, closing(sqlite3.connect(db)) as reader:
+        keeper.execute("PRAGMA wal_autocheckpoint=0")
+        keeper.execute("INSERT INTO usage(project,usage_id,harness,title,started_at,input_tokens) "
+                       "VALUES ('gone',1,'vibe',?,?,19)", (title, old))
+        keeper.commit()
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT title FROM usage").fetchone()[0] == title
+        assert manager.expire_history() == 1
+        assert keeper.execute("SELECT title,input_tokens FROM usage").fetchone() == (None, 19)
+        assert reader.execute("SELECT title FROM usage").fetchone()[0] == title
+        assert title.encode() in wal.read_bytes()
+        reader.rollback()
+
+        if retry == "expiry":
+            assert manager.expire_history() == 0
+        elif retry == "manual":
+            assert manager.refresh()["ok"]
+        elif retry == "scheduled":
+            manager.start()
+            try:
+                deadline = time.monotonic() + 3
+                while wal.stat().st_size and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            finally:
+                manager.close()
+        else:
+            Analytics(tmp_path, list)
+        assert wal.stat().st_size == 0
+        assert title.encode() not in db.read_bytes()
+        assert keeper.execute("SELECT title,input_tokens FROM usage").fetchone() == (None, 19)

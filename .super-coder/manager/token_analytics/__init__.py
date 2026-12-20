@@ -48,23 +48,20 @@ class Analytics:
             with con:
                 # Legacy cached prompt titles lack the parser provenance
                 # check. A successful pull restores those that are verified.
-                unverified = 0
                 if con.execute("PRAGMA user_version").fetchone()[0] < 1:
-                    unverified = con.execute(
+                    con.execute(
                         "UPDATE usage SET title=NULL WHERE title IS NOT NULL AND harness IN ('claude','codex')"
-                    ).rowcount
+                    )
                     con.execute("PRAGMA user_version=1")
-                expired = retention.expire_titles(con, "usage", retention.utc_now())
-            if expired or unverified:
-                retention.checkpoint_content(con)
+                retention.expire_titles(con, "usage", retention.utc_now())
+            retention.checkpoint_content(con, self.database)
 
     def expire_history(self):
         """Retire cached content even if no project can be collected."""
         with closing(store.connect(self.database)) as con:
             with con:
                 expired = retention.expire_titles(con, "usage", retention.utc_now())
-            if expired:
-                retention.checkpoint_content(con)
+            retention.checkpoint_content(con, self.database)
             return expired
 
     def read(self, name, query=None):
@@ -99,11 +96,10 @@ class Analytics:
                 # durable schedule and cached dashboard usable after restart.
                 error = f"Collection failed: {exc}"
             with con:
-                expired = retention.expire_titles(con, "usage", retention.utc_now())
+                retention.expire_titles(con, "usage", retention.utc_now())
                 con.execute("INSERT INTO pulls(started_at,finished_at,ok,error) VALUES (?,?,?,?)",
                             (started, store.now(), error is None, error))
-            if expired:
-                retention.checkpoint_content(con)
+            retention.checkpoint_content(con, self.database)
         return {"ok": False, "error": error} if error else {"ok": True}
 
     def refresh(self):

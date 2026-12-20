@@ -96,8 +96,20 @@ class ServerSchemaGuardTest(unittest.TestCase):
             with mock.patch.object(
                 server, "DB_PATH", db_path
             ), mock.patch.object(
+                server, "REPO_ROOT", Path(raw_tmp)
+            ), mock.patch.object(
+                server.instance_state, "active_database_path", return_value=db_path
+            ), mock.patch.object(
+                server.instance_state, "maintenance_state"
+            ), mock.patch.object(
+                server.state_relocation, "shared_runtime", return_value=contextlib.nullcontext()
+            ), mock.patch.object(
+                server.ports_mod, "stored_engine_ops_port", return_value=None
+            ), mock.patch.object(
                 server.ports_mod, "resolve", return_value={"port": 8800}
             ), mock.patch.object(
+                server.analytics, "expire_history"
+            ) as analytics_expiry, mock.patch.object(
                 server.backfill_shell_api_keys, "backfill"
             ) as backfill, self.assertRaises(SystemExit) as refused:
                 server.main([])
@@ -109,6 +121,7 @@ class ServerSchemaGuardTest(unittest.TestCase):
             self.assertIn("`./sc rollback --engine-only`", message)
             self.assertIn("preserving this unchanged DB", message)
             self.assertNotIn("no such table", message)
+            analytics_expiry.assert_not_called()
             backfill.assert_not_called()
 
     def test_current_migration_ledger_passes(self):
@@ -401,13 +414,23 @@ class LoopbackBindStartupWiringTest(unittest.TestCase):
                 enter(mock.patch.object(server, "DB_PATH", db_path))
                 enter(mock.patch.object(server.ports_mod, "resolve",
                                         return_value={"port": port}))
+                enter(mock.patch.object(server.ports_mod, "stored_engine_ops_port",
+                                        return_value=None))
+                enter(mock.patch.object(server.instance_state, "active_database_path",
+                                        return_value=db_path))
+                enter(mock.patch.object(server.instance_state, "maintenance_state"))
+                enter(mock.patch.object(server.state_relocation, "shared_runtime",
+                                        return_value=contextlib.nullcontext()))
                 # Everything main() does between the DB check and the bind is
                 # someone else's contract — stub it so only the ordering of
                 # guard vs. serve is under test here.
                 enter(mock.patch.object(server, "require_current_schema"))
+                enter(mock.patch.object(server.analytics, "expire_history"))
                 enter(mock.patch.object(server.backfill_shell_api_keys,
                                         "backfill"))
                 enter(mock.patch.object(server.mem_credentials, "provision"))
+                enter(mock.patch.object(server.cli_credential, "publish"))
+                enter(mock.patch.object(server.sandbox_resources, "OomKillWatcher"))
                 broker_start = enter(mock.patch.object(
                     server.conversation_broker, "start_service"
                 ))

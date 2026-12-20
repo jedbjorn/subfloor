@@ -126,7 +126,7 @@ def _save_cache(con, harness: str, parser_version: str, cache: dict) -> None:
         pass  # pre-0073 DB or unserializable state — never block the sweep
 
 
-def _strip_claude_cache_titles(cache, repo_root, at):
+def _strip_claude_cache_titles(cache, repo_root, at, *, legacy=False):
     """Keep offsets and token aggregates. The ledger owns all display text."""
     from token_parsers import claude
 
@@ -138,6 +138,32 @@ def _strip_claude_cache_titles(cache, repo_root, at):
         state = entry.get("state") if isinstance(entry, dict) else None
         if not isinstance(state, dict):
             return False
+        # A legacy payload is disposable. Validate the fields used for
+        # ownership, timestamps and subsequent parser replay before upgrading.
+        if any(state.get(field) is not None and not isinstance(state[field], str)
+               for field in ("cwd", "title", "title_at", "ts_first", "ts_last")):
+            return False
+        if (not {"cwd", "title", "ts_first", "ts_last"} <= state.keys()
+                or not state.keys() <= {"cwd", "title", "title_at", "title_seen",
+                                        "ts_first", "ts_last", "per_model", "bad"}
+                or set(entry) != {"state", "size", "offset", "mtime"}
+                or not isinstance(state.get("per_model"), dict)
+                or not isinstance(state.get("bad"), int)
+                or not isinstance(entry.get("size"), int)
+                or not isinstance(entry.get("offset"), int)
+                or not isinstance(entry.get("mtime"), (int, float))):
+            return False
+        if legacy:
+            # Validate old token maps once at conversion. Normal expiry
+            # never reads the current cache, and normal sweeps built these
+            # aggregates themselves.
+            for by_id in state["per_model"].values():
+                if not isinstance(by_id, dict):
+                    return False
+                for usage in by_id.values():
+                    if (not isinstance(usage, list) or len(usage) != len(claude.USAGE_KEYS)
+                            or any(token is not None and not isinstance(token, (int, float)) for token in usage)):
+                        return False
         if not state.get("title"):
             continue
         top_level = Path(path).parent.name.startswith(prefix)
@@ -160,30 +186,31 @@ def _expire_cache(con, repo_root, at):
     if not con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='analytics_parse_cache'"
     ).fetchone():
-        return False
-    changed = False
+        return
     # The new cache format contains only non-content metadata. Avoid loading
-    # its potentially large usage maps on every scheduled expiry.
-    for entry in con.execute(
-        "SELECT harness, parser_version, payload FROM analytics_parse_cache "
-        "WHERE NOT (harness='claude' AND parser_version=?)",
-        (claude.CACHE_VERSION,)).fetchall():
-        harness, version, payload = entry
-        if harness not in token_parsers.HARNESSES:
-            continue
-        changed = True
-        try:
-            cache = json.loads(payload)
-        except (ValueError, TypeError):
-            cache = None
-        if (harness != "claude" or version != claude.TITLE_ONLY_PREVIOUS_VERSION
-                or not isinstance(cache, dict) or not _strip_claude_cache_titles(cache, repo_root, at)):
-            con.execute("DELETE FROM analytics_parse_cache WHERE harness=?", (harness,))
-        else:
+    # its potentially large usage maps on every scheduled expiry. Discard
+    # incompatible caches without materializing their payloads in Python.
+    marks = ", ".join("?" for _ in token_parsers.HARNESSES)
+    con.execute(f"DELETE FROM analytics_parse_cache WHERE harness IN ({marks}) AND "
+                "NOT (harness='claude' AND parser_version IN (?, ?))",
+                (*token_parsers.HARNESSES, claude.CACHE_VERSION, claude.TITLE_ONLY_PREVIOUS_VERSION))
+    legacy = con.execute(
+        "SELECT CAST(payload AS BLOB) FROM analytics_parse_cache WHERE harness='claude' AND parser_version=?",
+        (claude.TITLE_ONLY_PREVIOUS_VERSION,)).fetchone()
+    if legacy is None:
+        return
+    clean = None
+    try:
+        cache = json.loads(legacy[0])
+        if isinstance(cache, dict) and _strip_claude_cache_titles(cache, repo_root, at, legacy=True):
             clean = json.dumps(cache, separators=(",", ":"))
-            con.execute("UPDATE analytics_parse_cache SET parser_version=?, payload=? WHERE harness=?",
-                        (claude.CACHE_VERSION, clean, harness))
-    return changed
+    except (ValueError, TypeError, RecursionError):
+        pass
+    if clean is None:
+        con.execute("DELETE FROM analytics_parse_cache WHERE harness='claude'")
+    else:
+        con.execute("UPDATE analytics_parse_cache SET parser_version=?, payload=? WHERE harness='claude'",
+                    (claude.CACHE_VERSION, clean))
 
 
 def expire_history(database=None, *, repo_root=None, at=None) -> int:
@@ -193,13 +220,13 @@ def expire_history(database=None, *, repo_root=None, at=None) -> int:
     No native history scan or token re-aggregation is required.
     """
     at = at or retention.utc_now()
-    con = db_driver.connect(database if database is not None else DB_PATH)
+    database = database if database is not None else DB_PATH
+    con = db_driver.connect(database)
     try:
         with db_driver.write_transaction(con, "analytics history expiry"):
             expired = retention.expire_titles(con, "session_token_usage", at, engine=True)
-            cache_changed = _expire_cache(con, repo_root or REPO_ROOT, at)
-        if expired or cache_changed:
-            retention.checkpoint_content(con)
+            _expire_cache(con, repo_root or REPO_ROOT, at)
+        retention.checkpoint_content(con, database)
         return expired
     finally:
         con.close()

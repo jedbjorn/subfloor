@@ -958,6 +958,118 @@ def test_scoped_sweep_failure_and_api_startup_expire_all_harnesses(history_sourc
         assert con.execute("SELECT COUNT(*) FROM session_token_usage").fetchone()[0] == 10
 
 
+def test_engine_expiry_retries_wal_after_reader_releases(tmp_path):
+    db = tmp_path / "engine.sqlite3"
+    build_engine_db(db)
+    wal = db.with_name(db.name + "-wal")
+    title = "old-vibe-engine-wal-sentinel"
+    at = datetime.now(UTC)
+    with closing(sqlite3.connect(db)) as keeper, closing(sqlite3.connect(db)) as reader:
+        keeper.execute("PRAGMA journal_mode=WAL")
+        keeper.execute("PRAGMA wal_autocheckpoint=0")
+        keeper.execute(
+            "INSERT INTO session_token_usage(harness,harness_session_ref,title,started_at,input_tokens) "
+            "VALUES ('vibe','synthetic',?,?,17)", (title, (at - timedelta(days=31)).isoformat()))
+        keeper.commit()
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT title FROM session_token_usage").fetchone()[0] == title
+        assert analytics.expire_history(db, repo_root=tmp_path, at=at) == 1
+        assert keeper.execute("SELECT title,input_tokens FROM session_token_usage").fetchone() == (None, 17)
+        assert reader.execute("SELECT title FROM session_token_usage").fetchone()[0] == title
+        assert title.encode() in wal.read_bytes()
+        reader.rollback()
+
+        assert analytics.expire_history(db, repo_root=tmp_path, at=at) == 0
+        assert wal.stat().st_size == 0
+        assert title.encode() not in db.read_bytes()
+
+        # Routine maintenance on an empty WAL does not invoke a checkpoint.
+        commands = []
+        keeper.set_trace_callback(commands.append)
+        analytics.retention.checkpoint_content(keeper, db)
+        assert not any("wal_checkpoint" in command for command in commands)
+
+
+def _startup_until_backfill(db, monkeypatch):
+    monkeypatch.setattr(server, "DB_PATH", db)
+    monkeypatch.setattr(server, "_CSP", server._CSP)
+    monkeypatch.setattr(server.ports_mod, "stored_engine_ops_port", lambda: None)
+    with closing(sqlite3.connect(db)) as con, con:
+        con.executemany("INSERT OR IGNORE INTO schema_migrations(filename) VALUES (?)",
+                        [(migration.name,) for migration in MIGRATIONS.glob("*.sql")])
+
+    def stop_after_cleanup(path):
+        assert path == str(db)
+        raise RuntimeError("synthetic stop before provisioning")
+
+    monkeypatch.setattr(server.backfill_shell_api_keys, "backfill", stop_after_cleanup)
+    with pytest.raises(RuntimeError, match="synthetic stop before provisioning"):
+        server._run_server(0)
+
+
+@pytest.mark.parametrize("corruption", ["cwd", "utf8", "token-map"])
+def test_startup_discards_corrupt_legacy_cache_and_expires_titles(tmp_path, monkeypatch, corruption):
+    db = tmp_path / "engine.sqlite3"
+    build_engine_db(db)
+    monkeypatch.setattr(analytics, "REPO_ROOT", tmp_path)
+    path = tmp_path / "projects" / p_claude._encode(str(tmp_path)) / "synthetic.jsonl"
+    old = (datetime.now(UTC) - timedelta(days=31)).isoformat()
+    if corruption == "cwd":
+        payload = json.dumps({"files": {str(path): {
+            "state": {"title": "corrupt-cache-sentinel", "cwd": ["invalid"]}}}}).encode()
+    elif corruption == "utf8":
+        payload = b'{"title":"corrupt-cache-sentinel\xff"}'
+    else:
+        payload = json.dumps({"files": {str(path): {
+            "size": 20, "offset": 20, "mtime": 1.0,
+            "state": {"title": "corrupt-cache-sentinel", "cwd": str(tmp_path),
+                      "ts_first": old, "ts_last": old, "bad": 0,
+                      "per_model": {"synthetic": {"message": "invalid token map"}}}}}}).encode()
+    with closing(sqlite3.connect(db)) as con, con:
+        con.execute("INSERT INTO session_token_usage(harness,harness_session_ref,title,started_at,input_tokens) "
+                    "VALUES ('vibe','synthetic','old-title-sentinel',?,23)", (old,))
+        con.execute("INSERT INTO analytics_parse_cache(harness,parser_version,payload) "
+                    "VALUES ('claude','2',CAST(? AS TEXT))", (payload,))
+
+    _startup_until_backfill(db, monkeypatch)
+    with closing(sqlite3.connect(db)) as con:
+        assert con.execute("SELECT title,input_tokens FROM session_token_usage").fetchone() == (None, 23)
+        assert con.execute("SELECT COUNT(*) FROM analytics_parse_cache").fetchone()[0] == 0
+    assert b"corrupt-cache-sentinel" not in db.read_bytes()
+    assert b"old-title-sentinel" not in db.read_bytes()
+
+
+def test_routine_expiry_does_not_read_unrelated_cache_payload(tmp_path):
+    db = tmp_path / "engine.sqlite3"
+    build_engine_db(db)
+    with closing(sqlite3.connect(db)) as con, con:
+        # A foreign cache is outside this collector's roster. Its invalid
+        # UTF-8 would fail a SELECT that materializes every payload.
+        con.execute("INSERT INTO analytics_parse_cache(harness,parser_version,payload) "
+                    "VALUES ('unrelated','1',CAST(X'FF' AS TEXT))")
+    assert analytics.expire_history(db, repo_root=tmp_path) == 0
+    with closing(sqlite3.connect(db)) as con:
+        assert con.execute("SELECT harness FROM analytics_parse_cache").fetchall() == [("unrelated",)]
+
+
+@pytest.mark.parametrize("failure", [
+    sqlite3.OperationalError("database is locked: private-sentinel"),
+    RuntimeError("analytics failure: private-sentinel"),
+])
+def test_startup_defers_analytics_failure_without_logging_content(tmp_path, monkeypatch, caplog, failure):
+    db = tmp_path / "engine.sqlite3"
+    build_engine_db(db)
+
+    def failed(database):
+        assert database == db
+        raise failure
+
+    monkeypatch.setattr(analytics, "expire_history", failed)
+    _startup_until_backfill(db, monkeypatch)
+    assert "Analytics history expiry deferred" in caplog.text
+    assert "private-sentinel" not in caplog.text
+
+
 def test_title_clock_boundary():
     now = datetime(2026, 12, 20, 12, tzinfo=UTC)
     assert not analytics.retention.fresh("2026-11-20T13:00:00+01:00", now)

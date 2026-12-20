@@ -5,6 +5,7 @@ extend a title's lifetime using activity, collection time or file mtime.
 """
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 RETENTION_DAYS = 30
 # The parser pins certify that prompt time was checked against session start.
@@ -75,8 +76,17 @@ def expire_titles(con, table, at, *, engine=False):
     ).rowcount
 
 
-def checkpoint_content(con):
-    """Reclaim obsolete WAL frames when readers allow it, without waiting."""
+def checkpoint_content(con, database):
+    """Retry reclamation of a nonempty WAL, even when expiry changed no rows.
+
+    The WAL itself is the retry signal, including across process restarts.
+    Clean databases cost one stat, and a busy reader gets no wait budget.
+    """
+    try:
+        if Path(f"{database}-wal").stat().st_size == 0:
+            return
+    except FileNotFoundError:
+        return
     timeout = con.execute("PRAGMA busy_timeout").fetchone()[0]
     con.execute("PRAGMA busy_timeout=0")
     try:

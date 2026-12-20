@@ -1775,12 +1775,17 @@ unverified legacy Claude and Codex titles are cleared and recent source sessions
 are revalidated on the next sweep. Older usage watermarks remain valid for this
 title-only parser change. Claude's persisted parse cache retains offsets and token
 aggregates without prompt text. A cached replay can recover a still-fresh title
-from the ledger. Manager applies the same checks to source reads and expires its
+from the ledger. A malformed legacy parse cache is discarded so expiry can
+commit and a subsequent sweep can rebuild the disposable cache from its source.
+Manager applies the same checks to source reads and expires its
 own cache on startup, refresh and at title deadlines, including projects that
 are stopped, missing or fail collection.
 
 Engine startup and every sweep perform database-only expiry independently of
-native history availability. The scheduled history-retention worker should also
+native history availability. If analytics maintenance fails at API startup,
+startup reports a content-free warning after the schema guard has succeeded.
+The next sweep or scheduled cleanup retries expiry. The scheduled
+history-retention worker should also
 call `analytics.expire_history(database, repo_root=checkout)` from
 `.super-coder/scripts/analytics.py` for every instance's resolved database,
 including stopped instances. This idempotent function returns the count of
@@ -1791,8 +1796,10 @@ cutoff without running a sweep or writing to the database.
 Manager reads source databases read-only. Source cleanup for stopped instances
 therefore belongs to the engine retention worker. SQLite content removal uses
 secure deletion for affected records and requests a non-waiting WAL truncation
-after cleanup. Existing WAL snapshots held by readers,
-previously freed pages and historical backups require the corresponding
+whenever the WAL remains nonempty after cleanup. This retries after a busy
+reader releases its snapshot, including on a later pass that clears zero
+titles or after a restart. An absent or empty WAL costs a file metadata check.
+Previously freed pages and historical backups require the corresponding
 database and backup maintenance. Native history cleanup should capture spend
 before removing a session and retain usage records or cumulative totals in any
 surviving session source to allow subsequent sweeps to account for its spend.
