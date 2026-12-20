@@ -347,17 +347,24 @@ def _open_local_file(raw: str, within: str | None = None) -> tuple:
                           dir_fd=fd)
             fd, previous = nxt, fd
             os.close(previous)
-        info = os.fstat(fd)
     except (OSError, ValueError) as exc:
         if fd >= 0:
             os.close(fd)
-        if getattr(exc, "errno", None) in (errno.ELOOP, errno.ENOTDIR):
+        code = getattr(exc, "errno", None)
+        if code in (errno.ELOOP, errno.ENOTDIR):
             return None, (_LOCAL_FILE_OUTSIDE_WORKTREE if within is not None
                           else "outside the Subfloor directory"), None
-        return None, _LOCAL_FILE_MISSING, None
+        # Only a name that is not there is a miss (and may earn a
+        # project-copy offer); a permission or I/O error is not.
+        return None, _LOCAL_FILE_MISSING if code == errno.ENOENT else _LOCAL_FILE_UNAVAILABLE, None
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return None, _LOCAL_FILE_UNAVAILABLE, None
     if not stat.S_ISREG(info.st_mode):
         os.close(fd)
-        return None, _LOCAL_FILE_MISSING, None
+        return None, _LOCAL_FILE_UNAVAILABLE, None
     if info.st_size > _LOCAL_FILE_MAX_BYTES:
         os.close(fd)
         return None, "file larger than 256 MiB", None
@@ -365,6 +372,7 @@ def _open_local_file(raw: str, within: str | None = None) -> tuple:
 
 
 _LOCAL_FILE_MISSING = "no such file on the API server's filesystem"
+_LOCAL_FILE_UNAVAILABLE = "file cannot be served (unreadable or not a regular file)"
 _LOCAL_FILE_OUTSIDE_WORKTREE = "outside this chat's worktree"
 
 
@@ -379,7 +387,7 @@ def _read_local_file(raw: str, within: str | None = None) -> tuple:
         with os.fdopen(fd, "rb") as f:
             data = f.read(_LOCAL_FILE_MAX_BYTES + 1)
     except (OSError, ValueError):
-        return None, _LOCAL_FILE_MISSING
+        return None, _LOCAL_FILE_UNAVAILABLE
     if len(data) > _LOCAL_FILE_MAX_BYTES:
         return None, "file larger than 256 MiB"
     return data, ctype

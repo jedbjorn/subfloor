@@ -9,9 +9,11 @@ Run:
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import unittest
@@ -488,6 +490,100 @@ class ConversationFileTest(ServedAssetTestCase):
         alternate = "/api/local-file" + quote(str(self.project / "root only.html"))
         self.assertIn(f'href="{alternate}"', page)
         self.assertEqual(self.get(alternate)[:3:2], (200, b"PROJECT ONLY"))
+
+    def test_only_a_genuine_miss_offers_the_project_copy(self):
+        """`shared/both.html` has a project duplicate. Unreadable (a
+        simulated permission error, so it holds under root too, and a real
+        chmod when not root), not a regular file, or failing to read once
+        opened: a plain 404 with a path-free reason and no offer, on the
+        relative and the absolute route. Only a name that is not there — the
+        file or a directory above it — earns the offer."""
+        target = self.worktree / "shared" / "both.html"
+        unavailable = server._LOCAL_FILE_UNAVAILABLE.encode()
+        relative = self.file("shared/both.html")
+        absolute = "/api/local-file" + quote(str(target))
+        real_open, real_fdopen = os.open, os.fdopen
+
+        def denied(path, *args, **kwargs):
+            if path == "both.html":
+                raise PermissionError(errno.EACCES, "Permission denied", str(target))
+            return real_open(path, *args, **kwargs)
+
+        class FailingRead:
+            def __init__(self, f):
+                self.f = f
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.f.close()
+
+            def read(self, *args):
+                raise OSError(errno.EIO, "Input/output error", str(target))
+
+        def failing(fd, *args, **kwargs):
+            return FailingRead(real_fdopen(fd, *args, **kwargs))
+
+        def plain(url):
+            status, headers, body = self.get(url)
+            self.assertEqual((status, body), (404, unavailable))
+            self.assertTrue(headers["Content-Type"].startswith("text/plain"))
+            for leak in (str(self.root).encode(), b"Errno", b"Permission denied",
+                         b"Input/output", b"PROJECT"):
+                self.assertNotIn(leak, body)
+
+        cases = {
+            "permission": lambda: mock.patch.object(server.os, "open", side_effect=denied),
+            "read error": lambda: mock.patch.object(server.os, "fdopen", side_effect=failing),
+        }
+        for label, patch in cases.items():
+            for url in (relative, absolute):
+                with self.subTest(case=label, url=url[:24]), patch():
+                    plain(url)
+        if os.geteuid() != 0:
+            target.chmod(0)
+            try:
+                for url in (relative, absolute):
+                    with self.subTest(case="chmod 000", url=url[:24]):
+                        plain(url)
+            finally:
+                target.chmod(0o644)
+        target.unlink()
+        target.mkdir()
+        for url in (relative, absolute):
+            with self.subTest(case="directory", url=url[:24]):
+                plain(url)
+        target.rmdir()
+        os.mkfifo(target)
+        for url in (relative, absolute):
+            with self.subTest(case="fifo", url=url[:24]):
+                plain(url)
+        target.unlink()
+        # The control: a genuine miss, of the file or of a directory above it.
+        (self.project / "gone dir").mkdir()
+        (self.project / "gone dir" / "x.html").write_text("PROJECT X")
+        for missing in ("shared/both.html", "shared/gone dir/x.html"):
+            with self.subTest(case="missing", relative=missing):
+                status, headers, body = self.get(self.file(missing))
+                self.assertEqual((status, headers["Content-Type"]),
+                                 (404, "text/html; charset=utf-8"))
+                self.assertIn(b'id="project-shared"', body)
+        status, _, body = self.get(absolute)
+        self.assertEqual((status, body), (404, server._LOCAL_FILE_MISSING.encode()))
+
+    def test_a_descriptor_that_fails_after_opening_is_unavailable(self):
+        page = self.worktree / "shared" / "both.html"
+        real = os.fstat
+
+        def broken(fd):
+            if isinstance(fd, int) and stat.S_ISREG(real(fd).st_mode):
+                raise OSError(errno.EIO, "Input/output error")
+            return real(fd)
+
+        with mock.patch.object(server.os, "fstat", side_effect=broken):
+            got = server._read_local_file(str(page), str(self.worktree))
+        self.assertEqual(got, (None, server._LOCAL_FILE_UNAVAILABLE))
 
     def test_the_name_is_escaped_on_the_miss_page(self):
         name = '<img src=x onerror="a">.html'
