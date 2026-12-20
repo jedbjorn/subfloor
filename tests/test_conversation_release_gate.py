@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -305,30 +306,32 @@ class CrossHarnessReleaseGateTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.browser = sign_in(self, host="localhost:8800")
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name).resolve()
+        # Keep the fixture if a broker cannot drain; an automatic temporary
+        # directory finalizer could race a worker reopening its ledger.
+        self.root = Path(tempfile.mkdtemp()).resolve()
+        self.active_broker: conversation_broker.ConversationBroker | None = None
+        self.brokers: list[conversation_broker.ConversationBroker] = []
+        self.patches = []
+        self.addCleanup(self.cleanup_fixture)
         self.db_path = self.root / "shell.db"
-        con = sqlite3.connect(self.db_path)
-        apply_schema(con)
-        con.execute(
-            "INSERT INTO users (user_id,username,is_active) "
-            "VALUES (1,'operator',1)"
-        )
-        con.execute(
-            "INSERT INTO shells "
-            "(shell_id,display_name,shortname,flavor,system_prompt,user_id) "
-            "VALUES (1,'Developer','dev','dev','prompt',1),"
-            "(2,'Developer 2','dev2','dev','prompt',1)"
-        )
-        self.seed_controlled_routes(con)
-        con.commit()
-        con.close()
+        with closing(sqlite3.connect(self.db_path)) as con:
+            apply_schema(con)
+            con.execute(
+                "INSERT INTO users (user_id,username,is_active) "
+                "VALUES (1,'operator',1)"
+            )
+            con.execute(
+                "INSERT INTO shells "
+                "(shell_id,display_name,shortname,flavor,system_prompt,user_id) "
+                "VALUES (1,'Developer','dev','dev','prompt',1),"
+                "(2,'Developer 2','dev2','dev','prompt',1)"
+            )
+            self.seed_controlled_routes(con)
+            con.commit()
         (self.root / ".sc-worktrees" / "dev").mkdir(parents=True)
         (self.root / ".sc-worktrees" / "dev2").mkdir(parents=True)
 
-        self.active_broker: conversation_broker.ConversationBroker | None = None
-        self.brokers: list[conversation_broker.ConversationBroker] = []
-        self.patches = (
+        patches = (
             mock.patch.object(conversation_routes, "DB_PATH", self.db_path),
             mock.patch.object(
                 conversation_routes.run_mod,
@@ -361,16 +364,28 @@ class CrossHarnessReleaseGateTest(unittest.TestCase):
                 side_effect=self.controlled_evidence,
             ),
         )
-        for patch in self.patches:
+        for patch in patches:
             patch.start()
+            self.patches.append(patch)
 
-    def tearDown(self) -> None:
+    def drain_brokers(self) -> None:
+        # Stop every dispatcher before waiting, even if a test failed while
+        # multiple brokers were working. Collect all shutdown failures.
         for broker in self.brokers:
             broker.stop()
-            broker.join(2)
+        failures = []
+        for broker in self.brokers:
+            try:
+                self.stop_broker(broker)
+            except AssertionError as exc:
+                failures.append(f"{broker.owner}: {exc}")
+        self.assertFalse(failures, f"broker shutdown failed: {failures}")
+
+    def cleanup_fixture(self) -> None:
+        self.drain_brokers()
         for patch in reversed(self.patches):
             patch.stop()
-        self.tmp.cleanup()
+        shutil.rmtree(self.root)
 
     def connect(self) -> sqlite3.Connection:
         con = sqlite3.connect(self.db_path)
@@ -462,7 +477,10 @@ class CrossHarnessReleaseGateTest(unittest.TestCase):
         broker: conversation_broker.ConversationBroker,
     ) -> None:
         broker.stop()
-        broker.join(2)
+        if broker.ident is not None:
+            broker.join(2)
+        self.assertFalse(broker.is_alive(), "broker dispatcher did not stop")
+        self.assertTrue(broker.wait_idle(2), "broker worker did not stop")
         self.active_broker = None
 
     def assert_release_journey(self, harness: str) -> None:
@@ -743,6 +761,87 @@ class CrossHarnessReleaseGateTest(unittest.TestCase):
 
     def test_codex_release_journey_and_crash_windows(self) -> None:
         self.assert_release_journey("codex")
+
+    def test_release_journey_drains_delayed_postcommit_worker(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        completed = threading.Event()
+        observed_states = []
+        observe = conversation_broker.conversation_git_targets.safely_observe_and_persist
+        wait_idle = conversation_broker.ConversationBroker.wait_idle
+
+        def delayed_observation(db_path, conversation_id):
+            if threading.current_thread().name != "conversation-run-4":
+                return observe(db_path, conversation_id)
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("postcommit observation was not released")
+            # Reopen the synthetic ledger after the terminal commit, as the
+            # actual git observation does.
+            with closing(self.connect()) as con:
+                observed_states.append(
+                    con.execute("SELECT state FROM conversation_runs WHERE run_id=4")
+                    .fetchone()[0]
+                )
+            result = observe(db_path, conversation_id)
+            completed.set()
+            return result
+
+        def release_at_idle(broker, timeout=5.0):
+            if 4 in broker.active_run_ids():
+                self.assertFalse(broker.is_alive(), "dispatcher still running")
+                self.assertTrue(entered.wait(2), "postcommit worker did not arrive")
+                release.set()
+            return wait_idle(broker, timeout)
+
+        patches = (
+            mock.patch.object(
+                conversation_broker.conversation_git_targets,
+                "safely_observe_and_persist",
+                delayed_observation,
+            ),
+            mock.patch.object(
+                conversation_broker.ConversationBroker, "wait_idle", release_at_idle
+            ),
+        )
+        for patch in patches:
+            patch.start()
+            self.patches.append(patch)
+        try:
+            self.assert_release_journey("codex")
+            self.assertTrue(entered.is_set(), "postcommit worker did not arrive")
+            self.assertTrue(completed.is_set(), "postcommit worker outlived shutdown")
+            self.assertEqual(observed_states, ["succeeded"])
+        finally:
+            # The fixture cleanup drains the worker before restoring patches,
+            # including when an assertion fails during the journey.
+            release.set()
+
+    def test_cleanup_keeps_fixture_until_all_brokers_are_idle(self) -> None:
+        case = CrossHarnessReleaseGateTest()
+        case.root = self.root / "cleanup-check"
+        case.root.mkdir()
+        case.active_broker = None
+        first = mock.Mock(owner="first", ident=1)
+        second = mock.Mock(owner="second", ident=2)
+        for broker in (first, second):
+            broker.is_alive.return_value = False
+            broker.wait_idle.return_value = True
+        first.wait_idle.return_value = False
+        case.brokers = [first, second]
+        patch = mock.Mock()
+        case.patches = [patch]
+
+        with self.assertRaisesRegex(AssertionError, "broker worker did not stop"):
+            case.cleanup_fixture()
+        second.wait_idle.assert_called_once_with(2)
+        self.assertTrue(case.root.is_dir())
+        patch.stop.assert_not_called()
+
+        first.wait_idle.return_value = True
+        case.cleanup_fixture()
+        self.assertFalse(case.root.exists())
+        patch.stop.assert_called_once()
 
     def test_kimi_release_journey_and_crash_windows(self) -> None:
         self.assert_release_journey("kimi")

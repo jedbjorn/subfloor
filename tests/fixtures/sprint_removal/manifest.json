@@ -173,6 +173,7 @@
     ".super-coder/migrations/0270_snapshot_admin_guidance.sql",
     ".super-coder/migrations/0271_transcript_run_event_index.sql",
     ".super-coder/migrations/0272_conversation_hot_query_indexes.sql",
+    ".super-coder/migrations/0307_native_retention_reference_indexes.sql",
     ".super-coder/docs/runs.md",
     ".super-coder/scripts/run_wakes.py",
     ".super-coder/scripts/runs.py",
@@ -209,8 +210,7 @@
     ".super-coder/scripts/wake_seat.py",
     "tests/test_wake_seat.py",
     ".super-coder/migrations/0303_conversation_live_steers.sql",
-    "tests/test_conversation_live_steer.py",
-    ".super-coder/migrations/0307_native_retention_reference_indexes.sql"
+    "tests/test_conversation_live_steer.py"
   ],
   "baseline_migration_ledger": {
     "count": 142,
