@@ -2110,6 +2110,13 @@ def test_reference_index_migration_preserves_populated_ledger(tmp_path):
         )
         engine.commit()
         before = list(engine.iterdump())
+        stores = stores_at(tmp_path / "pre-upgrade-instance")
+        _, path = allocate(stores, "codex", "upgrade-private-ref")
+        assert (
+            stores.sweep(engine, now=NOW, dry_run=True)["store_io_or_database_busy"]
+            == 1
+        )
+        assert path.exists()
         migration = (
             MIGRATIONS / "0307_native_retention_reference_indexes.sql"
         ).read_text()
@@ -2122,6 +2129,25 @@ def test_reference_index_migration_preserves_populated_ledger(tmp_path):
             )
             assert [line for line in after if line not in added] == before
             assert engine.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert stores.sweep(engine, now=NOW, dry_run=True)["ready"] == 1
+        assert stores.sweep(engine, now=NOW)["removed"] == 1
+        assert not path.exists()
+
+
+def fence_steps(engine, stores, row, expected, *, dry_run=True):
+    count = 0
+
+    def tick():
+        nonlocal count
+        count += 1
+        return 0
+
+    engine.set_progress_handler(tick, 1)
+    try:
+        assert stores._fence(engine, row, now=NOW, dry_run=dry_run) == expected
+    finally:
+        engine.set_progress_handler(None, 0)
+    return count
 
 
 def test_ref_lookup_vm_cost_does_not_scale_with_unrelated_turns(floor):
@@ -2138,52 +2164,66 @@ def test_ref_lookup_vm_cost_does_not_scale_with_unrelated_turns(floor):
             for store in (agent, browser)
         ]
 
-    def steps(row, expected):
-        count = 0
-
-        def tick():
-            nonlocal count
-            count += 1
-            return 0
-
-        engine.set_progress_handler(tick, 1)
+    def measure():
+        result = [
+            fence_steps(engine, stores, rows[0], "orphan_ready"),
+            fence_steps(engine, stores, rows[1], None),
+        ]
+        engine.execute("BEGIN IMMEDIATE")
         try:
-            assert stores._fence(engine, row, now=NOW, dry_run=True) == expected
+            result.append(fence_steps(engine, stores, rows[1], None, dry_run=False))
+            assert (
+                engine.execute(
+                    "SELECT harness_session_ref FROM conversations WHERE conversation_id=?",
+                    (CHAT,),
+                ).fetchone()[0]
+                is None
+            )
         finally:
-            engine.set_progress_handler(None, 0)
-        return count
+            engine.rollback()
+        return result
 
-    baseline = [steps(rows[0], "orphan_ready"), steps(rows[1], None)]
-    plan = [
-        r[3]
-        for r in engine.execute(
-            "EXPLAIN QUERY PLAN " + native._CHAT_REFERENCES,
+    def check_plan(sql, params, indexes):
+        plan = [row[3] for row in engine.execute("EXPLAIN QUERY PLAN " + sql, params)]
+        for index in indexes:
+            assert any("SEARCH" in item and index in item for item in plan), plan
+
+    def check_plans():
+        ref = "orphan-scale"
+        check_plan(
+            native._CHAT_REFERENCES,
+            ("codex", ref, ref, ref, ref, "codex"),
             (
-                "codex",
-                "orphan-scale",
-                "orphan-scale",
-                "orphan-scale",
-                "orphan-scale",
-                "codex",
+                "idx_native_retention_chat_ref",
+                "idx_native_retention_run_before",
+                "idx_native_retention_run_after",
+                "idx_native_retention_retired_ref",
+                "idx_native_retention_chat_busy",
+                "sqlite_autoindex_conversations_1",
+                "sqlite_autoindex_active_shell_chats_1",
             ),
         )
-    ]
-    for index in (
-        "idx_native_retention_chat_ref",
-        "idx_native_retention_run_before",
-        "idx_native_retention_run_after",
-        "idx_native_retention_retired_ref",
-        "idx_native_retention_chat_busy",
-    ):
-        assert any("SEARCH" in item and index in item for item in plan), plan
-    agent_plan = engine.execute(
-        "EXPLAIN QUERY PLAN SELECT run_id FROM run_agents WHERE harness=? AND session_ref=? LIMIT 2",
-        ("codex", "orphan-scale"),
-    ).fetchall()
-    assert any(
-        "SEARCH" in r[3] and "idx_native_retention_agent_ref" in r[3]
-        for r in agent_plan
-    )
+        check_plan(
+            native._UNVERIFIED_CHAT_REFERENCE,
+            (None, ref, ref, None, ref, None),
+            (
+                "idx_conversation_runs_conversation_run",
+                "idx_native_retention_run_before",
+                "idx_native_retention_run_after",
+                "idx_native_retention_retired_ref",
+                "sqlite_autoindex_conversation_retired_sessions_1",
+                "sqlite_autoindex_conversations_1",
+                "sqlite_autoindex_active_shell_chats_1",
+            ),
+        )
+        check_plan(
+            native._AGENT_REFERENCES,
+            ("codex", ref),
+            ("idx_native_retention_agent_ref",),
+        )
+
+    baseline = measure()
+    check_plans()
     count = 0
     for target in (50_000, 250_000):
         engine.executemany(
@@ -2202,20 +2242,59 @@ def test_ref_lookup_vm_cost_does_not_scale_with_unrelated_turns(floor):
         )
         engine.commit()
         count = target
-        measured = [steps(rows[0], "orphan_ready"), steps(rows[1], None)]
+        measured = measure()
         print(
-            f"unrelated turns={count}: agent/browser VM instructions {baseline} -> {measured}"
+            f"unrelated turns={count}: agent/browser dry/browser write VM instructions {baseline} -> {measured}"
         )
         assert all(
             actual <= original + 100
             for actual, original in zip(measured, baseline, strict=True)
         )
     engine.execute("ANALYZE")
-    analyzed = [steps(rows[0], "orphan_ready"), steps(rows[1], None)]
-    print(f"after ANALYZE: agent/browser VM instructions {analyzed}")
+    check_plans()
+    analyzed = measure()
+    print(f"after ANALYZE: agent/browser dry/browser write VM instructions {analyzed}")
     assert all(
         actual <= original + 100
         for actual, original in zip(analyzed, baseline, strict=True)
+    )
+    # STAT4 samples can conceal the low-selectivity estimates that SQLite
+    # builds with only STAT1 must use. Exercise those same estimates locally.
+    if engine.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat4'"
+    ).fetchone():
+        engine.execute("DELETE FROM sqlite_stat4")
+        engine.execute("ANALYZE sqlite_schema")
+        engine.commit()
+    check_plans()
+    stat1 = measure()
+    print(f"with STAT1 only: agent/browser dry/browser write VM instructions {stat1}")
+    assert all(
+        actual <= original + 100
+        for actual, original in zip(stat1, baseline, strict=True)
+    )
+    # Model stale estimates from a previously dense busy-turn index and
+    # expensive, low-selectivity reference indexes. With the unpinned query
+    # this can select a full conversation_runs scan even on STAT4 builds.
+    engine.execute(
+        "UPDATE sqlite_stat1 SET stat=stat||' sz=65536' "
+        "WHERE idx IN ('idx_native_retention_run_before','idx_native_retention_run_after')"
+    )
+    engine.execute(
+        "DELETE FROM sqlite_stat1 WHERE idx='idx_native_retention_chat_busy'"
+    )
+    engine.execute(
+        "INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES"
+        "('conversation_runs','idx_native_retention_chat_busy','250000 250000 sz=65536')"
+    )
+    engine.execute("ANALYZE sqlite_schema")
+    engine.commit()
+    check_plans()
+    stale = measure()
+    print(f"with stale STAT1: agent/browser dry/browser write VM instructions {stale}")
+    assert all(
+        actual <= original + 100
+        for actual, original in zip(stale, baseline, strict=True)
     )
     # A real reference near the end of the populated ledger must still fence.
     engine.execute(
@@ -2226,4 +2305,85 @@ def test_ref_lookup_vm_cost_does_not_scale_with_unrelated_turns(floor):
     assert (
         stores._fence(engine, rows[0], now=NOW, dry_run=True)
         == "conflicting_conversation_reference"
+    )
+
+
+def test_ref_lookup_vm_cost_does_not_scale_with_unrelated_chats_and_agents(floor):
+    engine, stores = floor
+    insert_agent(engine, 101, ref="matched-scale")
+    insert_agent(engine, 103, parent=101, ref="matched-scale")
+    matched, _ = allocate(
+        stores, "codex", "matched-scale", surface="agent", owner="101"
+    )
+    orphan, _ = allocate(stores, "codex", "orphan-scale", surface="agent", owner="102")
+    browser, _ = allocate(
+        stores, "codex", "old-native", surface="conversation", owner=CHAT
+    )
+    orphan_browser, _ = allocate(
+        stores,
+        "codex",
+        "orphan-browser",
+        surface="conversation",
+        owner="cv_" + "f" * 32,
+    )
+    with stores._index(read_only=True) as index:
+        rows = [
+            index.execute("SELECT * FROM stores WHERE store_id=?", (store,)).fetchone()
+            for store in (matched, orphan, browser, orphan_browser)
+        ]
+
+    def measure():
+        return [
+            fence_steps(engine, stores, rows[0], None),
+            fence_steps(engine, stores, rows[1], "orphan_ready"),
+            fence_steps(engine, stores, rows[2], None),
+            fence_steps(engine, stores, rows[3], "orphan_ready"),
+        ]
+
+    baseline = measure()
+    count = 30_000
+    ids = range(1000, 1000 + count)
+    engine.executemany(
+        "INSERT INTO conversations(conversation_id,shell_id,owner_user_id,harness,worktree,"
+        "creation_idempotency_key,creation_request_hash,state,harness_session_ref,created_at,closed_at) "
+        "VALUES(?,1,1,'codex','/synthetic',?,'hash','closed','unrelated-chat',?,?)",
+        ((f"cv_{i:032x}", str(i), BIRTH.isoformat(), BIRTH.isoformat()) for i in ids),
+    )
+    engine.executemany(
+        "INSERT INTO conversation_retired_sessions VALUES(?,'unrelated-retired',?)",
+        ((f"cv_{i:032x}", BIRTH.isoformat()) for i in ids),
+    )
+    engine.executemany(
+        "INSERT INTO runs(run_id,owner_shell_id,registration_key,kind,label,argv,cwd,"
+        "state,created_at,evidence_path) VALUES(?,1,?,'agent','synthetic','[]','/synthetic','done',?,'/synthetic/log')",
+        ((i, f"unrelated-{i}", BIRTH.isoformat()) for i in ids),
+    )
+    engine.executemany(
+        "INSERT INTO run_agents(run_id,harness,requested_model,worktree,base_commit,session_ref,continues_run_id) "
+        "VALUES(?,'codex','synthetic','/synthetic',?,'unrelated-agent',?)",
+        ((i, "a" * 40, 1000 if i != 1000 else None) for i in ids),
+    )
+    engine.commit()
+    engine.execute("ANALYZE")
+    if engine.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat4'"
+    ).fetchone():
+        engine.execute("DELETE FROM sqlite_stat4")
+        engine.execute("ANALYZE sqlite_schema")
+        engine.commit()
+    measured = measure()
+    print(
+        f"unrelated chats/agents={count}: matched/orphan agent and browser VM instructions {baseline} -> {measured}"
+    )
+    assert all(
+        actual <= original + 100
+        for actual, original in zip(measured, baseline, strict=True)
+    )
+    engine.execute(
+        "UPDATE run_agents SET session_ref='orphan-scale' WHERE run_id=?", (ids[-1],)
+    )
+    engine.commit()
+    assert (
+        stores._fence(engine, rows[1], now=NOW, dry_run=True)
+        == "conflicting_agent_reference"
     )
