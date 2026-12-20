@@ -808,6 +808,46 @@ class BrokerStore:
         finally:
             con.close()
 
+    def retry_retention_boundary(self, run_id: int, owner: str, seconds: float) -> bool:
+        """Defer this same fresh, unstarted intent after retiring its old context."""
+        con = self.connect()
+        now = self.clock()
+        try:
+            con.execute("PRAGMA secure_delete=ON")
+            with db_driver.write_transaction(con, "conversation.broker.retry_retention"):
+                row = con.execute(
+                    "SELECT conversation_id,trigger_message_id,archive_id,state,lease_owner "
+                    "FROM conversation_runs WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()
+                if row is None or row["state"] != "leased" or row["lease_owner"] != owner:
+                    # An adoption or terminal commit won the race. This
+                    # worker must leave the current owner's run alone.
+                    return True
+                if not conversation_retention.refresh_unstarted_lease_in_transaction(
+                    con, run_id, owner, now=now
+                ):
+                    return False
+                con.execute(
+                    "UPDATE conversation_runs SET lease_expires_at=?,heartbeat_at=? "
+                    "WHERE run_id=?",
+                    (_stamp(now + timedelta(seconds=seconds)), _stamp(now), run_id),
+                )
+                if con.execute(
+                    "SELECT 1 FROM conversation_events WHERE run_id=? AND event_type='run.deferred' "
+                    "AND json_extract(payload,'$.reason')='RETENTION_BINDING_EXPIRED' LIMIT 1",
+                    (run_id,),
+                ).fetchone() is None:
+                    self._append_event(
+                        con, conversation_id=row["conversation_id"], event_type="run.deferred",
+                        payload={"reason": "RETENTION_BINDING_EXPIRED", "archive_id": row["archive_id"]},
+                        message_id=int(row["trigger_message_id"]), run_id=run_id,
+                    )
+        finally:
+            con.close()
+        conversation_events.notify(row["conversation_id"])
+        return True
+
     def bind_archive(self, run_id: int, owner: str, archive_id: int) -> None:
         """Attach the canonical shell session archive before native dispatch."""
         con = self.connect()
@@ -819,7 +859,9 @@ class BrokerStore:
                 changed = con.execute(
                     "UPDATE conversation_runs SET archive_id=? "
                     "WHERE run_id=? AND lease_owner=? AND state='leased' "
-                    "AND archive_id IS NULL",
+                    "AND (archive_id IS NULL OR EXISTS (SELECT 1 FROM conversation_events e "
+                    "WHERE e.run_id=conversation_runs.run_id AND e.event_type='run.deferred' "
+                    "AND json_extract(e.payload,'$.reason')='RETENTION_BINDING_EXPIRED'))",
                     (archive_id, run_id, owner),
                 ).rowcount
                 if changed != 1:
@@ -2762,6 +2804,18 @@ class ConversationBroker(threading.Thread):
         )
         return bool(persisted and deferred)
 
+    def _defer_retention_boundary(self, run: BrokerRun) -> bool:
+        persisted, deferred = self._retry_busy(
+            partial(
+                self.store.retry_retention_boundary,
+                run.run_id, self.owner, self.recovery_seconds,
+            ),
+            wait=True,
+        )
+        # If writer acquisition remains busy, the lease expiry path can
+        # retry. No native dispatch occurred, so don't fail the fresh prompt.
+        return not persisted or bool(deferred)
+
     def _release_process_link(self, active: _ActiveRun) -> None:
         self._retry_busy(
             partial(self.store.release_process_link, active.run_id),
@@ -3559,6 +3613,13 @@ class ConversationBroker(threading.Thread):
                             "this chat has no harness session to compact yet",
                         )
                 except Exception as exc:
+                    # A fresh prompt may have outlived its native binding
+                    # while the lease was pending. Retry the same intent.
+                    if (
+                        getattr(exc, "code", None) == conversation_retention.EXPIRED_CODE
+                        and self._defer_retention_boundary(run)
+                    ):
+                        return
                     # A shell still running this chat's previous process has
                     # not failed this turn; every other refusal here is proven.
                     if getattr(
@@ -3592,6 +3653,8 @@ class ConversationBroker(threading.Thread):
                 except BrokerError as exc:
                     if exc.code != conversation_retention.EXPIRED_CODE:
                         raise
+                    if self._defer_retention_boundary(run):
+                        return
                     self._finish_error(active, exc, proven=True)
                     return
                 try:

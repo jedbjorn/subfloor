@@ -15,6 +15,7 @@ from typing import Any
 
 import conversation_events
 import db_driver
+import process_identity
 from conversation_state import require_transition
 
 TERMINAL_MESSAGE_STATES = frozenset({"completed", "failed", "cancelled"})
@@ -23,6 +24,7 @@ DEFAULT_HEARTBEAT_SECONDS = 60.0
 DEFAULT_TERM_GRACE_SECONDS = 15.0
 DEFAULT_KILL_GRACE_SECONDS = 15.0
 DEFAULT_YOUNG_GRACE_SECONDS = 30.0
+TERMINAL_LINK_BATCH = 32
 
 
 def _utcnow() -> datetime:
@@ -103,13 +105,17 @@ class ProcessSnapshot:
 
 
 @dataclass(frozen=True)
-class ReaperCandidate:
+class ProcessLink:
     run_id: int
     conversation_id: str
     message_id: int
     pid: int
     start_ticks: int
     process_group_id: int
+
+
+@dataclass(frozen=True)
+class ReaperCandidate(ProcessLink):
     started_at: datetime
     last_signal: str | None
     signaled_at: datetime | None
@@ -131,6 +137,50 @@ def read_process_snapshot(
     if pid <= 0 or process_group_id <= 0 or start_ticks < 0:
         return None
     return ProcessSnapshot(pid, start_ticks, process_group_id)
+
+
+def process_group_absent(group: int) -> bool:
+    """Ask the kernel whether the group exists. Signal zero sends no signal."""
+    if group <= 0:
+        return False
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        # Permission failures and any other uncertainty keep the link.
+        return False
+    return False
+
+
+def read_terminal_identity(pid: int) -> process_identity.Process:
+    """Distinguish a missing procfs entry from a PID the kernel still sees."""
+    try:
+        return process_identity.read(pid)
+    except FileNotFoundError as exc:
+        # A hidden/unmounted procfs is not exit evidence. The kernel's
+        # zero-signal existence query is namespace-local and delivers nothing.
+        os.kill(pid, 0)
+        raise PermissionError("recorded PID exists but cannot be inspected") from exc
+
+
+def terminal_identity_absent(
+    candidate: ProcessLink,
+    identity_reader: Callable[[int], process_identity.Process],
+    group_absent: Callable[[int], bool],
+) -> bool:
+    """Both the recorded PID incarnation and its process group must be gone."""
+    try:
+        identity = identity_reader(candidate.pid)
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    except (OSError, ValueError, IndexError):
+        return False
+    else:
+        if identity.start_ticks < 0 or identity.group <= 0 or identity.start_ticks == candidate.start_ticks:
+            return False
+    # A missing/recycled leader alone does not prove its children exited.
+    return group_absent(candidate.process_group_id)
 
 
 class ReaperStore:
@@ -214,6 +264,85 @@ class ReaperStore:
             for row in rows
         ]
 
+    def terminal_links(
+        self, cursor: tuple[str, int, int],
+    ) -> tuple[list[ProcessLink], tuple[str, int, int]]:
+        """Seek the partial process-identity index, skipping every cleared run."""
+        con = self.connect()
+        try:
+            rows = con.execute(
+                "SELECT r.run_id,r.conversation_id,r.trigger_message_id,"
+                "r.process_pid,r.process_start_ticks,r.process_group_id,r.state "
+                "FROM conversation_runs r INDEXED BY idx_conversation_runs_reaper "
+                "WHERE r.process_pid IS NOT NULL "
+                "AND r.state IN ('succeeded','failed','cancelled','unknown') "
+                "AND (r.state,r.process_pid,r.run_id)>(?,?,?) AND ("
+                f"NOT {self._sweepable_sql()} OR {self._protected_sql()}) "
+                "ORDER BY r.state,r.process_pid,r.run_id LIMIT ?",
+                (*cursor, TERMINAL_LINK_BATCH),
+            ).fetchall()
+        finally:
+            con.close()
+        links = [
+            ProcessLink(
+                run_id=int(row["run_id"]),
+                conversation_id=str(row["conversation_id"]),
+                message_id=int(row["trigger_message_id"]),
+                pid=int(row["process_pid"]),
+                start_ticks=int(row["process_start_ticks"]),
+                process_group_id=int(row["process_group_id"]),
+            )
+            for row in rows
+        ]
+        if rows:
+            last = rows[-1]
+            cursor = (str(last["state"]), int(last["process_pid"]), int(last["run_id"]))
+        return links, cursor
+
+    def release_finished_identity(self, candidate: ProcessLink) -> bool:
+        """Commit a previously proved exit, retaining the exact identity as evidence.
+
+        Compare the whole link under the writer fence. A live continuation
+        sharing the identity retains recovery authority, as does a replacement
+        registry entry. Never change the existing terminal outcome.
+        """
+        con = self.connect()
+        try:
+            with db_driver.write_transaction(con, "conversation.reaper.release_finished"):
+                updated = con.execute(
+                    "UPDATE conversation_runs AS r SET process_pid=NULL,process_start_ticks=NULL,"
+                    "process_group_id=NULL WHERE r.run_id=? AND r.conversation_id=? "
+                    "AND r.state IN ('succeeded','failed','cancelled','unknown') "
+                    "AND r.process_pid=? AND r.process_start_ticks=? AND r.process_group_id=? "
+                    "AND NOT EXISTS (SELECT 1 FROM conversation_runs live "
+                    "WHERE live.process_pid=r.process_pid AND live.process_start_ticks=r.process_start_ticks "
+                    "AND live.state IN ('leased','starting','running'))",
+                    (candidate.run_id, candidate.conversation_id, candidate.pid,
+                     candidate.start_ticks, candidate.process_group_id),
+                ).rowcount
+                if not updated:
+                    return False
+                con.execute(
+                    "UPDATE active_shell_chats SET process_pid=NULL,process_start_ticks=NULL,"
+                    "updated_at=datetime('now') WHERE chat_id=? AND process_pid=? AND process_start_ticks=?",
+                    (candidate.conversation_id, candidate.pid, candidate.start_ticks),
+                )
+                self._append_event(
+                    con, candidate, "run.process.ended",
+                    {
+                        "pid": candidate.pid,
+                        "start_ticks": candidate.start_ticks,
+                        "process_group_id": candidate.process_group_id,
+                        "observed_at": _stamp(self.clock()),
+                        "label": "Recorded native process and group exited",
+                        "children": [],
+                    },
+                )
+        finally:
+            con.close()
+        conversation_events.notify(candidate.conversation_id)
+        return True
+
     def heartbeat(self, interval_seconds: float) -> None:
         con = self.connect()
         try:
@@ -278,7 +407,7 @@ class ReaperStore:
     @staticmethod
     def _append_event(
         con,
-        candidate: ReaperCandidate,
+        candidate: ProcessLink,
         event_type: str,
         payload: dict[str, Any],
     ) -> None:
@@ -467,6 +596,8 @@ class ConversationReaper(threading.Thread):
         process_reader: Callable[[int], ProcessSnapshot | None] = read_process_snapshot,
         signal_group: Callable[[int, signal.Signals], None] = os.killpg,
         native_interrupt: Callable[[int], Any] | None = None,
+        identity_reader: Callable[[int], process_identity.Process] = read_terminal_identity,
+        group_absent: Callable[[int], bool] = process_group_absent,
     ) -> None:
         super().__init__(name="conversation-reaper", daemon=True)
         self.clock = clock
@@ -475,6 +606,9 @@ class ConversationReaper(threading.Thread):
         self.process_reader = process_reader
         self.signal_group = signal_group
         self.native_interrupt = native_interrupt
+        self.identity_reader = identity_reader
+        self.group_absent = group_absent
+        self._terminal_cursor = ("", 0, 0)
         self._stop_event = threading.Event()
         self._started_once = threading.Event()
 
@@ -617,6 +751,26 @@ class ConversationReaper(threading.Thread):
                 )
         return advanced
 
+    def reconcile_terminal_links(self) -> int:
+        """Release only proven-dead links which the signal ladder skips."""
+        released = 0
+        candidates, self._terminal_cursor = self.store.terminal_links(self._terminal_cursor)
+        for candidate in candidates:
+            try:
+                if terminal_identity_absent(
+                    candidate, self.identity_reader, self.group_absent
+                ):
+                    released += int(self.store.release_finished_identity(candidate))
+            except Exception as exc:  # noqa: BLE001 - retry the candidate on a later pass
+                print(f"conversation-reaper: terminal identity check failed ({type(exc).__name__})", flush=True)
+        if len(candidates) < TERMINAL_LINK_BATCH:
+            self._terminal_cursor = ("", 0, 0)
+        if released:
+            import conversation_broker
+
+            conversation_broker.notify_commit()
+        return released
+
     def idle_once(self) -> list[str]:
         """The idle-compaction step of one heartbeat (Feature #95, spec #275).
 
@@ -645,6 +799,7 @@ class ConversationReaper(threading.Thread):
         """One heartbeat: the orphan ladder, then idle compaction."""
         try:
             self.sweep_once()
+            self.reconcile_terminal_links()
         finally:
             self.idle_once()
 

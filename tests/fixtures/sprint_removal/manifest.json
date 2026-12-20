@@ -419,6 +419,7 @@
     "tests/test_conversation_broker.py",
     "tests/test_conversation_diff_browser.py",
     "tests/test_conversation_launch.py",
+    "tests/test_conversation_retention.py",
     "tests/test_conversation_schema.py",
     "tests/test_conversation_ui.py",
     "tests/test_flavor_skill_packs.py",

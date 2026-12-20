@@ -1784,6 +1784,11 @@ class SprintBoundRouteDispatchProof(unittest.TestCase):
         con.executescript(
             (ENGINE / "migrations" / "0216_sprint_binding_provenance.sql").read_text()
         )
+        # The provenance migration is the upgrade under test. Current runtime
+        # entry points also require every later schema change.
+        for migration in sorted((ENGINE / "migrations").glob("*.sql")):
+            if migration.name > "0216_sprint_binding_provenance.sql":
+                con.executescript(migration.read_text())
         receipt = sprint_message_delivery.SprintMessageStore(con).send(
             sprint_id,
             to_participant_id=developer_id,

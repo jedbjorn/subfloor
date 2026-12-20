@@ -243,6 +243,20 @@ def sweep(
     """
     counts = {"due": 0, "removed": 0, "deferred": 0, "errors": 0}
     boundary = None if closed_only else conversation_retention.cutoff(now).timestamp()
+    # Only the periodic worker recovers crash-left fences. The local lock
+    # covers every sweep's filesystem lifetime, including eager Close calls.
+    recover = not dry_run and not closed_only
+    with _LOCK:
+        orphaned = (
+            {
+                row["conversation_id"]
+                for row in con.execute(
+                    "SELECT conversation_id FROM conversation_upload_sweeps"
+                )
+            }
+            if recover
+            else set()
+        )
     try:
         with _root(repo_root) as root_fd, os.scandir(root_fd) as chats:
             for chat in chats:
@@ -250,9 +264,15 @@ def sweep(
                     break
                 if not _CHAT.fullmatch(chat.name) or chat.name == keep:
                     continue
-                if not chat.is_dir(follow_symlinks=False):
+                try:
+                    if not chat.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    counts["errors"] += 1
                     continue
                 with _LOCK:
+                    recover_chat = chat.name in orphaned
+                    orphaned.discard(chat.name)
                     row = con.execute(
                         "SELECT state,"
                         + conversation_retention.quiescent_sql("c.conversation_id")
@@ -266,6 +286,8 @@ def sweep(
                     if closed_only and not closed:
                         continue
                     try:
+                        errors_before = counts["errors"]
+                        deferred_before = counts["deferred"]
                         with _directory(root_fd, chat.name) as chat_fd:
                             _sweep_chat(
                                 con,
@@ -278,6 +300,13 @@ def sweep(
                                 counts=counts,
                                 stop=stop,
                             )
+                        if (
+                            recover_chat
+                            and counts["errors"] == errors_before
+                            and counts["deferred"] == deferred_before
+                            and (stop is None or not stop.is_set())
+                        ):
+                            _release_sweep(con, chat.name)
                         if closed and not dry_run:
                             try:
                                 os.rmdir(chat.name, dir_fd=root_fd)
@@ -285,22 +314,35 @@ def sweep(
                                 # Unknown files or a new upload may remain.
                                 pass
                     except FileNotFoundError:
+                        if recover_chat:
+                            _release_sweep(con, chat.name)
                         continue
                     except (OSError, sqlite3.OperationalError):
                         counts["errors"] += 1
+            if stop is None or not stop.is_set():
+                # Unvisited directories may be absent, newly created, or
+                # inaccessible. Only a verified absence releases their fence.
+                with _LOCK:
+                    for chat_id in orphaned:
+                        try:
+                            os.stat(chat_id, dir_fd=root_fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            _release_sweep(con, chat_id)
+                        except OSError:
+                            counts["errors"] += 1
     except FileNotFoundError:
-        pass
+        # The whole upload tree is absent. Recheck under the sweep lock, so
+        # a concurrent eager sweep/store cannot turn absence into a race.
+        if orphaned and (stop is None or not stop.is_set()):
+            with _LOCK:
+                try:
+                    with _root(repo_root):
+                        pass
+                except FileNotFoundError:
+                    for chat_id in orphaned:
+                        _release_sweep(con, chat_id)
+                except OSError:
+                    counts["errors"] += 1
     except OSError:
         counts["errors"] += 1
-    if (
-        not dry_run
-        and not closed_only
-        and not counts["errors"]
-        and (stop is None or not stop.is_set())
-    ):
-        with _LOCK:
-            for row in con.execute(
-                "SELECT conversation_id FROM conversation_upload_sweeps"
-            ).fetchall():
-                _release_sweep(con, row["conversation_id"])
     return counts

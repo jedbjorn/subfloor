@@ -76,12 +76,22 @@ def message_is_fresh(con, message_id: int, *, now: datetime | None = None) -> bo
     )
 
 
-def quiescent_sql(chat_id: str) -> str:
-    """DB-only fence: leave live and lingering native work to its owner."""
+def quiescent_sql(chat_id: str, *, unstarted_lease: int | None = None) -> str:
+    """DB-only fence: leave live and lingering native work to its owner.
+
+    Only the broker's checked, unstarted lease may be excluded when retiring
+    its own expired binding. Process identities always remain protective.
+    """
+    live_state = "live.state IN ('leased','starting','running')"
+    if unstarted_lease is not None:
+        live_state += (
+            f" AND NOT (live.run_id={int(unstarted_lease)} AND live.state='leased' "
+            "AND live.started_at IS NULL)"
+        )
     return (
         "NOT EXISTS (SELECT 1 FROM conversation_runs live "
         f"WHERE live.conversation_id={chat_id} AND "
-        "(live.state IN ('leased','starting','running') OR live.process_pid IS NOT NULL)) "
+        f"(({live_state}) OR live.process_pid IS NOT NULL)) "
         "AND NOT EXISTS (SELECT 1 FROM active_shell_chats active "
         f"WHERE active.chat_id={chat_id} AND active.process_pid IS NOT NULL)"
     )
@@ -275,6 +285,17 @@ def retire_native_session_in_transaction(
     reaches the boundary before the engine's. False means no permission to
     delete was acquired: the pointer changed or a run/process still owns it.
     """
+    return _retire_session(con, chat_id, session_ref, now=now)
+
+
+def _retire_session(
+    con,
+    chat_id: str,
+    session_ref: str,
+    *,
+    now: datetime | None,
+    unstarted_lease: int | None = None,
+) -> bool:
     if not con.in_transaction:
         raise RuntimeError("native retirement requires a write transaction")
     now = utcnow() if now is None else now
@@ -285,7 +306,9 @@ def retire_native_session_in_transaction(
         "retired_through_sequence=(SELECT COALESCE(MAX(sequence),0) "
         "FROM conversation_events WHERE conversation_id=?) "
         "WHERE conversation_id=? AND harness_session_ref=? AND "
-        + quiescent_sql("conversations.conversation_id"),
+        + quiescent_sql(
+            "conversations.conversation_id", unstarted_lease=unstarted_lease
+        ),
         (chat_id, chat_id, session_ref),
     ).rowcount
     if changed:
@@ -295,6 +318,54 @@ def retire_native_session_in_transaction(
             (chat_id, session_ref, stamp),
         )
     return changed == 1
+
+
+def refresh_unstarted_lease_in_transaction(
+    con, run_id: int, owner: str, *, now: datetime
+) -> bool:
+    """Retry a fresh trigger whose native binding crossed the cutoff.
+
+    The lease, message and outbox identity remain intact. Only retire an
+    expired native binding/boot once every other live or lingering process
+    has relinquished it; otherwise the broker can defer this same lease.
+    """
+    if not con.in_transaction:
+        raise RuntimeError("lease retirement requires a write transaction")
+    row = con.execute(
+        "SELECT r.conversation_id,r.trigger_message_id,c.harness_session_ref,"
+        "COALESCE(julianday(c.session_bound_at),julianday(c.created_at),0)<=julianday(:cutoff) "
+        "AS session_due,EXISTS(SELECT 1 FROM conversation_boot_snapshots boot "
+        "WHERE boot.conversation_id=c.conversation_id AND "
+        + age_sql("boot.bound_at")
+        + "<=julianday(:cutoff)) AS boot_due,"
+        + quiescent_sql("c.conversation_id", unstarted_lease=run_id)
+        + " AS safe FROM conversation_runs r JOIN conversations c USING(conversation_id) "
+        "WHERE r.run_id=:run_id AND r.lease_owner=:owner AND r.state='leased' "
+        "AND r.started_at IS NULL AND r.process_pid IS NULL AND r.runner_ref IS NULL "
+        "AND r.harness_session_after IS NULL AND c.state='running' "
+        "AND NOT EXISTS (SELECT 1 FROM conversation_events stop WHERE stop.run_id=r.run_id "
+        "AND stop.event_type='run.interrupt.requested')",
+        {"cutoff": cutoff_stamp(now), "run_id": run_id, "owner": owner},
+    ).fetchone()
+    if row is None or not message_is_fresh(con, row["trigger_message_id"], now=now):
+        return False
+    if row["safe"] and (row["session_due"] or row["boot_due"]):
+        chat = row["conversation_id"]
+        if row["harness_session_ref"] is not None:
+            if not _retire_session(
+                con, chat, row["harness_session_ref"], now=now, unstarted_lease=run_id
+            ):
+                raise RuntimeError("leased native binding lost its retirement fence")
+            con.execute(
+                "UPDATE conversation_runs SET harness_session_before=NULL WHERE run_id=?",
+                (run_id,),
+            )
+        if row["boot_due"]:
+            con.execute(
+                "DELETE FROM conversation_boot_snapshots WHERE conversation_id=?",
+                (chat,),
+            )
+    return True
 
 
 def _expire_target(con, target: str, row, stamp: str) -> None:
