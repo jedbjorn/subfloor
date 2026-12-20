@@ -896,12 +896,29 @@ After the original age reaches the cutoff, the independent instance index,
 recorded primary layout, verified build, original minted inode and exclusive
 lease can authorize expiry if the owning chat or agent row is absent. The
 engine writer transaction still checks current, historical, retired and
-dangling native references and live/lingering owner links. Reused owner IDs,
-continuation rows, incomplete identities and conflicting references defer
-removal. An orphan retirement marker is durable before byte removal. Each
-partial-deletion retry repeats the fence and defers if its former owner
+dangling native references and live/lingering owner links. An agent run ID can
+be reissued after rollback. Its old explicitly bound store may expire if the
+replacement has a verified registration timestamp more than one second after
+both the old allocation and native birth, and is a distinct job without agent
+facts or children, or an agent with a distinct native reference and verified
+later continuations of that same reference. The fence rejects explicit links
+to the old store or reference in commands, paths or linked chat turns.
+An unrelated replacement can remain active under its own identity and lease;
+the orphan cleanup changes only the old store. Same-reference reuse, pending
+or dangling continuation identities, uncertain timestamps and conflicting
+references defer removal. Reused chat IDs still defer. An orphan retirement
+marker is durable before byte removal. Each partial-deletion retry repeats
+the fence, including the replacement proof, and defers if the former owner
 reappears. Unbound or recovered-only stores with an absent owner remain
 deferred because they lack the original explicit binding.
+
+Migration 0307 adds reference-first indexes for current and retired chat
+references, turn references before and after execution, agent references,
+and live or lingering chat turns. Native retention combines exact reference
+lookups before checking chat ownership and liveness. Dangling reference checks
+also use indexed probes. Unrelated ledger history does not require scanning
+every turn within the engine fence's query budget. Large histories of the
+same reference or continuation family can still exhaust that budget and defer.
 
 The pass checks the engine's exact current and retired chat references, live
 and lingering process links, and agent run and continuation ledgers. A

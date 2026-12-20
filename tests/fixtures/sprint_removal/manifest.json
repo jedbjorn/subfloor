@@ -209,7 +209,8 @@
     ".super-coder/scripts/wake_seat.py",
     "tests/test_wake_seat.py",
     ".super-coder/migrations/0303_conversation_live_steers.sql",
-    "tests/test_conversation_live_steer.py"
+    "tests/test_conversation_live_steer.py",
+    ".super-coder/migrations/0307_native_retention_reference_indexes.sql"
   ],
   "baseline_migration_ledger": {
     "count": 142,
