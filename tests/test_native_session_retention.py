@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 import sys
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import timedelta
 from pathlib import Path
 
@@ -89,6 +89,31 @@ def allocate(
         path = native_artifact(lease.path, harness, ref)
         stores.bind(lease, ref, path, created_at=birth, now=birth)
     return store_id, path
+
+
+@pytest.mark.parametrize("harness", VERSIONS)
+def test_interrupted_first_index_open_can_retry(floor, monkeypatch, harness):
+    engine, stores = floor
+    original = native._sqlite_at
+    failed = False
+
+    @contextmanager
+    def fail_first_open(parent, name, *, read_only):
+        nonlocal failed
+        if not failed:
+            failed = True
+            assert os.stat(name, dir_fd=parent).st_size == 0
+            raise OSError("synthetic failure after first file creation")
+        with original(parent, name, read_only=read_only) as con:
+            yield con
+
+    monkeypatch.setattr(native, "_sqlite_at", fail_first_open)
+    with pytest.raises(OSError, match="synthetic failure"):
+        stores.allocate(harness, VERSIONS[harness], "terminal", "launch", now=BIRTH)
+
+    _, path = allocate(stores, harness, "retry")
+    assert stores.sweep(engine, now=NOW)["removed"] == 1
+    assert not path.exists()
 
 
 @pytest.mark.parametrize("harness", VERSIONS)
@@ -899,3 +924,312 @@ def test_fresh_recovered_session_keeps_exact_resume_available(floor):
     ):
         assert path.exists()
     assert stores.sweep(engine, now=NOW + timedelta(hours=1))["removed"] == 1
+
+
+def test_legacy_empty_index_is_recovered_only_in_pristine_namespace(floor):
+    engine, stores = floor
+    stores.root.mkdir(mode=0o700)
+    stores.index.touch(mode=0o600)
+    empty = stores.index.stat()
+    assert stores.sweep(engine, now=NOW, dry_run=True)["index_unavailable"] == 1
+    assert stores.index.stat().st_ino == empty.st_ino
+    assert stores.index.stat().st_size == 0
+    assert stores.sweep(engine, now=NOW) == {}
+    (placeholder,) = stores.root.glob(".ownership-empty-*.sqlite")
+    assert placeholder.stat().st_ino == empty.st_ino
+    assert placeholder.stat().st_size == 0
+    with stores._index(read_only=True) as con:
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert con.execute("SELECT COUNT(*) FROM stores").fetchone()[0] == 0
+    _, path = allocate(stores, "codex", "retry")
+    assert path.exists()
+
+
+@pytest.mark.parametrize(
+    "extra", ["store-directory", "ownership.sqlite-journal", "unrelated-file"]
+)
+def test_legacy_empty_index_with_other_evidence_is_preserved(floor, extra):
+    engine, stores = floor
+    stores.root.mkdir(mode=0o700)
+    stores.index.touch(mode=0o600)
+    empty = stores.index.stat()
+    other = stores.root / extra
+    if extra == "store-directory":
+        other.mkdir(mode=0o700)
+        other = other / "content.jsonl"
+    other.write_text("unrelated synthetic data")
+    with pytest.raises(
+        native.StoreRefusal, match="unproven_index_initialization|unsafe_index"
+    ):
+        stores.allocate("codex", VERSIONS["codex"], "terminal", "launch", now=BIRTH)
+    assert stores.sweep(engine, now=NOW)["index_unavailable"] == 1
+    assert (
+        stores.index.stat().st_size == 0 and stores.index.stat().st_ino == empty.st_ino
+    )
+    assert other.read_text() == "unrelated synthetic data"
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "unversioned",
+        "unknown_version",
+        "unknown_v1_schema",
+        "unknown_v2_schema",
+        "corrupt",
+        "hardlink",
+        "symlink",
+    ],
+)
+def test_nonempty_or_foreign_index_is_never_reinitialized(floor, tmp_path, kind):
+    engine, stores = floor
+    stores.root.mkdir(mode=0o700)
+    if kind in {"hardlink", "symlink"}:
+        unrelated = tmp_path / "unrelated.sqlite"
+        unrelated.write_bytes(b"other owner's synthetic index")
+        unrelated.chmod(0o600)
+        if kind == "hardlink":
+            os.link(unrelated, stores.index)
+        else:
+            stores.index.symlink_to(unrelated)
+    elif kind == "corrupt":
+        stores.index.write_bytes(b"not a SQLite database")
+        stores.index.chmod(0o600)
+    else:
+        stores.index.touch(mode=0o600)
+        version = {
+            "unversioned": 0,
+            "unknown_version": 99,
+            "unknown_v1_schema": 1,
+            "unknown_v2_schema": 2,
+        }[kind]
+        with closing(sqlite3.connect(stores.index)) as con:
+            con.execute("CREATE TABLE stores (unrelated TEXT)")
+            con.execute("INSERT INTO stores VALUES ('synthetic unrelated data')")
+            con.execute(f"PRAGMA user_version={version}")
+            con.commit()
+    before = stores.index.read_bytes()
+    identity = stores.index.lstat().st_ino
+    with pytest.raises((native.StoreRefusal, sqlite3.DatabaseError)):
+        stores.allocate("codex", VERSIONS["codex"], "terminal", "launch", now=BIRTH)
+    assert stores.sweep(engine, now=NOW)["index_unavailable"] == 1
+    assert (
+        stores.index.read_bytes() == before and stores.index.lstat().st_ino == identity
+    )
+    assert [entry.name for entry in stores.root.iterdir()] == [stores.index.name]
+
+
+def test_foreign_valid_index_does_not_accept_new_allocation_or_mutate_rows(
+    floor, tmp_path
+):
+    engine, stores = floor
+    foreign = stores_at(tmp_path / "foreign-index", "other-instance")
+    _, path = allocate(foreign, "claude", "foreign")
+    stores.root.mkdir(mode=0o700)
+    shutil.copy2(foreign.index, stores.index)
+    before = stores.index.read_bytes()
+    inode = stores.index.stat().st_ino
+    with pytest.raises(native.StoreRefusal, match="foreign_index"):
+        stores.allocate("codex", VERSIONS["codex"], "terminal", "launch", now=BIRTH)
+    assert stores.sweep(engine, now=NOW)["unowned_store"] == 1
+    assert stores.index.read_bytes() == before and stores.index.stat().st_ino == inode
+    assert path.exists()
+
+
+def test_index_ddl_is_atomic_even_if_a_late_statement_fails(floor, monkeypatch):
+    _, stores = floor
+    initial_schema = native._SCHEMA
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            native,
+            "_SCHEMA",
+            initial_schema + "\nCREATE TABLE stores (duplicate TEXT);\n",
+        )
+        with pytest.raises(sqlite3.OperationalError, match="already exists"):
+            stores.allocate("codex", VERSIONS["codex"], "terminal", "launch", now=BIRTH)
+    assert not stores.index.exists()
+    (stage,) = stores.root.glob(".ownership-init-*.sqlite")
+    with closing(sqlite3.connect(stage.as_uri() + "?mode=ro", uri=True)) as con:
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()[0] == 0
+    before = stage.read_bytes()
+    _, path = allocate(stores, "codex", "retry")
+    assert stage.read_bytes() == before  # Unpublished artifacts are preserved.
+    assert path.exists()
+
+
+@pytest.mark.parametrize("legacy_empty", [False, True])
+@pytest.mark.parametrize("after_publication", [False, True])
+def test_interrupted_publication_never_replaces_an_index(
+    floor, monkeypatch, after_publication, legacy_empty
+):
+    _, stores = floor
+    if legacy_empty:
+        stores.root.mkdir(mode=0o700)
+        stores.index.touch(mode=0o600)
+    original = native._rename_index_noreplace
+    with monkeypatch.context() as patch:
+
+        def fail(root, source, target):
+            if target != stores.index.name:
+                return original(root, source, target)
+            if after_publication:
+                original(root, source, target)
+            raise OSError("synthetic publication interruption")
+
+        patch.setattr(native, "_rename_index_noreplace", fail)
+        with pytest.raises(OSError, match="synthetic publication interruption"):
+            stores.allocate("codex", VERSIONS["codex"], "terminal", "launch", now=BIRTH)
+    assert stores.index.exists() is after_publication
+    existing = (
+        stores.index
+        if after_publication
+        else next(stores.root.glob(".ownership-init-*.sqlite"))
+    )
+    inode = existing.stat().st_ino
+    before = existing.read_bytes()
+    with closing(sqlite3.connect(existing.as_uri() + "?mode=ro", uri=True)) as con:
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert con.execute("SELECT COUNT(*) FROM stores").fetchone()[0] == 0
+    _, path = allocate(stores, "vibe", "retry")
+    assert existing.stat().st_ino == inode
+    if not after_publication:
+        assert existing.read_bytes() == before
+    assert path.exists()
+
+
+def test_publication_refuses_a_competing_nonempty_index(floor, monkeypatch):
+    _, stores = floor
+    original = native._rename_index_noreplace
+    unrelated = b"competing synthetic index"
+
+    def competing_publish(root, source, target):
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=root)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(unrelated)
+        original(root, source, target)
+
+    monkeypatch.setattr(native, "_rename_index_noreplace", competing_publish)
+    with pytest.raises(FileExistsError):
+        stores.allocate("codex", VERSIONS["codex"], "terminal", "launch", now=BIRTH)
+    assert stores.index.read_bytes() == unrelated
+    assert len(list(stores.root.glob(".ownership-init-*.sqlite"))) == 1
+    with pytest.raises(sqlite3.DatabaseError):
+        stores.allocate("codex", VERSIONS["codex"], "terminal", "launch", now=BIRTH)
+    assert stores.index.read_bytes() == unrelated
+
+
+def test_concurrent_first_allocations_share_one_index(floor, monkeypatch):
+    _, stores = floor
+    first_open = threading.Event()
+    release_open = threading.Event()
+    contenders = threading.Event()
+    attempted = 0
+    attempted_lock = threading.Lock()
+    original_open = native._sqlite_at
+    original_flock = native.fcntl.flock
+
+    @contextmanager
+    def block_first_open(parent, name, *, read_only):
+        if not first_open.is_set():
+            first_open.set()
+            assert release_open.wait(5)
+        with original_open(parent, name, read_only=read_only) as con:
+            yield con
+
+    def observe_lock(fd, op):
+        nonlocal attempted
+        if op == native.fcntl.LOCK_EX:
+            with attempted_lock:
+                attempted += 1
+                if attempted == len(VERSIONS) + 1:
+                    contenders.set()
+        return original_flock(fd, op)
+
+    monkeypatch.setattr(native, "_sqlite_at", block_first_open)
+    monkeypatch.setattr(native.fcntl, "flock", observe_lock)
+
+    def allocate_one(harness):
+        independent = native.NativeStores(stores.state)
+        return independent.allocate(
+            harness, VERSIONS[harness], "terminal", harness, now=BIRTH
+        )
+
+    def inspect_index():
+        independent = native.NativeStores(stores.state)
+        with independent._index(read_only=True) as con:
+            return (
+                con.execute("PRAGMA user_version").fetchone()[0],
+                con.execute("SELECT COUNT(*) FROM stores").fetchone()[0],
+            )
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=len(VERSIONS) + 1) as pool:
+        first = pool.submit(allocate_one, "claude")
+        try:
+            assert first_open.wait(3)
+            rest = [
+                pool.submit(allocate_one, harness)
+                for harness in VERSIONS
+                if harness != "claude"
+            ]
+            reader = pool.submit(inspect_index)
+            assert contenders.wait(3)
+            assert all(not future.done() for future in [first, *rest, reader])
+            assert not stores.index.exists()
+        finally:
+            release_open.set()
+        ids = [future.result(timeout=5) for future in [first, *rest]]
+        version, count = reader.result(timeout=5)
+        assert version == 2 and 1 <= count <= len(VERSIONS)
+    assert len(set(ids)) == len(VERSIONS)
+    with stores._index(read_only=True) as con:
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert {row[0] for row in con.execute("SELECT store_id FROM stores")} == set(
+            ids
+        )
+    assert {entry.name for entry in stores.root.iterdir()} == {*ids, stores.index.name}
+
+
+def test_darwin_publication_uses_exclusive_atomic_rename(monkeypatch):
+    class Rename:
+        def __call__(self, source_fd, source, dest_fd, dest, flags):
+            assert (source_fd, source, dest_fd, dest, flags) == (
+                11,
+                b"stage",
+                11,
+                b"ownership.sqlite",
+                4,
+            )
+            return 0
+
+    class Library:
+        renameatx_np = Rename()
+
+    monkeypatch.setattr(native.ctypes, "CDLL", lambda *_args, **_kw: Library())
+    native._rename_index_noreplace(11, "stage", "ownership.sqlite", platform="darwin")
+
+
+def test_legacy_placeholder_that_changes_during_relocation_is_preserved(
+    floor, monkeypatch
+):
+    _, stores = floor
+    stores.root.mkdir(mode=0o700)
+    stores.index.touch(mode=0o600)
+    inode = stores.index.stat().st_ino
+    unexpected = b"synthetic competing index bytes"
+    original = native._rename_index_noreplace
+
+    def write_before_move(root, source, target):
+        if source == stores.index.name and target.startswith(".ownership-empty-"):
+            fd = os.open(source, os.O_WRONLY | os.O_NOFOLLOW, dir_fd=root)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(unexpected)
+        original(root, source, target)
+
+    monkeypatch.setattr(native, "_rename_index_noreplace", write_before_move)
+    with pytest.raises(native.StoreRefusal, match="unproven_index_initialization"):
+        stores.allocate("codex", VERSIONS["codex"], "terminal", "launch", now=BIRTH)
+    assert stores.index.stat().st_ino == inode
+    assert stores.index.read_bytes() == unexpected

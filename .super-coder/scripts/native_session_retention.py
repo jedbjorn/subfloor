@@ -25,7 +25,7 @@ import sys
 import time
 import uuid
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -45,6 +45,11 @@ VERSIONS = {
 }
 SURFACES = frozenset({"conversation", "agent", "terminal", "headless"})
 _STORE_ID = re.compile(r"[0-9a-f]{32}")
+_INDEX_STAGE = re.compile(
+    r"\.ownership-init-[0-9a-f]{32}\.sqlite(?:-journal|-wal|-shm)?"
+)
+_INDEX_EMPTY = re.compile(r"\.ownership-empty-[0-9a-f]{32}\.sqlite")
+_SQLITE_SIDECARS = ("-journal", "-wal", "-shm")
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _MAX_ENTRIES = 4096
 _LAYOUT_PROOF_BUILDS = {"claude": {"2.1.383"}, "codex": {"0.178.0"}}
@@ -564,6 +569,216 @@ PRAGMA user_version=2;
 """
 
 
+def _index_info(parent: int, name: str) -> os.stat_result | None:
+    """Check a provenance artifact by descriptor, including its mount."""
+    try:
+        prior = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if (
+        not stat.S_ISREG(prior.st_mode)
+        or prior.st_nlink != 1
+        or prior.st_uid != os.geteuid()
+        or prior.st_mode & 0o077
+    ):
+        raise StoreRefusal("unsafe_index")
+    fd = os.open(name, _file_flags(), dir_fd=parent)
+    try:
+        actual = os.fstat(fd)
+        if (
+            _identity(actual) != _identity(prior)
+            or actual.st_nlink != 1
+            or actual.st_uid != os.geteuid()
+            or actual.st_mode & 0o077
+            or _mount(fd) != _mount(parent)
+        ):
+            raise StoreRefusal("unsafe_index")
+        return actual
+    finally:
+        os.close(fd)
+
+
+def _rename_index_noreplace(
+    parent: int, source: str, target: str, *, platform=None
+) -> None:
+    """Publish an initialized SQLite database without ever replacing a name.
+
+    Both APIs perform an atomic rename relative to the held directory inode.
+    A hardlink/unlink sequence would leave a two-link index after a crash.
+    """
+    platform = sys.platform if platform is None else platform
+    libc = ctypes.CDLL(None, use_errno=True)
+    if platform == "linux":
+        rename = getattr(libc, "renameat2", None)
+        flags = 1  # RENAME_NOREPLACE
+    elif platform == "darwin":
+        rename = getattr(libc, "renameatx_np", None)
+        flags = 4  # RENAME_EXCL
+    else:
+        rename = None
+    if rename is None:
+        raise StoreRefusal("index_publication_unavailable")
+    rename.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    rename.restype = ctypes.c_int
+    if rename(parent, os.fsencode(source), parent, os.fsencode(target), flags) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def _initialization_namespace(
+    root: int, name: str, empty: os.stat_result | None
+) -> None:
+    """Prove this private namespace has never acquired a published index.
+
+    A zero-byte canonical file with no other provenance is the exact legacy
+    O_EXCL-before-SQLite crash window. Existing store directories, canonical
+    sidecars, unknown files, links or nonempty canonical files defeat proof.
+    Staged artifacts are never opened as databases, adopted or removed.
+    """
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.name == name and empty is not None:
+                current = _index_info(root, name)
+                if (
+                    current is None
+                    or _identity(current) != _identity(empty)
+                    or current.st_size != 0
+                    or stat.S_IMODE(current.st_mode) != 0o600
+                ):
+                    raise StoreRefusal("unproven_index_initialization")
+            elif _INDEX_STAGE.fullmatch(entry.name):
+                if _index_info(root, entry.name) is None:
+                    raise StoreRefusal("unproven_index_initialization")
+            elif _INDEX_EMPTY.fullmatch(entry.name):
+                placeholder = _index_info(root, entry.name)
+                if (
+                    placeholder is None
+                    or placeholder.st_size != 0
+                    or stat.S_IMODE(placeholder.st_mode) != 0o600
+                ):
+                    raise StoreRefusal("unproven_index_initialization")
+            else:
+                raise StoreRefusal("unproven_index_initialization")
+    current = _index_info(root, name)
+    if empty is None:
+        if current is not None:
+            raise StoreRefusal("unproven_index_initialization")
+    elif (
+        current is None
+        or _identity(current) != _identity(empty)
+        or current.st_size != 0
+    ):
+        raise StoreRefusal("unproven_index_initialization")
+
+
+def _initialize_index(root: int, name: str, empty: os.stat_result | None) -> None:
+    """Construct the provenance schema off to the side, then publish once."""
+    _initialization_namespace(root, name, empty)
+    stage = f".ownership-init-{uuid.uuid4().hex}.sqlite"
+    fd = os.open(
+        stage, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=root
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        created = os.fstat(fd)
+        with _sqlite_at(root, stage, read_only=False) as con:
+            if con.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+                raise StoreRefusal("index_publication_unavailable")
+            con.execute("PRAGMA synchronous=FULL")
+            # executescript on its own commits individual DDL statements.
+            # Include BEGIN/COMMIT explicitly so schema and version are one
+            # transaction, even if a statement or the process fails halfway.
+            con.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + "\nCOMMIT;")
+            if _index_version(con) != 2:
+                raise StoreRefusal("unknown_index_version")
+        current = _index_info(root, stage)
+        if (
+            current is None
+            or _identity(current) != _identity(created)
+            or not current.st_size
+        ):
+            raise StoreRefusal("changed_index_staging")
+        if any(
+            _index_info(root, stage + suffix) is not None for suffix in _SQLITE_SIDECARS
+        ):
+            raise StoreRefusal("index_staging_sidecars")
+        os.fsync(fd)
+        _initialization_namespace(root, name, empty)
+        if empty is not None:
+            # Move the proved zero-byte legacy placeholder aside without
+            # deleting its inode. If it changed during publication, restore
+            # the original name if free and refuse; preserve every byte.
+            placeholder = f".ownership-empty-{uuid.uuid4().hex}.sqlite"
+            _rename_index_noreplace(root, name, placeholder)
+            moved = _index_info(root, placeholder)
+            if (
+                moved is None
+                or _identity(moved) != _identity(empty)
+                or moved.st_size != 0
+            ):
+                _rename_index_noreplace(root, placeholder, name)
+                raise StoreRefusal("unproven_index_initialization")
+            _initialization_namespace(root, name, None)
+        current = _index_info(root, stage)
+        if current is None or _identity(current) != _identity(created):
+            raise StoreRefusal("changed_index_staging")
+        _rename_index_noreplace(root, stage, name)
+        published = _index_info(root, name)
+        if published is None or _identity(published) != _identity(created):
+            raise StoreRefusal("changed_index_staging")
+        os.fsync(root)
+    finally:
+        os.close(fd)
+
+
+def _index_version(con) -> int:
+    """Recognize the two shipped schema versions before any upgrade/write."""
+    version = con.execute("PRAGMA user_version").fetchone()[0]
+    if version not in {1, 2}:
+        raise StoreRefusal("unknown_index_version")
+
+    def normalized(sql):
+        return re.sub(
+            r"'(?:''|[^'])*'|\s+",
+            lambda match: match[0] if match[0].startswith("'") else "",
+            sql.replace("IF NOT EXISTS", ""),
+        )
+
+    definitions = {
+        normalized(statement)
+        for statement in _SCHEMA.split(";")
+        if statement.strip().startswith("CREATE ")
+    }
+    table = next(
+        definition
+        for definition in definitions
+        if definition.startswith("CREATETABLEstores(")
+    )
+    common = definitions - {table}
+    legacy = table.replace("recoveredINTEGERNOTNULLDEFAULT0,", "")
+    expected = (
+        [common | {legacy}]
+        if version == 1
+        else [definitions, common | {legacy[:-1] + ",recoveredINTEGERNOTNULLDEFAULT0)"}]
+    )
+    actual = {
+        normalized(sql)
+        for (sql,) in con.execute(
+            "SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'"
+        )
+        if sql is not None
+    }
+    if actual not in expected:
+        raise StoreRefusal("unknown_index_schema")
+    return version
+
+
 class NativeStores:
     """Index of stores minted by the validated local instance, never imported.
 
@@ -606,60 +821,66 @@ class NativeStores:
                     os.mkdir(self.root.name, 0o700, dir_fd=parent)
                 except FileExistsError:
                     pass
-            with _directory(self.root) as root:
+                else:
+                    os.fsync(parent)
+            root = os.open(self.root.name, _DIR, dir_fd=parent)
+            try:
                 _private(root)
-                created_index = False
-                if create:
+                with ExitStack() as stack:
+                    # Serialize creation, publication, version checks and
+                    # migration across processes, and the short allocation
+                    # write. Ordinary readers/leases release before yielding
+                    # so a launch holding a lease can bind recursively.
+                    fcntl.flock(root, fcntl.LOCK_EX)
+                    locked = True
                     try:
-                        fd = os.open(
-                            self.index.name,
-                            os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-                            0o600,
-                            dir_fd=root,
+                        info = _index_info(root, self.index.name)
+                        sidecars = [
+                            _index_info(root, self.index.name + suffix)
+                            for suffix in _SQLITE_SIDECARS
+                        ]
+                        if info is None and not create:
+                            if any(sidecars):
+                                raise StoreRefusal("unproven_index_initialization")
+                            raise FileNotFoundError(self.index.name)
+                        if not read_only and (info is None or info.st_size == 0):
+                            _initialize_index(root, self.index.name, info)
+                        con = stack.enter_context(
+                            _sqlite_at(root, self.index.name, read_only=read_only)
                         )
-                        os.close(fd)
-                        created_index = True
-                    except FileExistsError:
-                        pass
-                # The private directory is created exclusively for this
-                # module. Refuse replaced, linked or foreign index files.
-                for name in (
-                    self.index.name,
-                    self.index.name + "-journal",
-                    self.index.name + "-wal",
-                    self.index.name + "-shm",
-                ):
-                    try:
-                        info = os.stat(name, dir_fd=root, follow_symlinks=False)
-                    except FileNotFoundError:
-                        if name == self.index.name:
-                            raise
-                        continue
-                    if (
-                        not stat.S_ISREG(info.st_mode)
-                        or info.st_nlink != 1
-                        or info.st_uid != os.geteuid()
-                        or info.st_mode & 0o077
-                    ):
-                        raise StoreRefusal("unsafe_index")
-                with _sqlite_at(root, self.index.name, read_only=read_only) as con:
-                    con.row_factory = sqlite3.Row
-                    if created_index:
-                        con.executescript(_SCHEMA)
-                    version = con.execute("PRAGMA user_version").fetchone()[0]
-                    if version == 1 and not read_only:
-                        with db_driver.write_transaction(
-                            con, "native.index.upgrade", max_wait_seconds=1
-                        ):
-                            if con.execute("PRAGMA user_version").fetchone()[0] == 1:
-                                con.execute(
-                                    "ALTER TABLE stores ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0"
-                                )
-                                con.execute("PRAGMA user_version=2")
-                        version = 2
-                    if version not in ({1, 2} if read_only else {2}):
-                        raise StoreRefusal("unknown_index_version")
-                    yield con
+                        con.row_factory = sqlite3.Row
+                        version = _index_version(con)
+                        # Never append fresh provenance to an index copied
+                        # from another instance or upgrade its schema.
+                        if (create or (version == 1 and not read_only)) and con.execute(
+                            "SELECT 1 FROM stores WHERE instance_id<>? LIMIT 1",
+                            (self.state.instance_id,),
+                        ).fetchone():
+                            raise StoreRefusal("foreign_index")
+                        if version == 1 and not read_only:
+                            with db_driver.write_transaction(
+                                con, "native.index.upgrade", max_wait_seconds=1
+                            ):
+                                if (
+                                    con.execute("PRAGMA user_version").fetchone()[0]
+                                    == 1
+                                ):
+                                    con.execute(
+                                        "ALTER TABLE stores ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0"
+                                    )
+                                    con.execute("PRAGMA user_version=2")
+                        if not create:
+                            fcntl.flock(root, fcntl.LOCK_UN)
+                            locked = False
+                        yield con
+                    finally:
+                        if locked:
+                            try:
+                                stack.close()
+                            finally:
+                                fcntl.flock(root, fcntl.LOCK_UN)
+            finally:
+                os.close(root)
 
     def allocate(
         self, harness: str, version: str, surface: str, owner_ref: str, *, now=None
@@ -1105,7 +1326,7 @@ class NativeStores:
                         "fresh_recovered",
                     }:
                         counts["deferred"] += 1
-                        if not dry_run:
+                        if not dry_run and row["instance_id"] == self.state.instance_id:
                             index.execute(
                                 "UPDATE stores SET retry_at=?,deferral=? WHERE store_id=?",
                                 (
