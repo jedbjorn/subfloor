@@ -74,11 +74,34 @@ Shutdown signals the worker and joins it before releasing the runtime lease.
 All passes are serialized within that worker. Chat, attachment and native
 retention keep their existing ownership and dispatch paths.
 
-Each owned-history tick scans one 32-row agent ledger page using `run_id`
-keyset pagination. The high-water mark is fixed at the start of a pass so
-continuous non-agent or agent registrations cannot prevent revisiting a
-previously deferred row. A failed page retries at the next tick, and a
-completed pass starts again at zero. The same tick calls `analytics.expire_history`
+The agent scheduler seeks the `run_agents` primary key directly, preserving
+the per-run ownership and continuation fences. Ordinary job rows consume no
+agent scan slots. Each slice attempts up to eight 32-agent pages with a
+cooperative two-second budget. Between ordinary sweeps, an unfinished agent
+pass gets another slice after a one-second interruptible wait, while other
+maintenance continues at its existing cadence. Transfer and lock operations
+already in flight can overrun the cooperative budget. A completed pass waits
+for the next ordinary sweep, even if agents were deferred or failed. The
+high-water mark is fixed at the start of the pass, so a growing ledger cannot
+prevent revisiting deferred rows. An individual row failure is counted and
+retried in the next pass and cannot pin the cursor to its page. A failed page
+advances only when an independent bounded index query establishes its bounds.
+The page is counted and retried on the next pass. An unavailable
+connection or damaged index defers the slice to the next ordinary sweep.
+
+The worker checkpoints the cursor and high-water mark atomically in
+`agent-retention-progress.json` in the existing instance maintenance namespace,
+under a nonblocking advisory lock. The identity includes the instance ID and
+DB device/inode, so a replaced database starts a new pass. Only changed
+progress is written, including the completion marker for a previously
+unfinished pass. A shutdown checkpoints the last attempted agent, and a crash
+can repeat an uncheckpointed slice. An unreadable or stale hint is reported and
+restarted safely; a checkpoint write failure retains in-memory progress while
+the worker retries. Such a failure can repeat backlog work after restart.
+Missing agent facts remain outside the provable ownership inventory. The
+all-ledger diagnostic API remains available for examining those cases.
+
+The same tick calls `analytics.expire_history`
 against the explicitly bound database and repository, without harvesting
 native sessions. Both owners retry WAL truncation with zero reader wait.
 Old oversized Claude parse caches are disposable; the accounting ledger and
@@ -94,16 +117,18 @@ filesystem call or a single SQLite/Python operation may overrun it. A large
 or malformed copy can exhaust this budget, then the cursor advances to other
 copies; the exhausted copy needs a later successful pass or existing offline
 owner maintenance. The number of ledger rows and inventoried copies determines
-the catch-up interval. At the nominal cadence, a 32-row agent page covers
-about 46,000 ledger rows per day before retry overhead. A single directory
-entry consumes a discovery slot even if it is unrelated. Each directory gets
+the catch-up interval. Up to 256 agent rows are attempted per slice, separated
+by a one-second wait while a pass is unfinished. Growth above the sustainable
+attempt rate still requires additional time, and the fixed ceiling keeps retry
+order fair. A single directory entry consumes a discovery slot even if it is
+unrelated. Each directory gets
 one slot per round so a shared directory cannot monopolize discovery.
 
 A bounded in-memory cache of 256 verified inode/size/mtime/ctime identities
 uses deadlines calculated from the validated copy, never an arbitrary saved
 header. A changed identity or expired deadline forces revalidation. Unknown
-legacy deadlines fall back to the next minute. No persistent cursor or new
-service is required; restart starts discovery and ledger paging afresh.
+legacy deadlines fall back to the next minute. Copy discovery restarts afresh;
+the agent cursor resumes from its own durable checkpoint.
 
 Backup creation and count pruning share the destination directory's advisory
 `.sc-backup.lock` with maintenance. Snapshot maintenance uses the existing

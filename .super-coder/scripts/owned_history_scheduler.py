@@ -11,8 +11,9 @@ import os
 import re
 import sqlite3
 import subprocess
+import time
 from collections import OrderedDict, deque
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 from datetime import timedelta
 from pathlib import Path
 
@@ -26,6 +27,9 @@ import instance_state
 import managed_history
 import snapshot
 
+AGENT_SLICE_SECONDS = 2
+AGENT_PAGES_PER_SLICE = 8
+AGENT_BACKLOG_DELAY = 1
 COPY_SECONDS = 12
 INVENTORY_STEPS = 32
 RECHECK = timedelta(minutes=1)
@@ -68,6 +72,9 @@ class OwnedHistoryScheduler:
         self.stop = stop
         self.agent_cursor = 0
         self.agent_ceiling = None
+        self.agent_state = None
+        self.agent_progress_identity = None
+        self.agent_progress_dirty = False
         self.inventory = None
         self.checked = OrderedDict()
 
@@ -76,25 +83,139 @@ class OwnedHistoryScheduler:
             self.inventory.close()
             self.inventory = None
 
-    def _agents(self, now):
+    def _agent_progress(self):
+        """The restart hint belongs to the existing maintenance namespace."""
+        if instance_state.active_database_path(self.engine) != self.database:
+            # Explicit, noncanonical fixture callers have no instance authority.
+            return None, None
+        if self.agent_state is None:
+            self.agent_state = instance_state.maintenance_state(self.engine)
+        state = self.agent_state
+        managed_history.safe_directory(state.root)
+        info = managed_history.safe_file(self.database)
+        return state.root / "agent-retention-progress.json", {
+            "instance_id": state.instance_id, "database": [info.st_dev, info.st_ino],
+        }
+
+    def _load_agent_progress(self, path, identity):
+        if identity != self.agent_progress_identity:
+            self.agent_cursor = 0
+            self.agent_ceiling = None
+            self.agent_progress_dirty = False
+            self.agent_progress_identity = identity
+        if path is None or self.agent_progress_dirty:
+            return
+        try:
+            with managed_history.OwnedCopy.attest(path).open() as handle:
+                raw = handle.read(4097)
+            if len(raw) > 4096:
+                raise ValueError("oversized agent progress")
+            value = json.loads(raw)
+            if (not isinstance(value, dict) or value.get("identity") != identity
+                    or type(value.get("cursor")) is not int
+                    or (value.get("ceiling") is not None and type(value["ceiling"]) is not int)):
+                raise ValueError("invalid agent progress identity")
+            cursor, ceiling = value["cursor"], value["ceiling"]
+            if not (cursor == 0 and ceiling is None or ceiling is not None and 0 <= cursor < ceiling <= 2**63 - 1):
+                raise ValueError("invalid agent progress range")
+            self.agent_cursor, self.agent_ceiling = cursor, ceiling
+        except FileNotFoundError:
+            # A completed pass with no backlog needs no cursor file.
+            return
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.agent_progress_dirty = True
+            print(f"agent-retention: progress unreadable ({type(exc).__name__})", flush=True)
+
+    def _save_agent_progress(self, path, identity):
+        if path is None:
+            return
+        try:
+            if path.exists() or path.is_symlink():
+                managed_history.safe_file(path)
+            instance_state._atomic_write_json(path, {
+                "identity": identity, "cursor": self.agent_cursor, "ceiling": self.agent_ceiling,
+            }, os.geteuid(), label="agent retention progress")
+            self.agent_progress_dirty = False
+        except (OSError, ValueError, instance_state.InstanceStateError) as exc:
+            # Keep making in-memory progress and retry the durable checkpoint.
+            self.agent_progress_dirty = True
+            print(f"agent-retention: progress deferred ({type(exc).__name__})", flush=True)
+
+    def _agent_slice(self, now):
+        deadline = time.monotonic() + AGENT_SLICE_SECONDS
         with closing(db_driver.connect(self.database)) as con:
+            con.execute("PRAGMA busy_timeout=1000")
             if self.agent_ceiling is None:
-                self.agent_ceiling = con.execute("SELECT COALESCE(max(run_id),0) FROM runs").fetchone()[0]
-            # Advance on every successfully scanned page, even one containing
-            # only jobs/probes. A fixed high-water mark lets deferred rows be
-            # retried even when producers continuously append new runs.
-            counts = agent_evidence_retention.run_batch(
-                con, self.engine, now=now, after_run_id=self.agent_cursor, stop=self.stop,
-            )
-            cursor = counts.pop("next_after_run_id")
-            if cursor is None or cursor >= self.agent_ceiling:
-                self.agent_cursor = 0
-                self.agent_ceiling = None
-            else:
-                self.agent_cursor = cursor
-            analytics_retention.checkpoint_content(con)
-            if counts["files"] or counts["wake_bodies"] or counts["unsafe"]:
-                print(f"agent-retention: {counts}", flush=True)
+                self.agent_ceiling = con.execute("SELECT max(run_id) FROM run_agents").fetchone()[0]
+            totals = {key: 0 for key in ("scanned", "files", "wake_bodies", "deferred", "unsafe", "failed")}
+            # Bound expensive SQL in addition to the per-row deadline and
+            # short writer wait. An interrupted row is retried in the next pass.
+            con.set_progress_handler(lambda: int(self.stop.is_set() or time.monotonic() >= deadline), 1000)
+            try:
+                for _ in range(AGENT_PAGES_PER_SLICE):
+                    if self.agent_ceiling is None or self.stop.is_set() or time.monotonic() >= deadline:
+                        break
+                    try:
+                        counts = agent_evidence_retention.run_batch(
+                            con, self.engine, now=now, after_run_id=self.agent_cursor,
+                            through_run_id=self.agent_ceiling, agent_only=True, continue_on_error=True,
+                            stop=self.stop, deadline=deadline,
+                        )
+                        cursor = counts.pop("next_after_run_id")
+                        for key in totals:
+                            totals[key] += counts[key]
+                    except Exception as exc:  # noqa: BLE001 - retry an independently discovered page next pass
+                        if con.in_transaction:
+                            con.rollback()
+                        if self.stop.is_set() or time.monotonic() >= deadline:
+                            break
+                        # A page-level failure must not pin the pass either.
+                        # Advance only if the independent indexed query can
+                        # establish the failed page's bounds. A damaged index
+                        # or unavailable DB instead defers the whole slice.
+                        page = agent_evidence_retention.agent_page(con, self.agent_cursor, self.agent_ceiling)
+                        totals["failed"] += len(page)
+                        cursor = page[-1][0] if len(page) == agent_evidence_retention.BATCH_SIZE else None
+                        print(f"agent-retention: page deferred ({type(exc).__name__})", flush=True)
+                    if cursor is None or cursor >= self.agent_ceiling:
+                        self.agent_cursor = 0
+                        self.agent_ceiling = None
+                        break
+                    self.agent_cursor = cursor
+            finally:
+                con.set_progress_handler(None, 0)
+                analytics_retention.checkpoint_content(con)
+            if totals["files"] or totals["wake_bodies"] or totals["unsafe"] or totals["failed"]:
+                print(f"agent-retention: {totals}", flush=True)
+
+    def _agents(self, now):
+        path, identity = self._agent_progress()
+        lock = managed_history.copy_lock(path.with_suffix(".lock"), blocking=False) if path else nullcontext()
+        with lock:
+            self._load_agent_progress(path, identity)
+            before = self.agent_cursor, self.agent_ceiling
+            try:
+                self._agent_slice(now)
+            finally:
+                if before != (self.agent_cursor, self.agent_ceiling) or self.agent_progress_dirty:
+                    self._save_agent_progress(path, identity)
+
+    def wait_for_next_sweep(self, seconds, now):
+        """Use idle time between ordinary sweeps to drain an unfinished pass."""
+        deadline = time.monotonic() + seconds
+        while self.agent_ceiling is not None and not self.stop.is_set():
+            if deadline - time.monotonic() < AGENT_BACKLOG_DELAY + AGENT_SLICE_SECONDS:
+                break
+            if self.stop.wait(AGENT_BACKLOG_DELAY):
+                return
+            if time.monotonic() + AGENT_SLICE_SECONDS >= deadline:
+                break
+            try:
+                self._agents(now())
+            except Exception as exc:  # noqa: BLE001 - retry at the next ordinary sweep
+                print(f"agent-retention: backlog deferred ({type(exc).__name__})", flush=True)
+                break
+        self.stop.wait(max(0, deadline - time.monotonic()))
 
     def _analytics(self, now):
         expired = analytics.expire_history(self.database, repo_root=self.repo_root, at=now)

@@ -448,9 +448,15 @@ Call `agent_evidence_retention.run_batch(con, engine, now=..., after_run_id=0,
 limit=32)` on an explicitly supplied migrated SQLite connection outside a
 transaction. `engine` is the `.super-coder` directory. The function scans at
 most `limit` ledger rows (including non-agent rows), returns content-free
-`scanned`, `files`, `wake_bodies`, `deferred`, `unsafe` counts and
+`scanned`, `files`, `wake_bodies`, `deferred`, `unsafe`, `failed` counts and
 `next_after_run_id`. Continue with that cursor until it is `None`, then start
-at zero in the next periodic pass. A repeated page is safe after interruption;
+at zero in the next periodic pass. Production passes use `agent_only=True`
+and `through_run_id` to seek indexed `run_agents` rows up to a fixed high-water
+mark, with `continue_on_error=True` to count individual failed attempts and
+revisit them on the next pass. The scheduler persists progress within the
+instance maintenance namespace and drains unfinished passes in bounded slices
+between ordinary sweeps. The diagnostic default still scans ledger rows and
+reports unprovable agent facts. A repeated page is safe after interruption;
 missing owned files and already-expired wake bodies are idempotent. Counts of
 unsafe/deferred items represent attempts, so they can recur across passes.
 The function checks wake eligibility before acquiring a writer lock. Fresh,
@@ -460,8 +466,8 @@ transaction. The non-unique partial index added by migration 0305 bounds the
 inbox ownership lookup and permits older snapshots with ambiguous links.
 Filesystem work runs outside the SQLite writer lock. Terminal state is
 immutable, and later continuations only use the preserved facts. The scheduler
-owner must invoke this callable periodically, yield between pages, retry busy
-writers, and perform SQLite WAL checkpointing after the sweep. Secure deletion
+owner invokes this callable periodically, yields between slices, retries busy
+writers and performs SQLite WAL checkpointing after the sweep. Secure deletion
 is enabled for SQLite updates.
 
 The wake body is constructed from run facts and may contain a free-text label

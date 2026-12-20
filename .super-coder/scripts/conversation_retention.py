@@ -507,7 +507,7 @@ class RetentionService(threading.Thread):
                 )
             if not owned_ticked or time.monotonic() - sweep_started >= SWEEP_SECONDS:
                 self.owned_history.tick(utcnow())
-            self.stopping.wait(SWEEP_SECONDS)
+            self.owned_history.wait_for_next_sweep(SWEEP_SECONDS, utcnow)
         self.owned_history.close()
 
 

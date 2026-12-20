@@ -110,9 +110,172 @@ class ScheduledHistoryTest(unittest.TestCase):
         with mock.patch.object(managed_history.policy, "utcnow", return_value=EARLIER):
             db_backup.write_backup(self.database, destination)
 
+    def test_sparse_ledger_catches_up_on_first_pass(self):
+        self.con.executemany(
+            "INSERT INTO runs(run_id,owner_shell_id,registration_key,kind,label,argv,cwd,state,"
+            "created_at,finished_at,terminal_json,evidence_path) VALUES(?,1,?,'job','fixture','[]',"
+            "'/synthetic','done',?,?,'{}','/synthetic/log')",
+            ((rid, str(rid), OLD, OLD) for rid in range(1, 50_001)),
+        )
+        self.con.commit()
+        run(self.con, self.engine, 50_001)
+        scheduler = owned_history_scheduler.OwnedHistoryScheduler(self.database, self.repo, threading.Event())
+        self.addCleanup(scheduler.close)
+        batch = agent_evidence_retention.run_batch
+        steps = 0
+
+        def measured(con, *args, **kwargs):
+            def count():
+                nonlocal steps
+                steps += 1
+                return 0
+            con.set_progress_handler(count, 1)
+            try:
+                return batch(con, *args, **kwargs)
+            finally:
+                con.set_progress_handler(None, 0)
+
+        with mock.patch.object(agent_evidence_retention, "run_batch", side_effect=measured):
+            scheduler._agents(NOW)
+        expired(self.con, 50_001)
+        self.assertLess(steps, 2_000)
+        self.assertIsNone(scheduler.agent_ceiling)
+        print(f"50,000 ordinary jobs and one agent: {steps} VM instructions", flush=True)
+        # An idle repeat must not publish a cursor or rewrite a wake body.
+        scheduler._agents(NOW)
+        self.assertFalse((self.state.root / "agent-retention-progress.json").exists())
+
+    def test_dense_ledger_resumes_across_restarts_and_failed_rows(self):
+        for rid in range(1, 601):
+            run(self.con, self.engine, rid)
+        candidate = agent_evidence_retention._candidate
+        failures = []
+
+        def damaged(con, rid):
+            if rid == 1:
+                failures.append(rid)
+                raise sqlite3.OperationalError("synthetic persistent row failure")
+            return candidate(con, rid)
+
+        progress = self.state.root / "agent-retention-progress.json"
+        with mock.patch.object(agent_evidence_retention, "_candidate", side_effect=damaged):
+            previous = 0
+            for restart in range(20):
+                scheduler = owned_history_scheduler.OwnedHistoryScheduler(self.database, self.repo, threading.Event())
+                scheduler._agents(NOW)
+                # Each restart adds another due row. The original ceiling stays
+                # fixed so continual growth cannot prevent retrying row 1.
+                last_id = 601 + restart
+                run(self.con, self.engine, last_id)
+                saved = json.loads(progress.read_text())
+                scheduler.close()
+                if saved["ceiling"] is None:
+                    break
+                self.assertEqual(saved["ceiling"], 600)
+                self.assertGreater(saved["cursor"], previous)
+                self.assertLessEqual(saved["cursor"] - previous, 256)
+                expired(self.con, saved["cursor"])
+                previous = saved["cursor"]
+            else:
+                self.fail("persisted agent pass did not complete across restarts")
+            self.assertGreaterEqual(restart + 1, 3)
+            self.assertEqual(failures, [1])
+            expired(self.con, 600)
+            self.assertEqual(body(self.con, 1), "private synthetic result")
+            scheduler = owned_history_scheduler.OwnedHistoryScheduler(self.database, self.repo, threading.Event())
+            self.addCleanup(scheduler.close)
+            scheduler._agents(NOW)
+            self.assertEqual(failures, [1, 1])
+            self.assertIsNotNone(scheduler.agent_ceiling)
+            # Run the production gap between ordinary sweeps with a synthetic
+            # monotonic clock. Every catch-up slice waits, stays bounded, and
+            # calls only agent work, preserving the ordinary sweep cadence.
+            clock = [0.0]
+            delays = []
+
+            def wait(seconds):
+                delays.append(seconds)
+                clock[0] += seconds
+                return scheduler.stop.is_set()
+
+            with mock.patch.object(owned_history_scheduler.time, "monotonic", side_effect=lambda: clock[0]), \
+                 mock.patch.object(scheduler.stop, "wait", side_effect=wait), \
+                 mock.patch.object(scheduler, "_analytics") as analytics_tick, \
+                 mock.patch.object(scheduler, "_copies") as copy_tick:
+                scheduler.wait_for_next_sweep(60, lambda: NOW)
+            self.assertEqual(clock[0], 60)
+            self.assertGreater(len(delays), 1)
+            self.assertTrue(all(delay >= owned_history_scheduler.AGENT_BACKLOG_DELAY for delay in delays))
+            analytics_tick.assert_not_called()
+            copy_tick.assert_not_called()
+            self.assertIsNone(scheduler.agent_ceiling)
+            expired(self.con, last_id)
+        # The same failed row is retried and becomes eligible after recovery.
+        scheduler._agents(NOW)
+        expired(self.con, 1)
+
+    def test_failed_page_advances_and_retries_next_pass(self):
+        for rid in range(1, 71):
+            run(self.con, self.engine, rid)
+        scheduler = owned_history_scheduler.OwnedHistoryScheduler(self.database, self.repo, threading.Event())
+        self.addCleanup(scheduler.close)
+        batch = agent_evidence_retention.run_batch
+        failed = []
+
+        def broken_page(con, *args, **kwargs):
+            if kwargs["after_run_id"] == 0:
+                failed.append(0)
+                raise sqlite3.OperationalError("synthetic persistent page failure")
+            return batch(con, *args, **kwargs)
+
+        with mock.patch.object(agent_evidence_retention, "run_batch", side_effect=broken_page):
+            scheduler._agents(NOW)
+            scheduler._agents(NOW)
+            self.assertEqual(failed, [0, 0])
+            self.assertEqual(body(self.con, 1), "private synthetic result")
+            expired(self.con, 70)
+        scheduler._agents(NOW)
+        expired(self.con, 1)
+
+    def test_agent_progress_survives_partial_page_shutdown_and_identity_change(self):
+        for rid in range(1, 41):
+            run(self.con, self.engine, rid)
+        stop = threading.Event()
+        scheduler = owned_history_scheduler.OwnedHistoryScheduler(self.database, self.repo, stop)
+        expire = agent_evidence_retention._expire_agent
+
+        def stop_after(con, engine, rid, boundary, counts):
+            expire(con, engine, rid, boundary, counts)
+            if rid == 5:
+                stop.set()
+
+        with mock.patch.object(agent_evidence_retention, "_expire_agent", side_effect=stop_after):
+            scheduler._agents(NOW)
+        self.assertEqual(scheduler.agent_cursor, 5)
+        self.assertEqual(scheduler.agent_ceiling, 40)
+        scheduler.close()
+        with mock.patch.object(agent_evidence_retention, "_expire_agent", wraps=expire) as attempts:
+            resumed = owned_history_scheduler.OwnedHistoryScheduler(self.database, self.repo, threading.Event())
+            resumed._agents(NOW)
+            self.assertEqual(attempts.call_args_list[0].args[2], 6)
+            self.assertIsNone(resumed.agent_ceiling)
+            expired(self.con, 40)
+            resumed.close()
+        # A stale hint from a different DB inode cannot skip restored rows.
+        progress = self.state.root / "agent-retention-progress.json"
+        saved = json.loads(progress.read_text())
+        saved.update(cursor=39, ceiling=40)
+        saved["identity"]["database"][1] += 1
+        progress.write_text(json.dumps(saved))
+        with mock.patch.object(agent_evidence_retention, "_expire_agent", wraps=expire) as attempts:
+            restored = owned_history_scheduler.OwnedHistoryScheduler(self.database, self.repo, threading.Event())
+            restored._agents(NOW)
+            self.assertEqual(attempts.call_args_list[0].args[2], 1)
+            restored.close()
+
+
     def test_worker_first_and_later_passes_fairness_and_proof(self):
-        # A non-agent page must advance. Newly appended IDs cannot keep the
-        # old deferred page from being revisited.
+        # Non-agent jobs do not consume the indexed agent page.
         for rid in range(1, 34):
             run(self.con, self.engine, rid, kind="job", wake=False)
         evidence = run(self.con, self.engine, 34)
@@ -166,7 +329,7 @@ class ScheduledHistoryTest(unittest.TestCase):
             passes[0] += 1
             if passes[0] == 1:
                 self.assertEqual(self.con.execute("SELECT title FROM session_token_usage WHERE harness_session_ref='old'").fetchone()[0], None)
-                self.assertEqual(body(self.con, 34), "private synthetic result")
+                expired(self.con, 34)
             if passes[0] == 2:
                 expired(self.con, 34)
                 self.assertEqual(body(self.con, 35), "private synthetic result")
@@ -279,8 +442,8 @@ class ScheduledHistoryTest(unittest.TestCase):
         self.con.execute("BEGIN IMMEDIATE")
         started = time.monotonic()
         try:
-            with self.assertRaises(sqlite3.OperationalError):
-                scheduler._agents(NOW)
+            scheduler._agents(NOW)
+            self.assertEqual(body(self.con, 1), "private synthetic result")
         finally:
             self.con.rollback()
         self.assertLess(time.monotonic() - started, 4)

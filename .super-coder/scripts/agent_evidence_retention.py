@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import time
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
@@ -290,18 +291,74 @@ def _candidate(con, rid):
 
 def _has_live_continuation(con, row):
     return con.execute(
-        "SELECT 1 FROM run_agents a JOIN runs r USING(run_id) "
+        "SELECT 1 FROM runs r INDEXED BY idx_runs_pending CROSS JOIN run_agents a USING(run_id) "
         "WHERE r.state IN ('registered','running') AND (a.worktree=? OR "
         "(a.harness=? AND a.session_ref=?)) LIMIT 1",
         (row["worktree"], row["harness"], row["session_ref"]),
     ).fetchone() is not None
 
 
-def run_batch(con, engine: Path, *, now=None, after_run_id=0, limit=BATCH_SIZE, stop=None):
-    """Scan at most limit ledger rows, returning counts and a keyset cursor.
+def _expire_agent(con, engine, rid, boundary, counts):
+    row = _candidate(con, rid)
+    if row is None or not row["harness"] or row["cwd"] != row["worktree"]:
+        counts["unsafe"] += 1
+        return
+    if row["state"] not in TERMINAL or not row["terminal_json"] or not _stamp(row["finished_at"]):
+        counts["deferred"] += 1
+        return
+    if not _quiet(row):
+        counts["deferred"] += 1
+        return
+    preflight = {"unsafe": 0, "deferred": 0}
+    # Keep the terminal-row and continuation fence in one read snapshot,
+    # even when there is no body to update. File IO remains outside it.
+    con.execute("BEGIN")
+    try:
+        if _candidate(con, rid) != row or _has_live_continuation(con, row):
+            counts["deferred"] += 1
+            return
+        candidates = _wake_candidates(con, row, boundary, preflight)
+    finally:
+        con.rollback()
+    if candidates:
+        # Read-only preflight avoids a writer lock for repeat sweeps and
+        # fresh or deferred payloads. Its results cannot authorize writes.
+        wake_counts = {"unsafe": 0, "deferred": 0, "wake_bodies": 0}
+        with db_driver.write_transaction(con, "agent_evidence.retention", max_wait_seconds=1):
+            if _candidate(con, rid) != row or _has_live_continuation(con, row):
+                counts["deferred"] += 1
+                return
+            _expire_wakes(con, row, boundary, wake_counts)
+        for key, count in wake_counts.items():
+            counts[key] += count
+    else:
+        for key, count in preflight.items():
+            counts[key] += count
+    # The terminal row is immutable. A subsequent continue uses only the
+    # ledger session/worktree and its own new directory, never these files.
+    _files(row, engine, boundary, counts)
+
+
+def agent_page(con, after_run_id, through_run_id, limit=BATCH_SIZE):
+    """The bounded production keyset, also used to advance a failed page."""
+    return con.execute(
+        "SELECT run_id,'agent' FROM run_agents WHERE run_id>? AND run_id<=? ORDER BY run_id LIMIT ?",
+        (after_run_id, through_run_id, limit),
+    ).fetchall()
+
+
+def run_batch(con, engine: Path, *, now=None, after_run_id=0, limit=BATCH_SIZE,
+              through_run_id=None, agent_only=False, continue_on_error=False, stop=None, deadline=None):
+    """Scan at most limit ledger rows, returning counts and a cursor.
+
+    The production scheduler uses agent_only to seek the run_agents primary
+    key directly. The default retains the diagnostic all-ledger paging API.
 
     Pass next_after_run_id back on the next call. None means end of this pass;
-    start a new pass at 0 to retry deferred rows. Repeating a page is safe.
+    start a new pass at 0 to retry deferred or failed rows. Repeating a page is
+    safe. Missing agent facts cannot authorize retention. With continue_on_error
+    enabled, an individual failure advances the cursor so it cannot starve the
+    rest of the pass.
     Caller owns scheduling and WAL checkpointing. No implicit DB/root lookup.
     """
     if not 1 <= limit <= BATCH_SIZE or after_run_id < 0:
@@ -312,56 +369,36 @@ def run_batch(con, engine: Path, *, now=None, after_run_id=0, limit=BATCH_SIZE, 
         raise ValueError("agent retention requires an absolute engine directory")
     if con.in_transaction:
         raise RuntimeError("agent retention requires its own transaction")
-    page = con.execute(
-        "SELECT run_id,kind FROM runs WHERE run_id>? ORDER BY run_id LIMIT ?",
-        (after_run_id, limit),
-    ).fetchall()
+    ceiling = through_run_id if through_run_id is not None else 2**63 - 1
+    if agent_only:
+        page = agent_page(con, after_run_id, ceiling, limit)
+    else:
+        page = con.execute(
+            "SELECT run_id,kind FROM runs WHERE run_id>? AND run_id<=? ORDER BY run_id LIMIT ?",
+            (after_run_id, ceiling, limit),
+        ).fetchall()
     counts = {
-        "scanned": len(page), "files": 0, "wake_bodies": 0, "deferred": 0, "unsafe": 0,
-        "next_after_run_id": page[-1][0] if len(page) == limit else None,
+        "scanned": 0, "files": 0, "wake_bodies": 0, "deferred": 0, "unsafe": 0,
+        "failed": 0, "next_after_run_id": None,
     }
-    ids = [row[0] for row in page if row[1] == "agent"]
     con.execute("PRAGMA secure_delete=ON")
-    for rid in ids:
-        if stop is not None and stop.is_set():
-            counts["scanned"] = sum(item[0] < rid for item in page)
-            counts["next_after_run_id"] = rid - 1
-            break
-        row = _candidate(con, rid)
-        if row is None:
-            continue
-        if not row["harness"] or row["cwd"] != row["worktree"]:
-            counts["unsafe"] += 1
-            continue
-        if row["state"] not in TERMINAL or not row["terminal_json"] or not _stamp(row["finished_at"]):
-            counts["deferred"] += 1
-            continue
-        if not _quiet(row):
-            counts["deferred"] += 1
-            continue
-        preflight = {"unsafe": 0, "deferred": 0}
-        # Keep the terminal-row and continuation fence in one read snapshot,
-        # even when there is no body to update. File IO remains outside it.
-        con.execute("BEGIN")
-        try:
-            if _candidate(con, rid) != row or _has_live_continuation(con, row):
-                counts["deferred"] += 1
-                continue
-            candidates = _wake_candidates(con, row, boundary, preflight)
-        finally:
-            con.rollback()
-        if candidates:
-            # Read-only preflight avoids a writer lock for repeat sweeps and
-            # fresh or deferred payloads. Its results cannot authorize writes.
-            with db_driver.write_transaction(con, "agent_evidence.retention", max_wait_seconds=1):
-                if _candidate(con, rid) != row or _has_live_continuation(con, row):
-                    counts["deferred"] += 1
-                    continue
-                _expire_wakes(con, row, boundary, counts)
-        else:
-            for key, count in preflight.items():
-                counts[key] += count
-        # The terminal row is immutable. A subsequent continue uses only the
-        # ledger session/worktree and its own new directory, never these files.
-        _files(row, engine, boundary, counts)
+    cursor = after_run_id
+    for rid, kind in page:
+        if ((stop is not None and stop.is_set())
+                or (deadline is not None and time.monotonic() >= deadline)):
+            counts["next_after_run_id"] = cursor
+            return counts
+        if kind == "agent":
+            try:
+                _expire_agent(con, engine, rid, boundary, counts)
+            except Exception:  # noqa: BLE001 - retry this row on the next full pass
+                if con.in_transaction:
+                    con.rollback()
+                if not continue_on_error:
+                    raise
+                counts["failed"] += 1
+        counts["scanned"] += 1
+        cursor = rid
+    if len(page) == limit:
+        counts["next_after_run_id"] = cursor
     return counts
