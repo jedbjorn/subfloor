@@ -3880,9 +3880,10 @@ async def stream_events(
         b"X-Accel-Buffering: no\r\n"
         b"Connection: keep-alive\r\n\r\n"
     )
-    writer.write(response_head)
-    await writer.drain()
+    subscription = conversation_events.Subscription(conversation_id)
     try:
+        writer.write(response_head)
+        await writer.drain()
         while True:
             if not await asyncio.to_thread(_stream_still_signed_in, headers):
                 # Named, so the page can tell "signed out" from "offline";
@@ -3890,7 +3891,7 @@ async def stream_events(
                 writer.write(_STREAM_SIGNED_OUT)
                 await writer.drain()
                 break
-            observed = conversation_events.generation(conversation_id)
+            observed = subscription.generation()
             events = await asyncio.to_thread(_event_batch, conversation_id, after)
             if events:
                 for event in events:
@@ -3907,16 +3908,16 @@ async def stream_events(
                 await writer.drain()
                 continue
             await asyncio.to_thread(
-                conversation_events.wait,
-                conversation_id,
+                subscription.wait,
                 observed,
                 SSE_HEARTBEAT_SECONDS,
             )
-            if conversation_events.generation(conversation_id) == observed:
+            if subscription.generation() == observed:
                 writer.write(b": keepalive\n\n")
                 await writer.drain()
     except (BrokenPipeError, ConnectionError, asyncio.CancelledError):
         pass
     finally:
+        subscription.close()
         writer.close()
     return True

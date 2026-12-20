@@ -8,8 +8,10 @@ import subprocess
 import threading
 import time
 import uuid
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Protocol
+from typing import Any, Protocol
 
 import route_transport
 
@@ -67,6 +69,78 @@ STEER_METHOD = "turn/steer"
 # JSON-RPC "method not found": this app-server has no steering at all.
 RPC_METHOD_NOT_FOUND = -32601
 
+# Leave room for notifications emitted before a startup/steer RPC reply.
+# The reader must never wait for the consumer: both share the RPC pipe.
+NOTIFICATION_MAX_COUNT = 4096
+NOTIFICATION_MAX_BYTES = 8 * 1024 * 1024
+NOTIFICATION_OVERLOAD = "HARNESS_NOTIFICATION_OVERLOAD"
+
+_PERMISSION_METHODS = frozenset(
+    {
+        "item/commandExecution/requestApproval",
+        "item/fileChange/requestApproval",
+        "item/permissions/requestApproval",
+        "applyPatchApproval",
+        "execCommandApproval",
+    }
+)
+_INPUT_METHODS = frozenset(
+    {"item/tool/requestUserInput", "mcpServer/elicitation/request"}
+)
+_USAGE_METHODS = frozenset({"thread/tokenUsage/updated", "turn/tokenUsage/updated"})
+_STREAM_METHODS = _PERMISSION_METHODS | _INPUT_METHODS | _USAGE_METHODS | frozenset(
+    {
+        "turn/started", "turn/completed", "item/started", "item/completed",
+        "item/agentMessage/delta",
+    }
+)
+
+
+def _stream_notification(raw: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Keep the fields used by matching, normalization and steer evidence.
+
+    In particular, native item/turn snapshots can repeat entire tool outputs,
+    assistant text and user inputs. The stream only uses their metadata.
+    Methods with no normalized event need no place in the stream backlog.
+    RPC replies (including history reads) bypass this projection entirely.
+    """
+    method = raw.get("method")
+    params = raw.get("params")
+    if not isinstance(method, str) or method not in _STREAM_METHODS:
+        return None
+    if not isinstance(params, dict):
+        return None
+    if method in {"item/started", "item/completed"}:
+        item = params.get("item")
+        if isinstance(item, dict) and item.get("type") in (
+            "agentMessage", "reasoning",
+        ):
+            return None
+    projected = {
+        key: params[key] for key in ("threadId", "turnId") if key in params
+    }
+    for key, fields in (
+        ("thread", ("id",)),
+        ("turn", ("id", "status", "error")),
+        ("item", ("id", "type", "status", "clientId")),
+    ):
+        value = params.get(key)
+        if isinstance(value, dict):
+            projected[key] = {
+                field: value[field] for field in fields if field in value
+            }
+    if method == "item/agentMessage/delta":
+        projected["delta"] = params.get("delta")
+    if method in _USAGE_METHODS:
+        projected.update(
+            {
+                key: value for key, value in params.items()
+                if isinstance(value, (int, float))
+            }
+        )
+        projected["tokenUsage"] = params.get("tokenUsage")
+    return {"id": raw.get("id"), "method": method, "params": projected}
+
 
 class RpcTransport(Protocol):
     def request(self, method: str, params: Mapping[str, Any]) -> Any: ...
@@ -88,6 +162,9 @@ class JsonLineRpcProcess:
         cwd: Path | None = None,
         env: Mapping[str, str] | None = None,
         timeout: float = 30.0,
+        notification_filter: Callable[
+            [Mapping[str, Any]], Mapping[str, Any] | None
+        ] | None = None,
     ) -> None:
         self.timeout = timeout
         self.process = subprocess.Popen(
@@ -104,8 +181,13 @@ class JsonLineRpcProcess:
         self.process.__dict__["_sc_conversation_process_group"] = self.process.pid
         self._write_lock = threading.Lock()
         self._pending: dict[int, queue.Queue[Any]] = {}
-        self._pending_lock = threading.Lock()
-        self._notifications: queue.Queue[Any] = queue.Queue()
+        self._condition = threading.Condition()
+        self._notifications: deque[bytes] = deque()
+        self._notification_bytes = 0
+        self._notification_filter = notification_filter
+        self._failure: tuple[str, str] | None = None
+        self._cleanup_lock = threading.Lock()
+        self._cleaned_up = False
         self._next_id = 1
         self.stderr: list[str] = []
         self._stderr_reader = threading.Thread(
@@ -149,65 +231,121 @@ class JsonLineRpcProcess:
             self.stderr.append(chunk)
             remaining -= len(chunk)
 
+    def _failure_error(self) -> AdapterError | None:
+        # Called under the condition. Construct a fresh exception for each
+        # caller so a shared traceback cannot retain payload-bearing frames.
+        if self._failure is None:
+            return None
+        code, detail = self._failure
+        return AdapterError(code, detail, retryable=code == "HARNESS_UNAVAILABLE")
+
+    def _end(self, code: str, detail: str) -> None:
+        with self._condition:
+            if self._failure is not None:
+                return
+            self._failure = (code, detail)
+            # Deliver exactly once. Waiters are removed from _pending when
+            # a reply arrives, so EOF cannot block behind a queued reply.
+            for waiter in self._pending.values():
+                waiter.put_nowait(self._failure_error())
+            self._pending.clear()
+            self._condition.notify_all()
+
     def _write(self, message: Mapping[str, Any]) -> None:
         stdin = self.process.stdin
-        if stdin is None:
-            raise AdapterError(
-                "HARNESS_UNAVAILABLE",
-                "Codex app-server stdin is closed",
-                retryable=True,
-            )
         encoded = json.dumps(message, separators=(",", ":"))
         with self._write_lock:
+            with self._condition:
+                error = self._failure_error()
+                if error is not None:
+                    raise error
+            if stdin is None:
+                raise AdapterError(
+                    "HARNESS_UNAVAILABLE",
+                    "Codex app-server stdin is closed",
+                    retryable=True,
+                )
             try:
                 stdin.write(encoded + "\n")
                 stdin.flush()
-            except OSError as exc:
-                raise AdapterError(
+            except (OSError, ValueError) as exc:
+                with self._condition:
+                    error = self._failure_error()
+                raise error or AdapterError(
                     "HARNESS_UNAVAILABLE",
                     f"Codex app-server write failed: {exc}",
                     retryable=True,
                 ) from exc
 
+    def _receive(self, line: str) -> bool:
+        """Dispatch one frame; False means the reader must terminate."""
+        message = json.loads(line)
+        if not isinstance(message, dict):
+            return True
+        request_id = message.get("id")
+        if request_id is not None and "method" not in message:
+            with self._condition:
+                waiter = self._pending.pop(request_id, None)
+                if waiter is not None:
+                    waiter.put_nowait(message)
+            return True
+        if self._notification_filter is not None:
+            message = self._notification_filter(message)
+            if message is None:
+                return True
+        # Store compact serialized data so the byte limit measures retained
+        # payload, including non-ASCII text and nested JSON, without holding
+        # a potentially much larger Python object graph for each frame.
+        payload = json.dumps(message, separators=(",", ":")).encode("ascii")
+        with self._condition:
+            if self._failure is not None:
+                return False
+            if (
+                len(self._notifications) >= NOTIFICATION_MAX_COUNT
+                or self._notification_bytes + len(payload) > NOTIFICATION_MAX_BYTES
+            ):
+                self._end(
+                    NOTIFICATION_OVERLOAD,
+                    "Codex notification backlog exceeded "
+                    f"{NOTIFICATION_MAX_COUNT} events or {NOTIFICATION_MAX_BYTES} bytes. "
+                    "The app-server was stopped. Check broker event persistence "
+                    "before retrying.",
+                )
+                return False
+            self._notifications.append(payload)
+            self._notification_bytes += len(payload)
+            self._condition.notify_all()
+        return True
+
     def _read_loop(self) -> None:
         stdout = self.process.stdout
-        if stdout is None:
-            self._notifications.put(None)
-            return
-        for line in stdout:
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                self._notifications.put(
-                    AdapterError(
-                        "HARNESS_PROTOCOL_ERROR",
-                        "Codex app-server emitted invalid JSON",
-                    )
-                )
-                continue
-            if not isinstance(message, dict):
-                continue
-            request_id = message.get("id")
-            if request_id is not None and "method" not in message:
-                with self._pending_lock:
-                    waiter = self._pending.get(request_id)
-                if waiter:
-                    waiter.put(message)
-                continue
-            self._notifications.put(message)
-        error = AdapterError(
-            "HARNESS_UNAVAILABLE",
-            "Codex app-server stream closed",
-            retryable=True,
-        )
-        with self._pending_lock:
-            waiters = list(self._pending.values())
-        for waiter in waiters:
-            waiter.put(error)
-        self._notifications.put(None)
+        try:
+            if stdout is not None:
+                while line := stdout.readline():
+                    if not self._receive(line):
+                        del line
+                        self._cleanup_process()
+                        return
+                    # Do not keep the last (possibly large) frame alive
+                    # while the next readline waits on the app-server.
+                    del line
+        except (ValueError, RecursionError, TypeError) as exc:
+            self._end(
+                "HARNESS_PROTOCOL_ERROR",
+                f"Codex app-server emitted invalid JSON: {type(exc).__name__}",
+            )
+            self._cleanup_process()
+        except OSError:
+            self._end("HARNESS_UNAVAILABLE", "Codex app-server read failed")
+            self._cleanup_process()
+        finally:
+            self._end("HARNESS_UNAVAILABLE", "Codex app-server stream closed")
 
     def request(self, method: str, params: Mapping[str, Any]) -> Any:
-        with self._pending_lock:
+        with self._condition:
+            error = self._failure_error()
+            if error is not None:
+                raise error
             request_id = self._next_id
             self._next_id += 1
             waiter: queue.Queue[Any] = queue.Queue(maxsize=1)
@@ -235,7 +373,7 @@ class JsonLineRpcProcess:
                 raise error
             return response.get("result")
         finally:
-            with self._pending_lock:
+            with self._condition:
                 self._pending.pop(request_id, None)
 
     def notify(self, method: str, params: Mapping[str, Any]) -> None:
@@ -243,35 +381,64 @@ class JsonLineRpcProcess:
 
     def notifications(self) -> Iterator[Mapping[str, Any]]:
         while True:
-            message = self._notifications.get()
+            message = self._take_notification(None, eof_is_end=True)
             if message is None:
                 return
-            if isinstance(message, AdapterError):
-                raise message
             yield message
+            del message
+
+    def _take_notification(
+        self, timeout: float | None, *, eof_is_end: bool = False,
+    ) -> Mapping[str, Any] | None:
+        with self._condition:
+            self._condition.wait_for(
+                lambda: bool(self._notifications) or self._failure is not None,
+                timeout=timeout,
+            )
+            if not self._notifications:
+                error = self._failure_error()
+                if error is not None and not (
+                    eof_is_end and self._failure == (
+                        "HARNESS_UNAVAILABLE", "Codex app-server stream closed"
+                    )
+                ):
+                    raise error
+                return None
+            payload = self._notifications.popleft()
+            self._notification_bytes -= len(payload)
+        return json.loads(payload)
 
     def next_notification(self, timeout: float) -> Mapping[str, Any] | None:
         """The next notification, or None when ``timeout`` passes without one."""
-        try:
-            message = self._notifications.get(timeout=max(0.0, timeout))
-        except queue.Empty:
-            return None
-        if message is None:
-            # Keep the end marker for any later reader of the stream.
-            self._notifications.put(None)
-            raise AdapterError(
-                "HARNESS_UNAVAILABLE",
-                "Codex app-server stream closed",
-                retryable=True,
-            )
-        if isinstance(message, AdapterError):
-            raise message
-        return message
+        return self._take_notification(max(0.0, timeout))
+
+    def _cleanup_process(self) -> None:
+        with self._cleanup_lock:
+            if not self._cleaned_up:
+                cleanup_owned_process(self.process, 5.0)
+                self._cleaned_up = True
 
     def close(self) -> None:
-        if self.process.poll() is not None:
-            return
-        cleanup_owned_process(self.process, 5.0)
+        with self._condition:
+            self._end("HARNESS_UNAVAILABLE", "Codex app-server stream closed")
+            self._notifications.clear()
+            self._notification_bytes = 0
+        self._cleanup_process()
+        for reader in (self._reader, self._stderr_reader):
+            reader.join(timeout=2.0)
+        for pipe, reader in (
+            (self.process.stdout, self._reader),
+            (self.process.stderr, self._stderr_reader),
+        ):
+            if pipe is not None and not reader.is_alive():
+                pipe.close()
+        if self.process.stdin is not None and self.process.poll() is not None:
+            try:
+                self.process.stdin.close()
+            except OSError:
+                # A pending writer may have left buffered bytes when the
+                # process was terminated. Its write error is already visible.
+                pass
 
 
 class CodexAdapter(ConversationAdapter):
@@ -331,6 +498,7 @@ class CodexAdapter(ConversationAdapter):
                 ],
                 cwd=context.checked_worktree(),
                 env=merged_env(self.manifest, context),
+                notification_filter=_stream_notification,
             )
         return self._rpc
 
@@ -642,6 +810,8 @@ class CodexAdapter(ConversationAdapter):
         self,
         raw: Mapping[str, Any],
     ) -> list[NormalizedEvent]:
+        # Keep _stream_notification in sync when adding fields or methods
+        # that are consumed by the native stream.
         method = raw.get("method")
         params = raw.get("params")
         if not isinstance(method, str) or not isinstance(params, dict):
@@ -718,13 +888,7 @@ class CodexAdapter(ConversationAdapter):
                     method,
                 )
             ]
-        if method in {
-            "item/commandExecution/requestApproval",
-            "item/fileChange/requestApproval",
-            "item/permissions/requestApproval",
-            "applyPatchApproval",
-            "execCommandApproval",
-        }:
+        if method in _PERMISSION_METHODS:
             return [
                 NormalizedEvent(
                     "permission.requested",
@@ -735,10 +899,7 @@ class CodexAdapter(ConversationAdapter):
                     method,
                 )
             ]
-        if method in {
-            "item/tool/requestUserInput",
-            "mcpServer/elicitation/request",
-        }:
+        if method in _INPUT_METHODS:
             return [
                 NormalizedEvent(
                     "input.requested",
@@ -754,10 +915,7 @@ class CodexAdapter(ConversationAdapter):
         # `thread/tokenUsage/updated`, but older builds inside the supported
         # window emit the `turn/` spelling, so both stay mapped. Usage is
         # advisory, so an unmatched spelling costs a metric, not a turn.
-        if method in {
-            "thread/tokenUsage/updated",
-            "turn/tokenUsage/updated",
-        }:
+        if method in _USAGE_METHODS:
             token_usage = params.get("tokenUsage")
             last = token_usage.get("last") if isinstance(token_usage, dict) else None
             source = last if isinstance(last, dict) else params
