@@ -194,7 +194,9 @@ def _shared_locations(harness: str, env: Mapping[str, str], cwd: Path):
     )
 
 
-def _candidate_paths(harness: str, root: Path, ref: str, cwd: Path, started: datetime):
+def _candidate_paths(
+    harness: str, root: Path, ref: str, cwd: Path, started: datetime, *, archived=False
+):
     """Inspect directory names only in bounded, relevant native layouts.
 
     Never open a different session's primary. No recursive shared-home scan.
@@ -204,10 +206,13 @@ def _candidate_paths(harness: str, root: Path, ref: str, cwd: Path, started: dat
         yield root / "projects" / project / f"{ref}.jsonl"
         return
     if harness == "codex":
-        days = {started.date() + timedelta(days=n) for n in (-1, 0, 1)}
-        directories = [root / "archived_sessions"] + [
-            root / "sessions" / day.strftime("%Y/%m/%d") for day in sorted(days)
-        ]
+        if archived:
+            directories = [root / "archived_sessions"]
+        else:
+            days = {started.date() + timedelta(days=n) for n in (-1, 0, 1)}
+            directories = [
+                root / "sessions" / day.strftime("%Y/%m/%d") for day in sorted(days)
+            ]
     elif harness == "kimi":
         directories = [root / "sessions"]
     else:
@@ -236,21 +241,8 @@ def _candidate_paths(harness: str, root: Path, ref: str, cwd: Path, started: dat
             continue
 
 
-def _shared_primary(harness, version, root, ref, cwd, started, reported_path):
-    """Read bounded birth metadata of an exact ref, never a shared native DB."""
-    if (
-        version not in native.VERSIONS.get(harness, ())
-        or not ref
-        or not _REF.fullmatch(ref)
-    ):
-        return None, None
-    if harness == "opencode":
-        return None, None
-    paths = (
-        [reported_path]
-        if reported_path is not None
-        else _candidate_paths(harness, root, ref, cwd, started)
-    )
+def _unique_shared_primary(harness, version, root, ref, paths):
+    """Verify every candidate in one bounded location before accepting it."""
     found = None
     for path in paths:
         try:
@@ -264,6 +256,8 @@ def _shared_primary(harness, version, root, ref, cwd, started, reported_path):
                 native._native_path(view, harness, ref, path)
                 actual, birth = native._metadata(view, path, harness, version)
                 if actual != ref:
+                    if harness == "codex":
+                        raise native.StoreRefusal("session_identity_mismatch")
                     continue
                 if found is not None:
                     raise native.StoreRefusal("ambiguous_shared_reference")
@@ -271,6 +265,37 @@ def _shared_primary(harness, version, root, ref, cwd, started, reported_path):
         except FileNotFoundError:
             continue
     return found or (None, None)
+
+
+def _shared_primary(
+    harness, version, root, ref, cwd, started, reported_path, *, prior_path=None
+):
+    """Read bounded birth metadata of an exact ref, never a shared native DB."""
+    if (
+        version not in native.VERSIONS.get(harness, ())
+        or not ref
+        or not _REF.fullmatch(ref)
+        or harness == "opencode"
+    ):
+        return None, None
+    if reported_path is not None:
+        return _unique_shared_primary(harness, version, root, ref, [reported_path])
+    current = _unique_shared_primary(
+        harness, version, root, ref, _candidate_paths(harness, root, ref, cwd, started)
+    )
+    if current[0] is not None or harness != "codex":
+        return current
+    # Current rollouts are authoritative. Only when the bounded current-date
+    # search finds no exact ref may we consult a prior exact path or the flat
+    # archive. Unrelated archive entries cannot consume the current budget.
+    if prior_path is not None:
+        prior = _unique_shared_primary(harness, version, root, ref, [prior_path])
+        if prior[0] is not None:
+            return prior
+    return _unique_shared_primary(
+        harness, version, root, ref,
+        _candidate_paths(harness, root, ref, cwd, started, archived=True),
+    )
 
 
 def _coverage(
@@ -307,9 +332,10 @@ def _verify_shared_prior(harness, root, ref, cwd, started_at, prior) -> str:
             ref,
             cwd,
             started_at,
-            Path(prior["native_path"]),
+            None if harness == "codex" else Path(prior["native_path"]),
+            prior_path=Path(prior["native_path"]) if harness == "codex" else None,
         )
-        if path is None:
+        if path is None and harness != "codex":
             path, birth = _shared_primary(
                 harness, prior.get("version"), root, ref, cwd, started_at, None
             )

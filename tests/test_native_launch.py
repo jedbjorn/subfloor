@@ -84,6 +84,117 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
         self.assertEqual(len(self.starts()), 2)
         self.assertEqual(first["agent"]["native_launch"], second["agent"]["native_launch"])
 
+    def test_codex_detached_current_rollout_ignores_large_archive(self):
+        archive = Path(self.env["CODEX_HOME"]) / "archived_sessions"
+        archive.mkdir(parents=True)
+        for n in range(native_launch._MAX_CANDIDATES + 1):
+            (archive / f"rollout-2026-01-01T12-00-00-unrelated-{n}.jsonl").touch()
+        sentinel = archive / "rollout-2026-01-01T12-00-00-unrelated-0.jsonl"
+        sentinel.write_text("synthetic unrelated archive")
+        first = self.finished(self.launch("RESULT:first", harness="codex"))
+        receipt = first["agent"]["native_launch"]
+        self.assertEqual(receipt["version"], "0.178.0")
+        self.assertIsNotNone(receipt["created_at"], receipt)
+        self.assertTrue(Path(receipt["native_path"]).is_relative_to(archive.parent / "sessions"))
+        continued = self.finished(self.continue_run(first, "RESULT:continued"))
+        self.assertEqual(continued["agent"]["native_launch"], receipt)
+        self.assertEqual(len(self.starts()), 2)
+        self.assertEqual(len(list(archive.iterdir())), native_launch._MAX_CANDIDATES + 1)
+        self.assertEqual(sentinel.read_text(), "synthetic unrelated archive")
+
+    def test_codex_current_and_archive_lookup_fences(self):
+        root = Path(self.env["CODEX_HOME"])
+        archive = root / "archived_sessions"
+        archive.mkdir(parents=True)
+        now = datetime.now(UTC)
+        ref = "synthetic-codex-ref"
+        filename = f"rollout-{now:%Y-%m-%dT%H-%M-%S}-{ref}.jsonl"
+        current = root / "sessions" / now.strftime("%Y/%m/%d") / filename
+        current.parent.mkdir(parents=True)
+        duplicate = root / "sessions" / (now + timedelta(days=1)).strftime("%Y/%m/%d") / filename
+        duplicate.parent.mkdir(parents=True)
+        archived = archive / filename
+        metadata = {"type": "session_meta", "payload": {
+            "id": ref, "timestamp": now.isoformat(), "cli_version": "0.178.0",
+        }}
+        content = json.dumps(metadata) + "\n"
+        current.write_text(content)
+        args = dict(stores=None, harness="codex", version="0.178.0", surface="agent",
+                    owner_ref="1", cwd=self.root, env=self.env, started_at=now, now=now)
+
+        def observe():
+            with native_launch.prepare_launch(**args) as launch:
+                return launch.evidence(ref, now=now)
+
+        def resume(receipt):
+            with native_launch.prepare_launch(**args, session_ref=ref, prior=receipt) as launch:
+                return launch.evidence(ref, now=now)
+
+        initial = observe()
+        self.assertEqual(initial["created_at"], now.isoformat())
+        self.assertEqual(initial["native_path"], str(current))
+        self.assertEqual(resume(initial), initial)
+
+        duplicate.write_text(content)
+        self.assertEqual(observe()["reason"], "shared_evidence_unavailable")
+        with self.assertRaisesRegex(native.StoreRefusal, "ambiguous_shared_reference"):
+            resume(initial)
+        duplicate.unlink()
+        changed = {**metadata, "payload": {
+            **metadata["payload"], "timestamp": (now + timedelta(seconds=1)).isoformat(),
+        }}
+        current.write_text(json.dumps(changed) + "\n")
+        with self.assertRaisesRegex(native.StoreRefusal, "shared_session_identity_changed"):
+            resume(initial)
+
+        # A valid archive is no escape from malformed, mismatched or unsafe
+        # current evidence. No other session's metadata can supply the clock.
+        archived.write_text(content)
+        for bad in ("[invalid JSON", json.dumps({**metadata, "payload": {
+            **metadata["payload"], "id": "different-ref",
+        }}), json.dumps({**metadata, "payload": {
+            **metadata["payload"], "cli_version": "0.155.1",
+        }})):
+            current.write_text(bad + "\n")
+            self.assertEqual(observe()["reason"], "shared_evidence_unavailable")
+            with self.assertRaises(native.StoreRefusal):
+                resume(initial)
+        current.unlink()
+        current.symlink_to(archived)
+        self.assertEqual(observe()["reason"], "shared_evidence_unavailable")
+        with self.assertRaisesRegex(native.StoreRefusal, "shared_session_unverified"):
+            resume(initial)
+        current.unlink()
+
+        # A moved rollout keeps its original birth, and ambiguous or oversized
+        # archive fallback remains fail-closed when no current rollout exists.
+        moved = resume(initial)
+        self.assertEqual(moved["created_at"], initial["created_at"])
+        self.assertEqual(moved["native_path"], str(archived))
+        archive_duplicate = archive / f"rollout-{now:%Y-%m-%dT%H-%M}-59-{ref}.jsonl"
+        if archive_duplicate == archived:
+            archive_duplicate = archive / f"rollout-{now:%Y-%m-%dT%H-%M}-58-{ref}.jsonl"
+        archive_duplicate.write_text(content)
+        self.assertEqual(observe()["reason"], "shared_evidence_unavailable")
+        with self.assertRaisesRegex(native.StoreRefusal, "ambiguous_shared_reference"):
+            resume(initial)
+        archive_duplicate.unlink()
+        # A current search that runs out of budget cannot infer absence and
+        # therefore cannot fall back to the valid archive.
+        for n in range(native_launch._MAX_CANDIDATES + 1):
+            (current.parent / f"unrelated-{n}.jsonl").touch()
+        self.assertEqual(observe()["reason"], "shared_evidence_unavailable")
+        with self.assertRaisesRegex(native.StoreRefusal, "shared_lookup_budget"):
+            resume(initial)
+        for n in range(native_launch._MAX_CANDIDATES + 1):
+            (current.parent / f"unrelated-{n}.jsonl").unlink()
+        for n in range(native_launch._MAX_CANDIDATES):
+            (archive / f"unrelated-{n}.jsonl").touch()
+        self.assertEqual(observe()["reason"], "shared_evidence_unavailable")
+        with self.assertRaisesRegex(native.StoreRefusal, "shared_lookup_budget"):
+            resume(initial)
+        self.assertEqual(resume(moved)["created_at"], initial["created_at"])
+
     def test_malformed_shared_metadata_preserves_result_and_refuses_resume(self):
         for harness, malformed in (("claude", "1"), ("kimi", "clock")):
             with self.subTest(harness=harness):
