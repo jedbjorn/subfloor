@@ -465,8 +465,16 @@ def _recovered_backup(state: instance_state.InstanceState, receipt: dict) -> Pat
     if not isinstance(name, str):
         return None
     backup = Path(name)
-    if backup.parent != state.backups or not backup.match("shell_db.preupdate.*.db"):
+    if not backup.is_absolute() or not backup.match("shell_db.preupdate.*.db"):
         return None
+    if backup.parent != state.backups:
+        # The relocation receipt already names this instance. Resolve an old
+        # anchor or bind-mount spelling to the current validated private leaf,
+        # then verify its recorded backup fingerprint and ownership below.
+        if (receipt.get("instance_id") != state.instance_id or backup.parent.name != "db_backups"
+                or instance_state.private_root_instance_id(backup.parent.parent) != state.instance_id):
+            return None
+        backup = state.backups / backup.name
     try:
         _ensure_private_directory(state.backups, create=False)
         # An independently verified relocation receipt supports legacy copies

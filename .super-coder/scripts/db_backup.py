@@ -152,16 +152,92 @@ def _read_receipt(path: Path) -> dict:
                    or any(identity[key] < 0 for key in ("device", "inode", "size"))
                    for identity in identities)):
         raise ValueError("invalid backup receipt")
+    saved_state = data.get("owner_state")
+    if "owner_state" in data and (
+            not isinstance(saved_state, dict)
+            or set(saved_state) != {"instance_id", "device", "inode"}
+            or not instance_state._valid_instance_id(saved_state["instance_id"])
+            or saved_state["instance_id"] != instance_state.private_database_instance_id(Path(owner))
+            or any(type(saved_state[key]) is not int or saved_state[key] < 0 for key in ("device", "inode"))):
+        raise ValueError("invalid backup owner state identity")
     return data
+
+
+def _owner_state(owner: Path):
+    """Prove the current private state leaf without opening its database."""
+    try:
+        state = instance_state.validated_database_state(owner)
+        if state is None:
+            return None, None
+        info = state.root.lstat()
+        return state, {"instance_id": state.instance_id, "device": info.st_dev, "inode": info.st_ino}
+    except (OSError, instance_state.InstanceStateError):
+        return None, None
+
+
+def _owner_relation(path: Path, data: dict, owner: Path) -> str:
+    """Compare receipt ownership using only the explicitly supplied current state.
+
+    Never resolve or open a state path supplied by a foreign receipt. A bound
+    private state leaf has the same filesystem identity across supported bind
+    mounts, even though its host and sandbox path spellings differ.
+    """
+    recorded = Path(data["owner"])
+    saved_state = data.get("owner_state")
+    current_id = instance_state.private_database_instance_id(owner)
+    if saved_state is None and recorded == owner.absolute() and current_id is None:
+        return "same"
+    recorded_id = instance_state.private_database_instance_id(recorded)
+    if current_id is None or recorded_id != current_id:
+        return "foreign" if recorded != owner.absolute() else "unknown"
+    state, identity = _owner_state(owner)
+    if identity is None:
+        return "unknown"
+    if saved_state is not None:
+        return "same" if saved_state == identity else "unknown"
+    # Old receipts lack leaf identity evidence. Accept the current canonical
+    # path or a spelling under the explicitly configured, resolved anchor.
+    if recorded == state.database or recorded == owner.absolute():
+        return "same"
+    try:
+        anchor = instance_state._state_home(os.environ)
+        if (instance_state._canonical_state_anchor(anchor) == state.root.parents[2]
+                and recorded == instance_state.private_database_at_anchor(anchor, state.instance_id)):
+            return "same"
+        # The launcher binds this validated instance leaf into the sandbox's
+        # default HOME state namespace, even on a custom host XDG_STATE_HOME.
+        # That known spelling is evidence only for a receipt inside the leaf.
+        default_anchor = instance_state._state_home({"HOME": os.environ.get("HOME", "")})
+        if (path.parent.absolute() == state.backups
+                and recorded == instance_state.private_database_at_anchor(default_anchor, state.instance_id)):
+            return "same"
+    except instance_state.InstanceStateError:
+        pass
+    return "unknown"
+
+
+def _registered_identity(path: Path, data: dict) -> managed_history.OwnedCopy | None:
+    """Check only the copy's inode receipt, never the recorded owner path."""
+    try:
+        entry = managed_history.OwnedCopy.attest(path)
+        info = entry.check()
+        identity = {"device": info.st_dev, "inode": info.st_ino,
+                    "size": info.st_size, "mtime_ns": info.st_mtime_ns}
+        return entry if identity in data["identities"] else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def _write_receipt(path: Path, owner: Path, identities: list[dict]) -> None:
     receipt = _receipt(path)
     owner_key = str(owner.absolute())
     if receipt.exists() or receipt.is_symlink():
-        if _read_receipt(path).get("owner") != owner_key:
-            raise ValueError("backup receipt belongs to a different owner")
+        if _owner_relation(path, _read_receipt(path), owner) != "same":
+            raise ValueError("backup receipt belongs to a different or unproved owner")
     payload = {"owner": owner_key, "identities": identities}
+    _, owner_identity = _owner_state(owner)
+    if owner_identity is not None:
+        payload["owner_state"] = owner_identity
     with managed_history.staging(receipt) as candidate:
         candidate.write_text(json.dumps(payload), encoding="utf-8")
         os.chmod(candidate, 0o600)
@@ -177,13 +253,8 @@ def register_backup(entry: managed_history.OwnedCopy, owner: Path) -> None:
 def registered_backup(path: Path, owner: Path) -> managed_history.OwnedCopy | None:
     try:
         data = _read_receipt(path)
-        if data["owner"] != str(owner.absolute()):
-            return None
-        entry = managed_history.OwnedCopy.attest(path)
-        info = entry.check()
-        identity = {"device": info.st_dev, "inode": info.st_ino,
-                    "size": info.st_size, "mtime_ns": info.st_mtime_ns}
-        return entry if identity in data["identities"] else None
+        entry = _registered_identity(path, data)
+        return entry if entry is not None and _owner_relation(path, data, owner) == "same" else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -199,7 +270,6 @@ def _restore_rank(path: Path, owner: Path, *, shared: bool) -> int | None:
         stamp = None
     try:
         data = _read_receipt(path)
-        recorded_owner = data["owner"]
         identities = data["identities"]
     except (OSError, ValueError, KeyError, TypeError):
         # An invalid receipt cannot establish foreign ownership. If its DB is
@@ -211,11 +281,13 @@ def _restore_rank(path: Path, owner: Path, *, shared: bool) -> int | None:
                 raise
             return stamp
         return receipt_stamp if stamp is None else max(stamp, receipt_stamp)
-    entry = registered_backup(path, Path(recorded_owner))
+    entry = _registered_identity(path, data)
     if entry is not None:
-        if shared and recorded_owner != str(owner.absolute()):
+        relation = _owner_relation(path, data, owner)
+        if shared and relation == "foreign":
             return None
-        return entry.check().st_mtime_ns
+        if relation == "same":
+            return entry.check().st_mtime_ns
     recorded_stamp = max(identity["mtime_ns"] for identity in identities)
     return recorded_stamp if stamp is None else max(stamp, recorded_stamp)
 

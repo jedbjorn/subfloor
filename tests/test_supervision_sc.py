@@ -526,6 +526,25 @@ class RestrictedLaunchTests(unittest.TestCase):
         )
         self.assertNotIn(" --tmpfs ", sandbox_run)
 
+    def test_launch_uses_canonical_host_state_with_symlinked_home(self):
+        alias = Path(self.fx._tmp.name) / "home-alias"
+        alias.symlink_to(self.fx.home, target_is_directory=True)
+        self.fx.env["HOME"] = str(alias)
+        self.fx.env["XDG_STATE_HOME"] = str(alias / ".local" / "state")
+        state_root = self.fx.bind_private_state()
+        self.assertEqual(state_root.parent.parent.parent, self.fx.home / ".local" / "state")
+
+        result = self.fx.run("launch", "--no-build")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        sandbox_run = next(
+            line for line in self.fx.calls()
+            if line.startswith("docker run -d") and f"--name sc-{self.fx.root.name}" in line
+        )
+        state_target = alias / ".local" / "state" / "subfloor" / "instances" / state_root.name
+        self.assertIn(f" -v {state_root}:{state_target} ", sandbox_run)
+        self.assertNotIn(f" -v {state_root.parent}:{state_target.parent} ", sandbox_run)
+
     def test_rootless_launch_owns_private_namespace_and_mounts_only_bound_leaf(
         self,
     ):

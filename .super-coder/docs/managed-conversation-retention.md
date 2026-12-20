@@ -20,6 +20,13 @@ restored or relocated has no bearing on its content age.
   order is computed by SQLite with disk-backed temporary storage. The existing
   string serializer is a compatibility API and necessarily allocates its
   returned string. Production persistence and replay avoid that API.
+  Maintenance and localization use the current trusted migrations only as a
+  detached validation/redaction workspace. They stream the original SQL's
+  table and column projection back out, retain unchanged nonconversation
+  statements and add retired-reference rows only when the original snapshot
+  represented that table. They never upgrade a historical restore point to
+  the maintainer's schema floor. Already-sanitized legacy rows are recognized
+  on repeat sweeps without adding expiry columns to the saved SQL.
 - `snapshot.load_generated_snapshot()` accepts the known generated SQL grammar
   (literal table inserts/deletes, skill grants/upserts and legal Sprint replay
   edges). It rejects unknown statements and rolls back the candidate transaction.
@@ -45,6 +52,9 @@ Analytics titles age from their session start, with missing age treated as due.
 Legacy backups use the same event projection and retain their legacy schema and
 immutable triggers. The legacy format has no expiration marker or retired-ref
 ledger, so its body placeholder and sanitized payload persist in those columns.
+A pre-0304 SQL snapshot cannot represent new retirement-ledger rows or expiry
+markers. Its maintained content and historical run references survive replay
+on the old floor; a newer rebuild applies the current retention projection.
 
 ## Periodic integration interface
 
@@ -89,7 +99,16 @@ covers both identities across the atomic file replacement, allowing recovery
 from interruption between receipt and database publication. The original mtime
 is preserved on maintenance because rollback orders its paired backups by mtime.
 Dry-run returns aggregate counts; it leaves the original artifact, receipt and
-ordering intact. Legacy first adoption can use `compact=True` once to remove
+ordering intact. A validated private database owner also records its opaque
+instance ID and private state leaf device/inode. These prove continuity when
+host and sandbox see the same leaf at different bind-mount paths. Only the
+trusted HOME/XDG/explicit state anchor is canonicalized before namespace
+validation. Managed descendants and configured overrides retain link refusal.
+Old path-only receipts can use the current canonical spelling, a proved
+configured anchor alias or the known default sandbox mount spelling within
+that private leaf. Other alternate spellings remain unproved, particularly
+shared-directory legacy receipts on a different seat. The owner can register
+them only after independent evidence. Legacy first adoption can use `compact=True` once to remove
 preexisting SQLite free-page remnants. No-change backup checks use read-only
 queries and skip copying/vacuuming. A generated snapshot's advisory
 `snapshot.next_maintenance_check(entry)` can avoid reopening the full SQL until

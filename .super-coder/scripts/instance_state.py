@@ -450,6 +450,52 @@ def _state_home(environ: Mapping[str, str]) -> Path:
     return home
 
 
+def _canonical_state_anchor(base: Path) -> Path:
+    """Resolve only the caller's trusted state/home anchor, before validation.
+
+    The vendor, collection, instance and all managed descendants are joined
+    afterwards and retain their strict no-symlink checks.
+    """
+    if not base.is_absolute():
+        raise InstanceStateError("private state root must be absolute")
+    try:
+        for component in (base, *base.parents):
+            if component.is_symlink() and not component.exists():
+                raise InstanceStateError("refusing dangling private state anchor")
+        return base.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise InstanceStateError(f"cannot resolve private state anchor: {exc}") from exc
+
+
+def private_root_instance_id(root: Path) -> str | None:
+    """Recognize a private instance leaf suffix without accessing the path."""
+    if (_valid_instance_id(root.name) and root.parent.name == STATE_COLLECTION
+            and root.parent.parent.name == STATE_VENDOR):
+        return root.name
+    return None
+
+
+def private_database_instance_id(path: Path) -> str | None:
+    """Recognize the private DB suffix without accessing the path."""
+    return private_root_instance_id(path.parent) if path.name == "shell_db.db" else None
+
+
+def private_database_at_anchor(anchor: Path, instance_id: str) -> Path:
+    """Pure spelling used to compare old owner receipts against a trusted anchor."""
+    return InstanceState(instance_id, anchor / STATE_VENDOR / STATE_COLLECTION / instance_id).database
+
+
+def validated_database_state(database: Path) -> InstanceState | None:
+    """Validate the explicitly supplied owner's private namespace, never its DB."""
+    instance_id = private_database_instance_id(database)
+    if instance_id is None:
+        return None
+    base = _canonical_state_anchor(database.absolute().parents[3])
+    root = base / STATE_VENDOR / STATE_COLLECTION / instance_id
+    _ensure_private_root(root, instance_id, owner_uid=os.geteuid(), create=False)
+    return InstanceState(instance_id, root)
+
+
 def _ensure_owned_directory(
     path: Path,
     label: str,
@@ -592,8 +638,7 @@ def resolve(
     base = Path(state_home) if state_home is not None else _state_home(
         os.environ if environ is None else environ
     )
-    if not base.is_absolute():
-        raise InstanceStateError("private state root must be absolute")
+    base = _canonical_state_anchor(base)
     root = base / STATE_VENDOR / STATE_COLLECTION / instance_id
     if not create:
         _ensure_private_root(root, instance_id, owner_uid=uid, create=False)
@@ -778,7 +823,7 @@ def active_backup_paths(
     home = Path(env.get("HOME") or Path.home()).expanduser()
     if not home.is_absolute():
         home = root / home
-    home = home.absolute()
+    home = _canonical_state_anchor(home.absolute())
     return ActiveBackupPaths(
         override=override,
         home=(home / "db_backups" / root.name).absolute(),

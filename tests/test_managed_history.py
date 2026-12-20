@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import shutil
 import sys
 import tracemalloc
 from contextlib import closing
@@ -289,6 +290,16 @@ def test_streamed_snapshot_memory_is_bounded(tmp_path):
     assert path.stat().st_size > 20 * 1024 * 1024
     print(f"snapshot output={path.stat().st_size} bytes Python peak={peak} bytes")
     assert peak < 8 * 1024 * 1024, peak
+    size = path.stat().st_size
+    tracemalloc.start()
+    try:
+        counts, _ = snapshot.maintain_snapshot(managed_history.OwnedCopy.attest(path), now=NOW.replace(day=21))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    print(f"snapshot maintenance input={size} bytes Python peak={peak} bytes")
+    assert counts["conversation_messages"] == 160
+    assert peak < 8 * 1024 * 1024, peak
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -347,6 +358,117 @@ def test_legacy_generated_snapshot_uses_rename_age(tmp_path):
     assert "fresh rename" in path.read_text()
     assert "expired prompt specimen" not in path.read_text()
     assert snapshot.next_maintenance_check(updated) is not None
+
+    # The original pre-0304 floor must accept both localized and maintained
+    # files. Its serializer never emitted the new expiry/retirement columns.
+    for saved in (localized, path):
+        with closing(sqlite3.connect(":memory:")) as legacy:
+            apply_schema(legacy, through="0303_conversation_live_steers.sql")
+            legacy.executescript(saved.read_text())
+            assert legacy.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert legacy.execute("SELECT title FROM conversations").fetchone()[0] == "fresh rename"
+            assert legacy.execute("SELECT body FROM conversation_messages ORDER BY message_id").fetchall() == [(managed_history.MARKER,), ("fresh prompt specimen",)]
+    before = path.read_bytes()
+    counts, same = snapshot.maintain_snapshot(updated, now=NOW)
+    assert not any(counts.values()) and same == updated and path.read_bytes() == before
+    counts, later = snapshot.maintain_snapshot(same, now=NOW.replace(day=21))
+    assert counts["conversation_messages"] == 1 and later != same
+    for through in ("0303_conversation_live_steers.sql", None):
+        with closing(sqlite3.connect(":memory:")) as restored:
+            apply_schema(restored, through=through)
+            if through:
+                restored.executescript(path.read_text())
+            else:
+                snapshot.load_generated_snapshot(restored, path)
+                managed_history.scrub(restored, now=NOW.replace(day=21))
+            assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert restored.execute("SELECT body FROM conversation_messages ORDER BY message_id").fetchall() == [(managed_history.MARKER,), (managed_history.MARKER,)]
+
+
+def test_maintained_modern_snapshot_populates_saved_empty_retirement_table(tmp_path):
+    src = tmp_path / "source.db"
+    make_database(src)
+    path = tmp_path / "content.sql"
+    with closing(sqlite3.connect(src)) as con:
+        assert con.execute("SELECT count(*) FROM conversation_retired_sessions").fetchone()[0] == 0
+        path.write_text("\n".join(snapshot._instance_lines(con, streaming=False)))
+    entry = managed_history.OwnedCopy.attest(path)
+    _, updated = snapshot.maintain_snapshot(entry, now=NOW)
+    with closing(sqlite3.connect(":memory:")) as restored:
+        apply_schema(restored)
+        snapshot.load_generated_snapshot(restored, path)
+        assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert restored.execute("SELECT session_ref FROM conversation_retired_sessions").fetchall() == [("old-native",)]
+        assert restored.execute("SELECT count(*) FROM conversation_boot_snapshots").fetchone()[0] == 0
+    before = path.read_bytes()
+    counts, same = snapshot.maintain_snapshot(updated, now=NOW)
+    assert not any(counts.values()) and same == updated and path.read_bytes() == before
+
+
+def test_maintenance_on_later_schema_preserves_original_projection(tmp_path):
+    # A synthetic later migration is deliberately present only in this test's
+    # scratch engine. The saved 0303 snapshot must not acquire its table or
+    # additional columns, even when its original table had no rows.
+    src = tmp_path / "source.db"
+    make_database(src, legacy=True)
+    path = tmp_path / "content.sql"
+    with closing(sqlite3.connect(src)) as con:
+        con.execute("INSERT INTO runs (run_id,owner_shell_id,registration_key,kind,label,argv,cwd,evidence_path) VALUES (41,1,'agent-key','agent','fixture','[]','/synthetic','/synthetic/evidence')")
+        con.execute("INSERT INTO run_agents (run_id,harness,requested_model,worktree,base_commit) VALUES (41,'codex','model','/synthetic','base')")
+        con.commit()
+        path.write_text("\n".join(snapshot._instance_lines(con, streaming=False)))
+    engine = tmp_path / "later-engine"
+    engine.mkdir()
+    shutil.copy2(snapshot.ENGINE / "schema.sql", engine / "schema.sql")
+    shutil.copytree(snapshot.ENGINE / "migrations", engine / "migrations")
+    (engine / "migrations" / "0305_synthetic_later_column.sql").write_text(
+        "ALTER TABLE run_agents ADD COLUMN native_launch_json TEXT;\n"
+        "ALTER TABLE conversations ADD COLUMN later_example TEXT;\n"
+    )
+    with mock.patch.object(snapshot, "ENGINE", engine):
+        _, updated = snapshot.maintain_snapshot(managed_history.OwnedCopy.attest(path), now=NOW)
+    content = path.read_text()
+    assert "native_launch_json" not in content and "later_example" not in content
+    assert "DELETE FROM conversation_retired_sessions;" not in content
+    assert "DELETE FROM run_agents;" in content
+    with closing(sqlite3.connect(":memory:")) as restored:
+        apply_schema(restored, through="0303_conversation_live_steers.sql")
+        restored.executescript(content)
+        assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert restored.execute("SELECT body FROM conversation_messages ORDER BY message_id").fetchone()[0] == managed_history.MARKER
+        assert restored.execute("SELECT requested_model FROM run_agents WHERE run_id=41").fetchone()[0] == "model"
+    with mock.patch.object(snapshot, "ENGINE", engine):
+        counts, same = snapshot.maintain_snapshot(updated, now=NOW)
+    assert not any(counts.values()) and same == updated
+    # The converse: a genuinely saved later column remains in its original
+    # INSERT, rather than disappearing in an older fixed-column dumper.
+    later_path = tmp_path / "later-content.sql"
+    with closing(sqlite3.connect(src)) as con:
+        con.executescript((engine / "migrations" / "0305_synthetic_later_column.sql").read_text())
+        con.execute("UPDATE run_agents SET native_launch_json=? WHERE run_id=41", ('{ "synthetic": true }',))
+        con.commit()
+        later_path.write_text("\n".join(snapshot._instance_lines(con, streaming=False)))
+    with mock.patch.object(snapshot, "ENGINE", engine):
+        snapshot.maintain_snapshot(managed_history.OwnedCopy.attest(later_path), now=NOW)
+    with closing(sqlite3.connect(":memory:")) as restored:
+        apply_schema(restored)
+        restored.executescript((engine / "migrations" / "0305_synthetic_later_column.sql").read_text())
+        snapshot.load_generated_snapshot(restored, later_path)
+        assert restored.execute("SELECT native_launch_json FROM run_agents WHERE run_id=41").fetchone()[0] == '{ "synthetic": true }'
+        assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_snapshot_maintenance_rejects_unknown_statement_before_publication(tmp_path):
+    src = tmp_path / "source.db"
+    make_database(src)
+    path = tmp_path / "content.sql"
+    with closing(sqlite3.connect(src)) as con:
+        path.write_text("\n".join(snapshot._instance_lines(con, streaming=False)) + "\nATTACH DATABASE ':memory:' AS unsafe;\n")
+    before = path.read_bytes()
+    entry = managed_history.OwnedCopy.attest(path)
+    with pytest.raises(ValueError, match="unsupported generated statement"):
+        snapshot.maintain_snapshot(entry, now=NOW)
+    assert path.read_bytes() == before and managed_history.OwnedCopy.attest(path) == entry
 
 
 def test_abandoned_stage_requires_receipt_and_does_not_touch_destination(tmp_path):
@@ -566,3 +688,148 @@ def test_restore_rejects_replaced_inode_after_owner_gate(tmp_path):
         with pytest.raises(ValueError, match="identity changed"):
             rollback.restore_db(point, ownership=entry)
         assert source.read_bytes() == before
+
+
+def _private_fixture(tmp_path):
+    repo = tmp_path / "repo"
+    config = repo / ".super-coder" / "instance.json"
+    config.parent.mkdir(parents=True)
+    home = tmp_path / "real-home"
+    home.mkdir()
+    alias = tmp_path / "home-alias"
+    alias.symlink_to(home, target_is_directory=True)
+    env = {"HOME": str(alias), "XDG_STATE_HOME": str(alias / ".local" / "state")}
+    state = instance_state.resolve(instance_config=config, environ=env, id_factory=lambda: "b" * 32)
+    return repo, config, home, alias, env, state
+
+
+def test_private_state_anchor_alias_and_old_receipts_round_trip(tmp_path):
+    repo, config, home, alias, env, state = _private_fixture(tmp_path)
+    assert state.root == home / ".local/state/subfloor/instances" / ("b" * 32)
+    with closing(sqlite3.connect(state.database)) as con, con:
+        con.execute("CREATE TABLE durable(value)")
+        con.execute("INSERT INTO durable VALUES ('preserved')")
+    with mock.patch.dict(os.environ, env):
+        assert instance_state.resolve(instance_config=config) == state
+        assert instance_state.resolve(instance_config=config, state_home=alias / ".local/state", create=False) == state
+        paths = instance_state.active_backup_paths(repo, env)
+        assert paths.local == state.backups
+        fingerprint = state_relocation.database_fingerprint(state.database)
+        verified = state_relocation._verified_backup(state.database, state, fingerprint)
+        old_path = alias / verified.relative_to(home)
+        receipt_fingerprint = state_relocation.database_fingerprint(verified)
+        assert state_relocation._recovered_backup(state, {"backup": str(old_path), "database": receipt_fingerprint, "instance_id": state.instance_id}) == verified
+        backup = db_backup.backup_database(state.database, paths.local, "preupdate")
+        assert db_backup.registered_backup(backup, state.database) is not None
+        receipt = backup.with_name(backup.name + ".sc-owner")
+        data = json.loads(receipt.read_text())
+        assert data["owner_state"]["instance_id"] == state.instance_id
+        # Emulate an older receipt written through the trusted alias.
+        data.pop("owner_state")
+        data["owner"] = str(alias / ".local/state/subfloor/instances" / state.instance_id / "shell_db.db")
+        receipt.write_text(json.dumps(data))
+        entry = db_backup.require_restore_owner(backup, state.database, repo)
+        db_backup.register_backup(entry, state.database)
+        assert json.loads(receipt.read_text())["owner"] == str(state.database)
+        with closing(sqlite3.connect(backup)) as con:
+            assert con.execute("SELECT value FROM durable").fetchone() == ("preserved",)
+        assert db_backup.latest_backup(repo, "shell_db.preupdate.*.db", owner=state.database) == backup
+
+
+def test_private_state_mount_spelling_proof_and_shared_legacy_ambiguity(tmp_path):
+    repo, _, _, alias, env, state = _private_fixture(tmp_path)
+    with closing(sqlite3.connect(state.database)) as con, con:
+        con.execute("CREATE TABLE durable(value)")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    backup = db_backup.backup_database(state.database, shared, "preupdate")
+    receipt = backup.with_name(backup.name + ".sc-owner")
+    data = json.loads(receipt.read_text())
+    data["owner"] = str(tmp_path / "container-home/.local/state/subfloor/instances" / state.instance_id / "shell_db.db")
+    receipt.write_text(json.dumps(data))
+    with mock.patch.dict(os.environ, {**env, "SC_DB_BACKUP_DIR": str(shared)}):
+        # Same validated state leaf identity as seen via a bind mount. The
+        # recorded container path deliberately does not exist on this seat.
+        assert db_backup.registered_backup(backup, state.database) is not None
+        data.pop("owner_state")
+        receipt.write_text(json.dumps(data))
+        assert db_backup.registered_backup(backup, state.database) is None
+        assert db_backup.latest_backup(repo, "shell_db.preupdate.*.db", owner=state.database) == backup
+        with pytest.raises(db_backup.BackupDestinationError):
+            db_backup.require_restore_owner(backup, state.database, repo)
+        # A legacy shared receipt using the currently trusted host alias can
+        # be proved without following any path from the receipt itself.
+        data["owner"] = str(alias / ".local/state/subfloor/instances" / state.instance_id / "shell_db.db")
+        receipt.write_text(json.dumps(data))
+        assert db_backup.registered_backup(backup, state.database) is not None
+        db_backup.register_backup(managed_history.OwnedCopy.attest(backup), state.database)
+        data = json.loads(receipt.read_text())
+        data["owner_state"]["inode"] += 1
+        receipt.write_text(json.dumps(data))
+        assert db_backup.registered_backup(backup, state.database) is None
+        assert db_backup.latest_backup(repo, "shell_db.preupdate.*.db", owner=state.database) == backup
+
+
+def test_links_below_trusted_state_anchor_and_override_still_refused(tmp_path):
+    repo, config, home, alias, env, state = _private_fixture(tmp_path)
+    foreign = tmp_path / "foreign"
+    foreign.mkdir(mode=0o700)
+    with closing(sqlite3.connect(state.database)) as con, con:
+        con.execute("CREATE TABLE durable(value)")
+    with mock.patch.dict(os.environ, {**env, "SC_DB_BACKUP_DIR": str(alias / "unverified-override")}):
+        # An explicit override is never normalized through HOME's alias.
+        assert db_backup.select_backup_dir(repo) == state.backups
+        assert not (home / "unverified-override").exists()
+    state.backups.rmdir()
+    state.backups.symlink_to(foreign, target_is_directory=True)
+    with pytest.raises(ValueError, match="linked copy directory"):
+        db_backup.backup_database(state.database, state.backups, "preupdate")
+    assert not list(foreign.iterdir())
+    state.backups.unlink()
+    state.root.rename(state.root.with_name("parked"))
+    state.root.symlink_to(foreign, target_is_directory=True)
+    with pytest.raises(instance_state.InstanceStateError, match="symlinked private instance-state"):
+        instance_state.resolve(instance_config=config, environ=env, create=False)
+
+
+def test_state_leaf_identity_survives_synthetic_mount_spelling_change(tmp_path):
+    repo, config, _, _, env, state = _private_fixture(tmp_path)
+    with closing(sqlite3.connect(state.database)) as con, con:
+        con.execute("CREATE TABLE durable(value)")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    backup = db_backup.backup_database(state.database, shared, "preupdate")
+    other_anchor = tmp_path / "container-home" / ".local" / "state"
+    namespace = other_anchor / "subfloor"
+    namespace.mkdir(parents=True, mode=0o700)
+    (namespace / "instances").mkdir(mode=0o700)
+    new_root = namespace / "instances" / state.instance_id
+    # Rename a private synthetic leaf on the same filesystem to emulate the
+    # inode continuity of a bind mount, without mounting or starting anything.
+    state.root.rename(new_root)
+    mounted = instance_state.resolve(instance_config=config, state_home=other_anchor, create=False)
+    assert db_backup.registered_backup(backup, mounted.database) is not None
+    assert db_backup.registered_backup(backup, state.database) is None
+    assert db_backup.require_restore_owner(backup, mounted.database, repo).path == backup
+
+
+@pytest.mark.parametrize("linked_component", ["subfloor", "instances"])
+def test_private_namespace_links_remain_refused_after_anchor_resolution(tmp_path, linked_component):
+    config = tmp_path / "repo" / ".super-coder" / "instance.json"
+    config.parent.mkdir(parents=True)
+    real = tmp_path / "real-home"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real, target_is_directory=True)
+    anchor = real / "state"
+    anchor.mkdir()
+    foreign = tmp_path / "foreign"
+    foreign.mkdir(mode=0o700)
+    if linked_component == "subfloor":
+        (anchor / "subfloor").symlink_to(foreign, target_is_directory=True)
+    else:
+        (anchor / "subfloor").mkdir(mode=0o700)
+        (anchor / "subfloor" / "instances").symlink_to(foreign, target_is_directory=True)
+    with pytest.raises(instance_state.InstanceStateError, match="symlinked private state"):
+        instance_state.resolve(instance_config=config, state_home=alias / "state", id_factory=lambda: "c" * 32)
+    assert not list(foreign.iterdir())
