@@ -31,11 +31,6 @@ def _stamp(value):
         return None
 
 
-def _due(value, boundary):
-    stamp = _stamp(value)
-    return stamp is not None and stamp <= boundary
-
-
 def _identity(info):
     return info.st_dev, info.st_ino
 
@@ -176,11 +171,12 @@ def _files(row, engine, boundary, counts):
         counts["unsafe"] += 1
 
 
-def _expire_wakes(con, row, boundary, counts):
-    """Redact proven standalone payloads; the browser owner handles its copies."""
+def _wake_candidates(con, row, boundary, counts):
+    """Find due standalone payloads with unambiguous ownership and delivery."""
     rid, owner = row["run_id"], row["owner_shell_id"]
     key = f"run-{rid}-terminal"
     placeholder = f"Run {rid} ({row['state']}): {conversation_retention.EXPIRED_BODY}"
+    candidates = []
     for table, link, ownership in (
         ("shell_messages", "inbox_message_id", "from_shell_id=? AND to_shell_id=? AND kind='result' AND dedupe_key=?"),
         ("wake_message", "message_id", "sender_shell_id IS NULL AND receiver_shell_id=? AND sprint_id IS NULL AND message_kind='result' AND idempotency_key=?"),
@@ -190,20 +186,26 @@ def _expire_wakes(con, row, boundary, counts):
         if message_id is None:
             continue
         message = con.execute(
-            f"SELECT body,created_at FROM {table} WHERE message_id=? AND {ownership}",
-            (message_id, *params),
+            f"SELECT body=?,created_at FROM {table} WHERE message_id=? AND {ownership}",
+            (placeholder, message_id, *params),
         ).fetchone()
-        if message is None or con.execute(
-            f"SELECT 1 FROM runs WHERE {link}=? AND run_id<>?", (message_id, rid)
+        if message is None:
+            counts["unsafe"] += 1
+            continue
+        if message[0]:
+            continue
+        created = _stamp(message[1])
+        if created is None:
+            counts["unsafe"] += 1
+            continue
+        if created > boundary:
+            continue
+        # Both links have non-unique partial indexes. Any other run (including
+        # a non-agent job) sharing this message makes ownership ambiguous.
+        if con.execute(
+            f"SELECT 1 FROM runs WHERE {link}=? AND run_id<>? LIMIT 1", (message_id, rid)
         ).fetchone():
             counts["unsafe"] += 1
-            continue
-        if message[0] == placeholder:
-            continue
-        if _stamp(message[1]) is None:
-            counts["unsafe"] += 1
-            continue
-        if not _due(message[1], boundary):
             continue
         if table == "wake_message" and (
             con.execute(
@@ -216,6 +218,13 @@ def _expire_wakes(con, row, boundary, counts):
         ):
             counts["deferred"] += 1
             continue
+        candidates.append((table, message_id, placeholder))
+    return candidates
+
+
+def _expire_wakes(con, row, boundary, counts):
+    """Recheck eligibility under the writer lock before updating any body."""
+    for table, message_id, placeholder in _wake_candidates(con, row, boundary, counts):
         counts["wake_bodies"] += con.execute(
             f"UPDATE {table} SET body=? WHERE message_id=?", (placeholder, message_id)
         ).rowcount
@@ -277,11 +286,28 @@ def run_batch(con, engine: Path, *, now=None, after_run_id=0, limit=BATCH_SIZE):
         if not _quiet(row):
             counts["deferred"] += 1
             continue
-        with db_driver.write_transaction(con, "agent_evidence.retention", max_wait_seconds=1):
+        preflight = {"unsafe": 0, "deferred": 0}
+        # Keep the terminal-row and continuation fence in one read snapshot,
+        # even when there is no body to update. File IO remains outside it.
+        con.execute("BEGIN")
+        try:
             if _candidate(con, rid) != row or _has_live_continuation(con, row):
                 counts["deferred"] += 1
                 continue
-            _expire_wakes(con, row, boundary, counts)
+            candidates = _wake_candidates(con, row, boundary, preflight)
+        finally:
+            con.rollback()
+        if candidates:
+            # Read-only preflight avoids a writer lock for repeat sweeps and
+            # fresh or deferred payloads. Its results cannot authorize writes.
+            with db_driver.write_transaction(con, "agent_evidence.retention", max_wait_seconds=1):
+                if _candidate(con, rid) != row or _has_live_continuation(con, row):
+                    counts["deferred"] += 1
+                    continue
+                _expire_wakes(con, row, boundary, counts)
+        else:
+            for key, count in preflight.items():
+                counts[key] += count
         # The terminal row is immutable. A subsequent continue uses only the
         # ledger session/worktree and its own new directory, never these files.
         _files(row, engine, boundary, counts)

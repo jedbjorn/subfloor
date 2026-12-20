@@ -453,12 +453,16 @@ most `limit` ledger rows (including non-agent rows), returns content-free
 at zero in the next periodic pass. A repeated page is safe after interruption;
 missing owned files and already-expired wake bodies are idempotent. Counts of
 unsafe/deferred items represent attempts, so they can recur across passes.
-The function uses short write transactions for wake ownership and expiry and
-leaves filesystem work outside the SQLite writer lock. Terminal state is
+The function checks wake eligibility before acquiring a writer lock. Fresh,
+already-expired and deferred payloads require no write transaction. Eligible
+payloads have their ownership and delivery state checked again inside the
+transaction. The non-unique partial index added by migration 0305 bounds the
+inbox ownership lookup and permits older snapshots with ambiguous links.
+Filesystem work runs outside the SQLite writer lock. Terminal state is
 immutable, and later continuations only use the preserved facts. The scheduler
 owner must invoke this callable periodically, yield between pages, retry busy
 writers, and perform SQLite WAL checkpointing after the sweep. Secure deletion
-is enabled for SQLite updates. No new scheduler or migration is required.
+is enabled for SQLite updates.
 
 The wake body is constructed from run facts and may contain a free-text label
 or diagnostic. Standalone copies are redacted only when the exact run link,

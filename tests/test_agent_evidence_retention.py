@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import sys
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
 import pytest
@@ -10,6 +11,8 @@ from test_conversation_schema import MIGRATIONS, apply_schema
 
 sys.path.insert(0, str(MIGRATIONS.parent / "scripts"))
 import agent_evidence_retention as retention
+import migrate
+import snapshot
 from runs import RunStore
 
 NOW = datetime(2026, 12, 20, 12, tzinfo=UTC)
@@ -20,11 +23,11 @@ FILES = {"brief.md", "log", "stderr.log", "result.md", "last-message.md"}
 
 
 @pytest.fixture
-def store(tmp_path, monkeypatch):
+def store(tmp_path, monkeypatch, request):
     engine = tmp_path.resolve() / "engine"
     with sqlite3.connect(":memory:") as con:
         con.row_factory = sqlite3.Row
-        apply_schema(con)
+        apply_schema(con, through=getattr(request, "param", None))
         con.execute("INSERT INTO users(user_id,username) VALUES(1,'synthetic')")
         con.execute("INSERT INTO shells(shell_id,user_id,display_name,shortname,flavor,system_prompt) "
                     "VALUES(1,1,'Synthetic','synthetic','dev','durable memory')")
@@ -255,3 +258,118 @@ def test_retry_after_partial_filesystem_failure(store, monkeypatch):
     counts = retention.run_batch(ledger.con, engine, now=NOW)
     assert counts["files"] == 1 and counts["wake_bodies"] == 0
     assert not (path / "result.md").exists()
+
+
+INBOX_INDEX_MIGRATION = "0305_run_inbox_ownership_index.sql"
+LEGACY_SCHEMA = "0304_conversation_retention.sql"
+
+
+@pytest.mark.parametrize("size", [10_000, 50_000])
+def test_wake_lookup_plan_and_batch_instruction_bound(store, size):
+    ledger, engine = store
+    con = ledger.con
+    agent(ledger, engine, 1)
+    con.execute(
+        "WITH RECURSIVE ids(id) AS (SELECT 2 UNION ALL SELECT id+1 FROM ids WHERE id<?) "
+        "INSERT INTO runs(run_id,owner_shell_id,registration_key,kind,label,argv,cwd,state,evidence_path) "
+        "SELECT id,1,'job-'||id,'job','synthetic','[]','/synthetic','done','/synthetic/log' FROM ids",
+        (size,),
+    )
+    con.commit()
+    row = ledger.get(1)
+    for link, index in (("inbox_message_id", "idx_runs_inbox_message"), ("message_id", "idx_runs_message")):
+        plan = con.execute(
+            f"EXPLAIN QUERY PLAN SELECT 1 FROM runs WHERE {link}=? AND run_id<>? LIMIT 1",
+            (row[link], 1),
+        ).fetchall()
+        assert any("SEARCH runs USING COVERING INDEX " + index in step[3] for step in plan), plan
+
+    for expected in (2, 0):
+        steps = 0
+        statements = []
+
+        def progress():
+            nonlocal steps
+            steps += 1
+            return 0
+
+        con.set_progress_handler(progress, 1)
+        con.set_trace_callback(statements.append)
+        try:
+            counts = retention.run_batch(con, engine, now=NOW, limit=1)
+        finally:
+            con.set_progress_handler(None, 0)
+            con.set_trace_callback(None)
+        assert counts["wake_bodies"] == expected
+        assert counts["next_after_run_id"] == 1
+        # VM instructions, not wall time. A full table scan easily exceeds
+        # this generous bound even on the smaller synthetic ledger.
+        assert steps < 2_000, (size, steps, statements)
+        writer_claims = sum(statement.upper().startswith("BEGIN IMMEDIATE") for statement in statements)
+        assert writer_claims == bool(expected)
+        print(f"{size} runs, {expected} expired bodies: {steps} VM instructions, {writer_claims} writer claims")
+
+
+@pytest.mark.parametrize("store", [LEGACY_SCHEMA], indirect=True)
+def test_inbox_index_upgrade_and_older_restore_preserve_ambiguity(store):
+    ledger, engine = store
+    con = ledger.con
+    agent(ledger, engine, 1)
+    agent(ledger, engine, 2, kind="job", wake=False)
+    row = ledger.get(1)
+    # The competing owner can be a non-agent job. A unique index would reject
+    # this older snapshot instead of allowing the sweeper to fail safely.
+    con.execute("UPDATE runs SET inbox_message_id=?,message_id=? WHERE run_id=2",
+                (row["inbox_message_id"], row["message_id"]))
+    con.commit()
+    tables = ("users", "shells", "shell_messages", "wake_message", "runs", "run_agents")
+    old_snapshot = "\n".join(line for table in tables for line in snapshot.dump_table(con, table))
+    before = [tuple(item) for item in con.execute("SELECT run_id,inbox_message_id,message_id FROM runs ORDER BY run_id")]
+    migrate.applied_set(con)
+    con.executemany("INSERT INTO schema_migrations(filename) VALUES(?)", (
+        (path.name,) for path in sorted(MIGRATIONS.glob("*.sql")) if path.name <= LEGACY_SCHEMA
+    ))
+    con.commit()
+    assert INBOX_INDEX_MIGRATION in {path.name for path in migrate.pending(con)}
+    migrate.apply(con, MIGRATIONS / INBOX_INDEX_MIGRATION)
+    assert INBOX_INDEX_MIGRATION not in {path.name for path in migrate.pending(con)}
+    assert con.execute("SELECT count(*) FROM schema_migrations WHERE filename=?", (INBOX_INDEX_MIGRATION,)).fetchone()[0] == 1
+    assert "\n".join(line for table in tables for line in snapshot.dump_table(con, table)) == old_snapshot
+
+    with sqlite3.connect(":memory:") as restored:
+        restored.row_factory = sqlite3.Row
+        apply_schema(restored)
+        restored.executescript("PRAGMA foreign_keys=OFF;\n" + old_snapshot + "\nPRAGMA foreign_keys=ON;")
+        for database in (con, restored):
+            assert [tuple(item) for item in database.execute(
+                "SELECT run_id,inbox_message_id,message_id FROM runs ORDER BY run_id"
+            )] == before
+            counts = retention.run_batch(database, engine, now=NOW, limit=1)
+            assert counts["unsafe"] == 2 and counts["wake_bodies"] == 0
+            assert database.execute("SELECT body FROM shell_messages").fetchone()[0] == "synthetic wake body"
+            assert database.execute("SELECT body FROM wake_message").fetchone()[0] == "synthetic wake body"
+            assert database.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_wake_preflight_rechecks_ambiguous_link_in_writer(store, monkeypatch):
+    ledger, engine = store
+    con = ledger.con
+    agent(ledger, engine, 1)
+    agent(ledger, engine, 2, kind="job", wake=False)
+    row = ledger.get(1)
+    transaction = retention.db_driver.write_transaction
+
+    @contextmanager
+    def competing_owner(connection, operation, **kwargs):
+        # Model a write committed after candidate discovery and before the
+        # sweeper can acquire the writer lock.
+        connection.execute("UPDATE runs SET inbox_message_id=? WHERE run_id=2", (row["inbox_message_id"],))
+        connection.commit()
+        with transaction(connection, operation, **kwargs):
+            yield
+
+    monkeypatch.setattr(retention.db_driver, "write_transaction", competing_owner)
+    counts = retention.run_batch(con, engine, now=NOW, limit=1)
+    assert counts["unsafe"] == 1 and counts["wake_bodies"] == 1
+    assert con.execute("SELECT body FROM shell_messages").fetchone()[0] == "synthetic wake body"
+    assert "Expired conversation content" in con.execute("SELECT body FROM wake_message").fetchone()[0]
