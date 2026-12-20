@@ -337,6 +337,31 @@ class ConversationReaperTest(unittest.TestCase):
         self.assertEqual(tuple(run), ("succeeded", "SIGKILL"))
         self.assertEqual([row[0] for row in events], ["run.reaped"])
 
+        # The SIGKILL result is terminal, but does not prove that the process
+        # exited. The next read-only reconciliation owns that missing proof.
+        reconciler = reaper()
+        self.assertEqual(reconciler.store.candidates(), [])
+
+        def gone(_pid):
+            raise ProcessLookupError
+
+        reconciler.identity_reader = gone
+        reconciler.group_absent = lambda _group: False
+        self.assertEqual(reconciler.reconcile_terminal_links(), 0)
+        reconciler.group_absent = lambda group: group == 4242
+        self.assertEqual(reconciler.reconcile_terminal_links(), 1)
+        self.assertEqual(reconciler.reconcile_terminal_links(), 0)
+        self.assertEqual(signals, [(4242, signal.SIGTERM), (4242, signal.SIGKILL)])
+        with self.connect() as con:
+            self.assertEqual(tuple(con.execute(
+                "SELECT state,process_pid,reaper_last_signal FROM conversation_runs WHERE run_id=?",
+                (run_id,),
+            ).fetchone()), ("succeeded", None, "SIGKILL"))
+            self.assertEqual([row[0] for row in con.execute(
+                "SELECT event_type FROM conversation_events WHERE run_id=? ORDER BY sequence",
+                (run_id,),
+            )], ["run.reaped", "run.process.ended"])
+
     def test_exact_registry_identity_is_the_only_protection(self) -> None:
         _conversation, _message, protected_run = self.add_run(protected=True)
         snapshot = ProcessSnapshot(4242, 9001, 4242)
@@ -636,3 +661,24 @@ class ConversationReaperTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_terminal_kernel_probes_use_existence_checks_only():
+    # A missing /proc entry is uncertain if the kernel still sees the PID.
+    with (
+        mock.patch.object(conversation_reaper.process_identity, "read", side_effect=FileNotFoundError),
+        mock.patch.object(conversation_reaper.os, "kill") as pid_probe,
+        mock.patch.object(conversation_reaper.os, "killpg") as group_probe,
+    ):
+        import pytest
+
+        with pytest.raises(PermissionError):
+            conversation_reaper.read_terminal_identity(4242)
+        pid_probe.assert_called_once_with(4242, 0)
+        assert conversation_reaper.process_group_absent(4242) is False
+        group_probe.assert_called_once_with(4242, 0)
+        group_probe.side_effect = PermissionError
+        assert conversation_reaper.process_group_absent(4242) is False
+        group_probe.side_effect = ProcessLookupError
+        assert conversation_reaper.process_group_absent(4242) is True
+        assert group_probe.call_args_list == [mock.call(4242, 0)] * 3

@@ -160,6 +160,18 @@ def assert_conversation_event_writers_bound():
                     assert (isinstance(call, ast.Call)
                             and getattr(call.func, "attr", "") == "execute"
                             and call.args[0] is node), writer
+                    if writer == ("scripts/conversation_retention.py", "_expire_target"):
+                        # Retention is the only one-way payload update. Pin both
+                        # the SQL and its binding so it cannot change event type,
+                        # identity, order, or append unvalidated events.
+                        assert node.value == (
+                            "UPDATE conversation_events SET content_expired_at=?,payload=("
+                            "SELECT payload FROM conversation_retention_event_metadata WHERE event_id=?) "
+                            "WHERE event_id=?"
+                        ), writer
+                        assert len(call.args) == 2 and not call.keywords, writer
+                        assert ast.unparse(call.args[1]) == "(stamp, key, key)", writer
+                        continue
                     insert = re.fullmatch(
                         r"\s*INSERT INTO conversation_events\s*\(([^)]+)\)"
                         r"\s*VALUES\s*\(([^)]+)\)\s*",
@@ -213,6 +225,7 @@ def test_server_event_writers_use_canonical_conversation_type_set():
         ("scripts/activity_monitor.py", "_append_closed_event"),
         ("scripts/conversation_broker.py", "_append_event"),
         ("scripts/conversation_reaper.py", "_append_event"),
+        ("scripts/conversation_retention.py", "_expire_target"),
         ("scripts/sprint_participant_chats.py", "_append_created_event"),
         ("scripts/sprint_participant_chats.py", "_append_event"),
         ("scripts/sprint_runtime.py", "enqueue_conversation_turn"),
@@ -232,6 +245,9 @@ def test_server_event_writers_use_canonical_conversation_type_set():
      '"VALUES (?, ?, \'conversation.archived\', ?, ?)"'),
     ("conversation_broker.py", "conversation_events.require_event_type(event_type)",
      "event_type"),
+    ("conversation_retention.py", "UPDATE conversation_events SET content_expired_at=?,payload=(",
+     "UPDATE conversation_events SET event_type=?,payload=("),
+    ("conversation_retention.py", "(stamp, key, key)", "(stamp, key, stamp)"),
 ])
 def test_event_writer_binding_rejects_unlisted_direct_sql_and_unvalidated_dynamic_types(
     monkeypatch, writer, old, new,

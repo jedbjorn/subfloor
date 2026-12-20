@@ -12,7 +12,7 @@ import time
 import unittest
 import zipfile
 from contextlib import ExitStack, closing, redirect_stdout
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -27,6 +27,7 @@ sys.path.insert(0, str(ENGINE / "scripts"))
 import conversation_broker
 import conversation_events
 import conversation_launch
+import conversation_retention
 import conversation_routes
 import sprint_participant_chats
 from signin_fixture import sign_in
@@ -2435,6 +2436,33 @@ class ConversationResourceTest(ConversationApiCase):
         )
         self.assertEqual(status, 403)
         self.assertEqual(obj["error"]["code"], "NOT_SAME_ORIGIN")
+
+    def test_expired_prompt_api_replay_returns_original_cancelled_identity(self) -> None:
+        chat = self.create(key="retention-chat", title="old title")["conversation_id"]
+        path = f"/api/conversations/{chat}/messages"
+        status, _, first = self.request(
+            "POST", path, key="retention-prompt", body={"text": "old prompt"},
+        )
+        self.assertEqual(status, 202)
+        message_id = first["message"]["message_id"]
+        now = datetime.now(UTC) + timedelta(days=30, seconds=1)
+        with closing(self.connect()) as con:
+            self.assertEqual(conversation_retention.run_batch(con, now=now)["messages"], 1)
+        status, _, replay = self.request(
+            "POST", path, key="retention-prompt", body={"text": "old prompt"},
+        )
+        self.assertEqual(status, 202)
+        self.assertEqual(
+            (replay["message"]["message_id"], replay["message"]["state"],
+             replay["message"]["body"], replay["message"]["content_expired_at"]),
+            (message_id, "cancelled", "[Expired conversation content]", now.isoformat()),
+        )
+        status, _, page = self.request("GET", path)
+        self.assertEqual(status, 200)
+        self.assertEqual(page["items"], [replay["message"]])
+        status, _, chat_row = self.request("GET", f"/api/conversations/{chat}")
+        self.assertEqual(status, 200)
+        self.assertEqual((chat_row["title"], chat_row["state"]), (None, "idle"))
 
     def test_message_outbox_event_commit_atomically_before_broker_wake(self) -> None:
         conversation = self.create()

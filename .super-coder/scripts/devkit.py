@@ -847,6 +847,7 @@ def run_hook(
     # The hook is fork code, not this command: it never inherits the
     # dispatcher's one-command project identity (scripts/project_root.py).
     # Imported here so declaration-only consumers (sandbox_devkit) need no more.
+    import agent_scratch
     import project_root
 
     child_environment = project_root.scrubbed(environment)
@@ -886,6 +887,7 @@ def run_hook(
     command = (str(executable), *hook.argv[1:], *arguments)
     compact = hook_name in COMPACT_HOOKS and output_mode == "compact"
     try:
+        child_environment.update(agent_scratch.environment(child_environment))
         from devkit_receipts import RunReceipt, provenance
 
         source = provenance(checkout)

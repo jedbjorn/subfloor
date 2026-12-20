@@ -9,6 +9,12 @@ Use `sc job status <id>` for the authoritative outcome and delivery receipt,
 `sc job tail <id>` for bounded log output, and `sc job kill <id>` to request
 cancellation. `wait --for N` remains an optional bounded foreground wait.
 
+`sc job tail <id> -n N` shows up to the last N lines from the final 64 KiB of
+log data (including when reading local evidence offline or from a legacy job).
+Long lines or older lines outside that window are clipped. The first displayed
+line may be partial, and incomplete or invalid UTF-8 is decoded with replacement
+characters. A log still being written may end with a partial line.
+
 The command survives its launching harness. A service stop, reboot, or container
 loss can interrupt computation; no interrupted command is automatically rerun.
 The engine retains identity, evidence and notification intent. On startup and
@@ -402,3 +408,89 @@ log/receipt pairs per hook are retained; pruning records `evidence_pruned` on
 the ledger first. If the ledger cannot acknowledge pruning, both files remain.
 The row and structured receipt outlive the files. These receipts describe local
 execution; GitHub checks remain the merge-gate evidence.
+
+## Agent conversation evidence retention
+
+`agent_evidence_retention.run_batch` applies the shared rolling 30-day UTC
+policy to engine-owned headless agent evidence. The inclusive cutoff comes
+from `conversation_retention.cutoff`. The actual storage paths are shared
+across the Claude, Codex, Kimi and OpenCode adapters.
+
+| Writer / store | Expiration rule |
+| --- | --- |
+| `job._launch_agent` → `.super-coder/run/runs/<run_id>/brief.md` | The brief is written before the recorded start. Expire at 30 days from that creation upper bound. |
+| `job.supervise_agent` → `log`, `stderr.log`, `result.md` in the same directory | The stream and final result can contain content created until the supervisor finishes. Expire the whole file when the later of ledger and local finish timestamps reaches 30 days. |
+| Codex's agent spawn plan → `last-message.md` in the same directory | Same finish-time bound. Only a recorded file-result plan establishes ownership of this name. |
+| `RunStore.terminal` → `wake_message.body`, `shell_messages.body` | Expire each proven run-linked payload at 30 days from its own `created_at`; keep message identity, read/delivery state, wake membership and the run link. |
+| `run_agents`, `facts.json`, `meta.json`, `runs` | Retain session, routing, worktree/branch, result-size, accounting, command token plan, terminal outcome and activity facts. The brief travels as a file or a materialized process argument and does not enter the stored argv. |
+
+The legacy and current agent layouts use the same ledger-allocated path and
+creation bounds. A touched or copied file's mtime does not renew retention.
+The stdout and stderr streams are opaque harness output and may include
+several events without reliable per-event timestamps. Whole-file expiry uses
+the last possible creation time, so earlier bytes can remain until the final
+bytes are due. Registered/running agents and a terminal agent with a live
+continuation in its worktree or session are deferred. A lost run with unfinished
+metadata needs proof both supervisor and harness incarnations have gone.
+Unverifiable process identities, missing or inconsistent ownership metadata,
+linked paths and nonregular files are deferred for later investigation.
+
+The cleaner checks the exact registered path and matching `meta.json` against
+the ledger. It pins directory descriptors for every component, refuses links
+and multiply-linked files, and rechecks file and directory identities before
+unlinking fixed owned names. It never follows a link to a target or writes to
+an opened evidence file. The remaining POSIX check-to-unlink race is confined
+to the fixed name in the pinned directory. The caller must supply the actual
+absolute engine path used in the ledger, with no symlink components.
+`sc job result` reports unavailable after expiry, with its recorded byte size
+and agent facts. The tail route reports missing evidence. The run row, worktree,
+ordinary job outputs, attachments, session reference and continuation links are
+preserved. Continuation uses a new brief and evidence directory and the retained
+native session reference.
+
+### Maintenance integration
+
+Call `agent_evidence_retention.run_batch(con, engine, now=..., after_run_id=0,
+limit=32)` on an explicitly supplied migrated SQLite connection outside a
+transaction. `engine` is the `.super-coder` directory. The function scans at
+most `limit` ledger rows (including non-agent rows), returns content-free
+`scanned`, `files`, `wake_bodies`, `deferred`, `unsafe`, `failed` counts and
+`next_after_run_id`. Continue with that cursor until it is `None`, then start
+at zero in the next periodic pass. Production passes use `agent_only=True`
+and `through_run_id` to seek indexed `run_agents` rows up to a fixed high-water
+mark, with `continue_on_error=True` to count individual failed attempts and
+revisit them on the next pass. The scheduler persists progress within the
+instance maintenance namespace and drains unfinished passes in bounded slices
+between ordinary sweeps. The diagnostic default still scans ledger rows and
+reports unprovable agent facts. A repeated page is safe after interruption;
+missing owned files and already-expired wake bodies are idempotent. Counts of
+unsafe/deferred items represent attempts, so they can recur across passes.
+The function checks wake eligibility before acquiring a writer lock. Fresh,
+already-expired and deferred payloads require no write transaction. Eligible
+payloads have their ownership and delivery state checked again inside the
+transaction. The non-unique partial index added by migration 0305 bounds the
+inbox ownership lookup and permits older snapshots with ambiguous links.
+Filesystem work runs outside the SQLite writer lock. Terminal state is
+immutable, and later continuations only use the preserved facts. The scheduler
+owner invokes this callable periodically, yields between slices, retries busy
+writers and performs SQLite WAL checkpointing after the sweep. Secure deletion
+is enabled for SQLite updates.
+
+The wake body is constructed from run facts and may contain a free-text label
+or diagnostic. Standalone copies are redacted only when the exact run link,
+owner, message kind and idempotency/dedupe key agree. A delivery claim for the
+recipient or unsettled engine wake receipt defers wake redaction. The parent
+engine chat retention handles browser wake prompts, including batched turns,
+and their event copies. Legacy CLI diversion copies which lack an explicit
+run link and dedupe key cannot be attributed safely. Durable shell memory,
+free-form terminal diagnostics and labels, worktree files, legacy `run/jobs`
+command evidence, unknown directories, and other messages remain intact.
+
+Native harness transcripts and session retirement, existing managed snapshots
+or backups (including earlier `run_agents`, wake and inbox rows), analytics,
+and operator-exported or manually copied content have independent lifecycles.
+The native retention owner needs to preserve live agent session references
+and coordinate stale continuation refusal before removing the native session.
+This callable never opens a harness home or a backup. Filesystem snapshots,
+old WAL frames held by readers and physical storage recovery remain outside
+logical deletion.

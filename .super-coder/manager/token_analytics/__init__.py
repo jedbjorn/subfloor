@@ -13,6 +13,8 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+import analytics_retention as retention
+
 from . import store
 from .extract import extract
 
@@ -38,10 +40,29 @@ class Analytics:
         self.engine_repo = engine_repo
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._wake = threading.Event()
         self._thread = None
         with closing(store.connect(self.database)) as con:
             con.execute("PRAGMA journal_mode=WAL")
             con.executescript(store.SCHEMA)
+            with con:
+                # Legacy cached prompt titles lack the parser provenance
+                # check. A successful pull restores those that are verified.
+                if con.execute("PRAGMA user_version").fetchone()[0] < 1:
+                    con.execute(
+                        "UPDATE usage SET title=NULL WHERE title IS NOT NULL AND harness IN ('claude','codex')"
+                    )
+                    con.execute("PRAGMA user_version=1")
+                retention.expire_titles(con, "usage", retention.utc_now())
+            retention.checkpoint_content(con)
+
+    def expire_history(self):
+        """Retire cached content even if no project can be collected."""
+        with closing(store.connect(self.database)) as con:
+            with con:
+                expired = retention.expire_titles(con, "usage", retention.utc_now())
+            retention.checkpoint_content(con)
+            return expired
 
     def read(self, name, query=None):
         with closing(store.connect(self.database)) as con:
@@ -51,6 +72,7 @@ class Analytics:
             return READS[name](con, query or {})
 
     def _collect(self):
+        self.expire_history()
         started = store.now()
         errors = []
         with closing(store.connect(self.database)) as con:
@@ -74,13 +96,17 @@ class Analytics:
                 # durable schedule and cached dashboard usable after restart.
                 error = f"Collection failed: {exc}"
             with con:
+                retention.expire_titles(con, "usage", retention.utc_now())
                 con.execute("INSERT INTO pulls(started_at,finished_at,ok,error) VALUES (?,?,?,?)",
                             (started, store.now(), error is None, error))
+            retention.checkpoint_content(con)
         return {"ok": False, "error": error} if error else {"ok": True}
 
     def refresh(self):
         with self._lock:
-            return self._collect()
+            result = self._collect()
+            self._wake.set()
+            return result
 
     def seconds_until_due(self):
         with closing(store.connect(self.database)) as con:
@@ -91,19 +117,31 @@ class Analytics:
         age = (datetime.now(timezone.utc) - finished).total_seconds()
         return max(0, (INTERVAL if last["ok"] else RETRY) - age)
 
+    def seconds_until_title_expiry(self):
+        with closing(store.connect(self.database)) as con:
+            seconds = con.execute(
+                f"SELECT (MIN(julianday(started_at)) + {retention.RETENTION_DAYS} - julianday('now')) * 86400 "
+                "FROM usage WHERE title IS NOT NULL").fetchone()[0]
+        return RETRY if seconds is None else max(0.001, seconds)
+
     def _run(self):
         while not self._stop.is_set():
             try:
                 with self._lock:
+                    self._wake.clear()
                     wait = self.seconds_until_due()
                     if wait <= 0 and not self._stop.is_set():
                         self._collect()
                         wait = self.seconds_until_due()
+                    else:
+                        self.expire_history()
+                    wait = min(wait, self.seconds_until_title_expiry())
             except (OSError, sqlite3.Error):
                 logging.getLogger(__name__).exception("Token Analytics cache unavailable")
                 wait = RETRY
             # Recheck after manual refreshes, which can move the next attempt.
-            self._stop.wait(min(wait, RETRY))
+            if not self._stop.is_set():
+                self._wake.wait(min(wait, RETRY))
 
     def start(self):
         if self._thread is None:
@@ -114,5 +152,6 @@ class Analytics:
     def close(self):
         if self._thread is not None:
             self._stop.set()
+            self._wake.set()
             self._thread.join()
             self._thread = None

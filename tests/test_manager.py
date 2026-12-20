@@ -289,6 +289,7 @@ def stage_package(repo):
     scripts = package.parent / "scripts"
     scripts.mkdir()
     shutil.copy2(PACKAGE.parent / "scripts/instance_state.py", scripts)
+    shutil.copy2(PACKAGE.parent / "scripts/analytics_retention.py", scripts)
     shutil.copy2(PACKAGE.parent / "api/auth_sessions.py", package / "auth_sessions.py")
     shutil.copy2(PACKAGE.parent / "api/auth_sessions.py", package.parent / "api/auth_sessions.py")
     return package

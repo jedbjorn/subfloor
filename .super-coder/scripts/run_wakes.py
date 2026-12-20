@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import conversation_events
+import conversation_retention
 import db_driver
 import wake_seat
 from sprint_participant_chats import SprintConversationError
@@ -246,6 +247,10 @@ def _route_cli_turn(con, row, process_seats, now):
     if seat is None and not refused:
         return False
     with db_driver.write_transaction(con, "wake.cli_inbox_receipt"):
+        if not conversation_retention.message_is_fresh(
+            con, row["conversation_message_id"], now=now
+        ):
+            return False
         shared = [
             int(found[0])
             for found in con.execute(
@@ -388,6 +393,10 @@ def _reconcile_receipt(con, row, now):
                 (row["run_id"], row["message_id"]),
             )
             return False
+        if not conversation_retention.message_is_fresh(
+            con, row["conversation_message_id"], now=now
+        ):
+            return False
         busy = row["run_state"] == "failed" and row["error_code"] == "SHELL_BUSY"
         if busy and row["last_run_id"] != row["run_id"]:
             attempt = row["busy_attempts"] + 1
@@ -464,6 +473,8 @@ def _reconcile_receipt(con, row, now):
 def _retry_receipt(con, db_path, row):
     from sprint_runtime import enqueue_conversation_turn
 
+    if not conversation_retention.message_is_fresh(con, row["conversation_message_id"]):
+        return
     original = con.execute(
         "SELECT body,idempotency_key FROM conversation_messages WHERE message_id=?",
         (row["conversation_message_id"],),
@@ -485,6 +496,7 @@ def _retry_receipt(con, db_path, row):
         original["body"],
         f"engine-wake:{row['message_id']}:busy:{row['busy_attempts']}",
         wake_message_ids=batch,
+        retry_source_message_id=row["conversation_message_id"],
     )
 
 

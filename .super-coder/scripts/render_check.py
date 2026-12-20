@@ -41,6 +41,8 @@ import artifact_policy  # noqa: E402
 import flat  # noqa: E402
 import instance_state  # noqa: E402
 import migrate as migrate_mod  # noqa: E402
+import managed_history  # noqa: E402
+import snapshot  # noqa: E402
 import seed_skills  # noqa: E402
 
 CONTENT = artifact_policy.content_path()
@@ -62,8 +64,8 @@ def _build_tracked_db(path: Path) -> None:
     con = sqlite3.connect(path)
     try:
         if content.exists():
-            con.executescript(content.read_text())
-            con.commit()
+            snapshot.load_generated_snapshot(con, content)
+            managed_history.scrub(con)
         seed_skills.apply_retired(con)
     finally:
         con.close()

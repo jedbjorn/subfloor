@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NoReturn
 
+import agent_scratch
 import process_identity
 import project_root
 from runs import (
@@ -56,6 +57,7 @@ AGENT_START_WAIT = 60       # how long `agent` waits for its harness to start
 DEVKIT_WAIT = 5             # include supervisor startup in the GUI hook wait
 DEVKIT_PENDING = 75         # EX_TEMPFAIL, identified by the pending message
 START_WAIT = 30             # how long `start` and `watch` wait for the supervisor
+TAIL_BYTES = 64 * 1024      # same byte window as the runs API tail endpoint
 SETTLED_PR_STATES = frozenset({"green", "red", "merged", "closed"})
 REPOSITORY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_.][A-Za-z0-9_.-]*")
 
@@ -300,6 +302,7 @@ def supervise(jobdir: Path, notify=send_completion) -> int:
     if meta.get('kind') == 'devkit':
         child_environment['SC_DEVKIT_RUN_ID'] = str(meta['run_id'])
     try:
+        child_environment.update(agent_scratch.environment(child_environment, engine=ENGINE))
         child = subprocess.Popen(
             meta["cmd"], cwd=meta.get("cwd") or None,
             env=child_environment,
@@ -410,9 +413,11 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
                 # The brief is attached before the process starts. Standard
                 # output is the harness's report and goes to the log alone, so
                 # it can be parsed; standard error is appended when the run ends.
+                child_environment = agent.child_environment(run_id, plan=plan)
+                child_environment.update(agent_scratch.environment(child_environment, engine=ENGINE))
                 child = subprocess.Popen(
                     argv, cwd=str(worktree),
-                    env=agent.child_environment(run_id, plan=plan),
+                    env=child_environment,
                     stdout=log, stderr=errors, stdin=stdin, start_new_session=True)
         except (OSError, ValueError) as exc:
             spawn_error = f'subagent not started: {exc}'[:256]
@@ -529,8 +534,10 @@ def probe_attempt(jobdir: Path, meta: dict, deadline: float) -> tuple[int, str, 
     cannot hold the supervisor beyond its deadline.
     """
     try:
+        child_environment = project_root.scrubbed()
+        child_environment.update(agent_scratch.environment(child_environment, engine=ENGINE))
         child = subprocess.Popen(
-            meta['cmd'], cwd=meta['cwd'], env=project_root.scrubbed(),
+            meta['cmd'], cwd=meta['cwd'], env=child_environment,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, start_new_session=True)
     except OSError as exc:
@@ -1291,11 +1298,16 @@ def cmd_tail(args) -> int:
         print('\n'.join(result['text'].splitlines()[-args.n:]))
         return 0
     log = job_dir(args.id) / "log"
-    if not log.exists():
+    try:
+        with log.open("rb") as handle:
+            end = handle.seek(0, os.SEEK_END)
+            size = min(end, TAIL_BYTES)
+            handle.seek(end - size)
+            text = handle.read(size).decode(errors="replace")
+    except FileNotFoundError:
         die(f"no log for job '{args.id}'")
     local_notice()
-    lines = log.read_bytes().decode(errors="replace").splitlines()
-    for line in lines[-args.n:]:
+    for line in text.splitlines()[-args.n:]:
         print(line)
     return 0
 
@@ -1519,7 +1531,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("id")
     sp.set_defaults(fn=cmd_status)
 
-    sp = sub.add_parser("tail", help="last N log lines")
+    sp = sub.add_parser("tail", help="last N log lines within the final 64 KiB of log data")
     sp.add_argument("id")
     sp.add_argument("-n", type=int, default=50)
     sp.set_defaults(fn=cmd_tail)

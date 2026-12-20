@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -17,6 +18,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
@@ -195,7 +197,9 @@ class FreshForkInstallTest(unittest.TestCase):
 
     def fetch_json(self, url: str, headers: dict | None = None) -> dict:
         request = urllib.request.Request(url, headers=headers or {})
-        with urllib.request.urlopen(request, timeout=2) as response:
+        # This fixture only speaks to its own loopback listener.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=2) as response:
             self.assertEqual(response.status, 200)
             return json.loads(response.read())
 
@@ -204,25 +208,38 @@ class FreshForkInstallTest(unittest.TestCase):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
-        with tempfile.TemporaryFile(mode="w+") as log:
+        with (
+            tempfile.TemporaryDirectory(prefix="sc-install-api-", dir=home) as raw,
+            tempfile.TemporaryFile(mode="w+", dir=raw) as log,
+        ):
             # The review API answers `/api/*` to a signed-in browser only
             # (Feature #94). The fresh install has no GUI user yet, so the
             # test publishes one session where this server is told to look.
-            self.sessions = Path(tempfile.mkdtemp(prefix="sc-install-signin-"))
-            self.addCleanup(shutil.rmtree, self.sessions, True)
+            self.sessions = Path(raw) / "sessions"
+            self.sessions.mkdir()
             process = subprocess.Popen(
-                server_argv(repo, self.sessions, "--port", str(port)),
+                server_argv(repo, self.sessions, "--port", str(port), empty_pr_discovery=True),
                 cwd=repo,
+                # Keep the executable search path (including fixture fakes),
+                # but never inherit GitHub tokens, proxies, agent sockets, or
+                # host configuration paths into this synthetic server.
                 env={
-                    **os.environ,
+                    "PATH": os.environ.get("PATH", os.defpath),
                     "HOME": str(home),
+                    "TMPDIR": raw,
+                    "XDG_CONFIG_HOME": str(home / ".config"),
+                    "XDG_CACHE_HOME": str(home / ".cache"),
                     "XDG_STATE_HOME": str(home / ".local/state"),
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_TERMINAL_PROMPT": "0",
                     "PYTHONDONTWRITEBYTECODE": "1",
                     "SC_BIND": "127.0.0.1",
                 },
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 text=True,
+                start_new_session=True,
             )
             try:
                 base = f"http://127.0.0.1:{port}"
@@ -242,12 +259,15 @@ class FreshForkInstallTest(unittest.TestCase):
                 yield base
             finally:
                 if process.poll() is None:
-                    process.terminate()
                     try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=5)
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=5)
 
     def test_installer_help_forms_are_repository_and_state_pure(self) -> None:
         cases = (
@@ -455,7 +475,23 @@ class FreshForkInstallTest(unittest.TestCase):
                     ],
                 )
 
-            with self.live_api(repo, home) as base:
+            # An inherited gh must never run, even though discovery itself
+            # runs during startup. The marker makes a regression visible.
+            fake_bin = Path(raw) / "api-bin"
+            fake_bin.mkdir()
+            fake_gh = fake_bin / "gh"
+            fake_gh.write_text(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "$*" > "${0%/*}/gh-invoked"\n'
+                'exit 97\n'
+            )
+            fake_gh.chmod(0o700)
+            api_path = os.pathsep.join((str(fake_bin), os.environ.get("PATH", os.defpath)))
+            with (
+                mock.patch.dict(os.environ, {"PATH": api_path}),
+                self.live_api(repo, home) as base,
+            ):
+                self.assertEqual(shutil.which("gh"), str(fake_gh))
                 # Before anyone signs in: locked, and it says so.
                 with self.assertRaises(urllib.error.HTTPError) as refused:
                     self.fetch_json(f"{base}/api/shells")
@@ -489,6 +525,7 @@ class FreshForkInstallTest(unittest.TestCase):
                     conversations,
                     {"items": [], "next_cursor": None},
                 )
+            self.assertFalse((fake_bin / "gh-invoked").exists())
 
     def test_direct_installer_rejects_other_python_minors_before_mutation(self) -> None:
         for version in ((3, 13, 9), (3, 15, 0)):

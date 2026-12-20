@@ -2,14 +2,21 @@
 """Kimi process-per-turn conversation adapter."""
 from __future__ import annotations
 
+import errno
 import json
+import os
 import queue
 import re
 import signal
+import sqlite3
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, closing
+from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
 from typing import Any
 
@@ -264,6 +271,121 @@ class KimiAcpClient:
 AcpFactory = Callable[..., Any]
 
 
+class _SessionSnapshot:
+    """Exact path membership, with bounded memory for large stores.
+
+    Keep small stores in memory. Spill only path names to a private database
+    on the session store's volume, avoiding the launch's possibly RAM-backed
+    TMPDIR. Both the pre-launch snapshot and unresolved candidates use
+    per-start membership, released with the same cleanup stack.
+    """
+
+    MEMORY_PATHS = 2048
+    BUCKET_CACHE_PATHS = 1024
+
+    def __init__(self, root: Path, stack: ExitStack) -> None:
+        self.root = root
+        self.stack = stack
+        self.paths: set[tuple[str, str]] = set()
+        self.db: sqlite3.Connection | None = None
+        self.cached_parent: str | None = None
+        self.cached_names: set[bytes] | None = None
+
+    def add(self, parent: str, name: str) -> None:
+        if self.db is None:
+            self.paths.add((parent, name))
+            if len(self.paths) <= self.MEMORY_PATHS:
+                return
+            try:
+                scratch = self.stack.enter_context(tempfile.TemporaryDirectory(
+                    prefix=".sc-kimi-discovery-", dir=self.root.parent,
+                ))
+            except OSError as exc:
+                if not isinstance(exc, PermissionError) and exc.errno != errno.EROFS:
+                    raise
+                # The sessions directory can be writable even if its parent
+                # is read-only. Keep the index outside the wd_* namespace.
+                scratch = self.stack.enter_context(tempfile.TemporaryDirectory(
+                    prefix=".sc-kimi-discovery-", dir=self.root,
+                ))
+            self.db = sqlite3.connect(Path(scratch) / "paths.sqlite")
+            self.stack.callback(self.db.close)
+            self.db.execute("PRAGMA cache_size = -1024")
+            self.db.execute("PRAGMA journal_mode = OFF")
+            self.db.execute("CREATE TABLE existing (parent BLOB, name BLOB, "
+                            "PRIMARY KEY (parent, name)) WITHOUT ROWID")
+            self.db.executemany("INSERT INTO existing VALUES (?, ?)", (
+                (os.fsencode(p), os.fsencode(n)) for p, n in self.paths
+            ))
+            self.paths.clear()
+            return
+        self.db.execute("INSERT OR IGNORE INTO existing VALUES (?, ?)",
+                        (os.fsencode(parent), os.fsencode(name)))
+        if parent == self.cached_parent:
+            self.cached_parent = None
+            self.cached_names = None
+
+    def discard(self, parent: str, name: str) -> None:
+        if self.db is None:
+            self.paths.discard((parent, name))
+            return
+        self.db.execute("DELETE FROM existing WHERE parent = ? AND name = ?",
+                        (os.fsencode(parent), os.fsencode(name)))
+        if parent == self.cached_parent:
+            self.cached_parent = None
+            self.cached_names = None
+
+    def has_paths(self) -> bool:
+        if self.db is None:
+            return bool(self.paths)
+        return self.db.execute("SELECT 1 FROM existing LIMIT 1").fetchone() is not None
+
+    def contains(self, parent: str, name: str) -> bool:
+        if self.db is None:
+            return (parent, name) in self.paths
+        # A normal bucket needs one lookup, even when it contains many old
+        # sessions. Very large buckets fall back to indexed membership tests.
+        if parent != self.cached_parent:
+            rows = self.db.execute(
+                "SELECT name FROM existing WHERE parent = ? LIMIT ?",
+                (os.fsencode(parent), self.BUCKET_CACHE_PATHS + 1),
+            ).fetchall()
+            self.cached_parent = parent
+            self.cached_names = (
+                {row[0] for row in rows}
+                if len(rows) <= self.BUCKET_CACHE_PATHS else None
+            )
+        if self.cached_names is not None:
+            return os.fsencode(name) in self.cached_names
+        return self.db.execute(
+            "SELECT 1 FROM existing WHERE parent = ? AND name = ?",
+            (os.fsencode(parent), os.fsencode(name)),
+        ).fetchone() is not None
+
+
+@dataclass
+class _RunEvidence:
+    end_turn_step: bool = False
+    completed: bool = False
+    cancelled: bool = False
+    compaction_outcome: str | None = None
+    usage: dict[str, int | float] = dataclass_field(default_factory=dict)
+    last_usage_time: int | None = None
+    events: list[NormalizedEvent] = dataclass_field(default_factory=list)
+    event_error: Exception | None = None
+    usage_error: Exception | None = None
+
+    def output_events(self) -> list[NormalizedEvent]:
+        if self.event_error is not None:
+            raise self.event_error
+        return self.events
+
+    def total_usage(self) -> dict[str, int | float]:
+        if self.usage_error is not None:
+            raise self.usage_error
+        return self.usage
+
+
 class KimiAdapter(ConversationAdapter):
     harness = "kimi"
     # Gate passed live on Kimi Code 2.5.3 (spec #275 AC9a): ``/compact`` over
@@ -389,22 +511,55 @@ class KimiAdapter(ConversationAdapter):
         return command
 
     @staticmethod
-    def _session_dirs(root: Path) -> set[Path]:
+    def _directory_entries(
+        root: str, prefix: str, *, allow_missing: bool = False,
+    ) -> Iterator[os.DirEntry[str]]:
         try:
-            return {
-                path.resolve()
-                for path in root.glob("wd_*/session_*")
-                if path.is_dir()
-            }
-        except OSError:
-            return set()
+            scan = os.scandir(root)
+        except FileNotFoundError:
+            if allow_missing:
+                # A first launch may have no sessions root. An interrupted
+                # scan of a root that exists is still an incomplete scan.
+                try:
+                    os.stat(root)
+                except FileNotFoundError:
+                    return
+            raise
+        with scan as entries:
+            for entry in entries:
+                if not entry.name.startswith(prefix):
+                    continue
+                # The ordinary directory fast path uses dirent type data.
+                # is_dir() can suppress ENOENT for an entry that vanished or
+                # a symlink whose target is unavailable. Explicitly stat
+                # these entries so they cannot silently disappear from a
+                # supposedly complete enumeration.
+                if entry.is_dir(follow_symlinks=False) or stat.S_ISDIR(entry.stat().st_mode):
+                    yield entry
+
+    @classmethod
+    def _session_dirs(cls, root: Path) -> Iterator[tuple[str, str]]:
+        # The workspace slug is only a hint. Legacy and aliased buckets can
+        # contain sessions for the same cwd. Enumerate every bucket on each
+        # pass: directory timestamps alone cannot prove membership unchanged.
+        canonical_root = os.path.realpath(root, strict=os.path.ALLOW_MISSING)
+        with closing(cls._directory_entries(canonical_root, "wd_", allow_missing=True)) as buckets:
+            for bucket in buckets:
+                parent = (os.path.realpath(bucket.path, strict=True) if bucket.is_symlink()
+                          else bucket.path)
+                with closing(cls._directory_entries(parent, "session_")) as entries:
+                    for entry in entries:
+                        if entry.is_symlink():
+                            yield os.path.split(os.path.realpath(entry.path, strict=True))
+                        else:
+                            yield parent, entry.name
 
     @staticmethod
     def _state_worktree(session_dir: Path) -> Path:
         state_path = session_dir / "state.json"
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise AdapterError(
                 "HARNESS_SESSION_INSPECTION_FAILED",
                 f"cannot read Kimi session state: {state_path}",
@@ -457,40 +612,90 @@ class KimiAdapter(ConversationAdapter):
         return session_dir / "agents" / "main" / "wire.jsonl"
 
     @staticmethod
-    def _wire_records(
+    def _iter_wire_records(
         wire: Path,
         *,
         start_offset: int = 0,
-    ) -> list[tuple[int, Mapping[str, Any]]]:
-        records: list[tuple[int, Mapping[str, Any]]] = []
+        skip_partial_start: bool = False,
+        require_complete: bool = False,
+    ) -> Iterator[tuple[int, Mapping[str, Any]]]:
         try:
             with wire.open("rb") as stream:
                 stream.seek(start_offset)
+                if skip_partial_start and start_offset:
+                    stream.seek(start_offset - 1)
+                    preceding = stream.read(1)
+                    stream.seek(start_offset)
+                    if preceding != b"\n":
+                        # The preceding record began before the boundary.
+                        # Discard its suffix in bounded chunks even if it is
+                        # a large tool result or only partially written.
+                        while True:
+                            suffix = stream.readline(65536)
+                            if suffix.endswith(b"\n"):
+                                break
+                            if len(suffix) < 65536:
+                                return
                 while True:
                     offset = stream.tell()
                     line = stream.readline()
                     if not line:
                         break
                     if not line.endswith(b"\n"):
+                        if require_complete:
+                            raise AdapterError(
+                                "HARNESS_SESSION_DISCOVERY_FAILED",
+                                f"Kimi main wire has a partial record: {wire}",
+                                retryable=True,
+                            )
                         break
                     try:
                         raw = json.loads(line)
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        continue
+                    except (ValueError, RecursionError) as exc:
+                        if require_complete:
+                            raise AdapterError(
+                                "HARNESS_SESSION_DISCOVERY_FAILED",
+                                f"Kimi main wire has a malformed record: {wire}",
+                                retryable=True,
+                            ) from exc
+                        if isinstance(exc, (UnicodeDecodeError, json.JSONDecodeError)):
+                            continue
+                        raise
+                    del line
+                    if require_complete and (
+                        not isinstance(raw, dict)
+                        or not isinstance(raw.get("type"), str)
+                        or not raw["type"]
+                    ):
+                        raise AdapterError(
+                            "HARNESS_SESSION_DISCOVERY_FAILED",
+                            f"Kimi main wire has a malformed record: {wire}",
+                            retryable=True,
+                        )
                     if isinstance(raw, dict):
-                        records.append((offset, raw))
+                        yield offset, raw
+                    del raw
         except OSError as exc:
             raise AdapterError(
                 "HARNESS_SESSION_INSPECTION_FAILED",
                 f"cannot read Kimi main wire: {wire}",
                 retryable=True,
             ) from exc
-        return records
 
     @staticmethod
-    def _prompt_text(raw: Mapping[str, Any]) -> str | None:
+    def _prompt_text(
+        raw: Mapping[str, Any], *, require_complete: bool = False,
+    ) -> str | None:
         prompt_input = raw.get("input")
         if not isinstance(prompt_input, list):
+            return None
+        if require_complete and any(
+            not isinstance(part, dict)
+            or not isinstance(part.get("type"), str)
+            or not part["type"]
+            or (part["type"] == "text" and not isinstance(part.get("text"), str))
+            for part in prompt_input
+        ):
             return None
         parts = [
             part.get("text")
@@ -499,12 +704,21 @@ class KimiAdapter(ConversationAdapter):
             and part.get("type") == "text"
             and isinstance(part.get("text"), str)
         ]
-        return "".join(parts) if parts else None
+        prompt = "".join(parts) if parts else None
+        if require_complete and (prompt is None or not prompt.strip()):
+            return None
+        return prompt
 
     @classmethod
-    def _prompt_markers(cls, wire: Path) -> set[tuple[int, int]]:
+    def _prompt_markers(
+        cls, wire: Path, *, start_offset: int,
+    ) -> set[tuple[int, int]]:
         markers: set[tuple[int, int]] = set()
-        for offset, raw in cls._wire_records(wire):
+        for offset, raw in cls._iter_wire_records(
+            wire, start_offset=start_offset, skip_partial_start=True,
+        ):
+            # Include concurrent appends before spawn, ignoring the tail of
+            # any record that began before the resume boundary.
             if raw.get("type") != "turn.prompt":
                 continue
             prompt_time = raw.get("time")
@@ -522,28 +736,44 @@ class KimiAdapter(ConversationAdapter):
         *,
         start_offset: int,
         known_markers: set[tuple[int, int]],
+        require_complete: bool = False,
     ) -> list[tuple[int, int]]:
         matches: list[tuple[int, int]] = []
-        for offset, raw in cls._wire_records(
-            wire,
-            start_offset=start_offset,
-        ):
-            if raw.get("type") != "turn.prompt":
-                continue
-            prompt_time = raw.get("time")
-            prompt_text = cls._prompt_text(raw)
-            if (
-                not isinstance(prompt_time, int)
-                or isinstance(prompt_time, bool)
-                or prompt_text is None
-            ):
-                raise AdapterError(
-                    "HARNESS_SESSION_DISCOVERY_FAILED",
-                    "Kimi emitted a malformed turn.prompt marker",
-                )
-            marker = (prompt_time, offset)
-            if marker not in known_markers and prompt_text == message:
-                matches.append(marker)
+        saw_prompt = False
+        with closing(cls._iter_wire_records(
+            wire, start_offset=start_offset, require_complete=require_complete,
+        )) as records:
+            for offset, raw in records:
+                if raw.get("type") != "turn.prompt":
+                    continue
+                prompt_time = raw.get("time")
+                prompt_text = cls._prompt_text(raw, require_complete=require_complete)
+                if (
+                    not isinstance(prompt_time, int)
+                    or isinstance(prompt_time, bool)
+                    or prompt_text is None
+                    or (require_complete and prompt_time < 0)
+                ):
+                    raise AdapterError(
+                        "HARNESS_SESSION_DISCOVERY_FAILED",
+                        "Kimi emitted a malformed turn.prompt marker",
+                    )
+                saw_prompt = True
+                marker = (prompt_time, offset)
+                # Two matches already establish ambiguity. Continue validating
+                # the wire, including any malformed prompt later in it.
+                if (
+                    len(matches) < 2
+                    and marker not in known_markers
+                    and prompt_text == message
+                ):
+                    matches.append(marker)
+        if require_complete and not saw_prompt:
+            raise AdapterError(
+                "HARNESS_SESSION_DISCOVERY_FAILED",
+                f"Kimi main wire has no complete turn.prompt marker: {wire}",
+                retryable=True,
+            )
         return matches
 
     _cleanup_process = staticmethod(cleanup_owned_process)
@@ -569,10 +799,13 @@ class KimiAdapter(ConversationAdapter):
                 if size == last_size:
                     continue
                 last_size = size
-                records = self._run_slice(turn)
+                # Revalidate the exact run when its wire changes. A cached
+                # prefix could hide truncation or a rewrite before an append.
+                # The streaming slice stops at the next run boundary.
+                evidence = self._read_run_evidence(turn)
             except (AdapterError, OSError):
                 continue
-            if not self._completion_proven(records):
+            if not evidence.completed:
                 continue
             # Give final stdout metadata already in flight (especially the
             # resume hint) a bounded window to reach the validator.
@@ -588,51 +821,75 @@ class KimiAdapter(ConversationAdapter):
     def _discover_start(
         self,
         root: Path,
-        existing: set[Path],
+        existing: _SessionSnapshot,
         worktree: Path,
         message: str,
         process: Any,
     ) -> tuple[Path, int, int]:
         deadline = time.monotonic() + self.identity_timeout
-        last_store_error: AdapterError | None = None
+        last_store_error: str | None = None
+        unresolved = _SessionSnapshot(root, existing.stack)
+        observed_match: tuple[Path, int, int] | None = None
         while True:
-            matches: list[tuple[Path, int, int]] = []
-            for session_dir in sorted(self._session_dirs(root) - existing):
-                if not SESSION_REF.fullmatch(session_dir.name):
-                    continue
-                try:
-                    stored_worktree = self._state_worktree(session_dir)
-                except AdapterError as exc:
-                    last_store_error = exc
-                    continue
-                if stored_worktree != worktree:
-                    continue
-                wire = self._wire_path(session_dir)
-                try:
-                    prompts = self._matching_prompts(
-                        wire,
-                        message,
-                        start_offset=0,
-                        known_markers=set(),
-                    )
-                except AdapterError as exc:
-                    last_store_error = exc
-                    continue
-                matches.extend(
-                    (session_dir, prompt_time, offset)
-                    for prompt_time, offset in prompts
-                )
-            if len(matches) > 1:
-                raise AdapterError(
-                    "HARNESS_SESSION_DISCOVERY_FAILED",
-                    "multiple new Kimi sessions matched the dispatched prompt",
-                )
-            if matches:
-                return matches[0]
+            match: tuple[Path, int, int] | None = None
+            incomplete = False
+            try:
+                with closing(self._session_dirs(root)) as sessions:
+                    for parent, name in sessions:
+                        if existing.contains(parent, name) or not SESSION_REF.fullmatch(name):
+                            continue
+                        session_dir = Path(parent) / name
+                        try:
+                            stored_worktree = self._state_worktree(session_dir)
+                            prompts = []
+                            if stored_worktree == worktree:
+                                prompts = self._matching_prompts(
+                                    self._wire_path(session_dir),
+                                    message,
+                                    start_offset=0,
+                                    known_markers=set(),
+                                    require_complete=True,
+                                )
+                        except AdapterError as exc:
+                            incomplete = True
+                            last_store_error = exc.detail
+                            try:
+                                unresolved.add(parent, name)
+                            except OSError as snapshot_error:
+                                raise AdapterError(
+                                    "HARNESS_SESSION_DISCOVERY_FAILED",
+                                    f"cannot track incomplete Kimi candidates: {snapshot_error}",
+                                    retryable=True,
+                                ) from snapshot_error
+                            continue
+                        unresolved.discard(parent, name)
+                        for prompt_time, offset in prompts:
+                            candidate = (session_dir, prompt_time, offset)
+                            # Several aliases can resolve to the same session.
+                            # A distinct marker is ambiguous even if the first
+                            # matched directory vanishes between retry passes.
+                            if observed_match is not None and candidate != observed_match:
+                                raise AdapterError(
+                                    "HARNESS_SESSION_DISCOVERY_FAILED",
+                                    "multiple new Kimi sessions matched the dispatched prompt",
+                                )
+                            observed_match = candidate
+                            match = candidate
+            except OSError as exc:
+                # A partially enumerated store cannot establish uniqueness.
+                # Discard evidence from this pass and retry within the usual
+                # identity deadline, keeping the complete pre-launch snapshot.
+                incomplete = True
+                last_store_error = f"cannot scan Kimi session store: {exc}"
+            # A matching prompt is only tentative until this pass excludes
+            # every other new session by cwd or complete prompt evidence.
+            # A previously incomplete candidate disappearing is still unknown.
+            if match is not None and not incomplete and not unresolved.has_paths():
+                return match
             poll = getattr(process, "poll", None)
             if callable(poll) and poll() is not None:
                 detail = (
-                    last_store_error.detail
+                    last_store_error
                     if last_store_error is not None
                     else "Kimi exited before native identity was captured"
                 )
@@ -642,7 +899,7 @@ class KimiAdapter(ConversationAdapter):
                 )
             if time.monotonic() >= deadline:
                 detail = (
-                    last_store_error.detail
+                    last_store_error
                     if last_store_error is not None
                     else "timed out discovering the new Kimi session"
                 )
@@ -658,24 +915,42 @@ class KimiAdapter(ConversationAdapter):
         root: Path,
         session_ref: str,
     ) -> Path | None:
+        match: Path | None = None
         try:
-            matches = [
-                path.resolve()
-                for path in root.glob(f"wd_*/{session_ref}")
-                if path.is_dir()
-            ]
+            canonical_root = os.path.realpath(root, strict=os.path.ALLOW_MISSING)
+            with closing(self._directory_entries(canonical_root, "wd_", allow_missing=True)) as buckets:
+                for bucket in buckets:
+                    path = Path(bucket.path) / session_ref
+                    try:
+                        mode = path.stat().st_mode
+                    except FileNotFoundError:
+                        # A missing ref is ordinary only if the bucket itself
+                        # is still available and the entry really is absent.
+                        # A dangling alias or interrupted lookup is uncertain.
+                        try:
+                            path.lstat()
+                        except FileNotFoundError:
+                            pass
+                        else:
+                            raise
+                        if not stat.S_ISDIR(os.stat(bucket.path).st_mode):
+                            raise NotADirectoryError(bucket.path)
+                        continue
+                    if not stat.S_ISDIR(mode):
+                        continue
+                    if match is not None:
+                        raise AdapterError(
+                            "HARNESS_SESSION_INSPECTION_FAILED",
+                            f"Kimi session ref is ambiguous: {session_ref}",
+                        )
+                    match = path.resolve(strict=True)
         except OSError as exc:
             raise AdapterError(
                 "HARNESS_SESSION_INSPECTION_FAILED",
                 f"cannot search Kimi session store: {root}",
                 retryable=True,
             ) from exc
-        if len(matches) > 1:
-            raise AdapterError(
-                "HARNESS_SESSION_INSPECTION_FAILED",
-                f"Kimi session ref is ambiguous: {session_ref}",
-            )
-        return matches[0] if matches else None
+        return match
 
     def _discover_resume(
         self,
@@ -785,29 +1060,53 @@ class KimiAdapter(ConversationAdapter):
             )
         message = ensure_nonempty_message(message)
         env, root = self._environment(context)
-        existing = self._session_dirs(root)
         command = self._command(context, message, None)
-        process = self.runner.spawn(command, cwd=worktree, env=env)
+        process = None
+        stack = ExitStack()
         try:
-            session_dir, prompt_time, prompt_offset = self._discover_start(
-                root,
-                existing,
-                worktree,
-                message,
-                process,
-            )
-        except Exception:
-            self._cleanup_process(process, self.identity_timeout)
+            try:
+                existing = _SessionSnapshot(root, stack)
+                try:
+                    with closing(self._session_dirs(root)) as sessions:
+                        for parent, name in sessions:
+                            existing.add(parent, name)
+                except (OSError, sqlite3.Error) as exc:
+                    raise AdapterError(
+                        "HARNESS_SESSION_DISCOVERY_FAILED",
+                        f"cannot snapshot Kimi session store: {exc}",
+                        retryable=True,
+                    ) from exc
+                process = self.runner.spawn(command, cwd=worktree, env=env)
+                try:
+                    session_dir, prompt_time, prompt_offset = self._discover_start(
+                        root, existing, worktree, message, process,
+                    )
+                except sqlite3.Error as exc:
+                    raise AdapterError(
+                        "HARNESS_SESSION_DISCOVERY_FAILED",
+                        f"cannot read Kimi session snapshot: {exc}",
+                        retryable=True,
+                    ) from exc
+                turn = self._native_turn(
+                    process, worktree, session_dir, prompt_time, prompt_offset,
+                    command, resumed=False,
+                )
+            except BaseException as exc:
+                try:
+                    stack.close()
+                except BaseException as cleanup_error:
+                    exc.add_note(f"Kimi snapshot cleanup failed: {cleanup_error}")
+                raise
+            stack.close()
+        except BaseException as exc:
+            # Ownership transfers only after discovery AND scratch cleanup.
+            if process is not None:
+                try:
+                    self._cleanup_process(process, self.identity_timeout)
+                except BaseException as cleanup_error:
+                    exc.add_note(f"Kimi process cleanup failed: {cleanup_error}")
             raise
-        return self._native_turn(
-            process,
-            worktree,
-            session_dir,
-            prompt_time,
-            prompt_offset,
-            command,
-            resumed=False,
-        )
+        return turn
 
     def resume(
         self,
@@ -844,7 +1143,7 @@ class KimiAdapter(ConversationAdapter):
                 f"cannot inspect Kimi main wire: {wire}",
                 retryable=True,
             ) from exc
-        known_markers = self._prompt_markers(wire)
+        known_markers = self._prompt_markers(wire, start_offset=start_offset)
         command = self._command(context, message, session_ref)
         process = self.runner.spawn(command, cwd=worktree, env=env)
         try:
@@ -903,14 +1202,12 @@ class KimiAdapter(ConversationAdapter):
         process = getattr(client, "process", None)
         while True:
             try:
-                records = self._wire_records(wire, start_offset=start_offset)
+                begins: list[tuple[Any, int]] = []
+                for offset, raw in self._iter_wire_records(wire, start_offset=start_offset):
+                    if len(begins) < 2 and raw.get("type") == COMPACT_BEGIN:
+                        begins.append((raw.get("time"), offset))
             except AdapterError:
-                records = []
-            begins = [
-                (raw.get("time"), offset)
-                for offset, raw in records
-                if raw.get("type") == COMPACT_BEGIN
-            ]
+                begins = []
             if len(begins) > 1:
                 raise AdapterError(
                     "HARNESS_SESSION_DISCOVERY_FAILED",
@@ -1150,7 +1447,7 @@ class KimiAdapter(ConversationAdapter):
                 )
         turn.metadata.update(restored)
 
-    def _run_slice(self, turn: NativeTurn) -> list[Mapping[str, Any]]:
+    def _run_slice(self, turn: NativeTurn) -> Iterator[Mapping[str, Any]]:
         prompt_time, prompt_offset = self._run_coordinates(turn)
         wire_value = turn.metadata.get("wire_path")
         if not isinstance(wire_value, str):
@@ -1158,62 +1455,53 @@ class KimiAdapter(ConversationAdapter):
                 "HARNESS_SESSION_INSPECTION_FAILED",
                 "Kimi turn has no persisted main-wire path",
             )
-        records = self._wire_records(
-            Path(wire_value),
-            start_offset=prompt_offset,
-        )
-        if not records:
-            raise AdapterError(
-                "HARNESS_SESSION_INSPECTION_FAILED",
-                "Kimi run prompt is missing from the main wire",
-            )
         compaction = bool(turn.metadata.get("compaction"))
         marker = COMPACT_BEGIN if compaction else "turn.prompt"
-        first_offset, first = records[0]
-        if (
-            first_offset != prompt_offset
-            or first.get("type") != marker
-            or first.get("time") != prompt_time
-        ):
-            raise AdapterError(
-                "HARNESS_SESSION_INSPECTION_FAILED",
-                "Kimi run boundary does not identify its prompt marker",
-            )
-        run: list[Mapping[str, Any]] = []
-        for _offset, raw in records:
-            native_type = raw.get("type")
-            if run and (
-                native_type == "turn.prompt"
-                or (compaction and native_type == COMPACT_BEGIN)
+        with closing(self._iter_wire_records(
+            Path(wire_value), start_offset=prompt_offset,
+        )) as records:
+            boundary = next(records, None)
+            if boundary is None:
+                raise AdapterError(
+                    "HARNESS_SESSION_INSPECTION_FAILED",
+                    "Kimi run prompt is missing from the main wire",
+                )
+            first_offset, first = boundary
+            if (
+                first_offset != prompt_offset
+                or first.get("type") != marker
+                or first.get("time") != prompt_time
             ):
-                break
-            run.append(raw)
-            if compaction and native_type in (COMPACT_COMPLETE, COMPACT_CANCEL):
-                break
-        return run
+                raise AdapterError(
+                    "HARNESS_SESSION_INSPECTION_FAILED",
+                    "Kimi run boundary does not identify its prompt marker",
+                )
+            yield first
+            del boundary, first
+            for _offset, raw in records:
+                native_type = raw.get("type")
+                if native_type == "turn.prompt" or (compaction and native_type == COMPACT_BEGIN):
+                    break
+                yield raw
+                if compaction and native_type in (COMPACT_COMPLETE, COMPACT_CANCEL):
+                    break
 
     def turn_prompt(self, turn: NativeTurn) -> str | None:
         """The prompt text the main wire recorded for this exact turn."""
-        return self._prompt_text(self._run_slice(turn)[0])
+        with closing(self._run_slice(turn)) as records:
+            return self._prompt_text(next(records))
 
     @staticmethod
-    def _usage(records: list[Mapping[str, Any]]) -> dict[str, int | float]:
+    def _usage(raw: Mapping[str, Any], *, turn_only: bool = True) -> dict[str, int | float]:
         totals: dict[str, int | float] = {}
-        for raw in records:
-            if (
-                raw.get("type") != "usage.record"
-                or raw.get("usageScope") != "turn"
-            ):
-                continue
-            usage = raw.get("usage")
-            if not isinstance(usage, dict):
-                continue
+        if raw.get("type") != "usage.record" or (turn_only and raw.get("usageScope") != "turn"):
+            return totals
+        usage = raw.get("usage")
+        if isinstance(usage, dict):
             for native, normalized in USAGE_KEYS.items():
                 value = usage.get(native)
-                if isinstance(value, (int, float)) and not isinstance(
-                    value, bool
-                ):
-                    totals[normalized] = totals.get(normalized, 0) + value
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    totals[normalized] = value
         return totals
 
     @staticmethod
@@ -1266,7 +1554,7 @@ class KimiAdapter(ConversationAdapter):
         read after the run ends, so ``created_at`` is ingest time:
         ``requested_at`` carries the record's own ``time`` (epoch ms).
         """
-        tokens = cls._usage([raw])
+        tokens = cls._usage(raw)
         if not tokens:
             return None
         usage = raw.get("usage")
@@ -1318,51 +1606,9 @@ class KimiAdapter(ConversationAdapter):
             ),
         )
 
-    @classmethod
-    def _wire_events(
-        cls,
-        records: list[Mapping[str, Any]],
-        windows: Mapping[str, int],
-        session_ref: str,
-    ) -> list[NormalizedEvent]:
-        """The meter readings and compactions of one turn, in wire order.
-
-        Session-scoped usage records (a compaction's own request among them)
-        are not requests of the chat and give no reading.
-        """
-        events: list[NormalizedEvent] = []
-        source: Any = None
-        for raw in records:
-            native_type = raw.get("type")
-            if native_type == COMPACT_BEGIN:
-                source = raw.get("source")
-            elif native_type == COMPACT_APPLY:
-                events.append(cls._compaction_marker(raw, source, session_ref))
-            elif (
-                native_type == "usage.record"
-                and raw.get("usageScope") == "turn"
-            ):
-                reading = cls._request_reading(raw, windows)
-                if reading is not None:
-                    events.append(reading)
-        return events
-
     @staticmethod
-    def _compaction_outcome(
-        records: list[Mapping[str, Any]],
-    ) -> str | None:
-        """``completed``, ``cancelled``, or None while it is still running."""
-        for raw in records:
-            if raw.get("type") == COMPACT_COMPLETE:
-                return "completed"
-            if raw.get("type") == COMPACT_CANCEL:
-                return "cancelled"
-        return None
-
-    @classmethod
     def _compaction_cost(
-        cls,
-        records: list[Mapping[str, Any]],
+        evidence: _RunEvidence,
         session_ref: str,
     ) -> NormalizedEvent | None:
         """The tokens the compaction's own request spent (any usage scope:
@@ -1371,65 +1617,94 @@ class KimiAdapter(ConversationAdapter):
         ``usage_ref`` names the record, so the store keeps one copy when a
         recovered run replays a cost its live stream already recorded.
         """
-        totals: dict[str, int | float] = {}
-        last_time: int | None = None
-        for raw in records:
-            if raw.get("type") != "usage.record":
-                continue
-            usage = raw.get("usage")
-            if not isinstance(usage, dict):
-                continue
-            for native, normalized in USAGE_KEYS.items():
-                value = usage.get(native)
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    totals[normalized] = totals.get(normalized, 0) + value
-            last_time = cls._request_time(raw)
+        totals = evidence.total_usage()
         if not totals:
             return None
         event = usage_event(totals, "usage.record", scope="compaction")
-        if last_time is None:
+        if evidence.last_usage_time is None:
             return event
         return NormalizedEvent(
             event.type,
-            {**event.payload, "usage_ref": f"{session_ref}@{last_time}"},
+            {**event.payload, "usage_ref": f"{session_ref}@{evidence.last_usage_time}"},
             event.native_type,
         )
 
     @classmethod
-    def _completion_proven(
-        cls,
-        records: list[Mapping[str, Any]],
-    ) -> bool:
-        """Return whether Kimi durably ended the exact run.
+    def _observe_terminal(cls, evidence: _RunEvidence, raw: Mapping[str, Any]) -> None:
+        """Track durable completion of the exact run in constant space.
 
         Kimi writes turn-scoped usage after every model step.  A tool-calling
         step therefore has usage even though the next model step is already
         starting.  Only the final ``end_turn`` step plus its usage proves that
         a persistent child may be cleaned up safely.
         """
-        latest_step: str | None = None
-        completed = False
-        for raw in records:
-            if raw.get("type") == "usage.record":
-                if raw.get("usageScope") == "turn" and cls._usage([raw]):
-                    completed = latest_step == "end_turn"
-                continue
-            if raw.get("type") != "context.append_loop_event":
-                continue
+        native_type = raw.get("type")
+        if native_type == "usage.record":
+            if cls._usage(raw):
+                evidence.completed = evidence.end_turn_step
+        elif native_type == "turn.cancel":
+            evidence.cancelled = True
+        elif native_type == COMPACT_COMPLETE and evidence.compaction_outcome is None:
+            evidence.compaction_outcome = "completed"
+        elif native_type == COMPACT_CANCEL and evidence.compaction_outcome is None:
+            evidence.compaction_outcome = "cancelled"
+        elif native_type == "context.append_loop_event":
             event = raw.get("event")
             if not isinstance(event, dict):
-                continue
+                return
             event_type = event.get("type")
             if event_type == "step.begin":
-                latest_step = None
-                completed = False
+                evidence.end_turn_step = False
+                evidence.completed = False
             elif event_type == "step.end":
-                finish_reason = event.get("finishReason")
-                latest_step = (
-                    finish_reason if isinstance(finish_reason, str) else None
-                )
-                completed = False
-        return completed
+                evidence.end_turn_step = event.get("finishReason") == "end_turn"
+                evidence.completed = False
+
+    def _read_run_evidence(
+        self, turn: NativeTurn, *, windows: Mapping[str, int] | None = None,
+    ) -> _RunEvidence:
+        """Read the exact run once, holding only terminal facts and output events.
+
+        A caller requesting output receives meter readings and compactions in
+        wire order, after the read succeeds. Polling and reconciliation need
+        only terminal facts. Raw payloads (including tool output and summaries)
+        are released record by record.
+        """
+        evidence = _RunEvidence()
+        compaction = bool(turn.metadata.get("compaction"))
+        source: Any = None
+        with closing(self._run_slice(turn)) as records:
+            for raw in records:
+                self._observe_terminal(evidence, raw)
+                if windows is None:
+                    continue
+                native_type = raw.get("type")
+                if native_type == "usage.record" and evidence.usage_error is None:
+                    try:
+                        for key, value in self._usage(raw, turn_only=not compaction).items():
+                            evidence.usage[key] = evidence.usage.get(key, 0) + value
+                        if compaction and isinstance(raw.get("usage"), dict):
+                            evidence.last_usage_time = self._request_time(raw)
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        evidence.usage_error = exc.with_traceback(None)
+                # Defer malformed output errors until the caller consumes
+                # events or totals. A cancelled compaction never emits its
+                # costs, and the ACP client must be closed before emission.
+                if evidence.event_error is not None:
+                    continue
+                try:
+                    if native_type == COMPACT_BEGIN:
+                        source = raw.get("source")
+                    elif native_type == COMPACT_APPLY:
+                        evidence.events.append(self._compaction_marker(raw, source, turn.session_ref))
+                    elif native_type == "usage.record":
+                        reading = self._request_reading(raw, windows)
+                        if reading is not None:
+                            evidence.events.append(reading)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    evidence.event_error = exc.with_traceback(None)
+                    evidence.events.clear()
+        return evidence
 
     @staticmethod
     def _stderr(process: Any) -> str:
@@ -1463,15 +1738,15 @@ class KimiAdapter(ConversationAdapter):
             COMPACT_BEGIN,
         )
         deadline = time.monotonic() + self.compaction_timeout
-        records: list[Mapping[str, Any]] = []
+        evidence = _RunEvidence()
         outcome: str | None = None
         exited = False
         while True:
             try:
-                records = self._run_slice(turn)
+                evidence = self._read_run_evidence(turn, windows={})
             except AdapterError:
-                records = []
-            outcome = self._compaction_outcome(records)
+                evidence = _RunEvidence()
+            outcome = evidence.compaction_outcome
             if outcome is not None:
                 break
             poll = getattr(process, "poll", None)
@@ -1505,8 +1780,8 @@ class KimiAdapter(ConversationAdapter):
             yield event
             return
         if outcome == "completed":
-            yield from self._wire_events(records, {}, turn.session_ref)
-            cost = self._compaction_cost(records, turn.session_ref)
+            yield from evidence.output_events()
+            cost = self._compaction_cost(evidence, turn.session_ref)
             if cost is not None:
                 yield cost
             event = NormalizedEvent(
@@ -1601,10 +1876,10 @@ class KimiAdapter(ConversationAdapter):
         returncode = process.wait()
         turn.metadata["returncode"] = returncode
         try:
-            records = self._run_slice(turn)
+            evidence = self._read_run_evidence(turn, windows=self._model_windows(turn))
         except AdapterError:
-            records = []
-        cancelled = any(raw.get("type") == "turn.cancel" for raw in records)
+            evidence = _RunEvidence()
+        cancelled = evidence.cancelled
         acknowledged_sigint = (
             bool(turn.metadata.get("interrupt_acknowledged"))
             and returncode in {-signal.SIGINT, 128 + signal.SIGINT}
@@ -1613,10 +1888,7 @@ class KimiAdapter(ConversationAdapter):
         # the run made and each compaction Kimi applied, in wire order, on
         # every ending. They are facts of the session whether or not the
         # turn completed.
-        if records:
-            yield from self._wire_events(
-                records, self._model_windows(turn), turn.session_ref
-            )
+        yield from evidence.output_events()
         if cancelled or acknowledged_sigint:
             event = NormalizedEvent(
                 "run.interrupted",
@@ -1629,7 +1901,7 @@ class KimiAdapter(ConversationAdapter):
             yield event
             return
         if native_completed.is_set() or returncode == 0:
-            usage = self._usage(records)
+            usage = evidence.total_usage()
             if usage:
                 # The whole-turn total, as before, now labelled: it is not
                 # the size of the context, so it carries none.
@@ -1683,14 +1955,13 @@ class KimiAdapter(ConversationAdapter):
                 "Kimi session belongs to a different worktree",
             )
         wire = self._wire_path(session_dir)
-        records = self._wire_records(wire)
         model: str | None = None
         effort: str | None = None
         last_prompt: str | None = None
         last_prompt_time: int | None = None
         last_prompt_offset: int | None = None
-        latest_slice: list[Mapping[str, Any]] = []
-        for offset, raw in records:
+        evidence = _RunEvidence()
+        for offset, raw in self._iter_wire_records(wire):
             native_type = raw.get("type")
             if native_type in {"config.update", "llm.request"}:
                 if isinstance(raw.get("modelAlias"), str):
@@ -1712,12 +1983,10 @@ class KimiAdapter(ConversationAdapter):
                 last_prompt = prompt_text
                 last_prompt_time = prompt_time
                 last_prompt_offset = offset
-                latest_slice = [raw]
-            elif latest_slice:
-                latest_slice.append(raw)
-        terminal = any(
-            raw.get("type") == "turn.cancel" for raw in latest_slice
-        ) or self._completion_proven(latest_slice)
+                evidence = _RunEvidence()
+            elif last_prompt_offset is not None:
+                self._observe_terminal(evidence, raw)
+        terminal = evidence.cancelled or evidence.completed
         return SessionInspection(
             session_ref,
             True,
@@ -1767,7 +2036,7 @@ class KimiAdapter(ConversationAdapter):
             )
         try:
             self._restore_recovered_run_metadata(turn, context)
-            records = self._run_slice(turn)
+            evidence = self._read_run_evidence(turn)
         except AdapterError:
             return ReconcileResult(
                 "unknown",
@@ -1775,7 +2044,7 @@ class KimiAdapter(ConversationAdapter):
                 "Kimi exact run slice is unavailable",
             )
         if turn.metadata.get("compaction"):
-            ended = self._compaction_outcome(records)
+            ended = evidence.compaction_outcome
             if ended == "completed":
                 return ReconcileResult(
                     "succeeded",
@@ -1793,14 +2062,14 @@ class KimiAdapter(ConversationAdapter):
                 False,
                 "Kimi main wire has no end for this compaction",
             )
-        if any(raw.get("type") == "turn.cancel" for raw in records):
+        if evidence.cancelled:
             return ReconcileResult(
                 "cancelled",
                 True,
                 "Kimi exact run slice contains turn.cancel",
                 "native",
             )
-        if self._completion_proven(records):
+        if evidence.completed:
             return ReconcileResult(
                 "succeeded",
                 True,
@@ -1829,17 +2098,17 @@ class KimiAdapter(ConversationAdapter):
             return []
         try:
             self._restore_recovered_run_metadata(turn, context)
-            records = self._run_slice(turn)
+            evidence = self._read_run_evidence(turn, windows={})
         except AdapterError:
             return []
-        if self._compaction_outcome(records) != "completed":
+        if evidence.compaction_outcome != "completed":
             return []
         events = [
             event
-            for event in self._wire_events(records, {}, turn.session_ref)
+            for event in evidence.output_events()
             if event.type == "context.compacted"
         ]
-        cost = self._compaction_cost(records, turn.session_ref)
+        cost = self._compaction_cost(evidence, turn.session_ref)
         if cost is not None:
             events.append(cost)
         return events

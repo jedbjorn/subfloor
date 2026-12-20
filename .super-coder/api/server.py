@@ -87,6 +87,7 @@ _LOG_LOCK = threading.Lock()
 
 sys.path.insert(0, str(ENGINE / "scripts"))
 import active_chat_registry  # noqa: E402  (one-active-chat lookup for shell wakes)
+import agent_scratch  # noqa: E402, RUF100
 import wake_seat  # noqa: E402  (CLI recipients never get browser wake turns)
 import artifact_policy  # noqa: E402
 import run_seat
@@ -94,6 +95,7 @@ import seat_conversion
 import backfill_shell_api_keys  # noqa: E402  (startup key provisioning)
 import compaction_cards  # Harness cards: compaction settings + data, spec #275
 import compaction_settings  # per-harness compaction settings, spec #275
+import conversation_retention
 import conversation_broker  # noqa: E402  (Feature #24 durable turn service)
 import conversation_launch  # noqa: E402  (canonical shell launch preparation)
 import conversation_reaper  # noqa: E402  (Feature #31 orphan process ladder)
@@ -135,6 +137,7 @@ import engine_update  # is an engine update available — the drawer badge
 import browser_gate  # noqa: E402  (the sign-in gate: default deny, Feature #94)
 import cli_credential  # noqa: E402  (the engine CLI credential for sc verbs)
 import analytics  # noqa: E402  (token & session analytics sweep — doc #11)
+import analytics_retention
 import token_parsers  # noqa: E402  (harness roster + per-parser data dirs)
 from quota_probes import dispatch as quota_dispatch  # noqa: E402  (account quota probes — doc #49)
 import vm as vm_mod  # noqa: E402  (Windows Test VM — config + live checks)
@@ -1521,7 +1524,7 @@ def get_analytics_sessions(con, q) -> dict:
     cards = rows(con.execute(
         f"SELECT u.harness, u.harness_session_ref, "
         f"MIN({_ANALYTICS_TS}) AS started_at, MAX(u.ended_at) AS ended_at, "
-        "MAX(u.title) AS title, GROUP_CONCAT(DISTINCT u.model) AS models, "
+        f"MAX({analytics_retention.title_projection('u', engine=True)}) AS title, GROUP_CONCAT(DISTINCT u.model) AS models, "
         "GROUP_CONCAT(DISTINCT u.provider) AS providers, "
         "SUM(u.input_tokens) AS input_tokens, SUM(u.output_tokens) AS output_tokens, "
         "SUM(u.cache_read_tokens) AS cache_read_tokens, "
@@ -7087,6 +7090,7 @@ def start_runtime_services() -> None:
         runtime.stop()
         raise RuntimeError("Sprint runtime died during startup")
     sprint_pr_watcher.start_service(DB_PATH, repo_root=REPO_ROOT)
+    conversation_retention.start_service(DB_PATH, REPO_ROOT)
 
 
 def sprint_monitor_response(
@@ -7123,6 +7127,11 @@ def _run_server(port: int) -> int:
     if not DB_PATH.exists():
         sys.exit(f"server: no DB at {DB_PATH} — run `./sc rebuild` first.")
     require_current_schema(DB_PATH)
+    try:
+        analytics.expire_history(DB_PATH)
+    except Exception:  # noqa: BLE001 — analytics maintenance can retry independently of API startup
+        logging.getLogger(__name__).warning(
+            "Analytics history expiry deferred. Retry on the next analytics sweep or scheduled cleanup.")
     # Provision API keys at startup: every shell needs an api_key to reach this
     # server's token-scoped routes, but shells created before migration 0027 (or
     # on a fork that never ran the one-off backfill) come up NULL-keyed and would
@@ -7184,6 +7193,7 @@ def _run_server(port: int) -> int:
             )
         finally:
             oom_watcher.stop()
+            conversation_retention.stop_service()
             conversation_reaper.stop_service()
 
     print(
@@ -7201,6 +7211,10 @@ def main(argv):
     # A server started from inside a subagent's process tree is not that
     # subagent; every chat it launches would otherwise inherit the run id.
     os.environ.pop("SC_JOB_AGENT_RUN", None)
+    try:
+        agent_scratch.configure_process(engine=ENGINE)
+    except OSError as exc:
+        sys.exit(f"server: {exc}")
     # server.log is stdout+stderr as the dispatcher redirected them; stamp both
     # before the first line is written. basicConfig carries no time of its own
     # — the writer adds one per line, once.

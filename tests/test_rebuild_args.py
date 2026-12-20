@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import io
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -90,14 +91,16 @@ def armed(stack: ExitStack, tmp: Path, **overrides):
         "prune_backups": tripwire("prune_backups"),
         "snapshot_path": tripwire("snapshot_path"),
         "validate_foreign_keys": tripwire("validate_foreign_keys"),
-        "_remove_database": tripwire("_remove_database"),
     }
     patches.update(overrides)
     stack.enter_context(mock.patch.multiple(rebuild, **patches))
     stack.enter_context(mock.patch.object(
         rebuild.db_driver, "connect", tripwire("db_driver.connect")))
     stack.enter_context(mock.patch.object(
-        rebuild.sqlite3, "connect", tripwire("sqlite3.connect")))
+        sqlite3, "connect", tripwire("sqlite3.connect")))
+    for name in ("staging", "prepare_restore_destination", "publish"):
+        stack.enter_context(mock.patch.object(
+            rebuild.managed_history, name, tripwire(name)))
     stack.enter_context(mock.patch.object(
         rebuild.db_backup_mod, "select_backup_dir",
         tripwire("db_backup.select_backup_dir")))
@@ -239,8 +242,8 @@ class RebuildActionFormTest(unittest.TestCase):
     def test_default_form_still_backs_up_and_no_backup_still_skips_it(self):
         for argv, expected in (
             ([], "backup_existing"),
-            (["--no-backup"], "_remove_database"),
-            (["--no-backup", "--no-backup"], "_remove_database"),
+            (["--no-backup"], "staging"),
+            (["--no-backup", "--no-backup"], "staging"),
         ):
             with self.subTest(argv=argv), tempfile.TemporaryDirectory() as raw:
                 tmp = Path(raw)

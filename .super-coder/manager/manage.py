@@ -189,6 +189,7 @@ class Manager:
         # Import the resolver shipped alongside this manager, even if its
         # source checkout is later removed. Never import from inventory rows.
         shutil.copyfile(SOURCE.parent / "scripts/instance_state.py", release / "instance_state.py")
+        shutil.copyfile(SOURCE.parent / "scripts/analytics_retention.py", release / "analytics_retention.py")
         shutil.copyfile(SOURCE.parent / "api/auth_sessions.py", release / "auth_sessions.py")
         link = self.data / "current.new"
         link.unlink(missing_ok=True)
