@@ -79,7 +79,7 @@ synthetic UTC cutoff tests.
 
 ```python
 binding(harness: str, surface: str, owner_ref: str, *,
-        session_ref: str | None = None) -> Binding | None
+        session_ref: str | None = None, initialize: bool = False) -> Binding | None
 bind_observed(lease: Lease, session_ref: str | None, *, now=None) -> Binding
 recover_binding(store_id: str, session_ref: str, *, now=None) -> Binding
 verify_binding(lease: Lease, binding: Binding, harness: str) -> Binding
@@ -89,6 +89,8 @@ verify_binding(lease: Lease, binding: Binding, harness: str) -> Binding
 within the store), `created_at` (UTC epoch seconds), and `status`. A retired
 binding remains a fence. Agent allocations are exclusive to the original run ID.
 Conversation owners can allocate a new family after an earlier family retires.
+For a verified fresh route, `initialize=True` uses the parent's atomic index
+publication and interrupted-first-use recovery. Ordinary lookup is read-only.
 
 ## Real job launch coverage
 

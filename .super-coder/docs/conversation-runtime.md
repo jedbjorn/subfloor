@@ -869,7 +869,20 @@ its original expiry. An exact recovered reference can be leased while fresh,
 using its original store and owner identity. Empty recovered stores and
 retired stores refuse further launch leases.
 The ownership index upgrades locally from schema 1 to 2 on its next writable
-open. Read-only dry runs can inspect either schema.
+open. Read-only dry runs can inspect either schema. First-use initialization
+is serialized by a lock on the private store directory. The schema and its
+version are committed in one SQLite transaction in a uniquely named staging
+database. After closing and syncing it, Linux and Darwin publish it through
+an atomic, no-replace rename. An interruption before publication leaves the
+staged artifact for inspection; the next allocation can initialize a fresh
+stage. An interruption after publication leaves a complete canonical index.
+The legacy zero-byte `ownership.sqlite` placeholder can be recovered only
+with its original owner-only permissions, single-link inode and a pristine
+namespace free of store directories, canonical sidecars and unknown files.
+It is relocated under a reserved empty-placeholder name, preserving its inode.
+Existing nonempty indexes are never reinitialized. Unknown schemas, corrupt
+files and foreign provenance defer without replacing the index. The lock is
+released before ordinary lease bodies so nested binding can proceed.
 
 The pass checks the engine's exact current and retired chat references, live
 and lingering process links, and agent run and continuation ledgers. A

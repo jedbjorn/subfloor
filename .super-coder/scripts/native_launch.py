@@ -441,7 +441,18 @@ def prepare_launch(
     if stores is not None:
         try:
             binding = stores.binding(
-                harness, surface, owner_ref, session_ref=session_ref
+                harness,
+                surface,
+                owner_ref,
+                session_ref=session_ref,
+                # The parent can atomically recover an interrupted first
+                # index publication before an explicitly routed fresh launch.
+                initialize=(
+                    route is not None
+                    and session_ref is None
+                    and not tracked
+                    and version in native.VERSIONS.get(harness, ())
+                ),
             )
         except (OSError, sqlite3.Error, native.StoreRefusal) as exc:
             if isinstance(exc, native.StoreRefusal) and str(exc) in {

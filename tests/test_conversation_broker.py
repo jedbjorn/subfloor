@@ -1859,6 +1859,57 @@ class ServiceContractTest(ConversationBrokerCase):
         self.assertEqual(len(adapters), 1)
         self.assertEqual(adapters[0].started, 1)
 
+    def test_commit_notification_after_timer_timeout_is_not_lost(self) -> None:
+        adapter = FakeAdapter()
+        broker = ConversationBroker(
+            self.db_path,
+            adapter_factory=lambda _harness: adapter,
+            heartbeat_seconds=60,
+            recovery_seconds=0.01,
+        )
+        self.brokers.append(broker)
+        timed_out = threading.Event()
+        release_wait = threading.Event()
+        next_wait_finished = threading.Event()
+        next_wait_results: list[bool] = []
+        real_wait = broker._wake.wait
+
+        def wait_with_barrier(timeout):
+            signalled = real_wait(timeout)
+            if not timed_out.is_set() and not signalled:
+                # The real Event.wait has timed out, but the broker has not
+                # yet consumed its result. A commit can notify in this gap.
+                timed_out.set()
+                release_wait.wait()
+            elif timed_out.is_set() and not next_wait_finished.is_set():
+                next_wait_results.append(signalled)
+                next_wait_finished.set()
+            return signalled
+
+        broker._wake.wait = wait_with_barrier
+        broker.start()
+        try:
+            self.assertTrue(broker.wait_started())
+            self.assertTrue(timed_out.wait(3))
+            conversation_id = self.add_conversation()
+            message_id = self.add_message(conversation_id)
+            broker.notify()
+        finally:
+            release_wait.set()
+
+        self.assertTrue(next_wait_finished.wait(3))
+        self.assertEqual(next_wait_results, [True], "post-commit wake was lost")
+        run_id = self.wait_run_attempt(message_id, 1)
+        self.wait_run_state(run_id, "succeeded")
+        self.assertTrue(broker.wait_idle())
+        with self.connect() as con:
+            runs = con.execute(
+                "SELECT run_id,state FROM conversation_runs WHERE trigger_message_id=?",
+                (message_id,),
+            ).fetchall()
+        self.assertEqual([tuple(row) for row in runs], [(run_id, "succeeded")])
+        self.assertEqual(adapter.started, 1)
+
     def test_transient_event_write_contention_does_not_abandon_stream(
         self,
     ) -> None:

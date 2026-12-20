@@ -331,6 +331,10 @@ def test_recover_unbound_launch_through_fresh_helper(tmp_path):
     state.mkdir(mode=0o700)
     identity = instance_state.InstanceState("synthetic", state)
     stores = native.NativeStores(identity)
+    # A previous owner crashed after creating the zero-byte legacy index.
+    # The parent publication protocol permits fresh initialization here.
+    stores.root.mkdir(mode=0o700)
+    stores.index.touch(mode=0o600)
     now = datetime.now(UTC)
     env = {
         **os.environ,
