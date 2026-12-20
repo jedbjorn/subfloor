@@ -405,6 +405,7 @@
     "tests/mutations/u6_live_native_ollama_gate.py",
     "tests/mutations/u6_sprint_stall_replay.py",
     "tests/run_conductor_real_matrix.py",
+    "tests/signin_fixture.py",
     "tests/test_activity_readers.py",
     "tests/test_aliases_make.py",
     "tests/test_api_endpoints.py",
