@@ -160,6 +160,9 @@ verify the current exact ref, original age and uniqueness before spawning.
 This is a cooperative filesystem deadline; an individual blocked filesystem
 operation can exceed it. The scan cannot provide an atomic snapshot of a
 shared home being concurrently modified by external writers.
+The [Kimi physical expiry assessment](kimi-native-expiry.md) covers the exact
+2.5.3 and 2.10.1 sources. Both builds require an additional ownership and writer
+exclusion capability before the worker can remove job-owned native bytes.
 An effective
 shared location change refuses a tracked continuation. Pre-upgrade refs without
 receipts retain the existing lineage cutoff and native exact-resume command.

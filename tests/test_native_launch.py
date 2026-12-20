@@ -534,16 +534,32 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
         self.assertEqual(self.unrelated.read_text(), "unrelated synthetic transcript")
 
     def test_private_route_contract_through_job_supervisor(self):
+        self._private_route_contract("codex", "CODEX_HOME", "thr-stub")
+
+    def test_kimi_private_route_contract_through_job_supervisor(self):
+        self._private_route_contract("kimi", "KIMI_CODE_HOME", "session_stub")
+
+    def _private_route_contract(self, harness, home_variable, ref_prefix):
         """Inject a *synthetic* storage-only capability into the real job path.
 
-        The real Codex launch cannot use this projection because CODEX_HOME also
-        contains login/config. The fixture has no native auth/config at all.
+        The fixture's writer uses the projected home exclusively for session
+        data. Neither real CLI offers this property for its home override.
         """
         threads = []
         prepare = native_launch.prepare_launch
+        shared_home = Path(self.env[home_variable])
+        shared_home.mkdir(parents=True)
+        shared_files = {
+            shared_home / "config.toml": b"synthetic provider and credentials",
+            shared_home / "skills" / "managed" / "SKILL.md": b"synthetic skill",
+            shared_home / "sessions" / "other-project" / "wire.jsonl": b"unrelated transcript",
+        }
+        for path, content in shared_files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
 
         def test_route(path, env):
-            return {**env, "CODEX_HOME": str(path)}
+            return {**env, home_variable: str(path)}
 
         def prepare_synthetic(**kwargs):
             return prepare(**kwargs, route=test_route)
@@ -557,7 +573,7 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
             args = argparse.Namespace(brief=brief, brief_file=None, timeout=timeout)
             code = job._launch_agent(
                 args,
-                harness="codex",
+                harness=harness,
                 model="model-x",
                 effort=None,
                 base_commit=self.base,
@@ -578,13 +594,20 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
         ):
             try:
                 root = launch("SLEEP:2\nRESULT:first")
-                binding = self.native.binding("codex", "agent", self.store.native_origin(root["run_id"], 1)["ownership_ref"])
+                owner = self.store.native_origin(root["run_id"], 1)["ownership_ref"]
+                binding = self.native.binding(harness, "agent", owner)
                 self.assertIsNotNone(binding)
                 self.assertEqual(
                     self.native.sweep(
                         self.con,
                         now=datetime.now(UTC) + policy.MAX_AGE,
                         dry_run=True,
+                    )["live_lease"],
+                    1,
+                )
+                self.assertEqual(
+                    self.native.sweep(
+                        self.con, now=datetime.now(UTC) + policy.MAX_AGE
                     )["live_lease"],
                     1,
                 )
@@ -596,6 +619,12 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
                 birth = datetime.fromisoformat(receipt["created_at"])
                 primary = Path(receipt["native_path"])
                 self.assertTrue(primary.exists())
+                family = self.native.root / binding.store_id
+                if harness == "kimi":
+                    self.assertEqual(
+                        (primary.parent / "messages.jsonl").read_bytes(),
+                        b"synthetic transcript",
+                    )
                 second = self.finished(
                     launch("RESULT:again", first["run_id"], receipt["session_ref"])
                 )
@@ -614,32 +643,85 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
                     {"due": 1, "removed": 1},
                 )
                 self.assertFalse(primary.exists())
+                self.assertEqual(list(family.iterdir()), [])
+                for path, content in shared_files.items():
+                    self.assertEqual(path.read_bytes(), content)
                 self.assertTrue(self.config.exists())
                 self.assertTrue(self.unrelated.exists())
                 self.assertEqual(
-                    self.native.binding("codex", "agent", self.store.native_origin(root["run_id"], 1)["ownership_ref"]).status,
+                    self.native.binding(harness, "agent", owner).status,
                     "removed",
                 )
                 with self.assertRaises(SystemExit) as refused:
                     launch("RESULT:expired", second["run_id"], receipt["session_ref"])
                 self.assertIn("session_retired", str(refused.exception))
                 failed = self.finished(
-                    launch("SESSION:thr-stub-failure\nEXIT:3\nNORESULT:1")
+                    launch(f"SESSION:{ref_prefix}-failure\nEXIT:3\nNORESULT:1")
                 )
                 self.assertEqual(failed["state"], "failed")
                 self.assertIsNone(failed["agent"]["native_launch"]["reason"])
                 expired = self.finished(
-                    launch("SESSION:thr-stub-timeout\nSLEEP:30", timeout=1)
+                    launch(f"SESSION:{ref_prefix}-timeout\nSLEEP:30", timeout=1)
                 )
                 self.assertEqual(expired["state"], "timeout")
                 recovered = expired["agent"]["native_launch"]
-                self.assertEqual(recovered["session_ref"], "thr-stub-timeout")
+                self.assertEqual(recovered["session_ref"], f"{ref_prefix}-timeout")
                 self.assertIsNone(recovered["reason"])
                 self.assertTrue(Path(recovered["native_path"]).exists())
             finally:
                 for thread in threads:
                     thread.join(timeout=25)
                     self.assertFalse(thread.is_alive())
+
+    def test_kimi_shared_family_does_not_acquire_deletion_authority(self):
+        first = self.finished(self.launch("RESULT:first", harness="kimi"))
+        receipt = first["agent"]["native_launch"]
+        self.assertEqual(receipt["version"], "2.5.3")
+        self.assertEqual(receipt["mode"], "shared")
+        self.assertIsNone(receipt["store_id"])
+        birth = datetime.fromisoformat(receipt["created_at"])
+        primary = Path(receipt["native_path"])
+        home = Path(self.env["KIMI_CODE_HOME"])
+        sentinels = {
+            home / "credentials" / "sentinel.json": b"synthetic credential",
+            home / "config.toml": b"synthetic configuration",
+            home / "skills" / "managed" / "SKILL.md": b"synthetic managed skill",
+            home / "session_index.jsonl": b"synthetic shared index",
+            home / "sessions" / "wd_other" / "session_other" / "wire.jsonl": b"unrelated history",
+        }
+        for path, content in sentinels.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        second = self.finished(self.continue_run(first, "RESULT:second"))
+        self.assertEqual(second["agent"]["native_launch"], receipt)
+        sentinels[primary] = primary.read_bytes()
+        messages = primary.parent / "messages.jsonl"
+        sentinels[messages] = messages.read_bytes()
+
+        origin = self.store.native_origin(first["run_id"], 1)
+        self.assertIsNone(self.native.binding("kimi", "agent", origin["ownership_ref"]))
+        expires = birth + policy.MAX_AGE
+        self.assertEqual(self.native.sweep(self.con, now=expires), {})
+        self.assertEqual(
+            native.legacy_deferrals(
+                self.con, self.native, now=expires + timedelta(seconds=1)
+            ),
+            {"kimi_agent_missing_provenance": 1},
+        )
+        for path, content in sentinels.items():
+            self.assertEqual(path.read_bytes(), content)
+
+        # Native removal and the existing lineage admission cutoff are
+        # independent. Advancing the ledger clock must still refuse resume.
+        self.con.execute(
+            "UPDATE runs SET started_at=datetime('now','-30 days'),created_at=datetime('now','-30 days') WHERE run_id=?",
+            (first["run_id"],),
+        )
+        self.con.commit()
+        denied = self.cli("continue", str(second["run_id"]), "--brief", "expired")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("30-day retention boundary", denied.stderr)
+        self.assertEqual(len(self.starts()), 2)
 
     def test_tracked_shared_resume_refuses_a_missing_exact_artifact(self):
         first = self.finished(self.launch("RESULT:first", harness="claude"))
