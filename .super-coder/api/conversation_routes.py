@@ -26,7 +26,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 ENGINE = Path(__file__).resolve().parents[1]
 REPO_ROOT = ENGINE.parent
@@ -73,7 +73,7 @@ _TRANSCRIPT_PATH = re.compile(
     r"^/api/conversations/(cv_[0-9a-f]{32})/transcript$"
 )
 _SOURCE_PATH = re.compile(r"^/api/conversations/(cv_[0-9a-f]{32})/source$")
-_FILE_PATH = re.compile(r"^/api/conversations/(cv_[0-9a-f]{32})/file$")
+_FILE_PATH = re.compile(r"^/api/conversations/(cv_[0-9a-f]{32})/file/(.+)$")
 _UPLOADS_PATH = re.compile(
     r"^/api/conversations/(cv_[0-9a-f]{32})/uploads$"
 )
@@ -676,42 +676,62 @@ def _require_conversation(con, conversation_id: str, owner_user_id: int):
     return row
 
 
-def _relative_parts(query) -> list[str]:
-    """The `relative` query value as safe worktree-relative components.
-
-    A shell's chat link written relative to its worktree (`shared/a.html`,
-    `./src/app.py`). Exactly one value; no absolute path, `..`, `.` or empty
-    component, backslash or NUL, so the joined path stays lexically inside
-    the worktree. The message names no path.
-    """
-    values = query.get("relative")
-    if values is None or len(values) != 1 or not values[0]:
-        raise ApiError(422, "SOURCE_PATH_INVALID", "relative must be provided once")
-    raw = values[0].removeprefix("./")
+def _relative_components(raw: str) -> list[str]:
+    """One worktree-relative path (`shared/a.html`, `./src/app.py`) as safe
+    components: no absolute path, `..`, `.` or empty component, backslash or
+    NUL, so the joined path stays lexically inside the worktree. The message
+    names no path."""
+    raw = raw.removeprefix("./")
     parts = raw.split("/")
-    if (len(raw) > 1024 or raw.startswith("/") or "\\" in raw or "\0" in raw
-            or any(part in ("", ".", "..") for part in parts)):
+    if (not raw or len(raw) > 1024 or raw.startswith("/") or "\\" in raw
+            or "\0" in raw or any(part in ("", ".", "..") for part in parts)):
         raise ApiError(422, "SOURCE_PATH_INVALID", "relative must be a path inside the worktree")
     return parts
 
 
-def _relative_file_redirect(con, conversation_id: str, owner_user_id: int, query):
-    """A chat's relative link to a page, picture, video or PDF, resolved
-    against the conversation's OWN worktree when clicked — the browser never
-    learns the worktree until then — and answered with a same-origin redirect
-    to `/api/local-file/<absolute path>`. That route keeps every file gate
-    (the Subfloor directory, the type allowlist, regular files, no symlink
-    out, scripts blocked) and makes a page's relative assets resolve. A
-    `shared/<name>` link is marked so a miss there can name the project
-    handoff copy (`_project_shared_alternate` in server.py). The Location is
-    built here from the stored worktree, never from the request."""
-    conversation = _require_conversation(con, conversation_id, owner_user_id)
-    parts = _relative_parts(query)
-    target = str(Path(conversation["worktree"]).joinpath(*parts))
-    location = "/api/local-file" + quote(target)
-    if parts[0] == "shared" and len(parts) > 1:
-        location += "?shared=" + quote("/".join(parts[1:]), safe="")
-    return (302, [("Location", location), ("Cache-Control", "no-store")], b"")
+def _relative_parts(query) -> list[str]:
+    """The source route's `relative` query value: exactly one, checked by
+    `_relative_components`."""
+    values = query.get("relative")
+    if values is None or len(values) != 1 or not values[0]:
+        raise ApiError(422, "SOURCE_PATH_INVALID", "relative must be provided once")
+    return _relative_components(values[0])
+
+
+def is_relative_file(path: str) -> bool:
+    """`/api/conversations/{cv}/file/<relative path>` — served by server.py,
+    which owns the local-file gates, after `relative_file_target` says yes."""
+    return _FILE_PATH.fullmatch(path) is not None
+
+
+def relative_file_target(method: str, path: str, headers_raw: str) -> tuple:
+    """`(worktree, components)` for a chat's relative link to a page,
+    picture, video or PDF, or an error response.
+
+    Same checks as every conversation route: the allowed host, a signed-in
+    operator session (no Bearer), and a conversation this user owns — another
+    user's chat answers exactly like a missing one. The worktree comes from
+    the stored conversation, never from the request, and is not echoed.
+    """
+    headers = _parse_headers(headers_raw)
+    if not _host_ok(headers):
+        return _err(403, "HOST_NOT_ALLOWED", "conversation API serves 127.0.0.1/localhost only")
+    match = _FILE_PATH.fullmatch(urlparse(path).path)
+    con = _db()
+    try:
+        try:
+            operator = _operator(con, headers)
+            if method != "GET":
+                raise ApiError(405, "METHOD_NOT_ALLOWED", "file links are read-only")
+            conversation = _require_conversation(con, match.group(1), operator["user_id"])
+            parts = _relative_components(unquote(match.group(2)))
+        except ApiError as exc:
+            return _api_error(exc)
+        except Exception:  # noqa: BLE001 — uniform boundary for handler faults
+            return _err(500, "INTERNAL_ERROR", "conversation request failed")
+    finally:
+        con.close()
+    return conversation["worktree"], parts
 
 
 def _source_projection(con, conversation_id: str, owner_user_id: int, query) -> dict:
@@ -3574,10 +3594,6 @@ def handle(method: str, path: str, headers_raw: str, raw_body: bytes) -> tuple:
                         cursor=_single_cursor(query, "transcript"),
                     ),
                 )
-            relative_file = _FILE_PATH.fullmatch(parsed.path)
-            if relative_file and method == "GET":
-                return _relative_file_redirect(
-                    con, relative_file.group(1), operator["user_id"], query)
             source = _SOURCE_PATH.fullmatch(parsed.path)
             if source and method == "GET":
                 return _json(

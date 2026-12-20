@@ -704,15 +704,20 @@ A valid Markdown image embed, such as `![Shot](/repo/shot.png "Caption")`, is
 different: it still loads as an image when the message renders, as before.
 
 A relative path such as `shared/report.html` or `./out/chart.png` opens the
-file in the chat's own worktree, never another checkout. The browser is not
-told that worktree. On click, the server finds it from the conversation you
-own and sends you to the file. For a non-admin shell that worktree is
+file in the chat's own worktree. The browser is not told that worktree. On
+click, the server finds it from the conversation you own and serves the file
+from it. A symlink there that leads out of the worktree, into another
+checkout, the project folder or anywhere else, is refused. A page's own images
+and styles load the same way. For a non-admin shell that worktree is
 `.sc-worktrees/<shell>`, whose `shared/` is a different folder from the
 project's `shared/` handoff folder at the repository root. The worktree's copy
 is the one that opens. If it is missing and the project folder has a file with
 that name, the tab shows "Not in this chat's worktree" with a separate link to
-the project copy. A link to an exact absolute path opens exactly that file, or
-a plain not-found message.
+the project copy.
+
+An absolute path is not limited to the chat's worktree. It opens exactly that
+file if it is inside the directory Subfloor runs from, or shows a plain
+not-found message.
 
 Limits:
 

@@ -6,8 +6,9 @@ with spaces, encoded paths, worktree-relative `shared/…` links, paths beside
 punctuation. Each must render as a link through the real chat path — the
 shipped `chatTranscriptItemNode` / `chatBubble` for a loaded transcript and
 `chatUpdateTranscriptNode` for a streamed update — and a click must open the
-page in a new tab through the real session-gated `/api/local-file/` route, or
-the source viewer at the cited line. Fenced code, snippets, existing anchors,
+page in a new tab through the real session-gated `/api/local-file/` route (or,
+for a relative link, the conversation's own `/file/` route), or the source
+viewer at the cited line. Fenced code, snippets, existing anchors,
 prose, the engine's own relative routes and untrusted schemes stay as they
 were, and nothing but a valid image embed is fetched before a click.
 
@@ -17,7 +18,8 @@ DOMPurify and the chat functions sliced verbatim out of `ui/app.js`. The
 conversations are real rows in a temporary engine database, read through the
 real conversation routes with the signed-in session: the client gets the
 real projection (which carries no worktree), relative links resolve on the
-server when clicked, and the source viewer calls the real source route. The
+server when clicked, confined to that conversation's worktree, and the
+source viewer calls the real source route. The
 Subfloor directory is a temporary tree; the browser profile is temporary and
 headless.
 
@@ -138,7 +140,18 @@ harness.render = async () => {
       text: node.querySelector(".md").textContent,
     };
   }
-  return { bubbles, projections: harness.projections };
+  // Markdown outside chat (docs, flags, specs) goes through mdBlock alone.
+  const plain = {};
+  for (const [name, text] of Object.entries(FIXTURE.plain || {})) {
+    const block = mdBlock(text);
+    document.body.append(block);
+    plain[name] = {
+      images: [...block.querySelectorAll("img")].map((img) => ({
+        src: img.getAttribute("src"), title: img.getAttribute("title") })),
+      text: block.textContent,
+    };
+  }
+  return { bubbles, plain, projections: harness.projections };
 };
 
 harness.pointAt = (bubble, text, nth = 0) => {
@@ -195,7 +208,8 @@ def route(path: Path | str) -> str:
 
 
 def relative_file(conversation: str, relative: str) -> str:
-    return f"/api/conversations/{conversation}/file?relative=" + quote(relative, safe="")
+    return (f"/api/conversations/{conversation}/file/"
+            + "/".join(quote(part, safe="") for part in relative.split("/")))
 
 
 @unittest.skipUnless(CHROME and NODE, "chromium and node are required")
@@ -244,9 +258,9 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
         real_read = server._read_local_file
         self.reads: list[str] = []
 
-        def recording_read(raw):
+        def recording_read(raw, within=None):
             self.reads.append(raw)
-            return real_read(raw)
+            return real_read(raw, within)
 
         patch = mock.patch.object(server, "_read_local_file", side_effect=recording_read)
         patch.start()
@@ -337,8 +351,9 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             {"name": "negatives", "conversation": ROOT_CHAT, "text": negatives},
         ]
 
-    def run_browser(self, clicks: list[dict], chats: list[dict] | None = None) -> dict:
-        fixture = {"chats": chats or self.default_chats()}
+    def run_browser(self, clicks: list[dict], chats: list[dict] | None = None,
+                    plain: dict | None = None) -> dict:
+        fixture = {"chats": chats or self.default_chats(), "plain": plain or {}}
         (self.ui / "app.js").write_text(
             "const FIXTURE = " + json.dumps(fixture) + ";\n" + SHIPPED + "\n" + HARNESS)
         name, value = self.browser.cookie.split("=", 1)
@@ -363,8 +378,11 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
         return report
 
     def page_fetches(self, report) -> list[str]:
+        # Everything but the page, its scripts and the conversation
+        # projections — a relative `/file/` fetch counts.
         return [p for p in report["fetchedBeforeClicks"]
-                if not p.startswith(("/vendor/", "/api/conversations/"))
+                if not p.startswith("/vendor/")
+                and not re.fullmatch(r"/api/conversations/cv_[0-9a-f]{32}", p)
                 and p not in {"/app.js", "/favicon.ico"}]
 
     def test_every_written_shape_links_and_opens(self):
@@ -479,10 +497,6 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
         self.assertEqual(self.page_fetches(report), [])
 
         results = {(c["bubble"], c["text"]): c for c in report["clicks"]}
-        final = {
-            ("reply", "Relative report"): rep + "?shared=report.html",
-            ("agent", "Agent report"): route(self.agent_report) + "?shared=wt.html",
-        }
         for click in clicks:
             entry = results[(click["bubble"], click["text"])]
             with self.subTest(click=click["text"], bubble=click["bubble"]):
@@ -490,8 +504,7 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
                 if click["expect"] == "tab":
                     self.assertIsNone(entry["modal"])
                     tab = entry["tab"]
-                    key = (click["bubble"], click["text"])
-                    self.assertEqual(tab["href"], final.get(key, entry["anchorHref"]))
+                    self.assertEqual(tab["href"], entry["anchorHref"])
                     self.assertEqual(tab["status"], 200)
                     self.assertTrue(tab["openerIsNull"])
                     self.assertNotEqual(tab["title"], "ran")  # scripts blocked
@@ -528,42 +541,76 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             str(self.report), str(self.shot), str(self.agent_report)}))
 
     def test_valid_image_embeds_load_as_before(self):
-        """A valid Markdown image, with or without a title, renders as an
-        image and loads when the message renders — as before this change.
-        Ordinary links do not."""
+        """A valid Markdown image, with or without a title — escaped
+        apostrophes and punctuation included — renders as an image and loads
+        when the message renders, as before this change, in an ordinary and
+        a streamed reply and outside chat. Ordinary links do not load, and a
+        malformed spaced image stays text and is never fetched."""
         r = str(self.root)
-        chats = [{"name": "images", "conversation": ROOT_CHAT, "text": "\n".join([
-            f"![Screenshot]({r}/shared/shot.png 'Screenshot caption')",
+        valid = f"![Screenshot]({r}/shared/shot.png 'Bob\\'s screenshot, v2!')"
+        text = "\n".join([
+            valid,
+            f"![Plain]({r}/shared/shot.png)",
+            f"![Spaced]({r}/shared/a b.png)",
             f"See [the report]({r}/shared/report.html).",
-        ])}]
-        report = self.run_browser([], chats)
-        bubble = report["render"]["bubbles"]["images"]
-        self.assertEqual(bubble["images"], [route(self.shot)])
-        self.assertEqual([a["href"] for a in bubble["anchors"]], [route(self.report)])
-        self.assertEqual(self.page_fetches(report), [route(self.shot)])
-        self.assertEqual(self.reads, [str(self.shot)])
+        ])
+        chats = [
+            {"name": "images", "conversation": ROOT_CHAT, "text": text},
+            {"name": "streamed", "conversation": ROOT_CHAT, "streamFrom": "Writing…",
+             "text": text},
+        ]
+        report = self.run_browser([], chats, plain={"doc": text})
+        shot = route(self.shot)
+        for name in ("images", "streamed"):
+            with self.subTest(bubble=name):
+                bubble = report["render"]["bubbles"][name]
+                self.assertEqual(bubble["images"], [shot, shot])
+                self.assertIn(f"![Spaced]({r}/shared/a b.png)", bubble["text"])
+                self.assertNotIn("Bob", bubble["text"])
+                # the malformed embed's path is a link, one click away
+                self.assertEqual([a["href"] for a in bubble["anchors"]],
+                                 [route(self.root / "shared" / "a b.png"), route(self.report)])
+        doc = report["render"]["plain"]["doc"]
+        self.assertEqual(doc["images"], [
+            {"src": shot, "title": "Bob's screenshot, v2!"},
+            {"src": shot, "title": None}])
+        self.assertIn(f"![Spaced]({r}/shared/a b.png)", doc["text"])
+        self.assertEqual(set(self.page_fetches(report)), {shot})
+        self.assertEqual(set(self.reads), {str(self.shot)})
 
     def test_relative_shared_links_in_a_separate_worktree(self):
         """Production shape: the project handoff folder `REPO_ROOT/shared`
         and a chat running in its own worktree, whose `shared/` holds one
         report (also in the project folder, as a different copy); a second
-        report, with spaces in its name, exists only in the project folder.
-        The worktree copy opens; the project-only report misses honestly and
-        its miss page names the project copy as a separate link that opens
-        that exact report; an exact absolute link to the missing file fails
-        without an offer; spaced and encoded relative paths in prose, code
-        and a streamed update link and open."""
+        report, with spaces in its name, exists only in the project folder;
+        a third entry is a symlink to another checkout's report. The
+        worktree copy opens with its own sibling image; the project-only
+        report misses honestly and its miss page names the project copy as a
+        separate link that opens that exact report; the link into another
+        checkout is refused; an exact absolute link to the missing file fails
+        without an offer; spaced, encoded and punctuation-joined relative
+        paths in prose, code and a streamed update link and open on their
+        own."""
         wt = self.agent
         notes = wt / "shared" / "Team Review Notes"
         notes.mkdir()
-        (notes / "Team Review Notes.html").write_text("<title>Worktree notes</title>")
+        (notes / "Team Review Notes.html").write_text(
+            '<title>Worktree notes</title><img src="note shot.png" alt="n">')
+        (notes / "note shot.png").write_bytes(PNG)
         (wt / "shared" / "one.html").write_text("<title>Worktree copy</title>")
+        (wt / "shared" / "a.html").write_text("<title>Pair A</title>")
+        (wt / "shared" / "b.png").write_bytes(PNG)
+        (wt / "shared" / "x,y.html").write_text("<title>Comma name</title>")
         project_one = self.root / "shared" / "one.html"
         project_one.write_text("<title>Project copy</title>")
         root_only_dir = self.root / "shared" / "Root Only Review"
         root_only_dir.mkdir()
         root_only = root_only_dir / "Root Only Review.html"
         root_only.write_text("<title>Project only</title>")
+        other = self.root / ".sc-worktrees" / "other" / "shared"
+        other.mkdir(parents=True)
+        (other / "report.html").write_text("<title>FOREIGN</title>")
+        (wt / "shared" / "linked.html").symlink_to(other / "report.html")
         root_only_rel = "shared/Root Only Review/Root Only Review.html"
         spaced = "shared/Team Review Notes/Team Review Notes.html"
         encoded = spaced.replace(" ", "%20")
@@ -572,6 +619,7 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             f"Code spaced: `./{spaced}`",
             f"Encoded: {encoded}.",
             f"[One](shared/one.html) and [Root only]({root_only_rel.replace(' ', '%20')})",
+            "[Linked](shared/linked.html)",
             f"Exact miss: {wt}/{root_only_rel}",
             (f"[Cite](file://{wt}/my dir/tool.py:3) and "
              f"[Remote](file://other.example{wt}/my dir/tool.py:3)"),
@@ -580,10 +628,17 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             "```",
             f"Snippet `open {spaced} now` and prose shared/ is where/when reports go.",
         ])
+        pairs = "\n".join([
+            "Comma shared/a.html,shared/b.png",
+            "Semicolon shared/a.html;shared/b.png",
+            f"Mixed {wt}/shared/a.html,shared/b.png",
+            "Kept shared/x,y.html",
+        ])
         chats = [
             {"name": "wt", "conversation": AGENT_CHAT, "text": text},
             {"name": "wt-stream", "conversation": AGENT_CHAT, "streamFrom": "Writing…",
              "text": f"Ready: {spaced}"},
+            {"name": "pairs", "conversation": AGENT_CHAT, "text": pairs},
         ]
         clicks = [
             {"bubble": "wt", "text": spaced, "expect": "tab"},
@@ -591,15 +646,21 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             {"bubble": "wt", "text": encoded, "expect": "tab"},
             {"bubble": "wt", "text": "One", "expect": "tab"},
             {"bubble": "wt", "text": "Root only", "expect": "tab", "follow": "#project-shared"},
+            {"bubble": "wt", "text": "Linked", "expect": "tab", "follow": "#project-shared"},
             {"bubble": "wt", "text": f"{wt}/{root_only_rel}", "expect": "tab",
              "follow": "#project-shared"},
             {"bubble": "wt", "text": "Cite", "expect": "modal"},
             {"bubble": "wt-stream", "text": spaced, "expect": "tab"},
+            {"bubble": "pairs", "text": "shared/a.html", "expect": "tab"},
+            {"bubble": "pairs", "text": "shared/b.png", "expect": "tab"},
+            {"bubble": "pairs", "text": "shared/a.html", "expect": "tab", "nth": 1},
+            {"bubble": "pairs", "text": "shared/b.png", "expect": "tab", "nth": 1},
+            {"bubble": "pairs", "text": f"{wt}/shared/a.html", "expect": "tab"},
+            {"bubble": "pairs", "text": "shared/b.png", "expect": "tab", "nth": 2},
+            {"bubble": "pairs", "text": "shared/x,y.html", "expect": "tab"},
         ]
         report = self.run_browser(clicks, chats)
         notes_link = relative_file(AGENT_CHAT, spaced)
-        notes_final = (route(notes / "Team Review Notes.html")
-                       + "?shared=" + quote("Team Review Notes/Team Review Notes.html", safe=""))
         got = [(a["text"], a["href"]) for a in report["render"]["bubbles"]["wt"]["anchors"]]
         self.assertEqual(got, [
             (spaced, notes_link),
@@ -607,6 +668,7 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             (encoded, notes_link),
             ("One", relative_file(AGENT_CHAT, "shared/one.html")),
             ("Root only", relative_file(AGENT_CHAT, root_only_rel)),
+            ("Linked", relative_file(AGENT_CHAT, "shared/linked.html")),
             (f"{wt}/{root_only_rel}", route(wt / root_only_rel)),
             ("Cite", f"{quote(str(wt))}/my%20dir/tool.py:3"),
             ("Remote", None),  # a file URL naming another host stays dropped
@@ -616,6 +678,14 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             [(a["text"], a["href"])
              for a in report["render"]["bubbles"]["wt-stream"]["anchors"]],
             [(spaced, notes_link)])
+        a_link = relative_file(AGENT_CHAT, "shared/a.html")
+        b_link = relative_file(AGENT_CHAT, "shared/b.png")
+        self.assertEqual(
+            [(a["text"], a["href"]) for a in report["render"]["bubbles"]["pairs"]["anchors"]],
+            [("shared/a.html", a_link), ("shared/b.png", b_link),
+             ("shared/a.html", a_link), ("shared/b.png", b_link),
+             (f"{wt}/shared/a.html", route(wt / "shared" / "a.html")), ("shared/b.png", b_link),
+             ("shared/x,y.html", relative_file(AGENT_CHAT, "shared/x,y.html"))])
         self.assertEqual(self.page_fetches(report), [])
 
         results = {(c["bubble"], c["text"]): c for c in report["clicks"]}
@@ -624,7 +694,18 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             with self.subTest(click=key):
                 tab = results[key]["tab"]
                 self.assertEqual((tab["status"], tab["title"]), (200, "Worktree notes"))
-                self.assertEqual(tab["href"], notes_final)
+                self.assertEqual(tab["href"], notes_link)
+                # its sibling image came through the same scoped route
+                self.assertEqual(tab["images"], [True])
+        # Each half of a punctuation-joined pair opens on its own.
+        pair_tabs = [entry["tab"] for click, entry in zip(clicks, report["clicks"])
+                     if click["bubble"] == "pairs"]
+        self.assertEqual([(t["status"], t["href"]) for t in pair_tabs], [
+            (200, a_link), (200, b_link), (200, a_link), (200, b_link),
+            (200, route(wt / "shared" / "a.html")), (200, b_link),
+            (200, relative_file(AGENT_CHAT, "shared/x,y.html"))])
+        self.assertEqual([t["title"] for t in pair_tabs if t["href"].endswith(".html")],
+                         ["Pair A", "Pair A", "Pair A", "Comma name"])
         # The worktree copy wins over the project's conflicting copy.
         one = results[("wt", "One")]["tab"]
         self.assertEqual((one["status"], one["title"]), (200, "Worktree copy"))
@@ -633,12 +714,20 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
         miss = results[("wt", "Root only")]
         self.assertEqual(miss["tab"]["status"], 404)
         self.assertEqual(miss["tab"]["title"], "Not in this chat's worktree")
-        self.assertIn(f"No such file: {wt}/{root_only_rel}", miss["tab"]["text"])
+        self.assertIn(f"No such file in this chat's worktree: {root_only_rel}",
+                      miss["tab"]["text"])
+        self.assertNotIn(str(wt), miss["tab"]["text"])
         self.assertIn("different copy", miss["tab"]["text"])
         self.assertEqual(miss["tab"]["links"], [route(root_only)])
         self.assertEqual(miss["followed"]["status"], 200)
         self.assertEqual(miss["followed"]["title"], "Project only")
         self.assertEqual(miss["followed"]["href"], route(root_only))
+        # A link into another checkout is refused, with nothing offered.
+        linked = results[("wt", "Linked")]
+        self.assertEqual(linked["tab"]["status"], 404)
+        self.assertEqual(linked["tab"]["text"], "outside this chat's worktree")
+        self.assertEqual(linked["tab"]["links"], [])
+        self.assertIsNone(linked["followed"])
         # An exact absolute link stays exact: a plain miss, nothing offered.
         exact = results[("wt", f"{wt}/{root_only_rel}")]
         self.assertEqual(exact["tab"]["status"], 404)
@@ -649,10 +738,11 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
         cite = results[("wt", "Cite")]["modal"]
         self.assertEqual((cite["title"], cite["selected"]), ("my dir/tool.py", "3"))
         self.assertEqual(report["toasts"], [])
-        # The project's conflicting copy was never read; the misses were
-        # tried at the worktree path only, and the project-only report was
-        # read once, when its link was clicked.
+        # The project's conflicting copy and the foreign report were never
+        # read; the misses were tried at the worktree path only, and the
+        # project-only report was read once, when its link was clicked.
         self.assertNotIn(str(project_one), self.reads)
+        self.assertNotIn(str(other / "report.html"), self.reads)
         self.assertEqual(self.reads.count(str(root_only)), 1)
         self.assertEqual(self.reads.count(str(wt / root_only_rel)), 2)
 

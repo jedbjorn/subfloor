@@ -176,11 +176,19 @@ class LocalFileRouteTest(ServedAssetTestCase):
         self.assertIsNone(data)
 
 
-class ProjectSharedMissTest(ServedAssetTestCase):
-    """A chat's relative `shared/x.html` resolves into its OWN worktree. When
-    that file is missing and the project handoff folder (`REPO_ROOT/shared`)
-    has one by the same name, the 404 names it as a separate link — never a
-    substitute, never without the marker, never past a gate."""
+class ConversationFileTest(ServedAssetTestCase):
+    """`/api/conversations/{id}/file/<relative path>` over a real socket
+    through the production `dispatch_http` and session gate. A chat's
+    relative link is served from that conversation's OWN worktree: the owner
+    check runs on every request, including a page's sibling assets, and the
+    gated open is confined to the worktree, so a symlink cannot reach a
+    sibling checkout, the project or anything outside. A true miss under
+    `shared/` names a valid project copy as a separate link; nothing is ever
+    substituted, and no refusal names a path."""
+
+    OWN = "cv_" + "3" * 32
+    FOREIGN = "cv_" + "4" * 32
+    ROOT_CHAT = "cv_" + "5" * 32
 
     def setUp(self):
         super().setUp()
@@ -188,104 +196,19 @@ class ProjectSharedMissTest(ServedAssetTestCase):
         self.root = base / "subfloor"
         self.project = self.root / "shared"
         self.worktree = self.root / ".sc-worktrees" / "dev"
-        (self.worktree / "shared").mkdir(parents=True)
-        self.project.mkdir()
+        self.sibling = self.root / ".sc-worktrees" / "other"
+        self.outside = base / "elsewhere"
+        self.team = self.worktree / "shared" / "Team Review"
+        for folder in (self.team, self.sibling / "shared", self.project, self.outside):
+            folder.mkdir(parents=True)
+        (self.team / "Team Review.html").write_text(
+            '<title>Team</title><img src="shot one.png"><script>x()</script>')
+        (self.team / "shot one.png").write_bytes(b"PNG-WORKTREE")
         (self.worktree / "shared" / "both.html").write_text("WORKTREE COPY")
         (self.project / "both.html").write_text("PROJECT COPY")
         (self.project / "root only.html").write_text("PROJECT ONLY")
-        self.outside = base / "elsewhere"
-        self.outside.mkdir()
-        patch = mock.patch.object(server, "REPO_ROOT", self.root)
-        patch.start()
-        self.addCleanup(patch.stop)
-
-    def marked(self, path: Path, relative: str) -> str:
-        return "/api/local-file" + quote(str(path)) + "?shared=" + quote(relative, safe="")
-
-    def test_the_worktree_copy_wins(self):
-        status, _, body = self.get(
-            self.marked(self.worktree / "shared" / "both.html", "both.html"))
-        self.assertEqual(status, 200)
-        self.assertEqual(body, b"WORKTREE COPY")
-
-    def test_a_miss_names_the_project_copy_without_serving_it(self):
-        miss = self.worktree / "shared" / "root only.html"
-        status, headers, body = self.get(self.marked(miss, "root only.html"))
-        self.assertEqual(status, 404)
-        self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
-        self.assertIn("script-src 'none'", headers["Content-Security-Policy"])
-        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
-        page = body.decode()
-        self.assertIn("Not in this chat's worktree", page)
-        self.assertIn(f"No such file: <code>{miss}</code>", page)
-        alternate = "/api/local-file" + quote(str(self.project / "root only.html"))
-        self.assertIn(f'href="{alternate}"', page)
-        self.assertNotIn("PROJECT ONLY", page)
-        # Following it goes through the gates again and serves that copy.
-        status, _, body = self.get(alternate)
-        self.assertEqual(status, 200)
-        self.assertEqual(body, b"PROJECT ONLY")
-
-    def test_the_path_is_escaped_on_the_miss_page(self):
-        name = '<img src=x onerror="a">.html'
-        (self.project / name).write_text("PROJECT")
-        status, _, body = self.get(self.marked(self.worktree / "shared" / name, name))
-        self.assertEqual(status, 404)
-        self.assertNotIn(b"<img", body)
-        self.assertIn(b"&lt;img src=x onerror=&quot;a&quot;&gt;.html", body)
-
-    def test_no_offer_without_every_condition(self):
-        wt = self.worktree / "shared"
-        (self.outside / "shared").mkdir()
-        (self.outside / "shared" / "x.html").write_text(CANARY)
+        (self.sibling / "shared" / "report.html").write_text("FOREIGN REPORT")
         (self.outside / "leak.html").write_text(CANARY)
-        (self.project / "link.html").symlink_to(self.outside / "leak.html")
-        (self.project / "dir.html").mkdir()
-        (self.project / "key.txt").write_text(CANARY)
-        cases = {
-            # an exact link stays exact: no marker, no offer
-            "unmarked": "/api/local-file" + quote(str(wt / "root only.html")),
-            "no project copy": self.marked(wt / "nowhere.html", "nowhere.html"),
-            "marker names another file": self.marked(wt / "root only.html", "both.html"),
-            "dot-dot marker": self.marked(wt / "x.html", "../shared/root only.html"),
-            "the project copy itself": self.marked(self.project / "gone.html", "gone.html"),
-            "outside the directory": self.marked(self.outside / "shared" / "y.html", "y.html"),
-            "symlink out": self.marked(wt / "link.html", "link.html"),
-            "a directory": self.marked(wt / "dir.html", "dir.html"),
-            "two markers": self.marked(wt / "root only.html", "root only.html")
-                           + "&shared=root%20only.html",
-            "not a served type": "/api/local-file" + quote(str(wt / "key.txt"))
-                                 + "?shared=key.txt",
-        }
-        for label, url in cases.items():
-            with self.subTest(case=label):
-                status, headers, body = self.get(url)
-                self.assertEqual(status, 404)
-                self.assertEqual(headers["Content-Type"], "text/plain")
-                self.assertNotIn(b"project shared", body)
-                self.assertNotIn(b"CANARY", body)
-
-
-class RelativeFileDispatchTest(ServedAssetTestCase):
-    """`/api/conversations/{id}/file?relative=` over a real socket through
-    the production `dispatch_http` and session gate: the signed-in owner's
-    relative link is resolved against the stored worktree and redirected to
-    `/api/local-file/`, whose gates then decide; nobody else gets a
-    redirect, and no refusal names a path."""
-
-    OWN = "cv_" + "3" * 32
-    FOREIGN = "cv_" + "4" * 32
-
-    def setUp(self):
-        super().setUp()
-        base = Path(self.tmp.name)
-        self.root = base / "subfloor"
-        self.worktree = self.root / ".sc-worktrees" / "dev"
-        (self.worktree / "shared" / "Team Review").mkdir(parents=True)
-        (self.root / "shared").mkdir()
-        self.report = self.worktree / "shared" / "Team Review" / "Team Review.html"
-        self.report.write_text("WORKTREE REPORT")
-        (self.root / "shared" / "root only.html").write_text("PROJECT ONLY")
         db = base / "shell.db"
         con = sqlite3.connect(db)
         con.executescript((ENGINE / "schema.sql").read_text())
@@ -296,10 +219,12 @@ class RelativeFileDispatchTest(ServedAssetTestCase):
         con.execute(
             "INSERT INTO shells (shell_id,display_name,shortname,flavor,system_prompt,"
             "user_id,api_key) VALUES (1,'Dev','dev','dev','p',1,'shell-token'),"
-            "(2,'Other','other','dev','p',2,'other-token')")
+            "(2,'Other','other','dev','p',2,'other-token'),"
+            "(3,'Admin','admin','admin','p',1,'admin-token')")
         for number, (conversation_id, shell_id, owner, worktree) in enumerate((
                 (self.OWN, 1, 1, self.worktree),
-                (self.FOREIGN, 2, 2, self.root / ".sc-worktrees" / "other"))):
+                (self.FOREIGN, 2, 2, self.sibling),
+                (self.ROOT_CHAT, 3, 1, self.root))):
             con.execute(
                 "INSERT INTO conversations (conversation_id,shell_id,owner_user_id,"
                 "harness,effort,worktree,state,title,starred,creation_idempotency_key,"
@@ -315,40 +240,158 @@ class RelativeFileDispatchTest(ServedAssetTestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def file(self, conversation_id: str, relative: str) -> str:
-        return (f"/api/conversations/{conversation_id}/file?relative="
-                + quote(relative, safe=""))
+    def file(self, relative: str, conversation_id: str = OWN) -> str:
+        return (f"/api/conversations/{conversation_id}/file/"
+                + "/".join(quote(part, safe="") for part in relative.split("/")))
 
-    def test_the_owner_is_redirected_to_the_gated_file_route(self):
-        status, headers, body = self.get(
-            self.file(self.OWN, "shared/Team Review/Team Review.html"))
-        self.assertEqual(status, 302)
-        self.assertEqual(body, b"")
-        location = headers["Location"]
-        self.assertEqual(location, "/api/local-file" + quote(str(self.report))
-                         + "?shared=" + quote("Team Review/Team Review.html", safe=""))
-        status, _, body = self.get(location)
-        self.assertEqual((status, body), (200, b"WORKTREE REPORT"))
-        # A project-only report misses in the worktree; the miss page names
-        # the project copy, which then opens.
-        status, headers, _ = self.get(self.file(self.OWN, "shared/root only.html"))
-        status, _, page = self.get(headers["Location"])
+    def assert_refused(self, response, *secrets: bytes):
+        status, headers, body = response
         self.assertEqual(status, 404)
-        alternate = "/api/local-file" + quote(str(self.root / "shared" / "root only.html"))
-        self.assertIn(f'href="{alternate}"'.encode(), page)
-        self.assertEqual(self.get(alternate)[2], b"PROJECT ONLY")
+        self.assertTrue(headers["Content-Type"].startswith("text/plain"))
+        self.assertNotIn(b"project shared", body)
+        self.assertNotIn(str(self.root).encode(), body)
+        for secret in (b"CANARY", b"FOREIGN", b"PROJECT", *secrets):
+            self.assertNotIn(secret, body)
 
-    def test_nobody_else_gets_a_redirect_and_no_refusal_names_a_path(self):
+    def test_the_owner_opens_a_page_and_its_sibling_assets(self):
+        status, headers, body = self.get(self.file("shared/Team Review/Team Review.html"))
+        self.assertEqual(status, 200)
+        self.assertIn(b"<title>Team</title>", body)
+        self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
+        self.assertIn("script-src 'none'", headers["Content-Security-Policy"])
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        # `<img src="shot one.png">` resolves to the same route, same checks.
+        status, headers, body = self.get(self.file("shared/Team Review/shot one.png"))
+        self.assertEqual((status, headers["Content-Type"], body),
+                         (200, "image/png", b"PNG-WORKTREE"))
+
+    def test_a_link_inside_the_worktree_follows_policy(self):
+        (self.worktree / "reports").mkdir()
+        (self.worktree / "reports" / "real.html").write_text("INTERNAL TARGET")
+        (self.worktree / "shared" / "internal.html").symlink_to(
+            self.worktree / "reports" / "real.html")
+        (self.worktree / "shared" / "key.png").symlink_to(self.worktree / "secret.txt")
+        (self.worktree / "secret.txt").write_text(CANARY)
+        self.assertEqual(self.get(self.file("shared/internal.html"))[:3:2],
+                         (200, b"INTERNAL TARGET"))
+        # judged by its target, as for an absolute link
+        self.assert_refused(self.get(self.file("shared/key.png")))
+
+    def test_links_out_of_the_worktree_are_refused(self):
+        shared = self.worktree / "shared"
+        (shared / "linked.html").symlink_to(self.sibling / "shared" / "report.html")
+        (shared / "sibling dir").symlink_to(self.sibling / "shared")
+        (shared / "project.html").symlink_to(self.project / "both.html")
+        (shared / "out.html").symlink_to(self.outside / "leak.html")
+        for relative in ("shared/linked.html", "shared/sibling dir/report.html",
+                         "shared/project.html", "shared/out.html"):
+            with self.subTest(relative=relative):
+                self.assert_refused(self.get(self.file(relative)))
+        # The foreign chat's own route is already a 404 for this user.
+        self.assertEqual(self.get(self.file("shared/report.html", self.FOREIGN))[0], 404)
+        # Absolute links keep their project-wide gate, unchanged.
+        status, _, body = self.get(
+            "/api/local-file" + quote(str(self.sibling / "shared" / "report.html")))
+        self.assertEqual((status, body), (200, b"FOREIGN REPORT"))
+
+    def test_a_chat_in_the_project_root_does_not_reach_other_checkouts(self):
+        self.assertEqual(self.get(self.file("shared/root only.html", self.ROOT_CHAT))[:3:2],
+                         (200, b"PROJECT ONLY"))
+        (self.project / "linked.html").symlink_to(self.sibling / "shared" / "report.html")
+        for relative in (".sc-worktrees/other/shared/report.html", "shared/linked.html"):
+            with self.subTest(relative=relative):
+                self.assert_refused(self.get(self.file(relative, self.ROOT_CHAT)))
+
+    def test_a_directory_replaced_by_a_link_after_resolution_is_refused(self):
+        """The race: the path resolves inside the worktree, then a directory
+        on it is replaced by a symlink to a sibling checkout before the read.
+        Resolution sees the pre-swap tree; the open meets the link."""
+        (self.worktree / "shared" / "swapped").symlink_to(self.sibling / "shared")
+        real = os.path.realpath
+        pre_swap = str(self.worktree / "shared" / "swapped" / "report.html")
+
+        def stale(p):
+            return pre_swap if os.fspath(p) == pre_swap else real(p)
+
+        with mock.patch.object(server.os.path, "realpath", side_effect=stale):
+            data, reason = server._read_local_file(pre_swap, str(self.worktree))
+        self.assertIsNone(data)
+        self.assertEqual(reason, server._LOCAL_FILE_MISSING)
+
+    def test_the_worktree_copy_wins_over_the_project_copy(self):
+        self.assertEqual(self.get(self.file("shared/both.html"))[:3:2],
+                         (200, b"WORKTREE COPY"))
+
+    def test_a_true_miss_names_a_valid_project_copy_without_serving_it(self):
+        status, headers, body = self.get(self.file("shared/root only.html"))
+        self.assertEqual(status, 404)
+        self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
+        self.assertIn("script-src 'none'", headers["Content-Security-Policy"])
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        page = body.decode()
+        self.assertIn("Not in this chat's worktree", page)
+        self.assertIn("No such file in this chat's worktree: <code>shared/root only.html</code>",
+                      page)
+        self.assertNotIn(str(self.worktree), page)
+        self.assertNotIn("PROJECT ONLY", page)
+        alternate = "/api/local-file" + quote(str(self.project / "root only.html"))
+        self.assertIn(f'href="{alternate}"', page)
+        self.assertEqual(self.get(alternate)[:3:2], (200, b"PROJECT ONLY"))
+
+    def test_the_name_is_escaped_on_the_miss_page(self):
+        name = '<img src=x onerror="a">.html'
+        (self.project / name).write_text("PROJECT")
+        status, _, body = self.get(self.file("shared/" + name))
+        self.assertEqual(status, 404)
+        self.assertNotIn(b"<img", body)
+        self.assertIn(b"&lt;img src=x onerror=&quot;a&quot;&gt;.html", body)
+
+    def test_no_offer_without_a_valid_project_copy(self):
+        (self.project / "sibling.html").symlink_to(self.sibling / "shared" / "report.html")
+        (self.project / "out.html").symlink_to(self.outside / "leak.html")
+        (self.project / "dir.html").mkdir()
+        (self.project / "key.txt").write_text(CANARY)
+        (self.worktree / "shared" / "away.html").symlink_to(self.outside / "missing.html")
+        (self.worktree / "out").mkdir()
         cases = {
-            "foreign chat": (self.file(self.FOREIGN, "shared/a.html"), {}),
-            "missing chat": (self.file("cv_" + "9" * 32, "shared/a.html"), {}),
-            "signed out": (self.file(self.OWN, "shared/a.html"), {"Cookie": ""}),
-            "bearer": (self.file(self.OWN, "shared/a.html"),
-                       {"Authorization": "Bearer shell-token"}),
-            "cross-site": (self.file(self.OWN, "shared/a.html"),
-                           {"Sec-Fetch-Site": "cross-site"}),
-            "traversal": (self.file(self.OWN, "../../shared/root only.html"), {}),
-            "absolute": (self.file(self.OWN, str(self.report)), {}),
+            "no project copy": "shared/nowhere.html",
+            "project copy links into a sibling worktree": "shared/sibling.html",
+            "project copy links outside": "shared/out.html",
+            "project copy is a directory": "shared/dir.html",
+            "not a served type": "shared/key.txt",
+            "not under shared/": "out/root only.html",
+            "worktree entry is a dangling link out": "shared/away.html",
+        }
+        for label, relative in cases.items():
+            with self.subTest(case=label):
+                self.assert_refused(self.get(self.file(relative)))
+        # A project `shared/` that is itself a link elsewhere offers nothing.
+        moved = self.root / "shared-real"
+        self.project.rename(moved)
+        self.project.symlink_to(self.sibling / "shared")
+        try:
+            self.assert_refused(self.get(self.file("shared/report.html")))
+        finally:
+            self.project.unlink()
+            moved.rename(self.project)
+
+    def test_the_absolute_route_ignores_a_shared_marker(self):
+        url = ("/api/local-file" + quote(str(self.worktree / "shared" / "root only.html"))
+               + "?shared=root%20only.html")
+        self.assert_refused(self.get(url))
+
+    def test_nobody_else_is_served_and_no_refusal_names_a_path(self):
+        page = "shared/Team Review/Team Review.html"
+        cases = {
+            "foreign chat": (self.file("shared/report.html", self.FOREIGN), {}),
+            "missing chat": (self.file(page, "cv_" + "9" * 32), {}),
+            "signed out": (self.file(page), {"Cookie": ""}),
+            "bearer": (self.file(page), {"Authorization": "Bearer shell-token"}),
+            "cross-site": (self.file(page), {"Sec-Fetch-Site": "cross-site"}),
+            "encoded traversal": (self.file("%2E%2E/other/shared/report.html"), {}),
+            "encoded absolute": (f"/api/conversations/{self.OWN}/file/"
+                                 + quote(str(self.outside / "leak.html"), safe=""), {}),
         }
         for label, (path, headers) in cases.items():
             with self.subTest(case=label):
@@ -356,6 +399,9 @@ class RelativeFileDispatchTest(ServedAssetTestCase):
                 self.assertGreaterEqual(status, 400)
                 self.assertNotIn("Location", response_headers)
                 self.assertNotIn(str(self.root).encode(), body)
-        _, _, foreign = self.get(self.file(self.FOREIGN, "shared/a.html"))
-        _, _, missing = self.get(self.file("cv_" + "9" * 32, "shared/a.html"))
+                self.assertNotIn(b"Team", body)
+                self.assertNotIn(b"FOREIGN", body)
+                self.assertNotIn(b"CANARY", body)
+        _, _, foreign = self.get(self.file("shared/report.html", self.FOREIGN))
+        _, _, missing = self.get(self.file("shared/report.html", "cv_" + "9" * 32))
         self.assertEqual(json.loads(foreign), json.loads(missing))

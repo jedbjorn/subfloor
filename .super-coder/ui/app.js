@@ -90,10 +90,11 @@ marked.setOptions({ gfm: true, breaks: true });
 // `[Open](/work/out/Release review.html)`: CommonMark ends a link destination
 // at the first space, so a shell's path with an unescaped space would render as
 // literal brackets. A destination that is a disk path (absolute, `./`,
-// `file://` or `dir/…`) ending in a file name is taken whole. Web URLs, titled
-// destinations (`"…"`, `'…'`) and `<…>` keep marked's own tokenizer, so a
-// valid link or image renders as it always did. Block code and code spans are
-// tokenized before any inline extension can see them.
+// `file://` or `dir/…`) ending in a file name is taken whole. Anything marked's
+// own link tokenizer accepts (titles with escapes, `<…>`, web URLs) is
+// returned exactly as marked parses it, so a valid link or image renders as it
+// always did. Block code and code spans are tokenized before any inline
+// extension can see them.
 const MD_SPACED_PATH_LINK =
   /^(!?)\[([^\[\]\n]+)\]\(((?:file:\/\/(?:localhost)?)?(?:\.?\/)?[^\s()<>"`]+(?: +[^\s()<>"`]+)+?)\)/;
 marked.use({ extensions: [{
@@ -106,10 +107,10 @@ marked.use({ extensions: [{
   tokenizer(src) {
     const match = MD_SPACED_PATH_LINK.exec(src);
     if (!match) return undefined;
+    // Valid Markdown (`![Shot](/a.png 'Bob\'s shot')`) is marked's to parse.
+    const valid = this.lexer.tokenizer.link(src);
+    if (valid) return valid;
     const destination = match[3];
-    // A destination with a title (`/a.png 'Caption'`) is valid Markdown:
-    // marked renders it, link or image, exactly as before.
-    if (/\s'[^']*'$/.test(destination)) return undefined;
     // A spaced image embed is not valid Markdown; it stays the literal text
     // marked always showed. Turning it into an <img> would fetch the file
     // before anyone asked for it.
@@ -6079,10 +6080,10 @@ function chatLocalFileTarget(anchor) {
 // Absolute: served pages and media → `/api/local-file/…`; code, Markdown and
 // `path:line[:column]` citations → the source viewer.
 // Relative: the browser never knows the chat's worktree. A page or media link
-// goes to `/api/conversations/{id}/file?relative=…`, which the server
-// resolves against the conversation it authorizes, at click time, and
-// redirects to `/api/local-file/…`; code and Markdown open the source viewer
-// with `relative`. The engine's own relative routes (`signin.html`,
+// goes to `/api/conversations/{id}/file/<path>`, which the server serves from
+// the worktree of the conversation it authorizes, at click time, so a page's
+// own relative assets get the same check; code and Markdown open the source
+// viewer with `relative`. The engine's own relative routes (`signin.html`,
 // `vendor/…`, `api/…`) are not project files and are left alone.
 const CHAT_PATH_CITATION = /:([1-9]\d*)(?::([1-9]\d*))?$/;
 const CHAT_PATH_FILENAME = /\/?[^/]*[^/.]\.[A-Za-z0-9]{1,12}$/;
@@ -6140,9 +6141,11 @@ function chatPathHref(raw, conversationId, kind) {
   if (kind !== "link" && !explicit && parts.length < 2) return null;
   if (!explicit && parts.length > 1 && CHAT_DOMAIN_LIKE.test(parts[0])) return null;
   const base = `/api/conversations/${conversationId}`;
-  const query = `?relative=${encodeURIComponent(relative)}`;
-  if (served) return { href: `${base}/file${query}`, source: null };
-  return { href: `${base}/source${query}`, source: { relative, line, column } };
+  if (served) return { href: `${base}/file/${parts.map(encodeURIComponent).join("/")}`, source: null };
+  return {
+    href: `${base}/source?relative=${encodeURIComponent(relative)}`,
+    source: { relative, line, column },
+  };
 }
 
 function chatPathAnchor(link) {
@@ -6156,7 +6159,8 @@ function chatPathAnchor(link) {
 
 // One bare path in prose, from a candidate start: the longest run without
 // spaces, cut at an unbalanced `)` or at a `,`/`;` that starts another path
-// (`(/r/a.html),/r/b.png` is two), less trailing punctuation; failing that,
+// after a file name (`(/r/a.html),/r/b.png` and `shared/a.html;shared/b.png`
+// are two; `shared/a,b.html` is one), less trailing punctuation; failing that,
 // from an absolute, `./` or `shared/` start, the shortest spaced run ending
 // in a served suffix — so `…/Today and the Agent/Today and the Agent.html`
 // links whole while `/r/a.html and b.html` stops at `a.html`.
@@ -6174,7 +6178,10 @@ function chatPathRun(token) {
     const char = token[i];
     if (char === "(") depth += 1;
     else if (char === ")" && --depth < 0) return token.slice(0, i);
-    else if ((char === "," || char === ";") && /^(?:file:\/\/|\.?\/)/i.test(token.slice(i + 1)))
+    else if ((char === "," || char === ";")
+      && (/^(?:file:\/\/|\.?\/)/i.test(token.slice(i + 1))
+        || (/^[\w.-]+\/[^/]/.test(token.slice(i + 1))
+          && CHAT_PATH_FILENAME.test(token.slice(0, i)))))
       return token.slice(0, i);
   }
   return token;
@@ -6245,7 +6252,7 @@ function chatAutolinkPaths(content, conversationId) {
 
 // A Markdown link the shell wrote relative to its worktree (`shared/x.html`,
 // `./docs/a.md`) would otherwise resolve against the GUI's own URL. A
-// `#fragment` survives the server's redirect; a query means nothing to a file.
+// `#fragment` is kept for a page; a query means nothing to a file.
 function chatResolveRelativeLink(anchor, conversationId) {
   const raw = anchor.getAttribute("href") || "";
   if (!raw || /^(?:[a-z][a-z0-9+.-]*:|[/#?])/i.test(raw)) return;

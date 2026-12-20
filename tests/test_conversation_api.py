@@ -1771,44 +1771,45 @@ class ConversationResourceTest(ConversationApiCase):
             self.assertNotIn("worktree", json.dumps(body))
             self.assertNotIn(worktree, json.dumps(body))
 
-    def test_relative_file_links_redirect_inside_the_owned_worktree(self) -> None:
-        """`/file?relative=` resolves a chat's relative page or media link
-        against that chat's stored worktree and redirects to the gated
-        `/api/local-file/` route; nothing else is ever a redirect target."""
-        conversation_id = self.create(key="relative-file")["conversation_id"]
-        worktree = self.root / ".sc-worktrees" / "dev"
-        path = f"/api/conversations/{conversation_id}/file?relative="
-        cases = {
-            "shared/Team Review/Team Review.html":
-                "/api/local-file" + quote(str(worktree / "shared/Team Review/Team Review.html"))
-                + "?shared=" + quote("Team Review/Team Review.html", safe=""),
-            "./shared/shot.png":
-                "/api/local-file" + quote(str(worktree / "shared/shot.png")) + "?shared=shot.png",
-            "out/chart.png": "/api/local-file" + quote(str(worktree / "out/chart.png")),
-            "report.html": "/api/local-file" + quote(str(worktree / "report.html")),
-        }
-        for relative, location in cases.items():
-            with self.subTest(relative=relative):
-                status, headers, body = conversation_routes.handle(
-                    "GET", path + quote(relative, safe=""), self.headers(), b"")
-                self.assertEqual(status, 302)
-                self.assertEqual(dict(headers)["Location"], location)
-                self.assertEqual(dict(headers)["Cache-Control"], "no-store")
-                self.assertEqual(body, b"")
+    def relative_file(self, conversation_id: str, encoded: str, extra=None, method="GET"):
+        """`relative_file_target` for `/file/<encoded>`: `(worktree, parts)`
+        or `(status, headers, json)` for a refusal."""
+        result = conversation_routes.relative_file_target(
+            method, f"/api/conversations/{conversation_id}/file/{encoded}",
+            self.headers(extra=extra))
+        if isinstance(result[0], int):
+            status, headers, body = result
+            return status, dict(headers), json.loads(body)
+        return result
 
-        for bad in ("", "/etc/passwd.html", "../x.html", "shared/../../x.html",
-                    "a//b.html", "./", ".", "a/./b.html", "a\\b.html", "a%00.html",
-                    "https://example.com/x.html"):
-            with self.subTest(bad=bad):
-                status, _, error = self.request("GET", path + quote(bad, safe="%"))
+    def test_relative_file_links_resolve_inside_the_owned_worktree(self) -> None:
+        """`/file/<path>` names the chat's stored worktree and safe relative
+        components for server.py to open; the request never chooses a root."""
+        conversation_id = self.create(key="relative-file")["conversation_id"]
+        worktree = str(self.root / ".sc-worktrees" / "dev")
+        cases = {
+            "shared/Team%20Review/Team%20Review.html":
+                ["shared", "Team Review", "Team Review.html"],
+            "shared/shot.png": ["shared", "shot.png"],
+            "out/chart.png": ["out", "chart.png"],
+            "report.html": ["report.html"],
+            "shared%2Fa.html": ["shared", "a.html"],
+        }
+        for encoded, parts in cases.items():
+            with self.subTest(encoded=encoded):
+                self.assertEqual(self.relative_file(conversation_id, encoded),
+                                 (worktree, parts))
+        for bad in ("%2Fetc%2Fpasswd.html", "..%2Fx.html", "%2E%2E/x.html",
+                    "shared/%2E%2E/%2E%2E/x.html", "a//b.html", "a/%2E/b.html",
+                    "a%5Cb.html", "a%00.html", "https:%2F%2Fexample.com/x.html",
+                    "x" * 1100 + ".html"):
+            with self.subTest(bad=bad[:40]):
+                status, _, error = self.relative_file(conversation_id, bad)
                 self.assertEqual(status, 422, error)
                 self.assertEqual(error["error"]["code"], "SOURCE_PATH_INVALID")
                 self.assertNotIn(str(self.root), json.dumps(error))
-        status, _, error = self.request("GET", path + "a.html&relative=b.html")
-        self.assertEqual(status, 422, error)
-        status, _, error = self.request(
-            "GET", f"/api/conversations/{conversation_id}/file")
-        self.assertEqual(status, 422, error)
+        status, _, error = self.relative_file(conversation_id, "a.html", method="POST")
+        self.assertEqual(status, 405, error)
 
     def test_relative_lookups_are_owner_only_and_disclose_nothing(self) -> None:
         foreign_worktree = str(self.root / ".sc-worktrees" / "someone-else")
@@ -1820,14 +1821,17 @@ class ConversationResourceTest(ConversationApiCase):
         missing_id = "cv_" + "e" * 32
         bodies = []
         for conversation_id in (foreign_id, missing_id):
-            for route in ("file?relative=shared/a.html", "source?relative=src/a.py"):
-                with self.subTest(conversation=conversation_id, route=route):
-                    status, headers, error = self.request(
-                        "GET", f"/api/conversations/{conversation_id}/{route}")
-                    self.assertEqual(status, 404, error)
-                    self.assertNotIn("Location", headers)
-                    self.assertEqual(error["error"]["code"], "CONVERSATION_NOT_FOUND")
-                    bodies.append(json.dumps(error))
+            with self.subTest(conversation=conversation_id, route="file"):
+                status, _, error = self.relative_file(conversation_id, "shared/a.html")
+                self.assertEqual(status, 404, error)
+                self.assertEqual(error["error"]["code"], "CONVERSATION_NOT_FOUND")
+                bodies.append(json.dumps(error))
+            with self.subTest(conversation=conversation_id, route="source"):
+                status, _, error = self.request(
+                    "GET", f"/api/conversations/{conversation_id}/source?relative=src/a.py")
+                self.assertEqual(status, 404, error)
+                self.assertEqual(error["error"]["code"], "CONVERSATION_NOT_FOUND")
+                bodies.append(json.dumps(error))
         self.assertEqual(len(set(bodies)), 1)  # a foreign chat reads as a missing one
         self.assertNotIn(foreign_worktree, bodies[0])
         status, _, page = self.request("GET", "/api/conversations?shell_id=2&limit=100")
@@ -1835,13 +1839,11 @@ class ConversationResourceTest(ConversationApiCase):
         self.assertNotIn(foreign_id, json.dumps(page))
         own = self.create(key="own-relative")["conversation_id"]
         for extra, code in (({"Cookie": ""}, 401),
-                            ({"Authorization": "Bearer shell-token"}, 403)):
+                            ({"Authorization": "Bearer shell-token"}, 403),
+                            ({"Host": "evil.example"}, 403)):
             with self.subTest(extra=extra):
-                status, headers, _ = conversation_routes.handle(
-                    "GET", f"/api/conversations/{own}/file?relative=shared/a.html",
-                    self.headers(extra=extra), b"")
+                status, _, _ = self.relative_file(own, "shared/a.html", extra=extra)
                 self.assertEqual(status, code)
-                self.assertNotIn("Location", dict(headers))
 
     def test_source_opens_a_relative_citation_inside_the_worktree(self) -> None:
         conversation_id = self.create(key="relative-source")["conversation_id"]

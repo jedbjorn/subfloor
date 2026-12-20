@@ -217,7 +217,7 @@ console.log(JSON.stringify([
 
 
 CV = "cv_" + "a" * 32
-FILE = f"/api/conversations/{CV}/file?relative="
+FILE = f"/api/conversations/{CV}/file/"
 SOURCE = f"/api/conversations/{CV}/source?relative="
 
 
@@ -241,18 +241,18 @@ def test_chat_path_hrefs_for_each_place_a_path_is_written():
         # a spaced directory in a whole-code citation
         ("/repo/my dir/app.py:2:3", "code", "/repo/my%20dir/app.py:2:3"),
         # relative: conversation-scoped, resolved by the server on click
-        ("shared/report.html", "text", FILE + "shared%2Freport.html"),
-        ("./shared/report.html", "text", FILE + "shared%2Freport.html"),
-        ("shared/report.html", "code", FILE + "shared%2Freport.html"),
-        ("shared/a b.html", "link", FILE + "shared%2Fa%20b.html"),
+        ("shared/report.html", "text", FILE + "shared/report.html"),
+        ("./shared/report.html", "text", FILE + "shared/report.html"),
+        ("shared/report.html", "code", FILE + "shared/report.html"),
+        ("shared/a b.html", "link", FILE + "shared/a%20b.html"),
         ("shared/Team Review/Team Review.html", "text",
-         FILE + "shared%2FTeam%20Review%2FTeam%20Review.html"),
+         FILE + "shared/Team%20Review/Team%20Review.html"),
         ("shared/Team%20Review/Team%20Review.html", "text",
-         FILE + "shared%2FTeam%20Review%2FTeam%20Review.html"),
+         FILE + "shared/Team%20Review/Team%20Review.html"),
         ("./shared/Team Review/Team Review.html", "code",
-         FILE + "shared%2FTeam%20Review%2FTeam%20Review.html"),
-        ("out/Team%20Review.html", "text", FILE + "out%2FTeam%20Review.html"),
-        ("./out/a b.html", "code", FILE + "out%2Fa%20b.html"),
+         FILE + "shared/Team%20Review/Team%20Review.html"),
+        ("out/Team%20Review.html", "text", FILE + "out/Team%20Review.html"),
+        ("./out/a b.html", "code", FILE + "out/a%20b.html"),
         ("report.html", "link", FILE + "report.html"),
         ("shared/notes.py", "link", SOURCE + "shared%2Fnotes.py"),
         ("./src/app.py:3", "code", SOURCE + "src%2Fapp.py"),
@@ -347,6 +347,10 @@ console.log(JSON.stringify([
   "[Link](/repo/a.html 'Title')",
   "![Plain](/repo/shared/shot.png)",
   "![Spaced](/repo/a b.png)",
+  "![Screenshot](/repo/shared/shot.png 'Bob\\'s screenshot')",
+  "[Notes](/repo/a.html \"Q: what's (new), v2.1!\")",
+  "![Paren](/repo/a.png (Caption, with comma))",
+  "![Spaced title](/repo/a b.png 'Bob\\'s')",
 ].map((s) => marked.parse(s))));
 """)
     assert '<img src="/repo/shared/shot.png" alt="Screenshot" title="Screenshot caption">' in got[0]
@@ -355,6 +359,13 @@ console.log(JSON.stringify([
     assert '<a href="/repo/a.html" title="Title">Link</a>' in got[3]
     assert '<img src="/repo/shared/shot.png" alt="Plain">' in got[4]
     assert got[5] == "<p>![Spaced](/repo/a b.png)</p>\n"
+    # Escaped apostrophes and punctuation in a valid title: marked's parse.
+    assert ('<img src="/repo/shared/shot.png" alt="Screenshot" '
+            'title="Bob&#39;s screenshot">') in got[6]
+    assert '<a href="/repo/a.html" title="Q: what&#39;s (new), v2.1!">Notes</a>' in got[7]
+    assert '<img src="/repo/a.png" alt="Paren" title="Caption, with comma">' in got[8]
+    # Not valid Markdown (spaced destination): literal text, no <img>.
+    assert "<img" not in got[9]
 
 
 def test_bare_paths_stop_at_punctuation_and_prose():
@@ -374,6 +385,9 @@ console.log(JSON.stringify([
   "docs/Team Review.html",
   "/repo/shared/report.html),/repo/shared/shot.png",
   "/repo/a.html,/repo/b.png", "/repo/a.html;./b/c.png",
+  "shared/a.html,shared/b.png", "shared/a.html;shared/b.png",
+  "/repo/shared/a.html,shared/b.png", "shared/a,b.html", "shared/v1.2,final.html",
+  "shared/a;b.png", "/repo/data,2024/report.html",
 ].map(at)));
 """)
     # A download-style `shot (1).png` is one file; its `)` is balanced.
@@ -383,4 +397,8 @@ console.log(JSON.stringify([
                    "/repo/Team Review/Team Review.html",
                    None, None, None,
                    "shared/Team Review/Team Review.html", "./out/a b.html", None,
-                   "/repo/shared/report.html", "/repo/a.html", "/repo/a.html"]
+                   "/repo/shared/report.html", "/repo/a.html", "/repo/a.html",
+                   "shared/a.html", "shared/a.html", "/repo/shared/a.html",
+                   # punctuation inside ordinary file and directory names stays
+                   "shared/a,b.html", "shared/v1.2,final.html", "shared/a;b.png",
+                   "/repo/data,2024/report.html"]
