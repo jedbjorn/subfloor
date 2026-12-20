@@ -10,8 +10,11 @@ from __future__ import annotations
 import math
 import os
 import re
+import selectors
+import signal
 import sqlite3
 import subprocess
+import time
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -25,6 +28,8 @@ import native_session_retention as native
 StorageRoute = Callable[[Path, Mapping[str, str]], dict[str, str]]
 _REF = re.compile(r"[A-Za-z0-9_-]+")
 _MAX_CANDIDATES = 4096
+_VERSION_BYTES = 4096
+_VERSION_TIMEOUT = 3.0
 SHARED_REASONS = {
     "claude": "config_auth_and_session_home_coupled",
     "codex": "config_auth_rollouts_and_indexes_coupled",
@@ -35,28 +40,14 @@ SHARED_REASONS = {
 
 
 def observed_version(
-    harness: str, binary: str, env: Mapping[str, str], cwd: Path
+    harness: str,
+    binary: str,
+    env: Mapping[str, str],
+    cwd: Path,
+    *,
+    cancelled: Callable[[], bool] = lambda: False,
 ) -> str | None:
-    """Observe the executable in the launch environment; retain only a version."""
-    try:
-        result = subprocess.run(
-            [binary, "--version"],
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=3,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode:
-        return None
-    lines = (result.stdout or result.stderr).strip().splitlines()
-    if not lines:
-        return None
+    """Bound probe output and lifetime, including startup cancellation."""
     patterns = {
         "claude": r"(\d+\.\d+\.\d+)(?: \(Claude Code\))?",
         "codex": r"(?:codex-cli )?(\d+\.\d+\.\d+)",
@@ -64,6 +55,64 @@ def observed_version(
         "opencode": r"(\d+\.\d+\.\d+)",
         "vibe": r"(?:vibe )?(\d+\.\d+\.\d+)",
     }
+    if harness not in patterns or cancelled():
+        return None
+    deadline = time.monotonic() + _VERSION_TIMEOUT
+    output = [bytearray(), bytearray()]
+    try:
+        with (
+            selectors.DefaultSelector() as selector,
+            subprocess.Popen(
+                [binary, "--version"],
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            ) as child,
+        ):
+            complete = False
+            try:
+                selector.register(child.stdout, selectors.EVENT_READ, 0)
+                selector.register(child.stderr, selectors.EVENT_READ, 1)
+                while not cancelled() and time.monotonic() < deadline:
+                    if not selector.get_map():
+                        try:
+                            code = child.wait(
+                                timeout=min(0.05, max(0, deadline - time.monotonic()))
+                            )
+                        except subprocess.TimeoutExpired:
+                            continue
+                        complete = True
+                        if code or cancelled():
+                            return None
+                        break
+                    for key, _ in selector.select(timeout=0.05):
+                        remaining = _VERSION_BYTES - sum(map(len, output))
+                        chunk = os.read(key.fd, remaining + 1)
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                        elif len(chunk) > remaining:
+                            return None
+                        else:
+                            output[key.data].extend(chunk)
+                if not complete:
+                    return None
+            finally:
+                if not complete:
+                    # The probe has its own process group. Stop it before
+                    # reaping the leader, including children holding a pipe.
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    child.wait()
+    except (OSError, ValueError):
+        return None
+    lines = (output[0] or output[1]).decode(errors="replace").strip().splitlines()
+    if not lines:
+        return None
     match = re.fullmatch(patterns[harness], lines[0].strip())
     return match[1] if match and len(match[1]) <= 64 else None
 

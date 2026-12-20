@@ -190,6 +190,7 @@
     ".super-coder/api/browser_gate.py",
     "tests/test_signin_gate.py",
     ".super-coder/migrations/0285_run_agents_and_time_limit.sql",
+    ".super-coder/migrations/0306_agent_native_launch.sql",
     "tests/test_job_agent_ledger.py",
     "tests/test_job_watch.py",
     "tests/test_runs_agent_ui.py",

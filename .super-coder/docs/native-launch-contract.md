@@ -12,7 +12,7 @@ The parent retention worker remains the sole deletion owner.
 
 ```python
 observed_version(harness: str, binary: str, env: Mapping[str, str],
-                 cwd: Path) -> str | None
+                 cwd: Path, *, cancelled: Callable[[], bool] = lambda: False) -> str | None
 stores_for_launch(engine: Path) -> NativeStores | None
 
 prepare_launch(*, stores: NativeStores | None, harness: str,
@@ -33,6 +33,10 @@ vibe_session_route(path: Path, env: Mapping[str, str], *,
 ```
 
 Call `observed_version` against the effective launch environment and executable.
+It accepts a startup cancellation predicate, bounds combined stdout/stderr to
+4 KiB and stops the probe's process group on cancellation, overflow or timeout.
+An unavailable or unrecognized build leaves the launch in its existing
+shared-coverage path. The job supervisor checks cancellation again before spawn.
 Supply the original engine owner's stable identity (conversation ID, original
 agent run ID, or minted terminal/headless launch ID) and timezone-aware launch
 clock. `stores_for_launch` resolves the same instance namespace as the worker
@@ -96,7 +100,7 @@ publication and interrupted-first-use recovery. Ordinary lookup is read-only.
 
 The supervisor calls `prepare_launch` before spawning the harness, holds any
 lease through native process cleanup, and records the returned receipt as an
-immutable `native_launch` fact. Migration 0305 retains that metadata with the
+immutable `native_launch` fact. Migration 0306 retains that metadata with the
 run, independently of local result/evidence pruning. The shell uses the
 owner-authenticated `GET /_sc/runs/{id}/native-origin` endpoint to recover the
 original run and receipt on continuation. Existing registration also checks the
@@ -161,3 +165,30 @@ Full automatic 30-day removal for the four real job harnesses remains open.
 The storage/auth and telemetry separation in the table is a dependency of
 activating private storage routes. Browser and terminal launch owners require
 separate integration, including their server/child-process lifetime checks.
+
+## Combined evidence-retention validation
+
+The sibling job-evidence retention change, PR #1940 at
+`338ba62c8bd468b648d40c6974c1a821852847b5`, owns migration 0305. This branch's
+unmerged native-launch migration uses 0306. Both can apply in numeric order
+on a fresh ledger or on a ledger that already has the sibling index.
+
+To reproduce the combined check before the sibling lands, extract an archive
+of this branch into a private synthetic test directory, then apply the diff
+from its merge base with the exact sibling revision through that revision.
+Apply the patch inside the isolated archive (outside any enclosing checkout);
+do not merge the sibling into the working branch. From that combined source,
+run the following with a private test home and interpreter:
+
+```bash
+python -m pytest -q tests/test_native_launch.py tests/test_agent_evidence_retention.py \
+  tests/test_migration_management.py tests/test_migrate.py
+```
+
+The combined-only test exercises the actual job writer and detached
+supervisor for all four agent harnesses with synthetic stubs. It calls the
+sibling's `run_batch` with a clock advanced by 31 UTC days. It expects exactly
+34 run-owned content files and 16 linked inbox/wake bodies to expire, while
+the run ledger, original native references and birth metadata, native files,
+and unrelated files and ordinary job evidence remain available. On a source
+tree without the sibling module, that combined-only test is explicitly skipped.

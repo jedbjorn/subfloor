@@ -413,6 +413,13 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
                 number, lambda received, _frame: stopped_by.append(received))
         except ValueError:
             pass  # not the main thread: the caller keeps its own handlers
+
+    def startup_cancelled():
+        return bool(stopped_by or (jobdir / 'kill_requested').exists())
+
+    def check_startup():
+        if startup_cancelled():
+            raise ValueError('startup cancelled before harness spawn')
     child = None
     rc = 127
     timed_out = False
@@ -426,10 +433,14 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
             try:
                 argv, brief = agent.materialize_argv(meta['cmd'], jobdir, plan)
                 env = agent.child_environment(run_id, plan=plan)
+                check_startup()
+                version = native_launch.observed_version(
+                    plan['harness'], argv[0], env, worktree, cancelled=startup_cancelled)
+                check_startup()
                 launch = stack.enter_context(native_launch.prepare_launch(
                     stores=native_launch.stores_for_launch(jobdir.parents[2]),
                     harness=plan['harness'],
-                    version=native_launch.observed_version(plan['harness'], argv[0], env, worktree),
+                    version=version,
                     surface='agent', owner_ref=str(origin['run_id']), cwd=worktree, env=env,
                     started_at=started_at, session_ref=plan.get('session_ref') if continues else None,
                     prior=origin['native_launch']))
@@ -437,6 +448,7 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
                                            'reason': launch.reason}
                 write_meta(jobdir, meta)
                 with (open(brief, 'rb') if brief else open(os.devnull, 'rb')) as stdin:
+                    check_startup()
                     # The brief is attached before the process starts. Standard
                     # output is the harness's report and goes to the log alone, so
                     # it can be parsed; standard error is appended when the run ends.
@@ -448,6 +460,8 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
                 spawn_error = 'subagent not started: native ownership index unavailable'
             except (OSError, ValueError) as exc:
                 spawn_error = f'subagent not started: {exc}'[:256]
+                if stopped_by:
+                    rc = -stopped_by[0]
             if child is not None:
                 meta['pid'] = child.pid
                 meta['start_ticks'] = _start_ticks(child.pid)
@@ -462,16 +476,16 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
                 deadline = time.monotonic() + timeout if timeout else None
                 strays: dict[int, int] = {}
                 while True:
+                    if startup_cancelled() or timed_out:
+                        strays = _descendants(child.pid)
+                        _kill_group(child.pid, child)
+                        rc = child.wait()
+                        break
                     try:
                         rc = child.wait(timeout=POLL)
                         break
                     except subprocess.TimeoutExpired:
                         timed_out = bool(deadline and time.monotonic() >= deadline)
-                        if timed_out or stopped_by or (jobdir / 'kill_requested').exists():
-                            strays = _descendants(child.pid)
-                            _kill_group(child.pid, child)
-                            rc = child.wait()
-                            break
                 # The leader is gone; whatever it left in its group goes with it,
                 # and so does what it started outside the group: its descendants
                 # read before the stop, and any process of this run (its run id in

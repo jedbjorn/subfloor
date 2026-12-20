@@ -79,6 +79,14 @@ def native_artifact(name, argv, instructions):
 def main() -> int:
     name, argv = sys.argv[1], sys.argv[2:]
     if argv == ["--version"]:
+        # Only the supervisor's version probe carries this run marker. The
+        # pre-registration and compatibility probes remain ordinary calls.
+        if os.environ.get("SC_JOB_AGENT_RUN") and os.environ.get("STUB_VERSION_WAIT"):
+            Path(os.environ["STUB_VERSION_WAIT"]).write_text(str(os.getpid()))
+            time.sleep(20)
+        if os.environ.get("SC_JOB_AGENT_RUN") and os.environ.get("STUB_VERSION_FLOOD"):
+            sys.stdout.write("x" * (1024 * 1024))
+            return 0
         print(NATIVE_VERSIONS[name] if os.environ.get("STUB_NATIVE_STORAGE") == "1" else f"{name} 0.0.0-stub")
         return 0
     brief = option(argv, "-p") if name == "kimi" else sys.stdin.read()

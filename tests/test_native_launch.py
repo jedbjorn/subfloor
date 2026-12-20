@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -24,10 +26,15 @@ sys.path.insert(
 import conversation_retention as policy
 import instance_state
 import job
+import migrate
+import migration
 import native_launch
 import native_session_retention as native
+import runs
 from job_agent_fixtures import STUBS, DelegationCase
-from test_conversation_schema import apply_schema
+from test_conversation_schema import MIGRATIONS, apply_schema
+from test_job_agent_ledger import agent_payload
+from test_runs import wait_for
 
 VIBE_ROUTE = partial(
     native_launch.vibe_session_route, session_prefix="session", enabled=True
@@ -236,6 +243,216 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
             second["agent"]["native_launch"]["reason"], "session_identity_mismatch"
         )
         self.assertTrue(Path(original["native_path"]).exists())
+
+    def test_startup_signal_during_version_probe_prevents_harness_spawn(self):
+        marker = Path(self.temp.name) / "version-probe-pid"
+        with subprocess.Popen(
+            [
+                sys.executable,
+                str(Path(job.__file__)),
+                "agent",
+                "--harness",
+                "codex",
+                "--model",
+                "model-x",
+                "--brief",
+                "RESULT:must not launch",
+            ],
+            cwd=self.root,
+            env={**self.env, "STUB_VERSION_WAIT": str(marker)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as caller:
+            wait_for(marker.is_file)
+            row = self.store.get(self.newest_id())
+            self.assertTrue(
+                runs.process_alive(
+                    row["supervisor_pid"], row["supervisor_start_ticks"], row["boot_id"]
+                )
+            )
+            os.kill(row["supervisor_pid"], signal.SIGTERM)
+            _, stderr = caller.communicate(timeout=10)
+            self.assertNotEqual(caller.returncode, 0)
+            self.assertIn(b"startup cancelled before harness spawn", stderr)
+        terminal = self.finished(row)
+        self.assertEqual(terminal["exit_code"], -signal.SIGTERM)
+        self.assertIsNone(terminal["agent"]["session_ref"])
+        self.assertEqual(self.starts(), [])
+        self.assert_gone(int(marker.read_text()), row["supervisor_pid"])
+
+    def test_oversized_version_probe_does_not_prevent_actual_launch(self):
+        self.env["STUB_VERSION_FLOOD"] = "1"
+        row = self.finished(self.launch("RESULT:still launched", harness="codex"))
+        self.assertEqual(row["state"], "done")
+        self.assertIsNone(row["agent"]["native_launch"]["version"])
+        self.assertEqual(len(self.starts()), 1)
+        self.assertLess(Path(row["evidence_path"]).stat().st_size, 4096)
+
+    def test_combined_agent_evidence_expiry_preserves_native_origin(self):
+        # This test is also runnable on the combined archive before the
+        # sibling evidence-retention changes have landed in this branch.
+        retention = pytest.importorskip("agent_evidence_retention")
+        rows = []
+        origins = {}
+        for harness in ("claude", "codex", "kimi", "opencode"):
+            first = self.finished(self.launch("RESULT:first", harness=harness))
+            second = self.finished(self.continue_run(first, "RESULT:continued"))
+            for row in (first, second):
+                self.assertEqual(row["state"], "done")
+                self.assert_gone(row["pid"], row["supervisor_pid"])
+                rows.append(row)
+                origins[row["run_id"]] = self.store.native_origin(row["run_id"], 1)
+                self.assertEqual(origins[row["run_id"]]["run_id"], first["run_id"])
+                self.assertEqual(
+                    origins[row["run_id"]]["session_ref"], first["agent"]["session_ref"]
+                )
+                self.assertEqual(
+                    origins[row["run_id"]]["native_launch"],
+                    first["agent"]["native_launch"],
+                )
+        unrelated = self.finished(self.start_job("printf unrelated"))
+        self.assert_gone(unrelated["pid"], unrelated["supervisor_pid"])
+        unrelated_log = Path(unrelated["evidence_path"])
+        unrelated_body = self.wake_bodies(unrelated)
+        saved = {}
+        expected_files = 0
+        for row in rows:
+            path = Path(row["evidence_path"]).parent
+            names = {"brief.md", "log", "stderr.log", "result.md"}
+            if row["agent"]["harness"] == "codex":
+                names.add("last-message.md")
+            self.assertTrue(all((path / name).is_file() for name in names))
+            expected_files += len(names)
+            (path / "unrelated.txt").write_text("synthetic unrelated file")
+            if "last-message.md" not in names:
+                (path / "last-message.md").write_text("not owned by this adapter")
+            saved[row["run_id"]] = (
+                self.store.get(row["run_id"], 1),
+                names,
+                {p.name: p.read_bytes() for p in path.iterdir() if p.name not in names},
+            )
+        now = datetime.now(UTC) + timedelta(days=31)
+        counts = retention.run_batch(self.con, self.engine, now=now)
+        self.assertEqual(counts["files"], expected_files, counts)
+        self.assertEqual(counts["wake_bodies"], 2 * len(rows), counts)
+        self.assertEqual((counts["unsafe"], counts["deferred"]), (0, 0), counts)
+        for row in rows:
+            rid = row["run_id"]
+            previous, names, preserved = saved[rid]
+            path = Path(row["evidence_path"]).parent
+            self.assertFalse(any((path / name).exists() for name in names))
+            self.assertEqual(
+                {p.name: p.read_bytes() for p in path.iterdir()}, preserved
+            )
+            self.assertEqual(self.store.get(rid, 1), previous)
+            self.assertEqual(self.store.native_origin(rid, 1), origins[rid])
+            self.assertFalse(self.store.result(rid, 1)["available"])
+            for table, link in (
+                ("shell_messages", "inbox_message_id"),
+                ("wake_message", "message_id"),
+            ):
+                body = self.con.execute(
+                    f"SELECT body FROM {table} WHERE message_id=?", (row[link],)
+                ).fetchone()[0]
+                self.assertIn(policy.EXPIRED_BODY, body)
+            if row["agent"]["native_launch"]["native_path"]:
+                self.assertTrue(
+                    Path(row["agent"]["native_launch"]["native_path"]).exists()
+                )
+        self.assertEqual(unrelated_log.read_text(), "unrelated")
+        self.assertEqual(self.wake_bodies(unrelated), unrelated_body)
+        self.assertTrue(self.config.is_file() and self.unrelated.is_file())
+        self.assertTrue(Path(self.env["OPENCODE_DB"]).is_file())
+        again = retention.run_batch(self.con, self.engine, now=now)
+        self.assertEqual((again["files"], again["wake_bodies"]), (0, 0))
+        with (
+            mock.patch.object(policy, "utcnow", return_value=now),
+            self.assertRaisesRegex(ValueError, "30-day retention boundary"),
+        ):
+            self.store._continued(
+                1,
+                {
+                    "continues_run_id": rows[-1]["run_id"],
+                    "harness": "opencode",
+                    "requested_model": "model-x",
+                },
+                frozenset(),
+            )
+
+
+@pytest.mark.parametrize(
+    "legacy", ["0304_conversation_retention.sql", "0305_run_inbox_ownership_index.sql"]
+)
+def test_native_launch_migration_upgrade(tmp_path, legacy):
+    migration.validate_unique_numbers(MIGRATIONS)
+    if not (MIGRATIONS / legacy).exists():
+        pytest.skip("sibling evidence-retention migration is not in this tree")
+    with closing(sqlite3.connect(":memory:")) as con:
+        con.row_factory = sqlite3.Row
+        apply_schema(con, through=legacy)
+        con.execute("INSERT INTO users(user_id,username) VALUES(1,'synthetic')")
+        con.execute(
+            "INSERT INTO shells(shell_id,user_id,display_name,shortname,flavor,system_prompt) VALUES(1,1,'Synthetic','synthetic','dev','fixture')"
+        )
+        con.commit()
+        store = runs.RunStore(con, tmp_path / "engine")
+        prior = store.register(1, agent_payload("legacy"))
+        migrate.applied_set(con)
+        con.executemany(
+            "INSERT INTO schema_migrations(filename) VALUES(?)",
+            ((p.name,) for p in MIGRATIONS.glob("*.sql") if p.name <= legacy),
+        )
+        con.commit()
+        target = "0306_agent_native_launch.sql"
+        pending = [path for path in migrate.pending(con) if path.name <= target]
+        expected = (
+            ["0305_run_inbox_ownership_index.sql"]
+            if legacy < "0305_run_inbox_ownership_index.sql"
+            and (MIGRATIONS / "0305_run_inbox_ownership_index.sql").exists()
+            else []
+        )
+        expected.append(target)
+        assert [p.name for p in pending] == expected
+        for path in pending:
+            migrate.apply(con, path)
+        assert all(path.name > target for path in migrate.pending(con))
+        assert store.get(prior["run_id"], 1) == prior
+        assert (
+            con.execute("SELECT native_launch_json FROM run_agents").fetchone()[0]
+            is None
+        )
+        assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_observed_version_unknown_binary_and_stderr(tmp_path):
+    probe = tmp_path / "version"
+    probe.write_text(
+        f"#!{sys.executable}\nimport sys\nprint('codex-cli 0.178.0', file=sys.stderr)\n"
+    )
+    probe.chmod(0o700)
+    assert (
+        native_launch.observed_version("codex", str(probe), os.environ, tmp_path)
+        == "0.178.0"
+    )
+    assert (
+        native_launch.observed_version("unsupported", str(probe), os.environ, tmp_path)
+        is None
+    )
+
+
+def test_observed_version_times_out_without_waiting_for_silent_probe(
+    tmp_path, monkeypatch
+):
+    probe = tmp_path / "slow-version"
+    probe.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
+    probe.chmod(0o700)
+    monkeypatch.setattr(native_launch, "_VERSION_TIMEOUT", 0.1)
+    started = time.monotonic()
+    assert (
+        native_launch.observed_version("codex", str(probe), os.environ, tmp_path)
+        is None
+    )
+    assert time.monotonic() - started < 5
 
 
 def test_vibe_route_and_subprocess_lease(tmp_path):
