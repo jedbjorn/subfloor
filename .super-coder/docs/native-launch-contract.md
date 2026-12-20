@@ -198,6 +198,134 @@ Public build references for the storage constraints and Vibe's supported path:
 - [Vibe 2.22.0 environment layer](https://github.com/mistralai/mistral-vibe/blob/v2.22.0/vibe/core/config/layers/environment.py)
   and [session logger](https://github.com/mistralai/mistral-vibe/blob/v2.22.0/vibe/core/session/session_logger.py).
 
+## Codex 0.178.0 production storage feasibility (#854)
+
+Review of the public `openai/codex` tag `rust-v0.178.0` establishes that the
+shipped `sc job agent` and `sc job continue` cannot safely enable a disposable
+native store for this build. The supervisor reports
+`config_auth_rollouts_and_indexes_coupled` and preserves native resume. The
+30-day admission cutoff still applies, but shared bytes can remain on disk
+indefinitely. This assessment uses public source and synthetic tests.
+
+### Storage controls and writers
+
+- Local `exec` initializes state from its effective config and starts an
+  embedded app-server, with start and resume requests handled in-process.
+  The server constructs a process-level thread store. `RolloutConfigView for
+  Config` uses the general `Config.codex_home`. `experimental_thread_store`
+  supports `Local {}` and an experimental in-memory implementation, without a
+  configurable local root. In-memory and `--ephemeral` cannot provide normal
+  cross-process resume. [Exec and embedded server](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/exec/src/lib.rs#L843-L892),
+  [store builder](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/thread_store_builder.rs#L56-L103),
+  [config view](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/rollout.rs#L26-L46),
+  [store enum](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/config/src/config_toml.rs#L594-L604).
+- `precompute_new_rollout_path` generates paths under `codex_home/sessions`
+  by local calendar date, with UTC creation in `SessionMeta`. A Tokio task
+  owns the writer, lazily creates the file, reopens on retry and appends on
+  resume. `open_log_file` uses append/create, with no caller-supplied exclusive
+  create. Internal subagents get child thread IDs and use the thread manager
+  and process-level store. Archiving, optional compression (`.jsonl.zst`),
+  optional paginated migration and alternate rollout IDs can change the
+  family's paths or representations. Matching an initial inode or the emitted
+  root ID cannot establish exclusive ownership of all these writers and bytes.
+  [Recorder](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/rollout/src/recorder.rs#L901-L1032),
+  [file creation](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/rollout/src/recorder.rs#L1665-L1725),
+  [child spawn](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/agent/control/spawn.rs#L678-L798).
+- Session name updates append to `codex_home/session_index.jsonl` under a
+  process-shared lock. Removal rewrites that index. Interactive message
+  history uses `codex_home/history.jsonl` (the TUI is the caller in this build).
+  Neither exposes a per-family path control. Even a proven individual rollout
+  birth would leave indexes and the state DB behind.
+  [Session index](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/rollout/src/session_index.rs#L54-L150),
+  [message history](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/message-history/src/lib.rs#L68-L124).
+- `sqlite_home` / `CODEX_SQLITE_HOME` and `log_dir` are storage controls.
+  Configured `sqlite_home` takes precedence over the environment variable.
+  A managed requirement can fix the SQLite directory and log location. More
+  importantly, state startup receives both the SQLite root and general Codex
+  home. A fresh state DB performs metadata backfill by collecting rollouts
+  from **both shared session directories**. It can import unrelated history
+  metadata into disposable SQLite. The store also materializes content in
+  `thread_history_1.sqlite`. Other runtime files include `state_5.sqlite`,
+  `logs_2.sqlite`, `goals_1.sqlite`, `memories_1.sqlite`, `memories_v2_1.sqlite`,
+  `queue_1.sqlite`, sidecars and recovery backups. State also stores projects
+  and device bindings. Local exec passes `log_db: None` to its embedded server,
+  while the standalone app-server installs a SQLite tracing layer. A SQLite
+  override alone leaves shared rollouts and name indexes, introduces a
+  mixed-scope database, and can split state needed for existing resumes.
+  [Config precedence](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/config/mod.rs#L4659-L4687),
+  [startup](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/rollout/src/state_db.rs#L83-L163),
+  [backfill](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/rollout/src/metadata.rs#L271-L335),
+  [SQLite files](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/state/src/sqlite.rs#L51-L155),
+  [history materialization](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/thread-store/src/local/thread_history_materialization.rs),
+  [device bindings](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/state/migrations/0028_device_key_bindings.sql),
+  [standalone logs](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server/src/lib.rs#L775-L789).
+- Moving `CODEX_HOME` changes home-relative config, profiles, requirements,
+  skills and credentials, including the keyring key derived from the canonical
+  home path. Provider and MCP credential stores use this home too. Copying or
+  linking selected files cannot ensure the same semantics for credential
+  rotation, atomic file replacement and relative configuration. The optional
+  `CODEX_ROLLOUT_TRACE_ROOT` routes diagnostic trace recording only. Optional
+  memory output directories also derive from the general home.
+  [Auth file](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/login/src/auth/storage.rs#L177-L179),
+  [keyring key](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/login/src/auth/storage.rs#L427-L439),
+  [config loader](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/config/src/loader/mod.rs#L167-L181),
+  [provider OAuth](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/model-provider-info/src/oauth_session.rs),
+  [trace root](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/rollout-trace/src/thread.rs#L47-L118),
+  [memory roots](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/config/mod.rs#L3980-L3987).
+
+### Alternatives and remaining dependency
+
+The upstream app-server `thread/delete` obtains the spawned subtree, checks
+references, stops writers and deletes rollout variants, materialized history
+rows and name index entries. It operates on shared storage. SQLite row deletion
+also cannot establish reclamation of all old bytes in pages and WALs. This
+exceeds the private-store deletion contract and #854's shared-write restriction.
+[RPC handler](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server/src/request_processors/thread_delete.rs#L34-L111),
+[local deletion](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/thread-store/src/local/delete_thread.rs#L258-L370).
+
+The existing job supervisor uses the caller's seat and `Popen` with its own
+process group. The sandbox launcher mounts the whole `.codex` directory from
+the host (`HOME_BIND_MOUNTS` in `sandbox_devkit.py`). This is seat-wide, with
+no per-job mount composition or persistent namespace owner. The Codex adapter
+records the existing bubblewrap permission refusal on sandbox seats. A storage
+namespace would require its own platform and writer lifetime design, including
+access by telemetry and the retention worker. Shared path manipulation or
+intercepting file opens cannot supply the needed ownership proof.
+
+The smallest supported direction is a reviewed upstream release, or explicit
+approval to maintain a Codex build with a process-level native storage root
+separate from `codex_home`. The local store and `RolloutConfigView` already
+centralize part of the routing. The new root must cover creation, exact resume,
+archives, compression, name indexes and locks, state backfill and thread
+history DBs, logs and sidecars. It must preserve effective managed config,
+credentials, provider, skills, hooks and non-conversation state identity,
+with a verified design for enabled memories and traces. The Subfloor telemetry
+parser (`scripts/token_parsers/codex.py`) currently discovers rollouts under
+its own process's `CODEX_HOME`. Owned-store discovery and durable attributed
+capture before retirement are needed for a new root.
+
+Before enabling that build in `job.supervise_agent`, verify its identity and
+effective route, including managed overrides, then use the existing original
+registration identity and lease contract. For crash recovery with several
+primaries and no emitted root ID, a durable root identity or proven native
+parent metadata is needed. Current bounded recovery refuses ambiguous primaries.
+Local exec's embedded server and Tokio writers end with its process. Shell
+commands can run in separate process groups, and current descendant/worktree
+cleanup is observational. Any independent Codex server or writer must retain
+the lease or be fenced by a proven lifetime owner through crashes. Continuation
+must reopen the original private directory through the original receipt.
+Existing shared references must use their current route until their existing
+admission cutoff. A new private allocation cannot authorize shared history
+deletion retroactively.
+
+Product decisions are needed on the upstream/build dependency and legacy
+shared byte retention. A hard wall-clock cap even for active writers at 30
+days would also require a policy to stop those writers before the deadline.
+The parent worker uses the inclusive creation cutoff but defers live leases,
+ambiguous ownership and unsafe filesystems. It provides bounded, retryable
+deletion of eligible stores. Changing that contract is outside this launch
+investigation.
+
 ## Synthetic integration and remaining acceptance
 
 The four real job launch/continue commands use the helper in shared mode.
@@ -211,6 +339,18 @@ isolated bytes via the parent worker. This proves the integration contract;
 it does not establish a production Codex storage-only capability. Vibe's
 storage override, inherited FD and recovery are exercised using the same
 helper and a synthetic harness writer.
+
+`test_codex_shared_writers_and_owned_expiry_control` takes the unmodified job
+storage route through agent and continue with a fake Codex 0.178.0 writer in a
+separate supervisor process. It verifies shared rollout and SQLite locations,
+original birth, inclusive continuation rejection and preservation of synthetic
+auth/config/hooks and external data. An explicitly exclusive synthetic writer
+provides a positive control with child rollout, history and index files and
+SQLite content. The parent removes every file in that family at the inclusive
+cutoff and leaves all shared bytes unchanged. The test substitutes empty host
+process enumeration for the fake writer, which spawns no strays. It proves
+the current safe behavior and parent byte expiry, without claiming native
+Codex storage isolation or a production byte cap.
 
 Full automatic 30-day removal for the four real job harnesses remains open.
 The storage/auth and telemetry separation in the table is a dependency of
