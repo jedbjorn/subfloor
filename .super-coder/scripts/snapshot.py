@@ -667,6 +667,178 @@ def _statements(handle):
         raise ValueError("snapshot: incomplete statement")
 
 
+# Only documents.body has presently been audited for this projection: it is
+# unrelated durable text with no index, key, trigger or retention dependency.
+# All other values and the complete reduced statement use the ordinary grammar.
+_DOCUMENT_INSERT_START = re.compile(r'INSERT INTO (?:documents|"documents")\s*\(', re.IGNORECASE)
+_DOCUMENT_VALUES = re.compile(
+    rf'INSERT INTO (?:documents|"documents")\s*\((?P<cols>{_IDENT}(?:\s*,\s*{_IDENT})*)\)\s*VALUES\s*\(', re.IGNORECASE,
+)
+_SQL_TOKENS = re.compile(r"'+|[;(),]")
+_SCAN_CHARS = 64 * 1024
+
+
+class _ProjectedStatement:
+    """Buffer bounded SQL while streaming one audited TEXT literal untouched.
+
+    This is a lexical projection, not an SQL evaluator. Only a text quote at
+    the beginning of the named document-body value is replaced. Everything
+    outside its balanced, escaped literal goes through the existing full SQL
+    grammar, with no executable input hidden by the projection.
+    """
+
+    def __init__(self, maximum_bytes):
+        self.maximum_bytes = maximum_bytes
+        self.blocks = []
+        self.pieces = []
+        self.size = 0
+        self.start = None
+        self.raw_size = 0
+        self.quoted = False
+        self.masking = False
+        self.projected = False
+        self.first_paren = True
+        self.document_prefix = False
+        self.body_column = None
+        self.row_open = False
+        self.column = 0
+        self.value_blank = True
+
+    def _append(self, text):
+        self.size += len(text)
+        managed_history.check_statement_size(self.size)
+        self.pieces.append(text)
+        if len(self.pieces) >= 256:
+            self.blocks.append("".join(self.pieces))
+            self.pieces.clear()
+
+    def _sql(self):
+        return "".join((*self.blocks, *self.pieces)).strip()
+
+    def _open_row(self):
+        if self.first_paren:
+            self.first_paren = False
+            self.document_prefix = bool(_DOCUMENT_INSERT_START.fullmatch(self._sql()))
+        elif self.document_prefix:
+            self.document_prefix = False
+            header = _DOCUMENT_VALUES.fullmatch(self._sql())
+            if header:
+                columns = _insert_columns(header)
+                if columns.count("body") == 1 and len(columns) == len(set(columns)):
+                    self.body_column = columns.index("body")
+        if self.body_column is not None and not self.row_open:
+            self.row_open = True
+            self.column = 0
+            self.value_blank = True
+        else:
+            self.value_blank = False
+
+    def feed(self, text, offset, byte_count, *, token=False):
+        if self.start is None:
+            if not text.strip():
+                return None
+            self.start = offset
+        self.raw_size += byte_count
+        quote = token and text.startswith("'")
+        # A run of adjacent quotes can straddle read chunks. Odd runs toggle
+        # SQL string state; even runs escape quotes. A nonquote after a closed
+        # string ends the projection, and every such byte remains visible to
+        # the ordinary SQL grammar.
+        if self.masking:
+            if self.quoted or quote:
+                if "\x00" in text:
+                    raise ValueError("snapshot: NUL in document literal")
+                if quote:
+                    self.quoted ^= bool(len(text) % 2)
+                self._check_bytes()
+                return None
+            self.masking = False
+        if quote:
+            if (not self.quoted and self.row_open and self.column == self.body_column
+                    and self.value_blank):
+                self.masking = self.projected = True
+                self._append("''")
+            else:
+                self._append(text)
+            if not self.quoted:
+                self.value_blank = False
+            self.quoted ^= bool(len(text) % 2)
+            self._check_bytes()
+            return None
+        self._append(text)
+        self._check_bytes()
+        if self.quoted:
+            return None
+        if token:
+            if text == "(":
+                self._open_row()
+                return None
+            if text == "," and self.row_open:
+                self.column += 1
+                self.value_blank = True
+                return None
+            if text == ")":
+                self.row_open = False
+            if text == ";":
+                span = (self.start, self.raw_size) if self.projected else None
+                return self._sql(), span
+        if not text.isspace():
+            self.value_blank = False
+        return None
+
+    def _check_bytes(self):
+        if self.projected and self.raw_size > self.maximum_bytes:
+            raise managed_history.OversizedSnapshotStatement("document INSERT exceeds SQLite replay limits")
+
+
+def _projected_statements(handle, maximum_bytes):
+    """Read UTF-8 in bounded chunks and retain original byte ranges for output.
+
+    Newline translation is disabled by the caller so UTF-8 re-encoding each
+    chunk measures the original on-disk bytes, including CRLF and bare CR.
+    """
+    offset = 0
+    line_prefix = True
+    comment = False
+    state = _ProjectedStatement(maximum_bytes)
+    while True:
+        managed_history.check_budget()
+        chunk = handle.readline(_SCAN_CHARS)
+        if not chunk:
+            break
+        line_end = chunk.endswith(("\n", "\r"))
+        if comment or (state.start is None and line_prefix and chunk.lstrip().startswith("--")):
+            offset += len(chunk.encode("utf-8"))
+            comment = not line_end
+            line_prefix = line_end
+            continue
+        if state.start is None and line_prefix and not chunk.strip():
+            offset += len(chunk.encode("utf-8"))
+            continue
+        start = 0
+        for match in _SQL_TOKENS.finditer(chunk):
+            prefix = chunk[start:match.start()]
+            if prefix:
+                count = len(prefix.encode("utf-8"))
+                state.feed(prefix, offset, count)
+                offset += count
+            text = match.group()
+            result = state.feed(text, offset, len(text), token=True)
+            offset += len(text)  # all structural tokens are ASCII
+            if result is not None:
+                yield result
+                state = _ProjectedStatement(maximum_bytes)
+            start = match.end()
+        remainder = chunk[start:]
+        if remainder:
+            count = len(remainder.encode("utf-8"))
+            state.feed(remainder, offset, count)
+            offset += count
+        line_prefix = line_end
+    if state.start is not None:
+        raise ValueError("snapshot: incomplete statement")
+
+
 _TRANSACTION_STATEMENTS = {"BEGIN;", "COMMIT;", "PRAGMA foreign_keys=OFF;", "PRAGMA foreign_keys=ON;"}
 _EXPIRY_COLUMNS = {
     "conversation_messages": "content_expired_at",
@@ -685,15 +857,26 @@ def _insert_columns(insert):
     return [col.strip().strip('"').lower() for col in insert["cols"].split(",")]
 
 
-def _validated_statements(con, entry):
+def _validated_statements(con, entry, *, project_documents=False):
     """Use exactly the same finite grammar for replay and projected rewriting."""
     schema_columns = {}
-    with entry.open() as raw, io.TextIOWrapper(raw, encoding="utf-8") as handle:
-        for statement in _statements(handle):
-            if statement in _TRANSACTION_STATEMENTS:
+    with entry.open() as raw, io.TextIOWrapper(raw, encoding="utf-8", newline="") as handle:
+        if project_documents:
+            # The original statement must fit SQLite's existing limits even
+            # though its audited text value never enters the candidate DB.
+            maximum = min(con.getlimit(sqlite3.SQLITE_LIMIT_LENGTH),
+                          con.getlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH))
+            statements = _projected_statements(handle, maximum)
+        else:
+            statements = ((statement, None) for statement in _statements(handle))
+        for statement, span in statements:
+            if span is None and statement in _TRANSACTION_STATEMENTS:
                 continue
             insert = _INSERT.fullmatch(statement)
             delete = _DELETE.fullmatch(statement)
+            if span is not None and (not insert or insert["table"].strip('"').lower() != "documents"
+                                     or _insert_columns(insert).count("body") != 1):
+                raise ValueError("snapshot: invalid document projection")
             if insert:
                 table = insert["table"].strip('"').lower()
                 cols = set(_insert_columns(insert))
@@ -719,7 +902,7 @@ def _validated_statements(con, entry):
                     raise ValueError("snapshot: unsupported delete")
             elif not (_GRANT.fullmatch(statement) or _SPRINT_UPDATE.fullmatch(statement)):
                 raise ValueError("snapshot: unsupported generated statement")
-            yield statement, insert, delete
+            yield statement, insert, delete, span
 
 
 def load_generated_snapshot(con, path: Path, *, ownership=None):
@@ -727,7 +910,7 @@ def load_generated_snapshot(con, path: Path, *, ownership=None):
     _load_generated_snapshot(con, path, ownership=ownership)
 
 
-def _load_generated_snapshot(con, path: Path, *, ownership=None):
+def _load_generated_snapshot(con, path: Path, *, ownership=None, project_documents=False):
     """Replay and record the saved projection for snapshot maintenance."""
     entry = ownership or managed_history.OwnedCopy.attest(path)
     if entry.path != path.absolute():
@@ -740,7 +923,7 @@ def _load_generated_snapshot(con, path: Path, *, ownership=None):
     con.execute("PRAGMA foreign_keys=OFF")
     con.execute("BEGIN")
     try:
-        for statement, insert, delete in _validated_statements(con, entry):
+        for statement, insert, delete, _ in _validated_statements(con, entry, project_documents=project_documents):
             if insert:
                 table = insert["table"].strip('"').lower()
                 cols = _insert_columns(insert)
@@ -834,29 +1017,49 @@ def _projected_rows(con, table, insert, keys):
             raise ValueError("snapshot: saved row missing during redaction")
 
 
+def _copy_statement(source, output, span):
+    start, remaining = span
+    source.seek(start)
+    while remaining:
+        managed_history.check_budget()
+        chunk = source.read(min(128 * 1024, remaining))
+        if not chunk:
+            raise ValueError("snapshot: original document statement truncated")
+        output.write(chunk)
+        remaining -= len(chunk)
+    output.write(b"\n")
+
+
 def _write_projected_snapshot(con, entry, candidate, projection):
     """Rewrite only redacted rows, keeping original table and column lists."""
     primary_keys = {}
-    with candidate.open("x", encoding="utf-8") as handle:
+    with entry.open() as source, candidate.open("xb") as handle:
+        def write_line(line):
+            handle.write((line + "\n").encode("utf-8"))
+
         for line in _instance_header(con):
-            handle.write(line + "\n")
-        for statement, insert, _ in _validated_statements(con, entry):
+            write_line(line)
+        for statement, insert, _, span in _validated_statements(con, entry, project_documents=True):
             table = insert["table"].strip('"').lower() if insert else None
             if table in _REDACTED_TABLES:
+                if span is not None:
+                    raise ValueError("snapshot: cannot project a redaction target")
                 if table not in primary_keys:
                     primary_keys[table] = [row[1] for row in sorted(con.execute(f"PRAGMA table_info({table})"), key=lambda row: row[5]) if row[5]]
                 for line in _projected_rows(con, table, insert, primary_keys[table]):
-                    handle.write(line + "\n")
+                    write_line(line)
+            elif span is not None:
+                _copy_statement(source, handle, span)
             else:
-                handle.write(statement + "\n")
+                write_line(statement)
         # A modern snapshot may have saved an empty retirement table. Add
         # newly retired refs only when that table was represented in its floor.
         if "conversation_retired_sessions" in projection:
             cols = projection["conversation_retired_sessions"] or ["conversation_id", "session_ref", "retired_at"]
             selection = ",".join(f'"{col}"' for col in cols)
             for row in con.execute(f"SELECT {selection} FROM conversation_retired_sessions r WHERE NOT EXISTS (SELECT 1 FROM temp.saved_retired_refs s WHERE s.conversation_id=r.conversation_id AND s.session_ref=r.session_ref) ORDER BY conversation_id,session_ref"):
-                handle.write(_insert_line("conversation_retired_sessions", cols, row) + "\n")
-        handle.write("COMMIT;\nPRAGMA foreign_keys=ON;\n")
+                write_line(_insert_line("conversation_retired_sessions", cols, row))
+        handle.write(b"COMMIT;\nPRAGMA foreign_keys=ON;\n")
     candidate.chmod(0o600)
 
 
@@ -879,13 +1082,51 @@ def next_maintenance_check(entry: managed_history.OwnedCopy):
     return None
 
 
+def _guard_document_projection(con):
+    """Fail closed if a trusted migration changes the body dependency contract.
+
+    The synthetic replay preserves every document key and field except this
+    nullable plain TEXT value. Its schema has no constraint or index on body,
+    and retention must neither read that value nor modify the document table.
+    """
+    body = next((row for row in con.execute("PRAGMA table_xinfo(documents)") if row[1] == "body"), None)
+    if body is None or tuple(body[2:]) != ("TEXT", 0, None, 0, 0) or "documents" in _REDACTED_TABLES:
+        raise ValueError("snapshot: document projection schema changed")
+    schema, = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='documents'").fetchone()
+    # The sole body reference is its column declaration. An inline CHECK,
+    # generated field, expression or self-reference would invalidate the mask.
+    if len(re.findall(r"\bbody\b", schema, re.IGNORECASE)) != 1:
+        raise ValueError("snapshot: document body has schema dependencies")
+    for kind, table, sql in con.execute("SELECT type,tbl_name,sql FROM sqlite_master WHERE type IN ('index','trigger') AND sql IS NOT NULL"):
+        if (table == "documents" and kind == "trigger"
+                or (table == "documents" or kind == "trigger" and re.search(r"\bdocuments\b", sql, re.IGNORECASE))
+                and re.search(r"\bbody\b", sql, re.IGNORECASE)):
+            raise ValueError("snapshot: document body has schema dependencies")
+
+
+def _protect_projected_documents(con, *, replay):
+    # Additional runtime fence against a future retention query that depends
+    # on the masked value, or attempts to modify unrelated document data.
+    def authorize(action, table, column, database, trigger):
+        if table == "documents" and (action == sqlite3.SQLITE_READ and column == "body"
+                or action == sqlite3.SQLITE_UPDATE
+                or not replay and action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_DELETE)):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    con.set_authorizer(authorize)
+
+
 def _load_snapshot_copy(con, entry, now):
     managed_history.configure_maintenance(con)
     con.executescript((ENGINE / "schema.sql").read_text())
     for migration in sorted((ENGINE / "migrations").glob("*.sql")):
         managed_history.check_budget()
         con.executescript(migration.read_text())
-    projection, unmarked = _load_generated_snapshot(con, entry.path, ownership=entry)
+    _guard_document_projection(con)
+    _protect_projected_documents(con, replay=True)
+    projection, unmarked = _load_generated_snapshot(con, entry.path, ownership=entry, project_documents=True)
+    _protect_projected_documents(con, replay=False)
     _restore_legacy_markers(con, unmarked, now)
     if "conversation_retired_sessions" in projection:
         con.execute("CREATE TEMP TABLE saved_retired_refs AS SELECT conversation_id,session_ref FROM conversation_retired_sessions")
@@ -916,7 +1157,7 @@ def copy_generated_snapshot(source: Path, destination: Path, *, now=None):
 
 def _check_snapshot_unchanged(entry, original):
     current = entry.check()
-    if (current.st_size, current.st_mtime_ns) != (original.st_size, original.st_mtime_ns):
+    if (current.st_size, current.st_mtime_ns, current.st_ctime_ns) != (original.st_size, original.st_mtime_ns, original.st_ctime_ns):
         raise ValueError("snapshot: source changed during maintenance")
 
 

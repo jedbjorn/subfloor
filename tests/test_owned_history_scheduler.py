@@ -781,6 +781,139 @@ class ScheduledHistoryTest(unittest.TestCase):
         self.assertTrue(any(getattr(stream, "path", None) == self.shared and stream.scan is not None
                             for stream in scheduler.inventory))
 
+    def _large_document_snapshot(self):
+        run(self.con, self.engine, 1)
+        chat = "cv_" + "5" * 32
+        self.con.execute("INSERT INTO conversations(conversation_id,shell_id,owner_user_id,harness,worktree,"
+                         "creation_idempotency_key,creation_request_hash,created_at) VALUES(?,1,1,'codex',?,'create','hash',?)",
+                         (chat, str(self.repo), OLD))
+        prompt = self.con.execute("INSERT INTO conversation_messages(conversation_id,sender_kind,sender_ref,message_kind,"
+                                   "body,idempotency_key,request_hash,state,created_at,completed_at) "
+                                   "VALUES(?,'user','1','prompt','old prompt','message','hash','completed',?,?)", (chat, OLD, OLD)).lastrowid
+        # Consecutive escaped quotes cross chunk boundaries. CRLF, a bare CR,
+        # Unicode and SQL-looking text all belong to the unchanged literal.
+        document = "x" * (17 * 1024 * 1024) + "'" * 65_537 + "\r\n-- durable; DELETE FROM runs;\r雪\nend-marker"
+        doc_id = self.con.execute("INSERT INTO documents(feature_id,kind,seq,title,body,render_path) "
+                                  "VALUES(NULL,'spec',1,'test',?,NULL)", (document,)).lastrowid
+        self.con.commit()
+        self._snapshot(self.state.snapshot)
+        row = self.con.execute("SELECT * FROM documents WHERE document_id=?", (doc_id,)).fetchone()
+        statement = snapshot._insert_line("documents", snapshot._table_columns(self.con, "documents"), row).encode("utf-8")
+        return prompt, doc_id, document, statement
+
+    def test_oversized_document_does_not_block_chat_or_agent_expiry(self):
+        prompt, doc_id, document, statement = self._large_document_snapshot()
+        self.assertTrue(statement in self.state.snapshot.read_bytes(), "document SQL statement changed")
+        scheduler = owned_history_scheduler.OwnedHistoryScheduler(self.database, self.repo, threading.Event())
+        self.addCleanup(scheduler.close)
+        tracemalloc.start()
+        try:
+            scheduler._copies(NOW)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        inode = self.state.snapshot.stat().st_ino
+        for tick in (NOW + timedelta(minutes=2), NOW + timedelta(minutes=4)):
+            scheduler._copies(tick)
+        self.assertEqual(self.state.snapshot.stat().st_ino, inode)
+        self.assertTrue(statement in self.state.snapshot.read_bytes(), "document SQL statement changed")
+        with closing(sqlite3.connect(":memory:")) as saved:
+            apply_schema(saved)
+            snapshot.load_generated_snapshot(saved, self.state.snapshot)
+            expired(saved, 1)
+            self.assertEqual(saved.execute("SELECT body FROM conversation_messages WHERE message_id=?", (prompt,)).fetchone()[0], managed_history.MARKER)
+            self.assertEqual(saved.execute("SELECT body FROM documents WHERE document_id=?", (doc_id,)).fetchone()[0], document)
+            self.assertEqual(saved.execute("PRAGMA foreign_key_check").fetchall(), [])
+        print(f"17 MiB document maintenance traced peak={peak} bytes", flush=True)
+        self.assertLess(peak, 8 * 1024 * 1024)
+
+    def test_malformed_large_document_never_publishes_partial_redaction(self):
+        _, doc_id, _, statement = self._large_document_snapshot()
+        original = self.state.snapshot.read_bytes()
+        self.assertTrue(statement in original, "document SQL statement missing")
+        suffix = b"end-marker', NULL,"
+        self.assertTrue(suffix in statement)
+        variants = {
+            "expression": (suffix, b"end-marker' || 'expression', NULL,"),
+            "nul": (suffix, b"end-\x00marker', NULL,"),
+            "utf8": (suffix, b"end-\xffmarker', NULL,"),
+            "unterminated": (suffix, b"end-marker, NULL,"),
+            "foreign-key": (f"VALUES ({doc_id}, NULL,".encode(), f"VALUES ({doc_id}, 999999,".encode()),
+        }
+        for name in (*variants, "trailing-sql"):
+            with self.subTest(name=name):
+                if name == "trailing-sql":
+                    malformed = statement + b" ATTACH DATABASE ':memory:' AS forbidden;"
+                else:
+                    old, new = variants[name]
+                    self.assertTrue(old in statement)
+                    malformed = statement.replace(old, new, 1)
+                content = original.replace(statement, malformed, 1)
+                self.assertTrue(content != original)
+                self.state.snapshot.write_bytes(content)
+                before = self.state.snapshot.stat()
+                entry = managed_history.OwnedCopy.attest(self.state.snapshot)
+                with (managed_history.maintenance_budget(threading.Event()),
+                      self.assertRaises((ValueError, sqlite3.Error))):
+                    snapshot.maintain_snapshot(entry, now=NOW)
+                after = self.state.snapshot.stat()
+                self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+                self.assertTrue(self.state.snapshot.read_bytes() == content, "failed projection changed source")
+                self.assertFalse(tuple(self.state.root.glob(".sc-retention-*")))
+
+    def test_large_document_projection_cancellation_is_atomic(self):
+        self._large_document_snapshot()
+        original = self.state.snapshot.read_bytes()
+        initial = self.state.snapshot.stat()
+        stop = threading.Event()
+        feed = snapshot._ProjectedStatement.feed
+
+        def cancel(state, *args, **kwargs):
+            result = feed(state, *args, **kwargs)
+            if state.projected and state.raw_size > 1024 * 1024:
+                stop.set()
+            return result
+
+        with (mock.patch.object(snapshot._ProjectedStatement, "feed", cancel),
+              managed_history.maintenance_budget(stop), self.assertRaises((TimeoutError, sqlite3.Error))):
+            snapshot.maintain_snapshot(managed_history.OwnedCopy.attest(self.state.snapshot), now=NOW)
+        self.assertTrue(stop.is_set())
+        self.assertEqual(self.state.snapshot.stat().st_ino, initial.st_ino)
+        self.assertTrue(self.state.snapshot.read_bytes() == original, "cancelled projection changed source")
+        self.assertFalse(tuple(self.state.root.glob(".sc-retention-*")))
+
+    def test_document_projection_refuses_schema_dependencies(self):
+        with closing(sqlite3.connect(":memory:")) as con:
+            apply_schema(con)
+            snapshot._guard_document_projection(con)
+            con.execute("CREATE INDEX document_body_dependency ON documents(body)")
+            with self.assertRaises(ValueError):
+                snapshot._guard_document_projection(con)
+
+    def test_large_legacy_batched_document_projection_preserves_columns_and_rows(self):
+        prompt, doc_id, document, statement = self._large_document_snapshot()
+        # Legacy generated SQL accepts batched VALUES and older saved column
+        # lists. Exercise a reordered body column, two literal rows and a
+        # second quoted value rather than trusting a fixed modern row offset.
+        cols = '("body", "document_id", "feature_id", "kind", "seq", "title", "render_path")'
+        batched = (f'INSERT INTO "documents" {cols} VALUES '
+                   f"({snapshot.quote(document)}, {doc_id}, NULL, 'spec', 1, 'test', NULL),\n"
+                   f"('second''s body', {doc_id + 1}, NULL, 'doc', 1, 'second', NULL);").encode()
+        original = self.state.snapshot.read_bytes()
+        self.assertTrue(statement in original, "document SQL statement missing")
+        self.state.snapshot.write_bytes(original.replace(statement, batched, 1))
+        with managed_history.maintenance_budget(threading.Event()):
+            counts, _ = snapshot.maintain_snapshot(managed_history.OwnedCopy.attest(self.state.snapshot), now=NOW)
+        self.assertEqual(counts["conversation_messages"], 1)
+        self.assertTrue(batched in self.state.snapshot.read_bytes(), "batched document SQL changed")
+        with closing(sqlite3.connect(":memory:")) as saved:
+            apply_schema(saved)
+            snapshot.load_generated_snapshot(saved, self.state.snapshot)
+            expired(saved, 1)
+            self.assertEqual(saved.execute("SELECT body FROM conversation_messages WHERE message_id=?", (prompt,)).fetchone()[0], managed_history.MARKER)
+            self.assertEqual(saved.execute("SELECT body FROM documents WHERE document_id=?", (doc_id,)).fetchone()[0], document)
+            self.assertEqual(saved.execute("SELECT body FROM documents WHERE document_id=?", (doc_id + 1,)).fetchone()[0], "second's body")
+
     def test_valid_snapshot_statement_over_old_limit(self):
         run(self.con, self.engine, 1, body="x" * (9 * 1024 * 1024))
         self._snapshot(self.state.snapshot)

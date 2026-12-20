@@ -125,10 +125,24 @@ operation, while ordinary retention continues. Failures advance the inventory
 cursor and are retried on subsequent rounds.
 
 SQLite progress handlers, file chunks and statement iteration observe shutdown
-and foreground contention. Scheduled SQL parsing retains one bounded statement
-with a limit of 16,777,216 decoded characters per line and per complete SQL
-statement (16 MiB for ASCII). A valid statement or line above that limit is
-reported as `OversizedSnapshotStatement` and requires existing offline owner
+and foreground contention. Scheduled SQL parsing reads 64 Ki-character chunks
+and retains a bounded statement with the existing 16,777,216 decoded-character
+limit (16 MiB for ASCII). One audited exception is the quoted TEXT value of
+`documents.body`: detached replay validates the complete literal and replaces
+only its contents with empty text in the temporary SQLite database. Document
+keys and all other fields are replayed normally, and the complete reduced
+statement must satisfy the same literal-only grammar. The trusted schema is
+checked for body dependencies and an SQLite authorizer prevents retention from
+reading the placeholder or mutating documents. Publication streams the original
+statement bytes from the verified source, preserving the original text,
+escaping and saved column order, including legacy batched INSERTs. The ordinary
+foreground replay always receives the original document text.
+
+The source is decoded as strict UTF-8 without newline translation. Document
+projection rejects embedded NUL, malformed SQL and statements exceeding SQLite's
+existing replay limits. Other oversized literals (including document BLOBs),
+columns or nonprojected statement text above the existing character limit are
+reported as `OversizedSnapshotStatement` and require existing offline owner
 maintenance, which has no scheduled size cap. SQL execution/regex, filesystem
 calls and atomic publication can overrun cooperative cancellation. Shutdown
 joins the copy worker before releasing its authority, so an uninterruptible
