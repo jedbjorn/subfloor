@@ -251,7 +251,10 @@ class WalSafeBackupTest(unittest.TestCase):
                 con.execute("CREATE TABLE t (x)")
                 con.execute("INSERT INTO t VALUES (42)")
             for i in range(5):
-                (out / f"shell_db.prerestart.20000101_00000{i}.db").touch()
+                old = out / f"shell_db.prerestart.20000101_00000{i}.db"
+                db_backup.write_backup(live, old)
+            unrelated = out / "shell_db.prerestart.19990101_000000.db"
+            unrelated.write_bytes(b"unowned export")
 
             written = db_backup.backup_database(
                 live, out, "prerestart", keep=5
@@ -259,7 +262,8 @@ class WalSafeBackupTest(unittest.TestCase):
 
             self.assertIsNotNone(written)
             backups = sorted(out.glob("shell_db.prerestart.*.db"))
-            self.assertEqual(len(backups), 5)
+            self.assertEqual(len(backups), 6)
+            self.assertEqual(unrelated.read_bytes(), b"unowned export")
             self.assertNotIn(out / "shell_db.prerestart.20000101_000000.db",
                              backups)
             with sqlite3.connect(written) as con:

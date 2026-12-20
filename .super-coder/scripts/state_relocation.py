@@ -19,6 +19,8 @@ from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 from pathlib import Path
 
 import database_owners
+import db_backup
+import managed_history
 import instance_state
 
 RECEIPT_VERSION = 1
@@ -337,12 +339,21 @@ def _verified_backup(
     fingerprint: dict,
 ) -> Path:
     _ensure_private_directory(state.backups)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     destination = state.backups / f"shell_db.preupdate.{stamp}.db"
-    _sqlite_backup(source, destination)
-    if database_fingerprint(destination) != fingerprint:
-        destination.unlink(missing_ok=True)
-        raise RelocationError("pre-update backup does not match the legacy database")
+    with managed_history.staging(destination) as candidate:
+        _sqlite_backup(source, candidate)
+        if database_fingerprint(candidate) != fingerprint:
+            raise RelocationError("pre-update backup does not match the legacy database")
+        con = sqlite3.connect(candidate)
+        try:
+            con.execute("PRAGMA journal_mode=DELETE")
+            managed_history.scrub(con)
+            con.execute("VACUUM")
+        finally:
+            con.close()
+        managed_history.publish(candidate, destination)
+    db_backup.register_backup(managed_history.OwnedCopy.attest(destination), state.database)
     return destination
 
 
@@ -454,17 +465,28 @@ def _recovered_backup(state: instance_state.InstanceState, receipt: dict) -> Pat
     if not isinstance(name, str):
         return None
     backup = Path(name)
-    if backup.parent != state.backups or not backup.match("shell_db.preupdate.*.db"):
+    if not backup.is_absolute() or not backup.match("shell_db.preupdate.*.db"):
         return None
+    if backup.parent != state.backups:
+        # The relocation receipt already names this instance. Resolve an old
+        # anchor or bind-mount spelling to the current validated private leaf,
+        # then verify its recorded backup fingerprint and ownership below.
+        if (receipt.get("instance_id") != state.instance_id or backup.parent.name != "db_backups"
+                or instance_state.private_root_instance_id(backup.parent.parent) != state.instance_id):
+            return None
+        backup = state.backups / backup.name
     try:
         _ensure_private_directory(state.backups, create=False)
-        # Rollback copies the main file alone. A WAL must not supply any rows.
-        wal = Path(str(backup) + "-wal")
-        if wal.exists() and wal.stat().st_size:
+        # An independently verified relocation receipt supports legacy copies
+        # without an adjacent ownership receipt. A present but invalid receipt
+        # must force a fresh backup before migration.
+        managed_history.OwnedCopy.attest(backup).check()
+        marker = backup.with_name(backup.name + ".sc-owner")
+        if (marker.exists() or marker.is_symlink()) and db_backup.registered_backup(backup, state.database) is None:
             return None
-        if database_fingerprint(backup) == receipt["database"]:
+        if database_fingerprint(backup) == receipt.get("backup_database", receipt["database"]):
             return backup
-    except (OSError, sqlite3.Error, RelocationError):
+    except (OSError, sqlite3.Error, RelocationError, ValueError):
         pass  # Update will take its ordinary backup before migration.
     return None
 
@@ -654,6 +676,7 @@ def relocate_legacy_state(
             "database_generation": generation,
             "database": fingerprint,
             "backup": str(backup),
+            "backup_database": database_fingerprint(backup),
             "candidate": candidate.name,
             "started_at": _utc_now(),
         }

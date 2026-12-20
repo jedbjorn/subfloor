@@ -1496,7 +1496,7 @@ class GeneratedArtifactMigrationTest(unittest.TestCase):
             state = root / ".sc-state"
             local = state / "local"
             state.mkdir()
-            (state / "content.sql").write_text("legacy instance state\n")
+            (state / "content.sql").write_text("-- legacy instance state\nBEGIN;\nCOMMIT;\n")
             (state / "engine.ref").write_text("a" * 40 + "\n")
             (root / "roadmap_sc.md").write_text("legacy render\n")
 
@@ -1520,7 +1520,7 @@ class GeneratedArtifactMigrationTest(unittest.TestCase):
 
             self.assertEqual(
                 (local / "content.sql").read_text(),
-                "legacy instance state\n",
+                "-- legacy instance state\nBEGIN;\nCOMMIT;\n",
             )
             self.assertTrue((state / "content.sql").exists())
             self.assertTrue((root / "roadmap_sc.md").exists())
@@ -1528,6 +1528,25 @@ class GeneratedArtifactMigrationTest(unittest.TestCase):
             self.assertNotIn(".sc-state/content.sql", tracked)
             self.assertNotIn("roadmap_sc.md", tracked)
             self.assertIn(".sc-state/engine.ref", tracked)
+
+    def test_invalid_legacy_snapshot_refuses_before_untracking(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / ".sc-state"
+            local = state / "local"
+            state.mkdir()
+            source = state / "content.sql"
+            source.write_text("legacy instance state\n")
+            _git(root, "init", "-b", "main")
+            _git(root, "add", ".sc-state/content.sql")
+            with mock.patch.object(update, "REPO_ROOT", root), \
+                 mock.patch.multiple(update.artifact_policy, REPO_ROOT=root,
+                                     STATE_DIR=state, LOCAL_DIR=local):
+                with self.assertRaisesRegex(ValueError, "incomplete statement"):
+                    update.migrate_generated_artifacts_local()
+            self.assertEqual(source.read_text(), "legacy instance state\n")
+            self.assertFalse((local / "content.sql").exists())
+            self.assertIn(".sc-state/content.sql", _git(root, "ls-files").splitlines())
 
 
 if __name__ == "__main__":

@@ -13,7 +13,6 @@ Usage:
 """
 from __future__ import annotations
 
-import sqlite3
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -29,6 +28,7 @@ import db_backup as db_backup_mod  # noqa: E402
 import db_driver  # noqa: E402
 import instance_state  # noqa: E402
 import state_relocation  # noqa: E402
+import managed_history  # noqa: E402
 import migrate as migrate_mod  # noqa: E402
 import seed_skills  # noqa: E402  (re-assert the fork retire list post-seed)
 
@@ -56,8 +56,10 @@ def bind_state_targets(*, database: Path, snapshot: Path) -> None:
     SNAPSHOT = Path(snapshot)
 
 
-def latest_preupdate_backup(repo_root: Path) -> Path | None:
-    return db_backup_mod.latest_backup(repo_root, "shell_db.preupdate.*.db")
+def latest_preupdate_backup(repo_root: Path, *, owner: Path | None = None) -> Path | None:
+    return db_backup_mod.latest_backup(
+        repo_root, "shell_db.preupdate.*.db", owner=DB_PATH if owner is None else owner
+    )
 
 
 class PreupdateBackupMismatch(state_relocation.RelocationError):
@@ -87,7 +89,7 @@ def _promote_legacy_update_restore_point(target: Path) -> None:
         return
     if latest_preupdate_backup(REPO_ROOT):
         return
-    legacy = db_backup_mod.latest_backup(REPO_ROOT, "shell_db.prerebuild.*.db")
+    legacy = db_backup_mod.latest_backup(REPO_ROOT, "shell_db.prerebuild.*.db", owner=DB_PATH)
     if legacy is None:
         return
     promoted_name = legacy.name.replace(
@@ -95,7 +97,8 @@ def _promote_legacy_update_restore_point(target: Path) -> None:
     )
     promoted = target / promoted_name
     if not promoted.exists():
-        backup_db(promoted, src=legacy)
+        db_backup_mod.require_restore_owner(legacy, DB_PATH, REPO_ROOT)
+        db_backup_mod.write_backup(legacy, promoted, owner=DB_PATH)
         print(
             "rebuild: preserved legacy update restore point -> "
             f"{promoted}"
@@ -199,29 +202,12 @@ def backup_dir() -> Path:
 
 def prune_backups(prefix: str, directory: Path | None = None) -> None:
     target = directory or backup_dir()
-    backups = list(target.glob(f"{prefix}.*.db"))
-    if prefix == "shell_db.preupdate":
-        # Match db_backup.latest_backup even if the clock moved backwards.
-        backups.sort(key=lambda path: (path.stat().st_mtime_ns, path.name))
-    else:
-        backups.sort()
-    for old in backups[:-KEEP_BACKUPS]:
-        old.unlink(missing_ok=True)
+    db_backup_mod.prune_owned(target, prefix, DB_PATH, KEEP_BACKUPS)
 
 
 def backup_db(dst: Path, src: Path | None = None) -> None:
-    """WAL-safe snapshot via sqlite3's online-backup API. A plain file copy of
-    a live WAL database misses every un-checkpointed page (they live in the
-    -wal sidecar), so a copy2 restore point could silently drop the most
-    recent writes — the exact rows it exists to protect."""
-    src_con = sqlite3.connect(src or DB_PATH)
-    dst_con = sqlite3.connect(dst)
-    try:
-        with dst_con:
-            src_con.backup(dst_con)
-    finally:
-        dst_con.close()
-        src_con.close()
+    """Create a detached, retention-safe restore point."""
+    db_backup_mod.write_backup(src or DB_PATH, dst, owner=DB_PATH if src is None else src)
 
 
 def backup_existing(prefix: str = "prerebuild") -> Path | None:
@@ -238,7 +224,7 @@ def backup_existing(prefix: str = "prerebuild") -> Path | None:
     if prefix == "prerebuild":
         _promote_legacy_update_restore_point(target)
     # Recovery may have just rejected a damaged backup from this same second.
-    stamp = "%Y%m%d_%H%M%S_%f" if prefix == "preupdate" else "%Y%m%d_%H%M%S"
+    stamp = "%Y%m%d_%H%M%S_%f"
     ts = datetime.now().strftime(stamp)
     dst = target / f"shell_db.{prefix}.{ts}.db"
     backup_db(dst)
@@ -252,18 +238,14 @@ def backup_existing(prefix: str = "prerebuild") -> Path | None:
     return dst
 
 
-def _remove_database(path: Path) -> None:
-    for suffix in ("", "-wal", "-shm"):
-        Path(str(path) + suffix).unlink(missing_ok=True)
-
 
 def validate_foreign_keys(path: Path) -> None:
     """Refuse a candidate with the exact first orphan named."""
     con = db_driver.connect(path)
     try:
-        violations = con.execute("PRAGMA foreign_key_check").fetchall()
-        if violations:
-            table, rowid, parent, fk_id = violations[0]
+        violation = con.execute("PRAGMA foreign_key_check").fetchone()
+        if violation:
+            table, rowid, parent, fk_id = violation
             raise SystemExit(
                 "rebuild: foreign-key check failed: "
                 f"table {table} row {rowid} references {parent} (fk {fk_id}) "
@@ -320,9 +302,7 @@ def _main_under_lease(no_backup: bool) -> int:
     if not no_backup:
         backup_existing()
 
-    candidate = Path(str(DB_PATH) + ".rebuild")
-    _remove_database(candidate)
-    try:
+    with managed_history.staging(DB_PATH) as candidate:
         con = db_driver.connect(candidate)
         try:
             con.executescript(schema.read_text())
@@ -337,8 +317,11 @@ def _main_under_lease(no_backup: bool) -> int:
         if snap.exists():
             con = db_driver.connect(candidate)
             try:
-                con.executescript(snap.read_text())
-                con.commit()
+                from snapshot import load_generated_snapshot
+
+                load_generated_snapshot(con, snap)
+                managed_history.scrub(con)
+                con.execute("VACUUM")
                 print(f"rebuild: loaded {display_path(snap)}")
             finally:
                 con.close()
@@ -391,17 +374,10 @@ def _main_under_lease(no_backup: bool) -> int:
             print(f"rebuild: preserved {restored} shell api_key(s)")
         backfill_shell_api_keys.backfill(str(candidate))
         validate_foreign_keys(candidate)
-    except BaseException:
-        _remove_database(candidate)
-        raise
-
-    # The candidate is closed, checkpointed, and valid. Remove stale sidecars
-    # belonging to the outgoing inode, then atomically replace only now.
-    for suffix in ("-wal", "-shm"):
-        Path(str(DB_PATH) + suffix).unlink(missing_ok=True)
-    candidate.replace(DB_PATH)
-    for suffix in ("-wal", "-shm"):
-        Path(str(candidate) + suffix).unlink(missing_ok=True)
+        # The candidate is closed, checkpointed, and valid. Checkpoint the
+        # outgoing DB before removing its sidecars and replace only now.
+        managed_history.prepare_restore_destination(DB_PATH)
+        managed_history.publish(candidate, DB_PATH, replace=DB_PATH.exists())
 
     private_state = instance_state._bound_private_state(ENGINE)
     if private_state is not None and DB_PATH == private_state.database:

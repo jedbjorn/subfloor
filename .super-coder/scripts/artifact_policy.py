@@ -7,7 +7,6 @@ import os
 import shutil
 import sys
 from contextlib import contextmanager
-from fcntl import LOCK_EX, LOCK_UN, flock
 from pathlib import Path
 
 import instance_state
@@ -101,16 +100,14 @@ def devkit_log_root(repo_root: Path | None = None) -> Path:
 
 
 @contextmanager
-def content_write_lock():
+def content_write_lock(*, repo_root=None, blocking=True):
     """Serialize snapshot + flat-render pairs across API and CLI processes."""
-    path = instance_state.active_snapshot_lock_path(REPO_ROOT)
+    from managed_history import copy_lock
+
+    path = instance_state.active_snapshot_lock_path(repo_root or REPO_ROOT)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+") as handle:
-        flock(handle.fileno(), LOCK_EX)
-        try:
-            yield
-        finally:
-            flock(handle.fileno(), LOCK_UN)
+    with copy_lock(path, blocking=blocking, legacy_content_lock=True, foreground_priority=True):
+        yield
 
 
 def _copy_file_once(source: Path, destination: Path) -> bool:
@@ -135,6 +132,21 @@ def prepare_local_state() -> list[Path]:
         (STATE_DIR / "skills_retired.json", LOCAL_DIR / "skills_retired.json"),
     ]
     for source, destination in pairs:
+        if source == STATE_DIR / "content.sql":
+            # The historical generated source may be a separate restore
+            # point. Do not follow links when adopting it into private state.
+            import managed_history
+
+            managed_history.safe_directory(source.parent)
+            managed_history.safe_directory(destination.parent)
+            if source.is_symlink() or destination.is_symlink():
+                raise ArtifactPolicyError("linked snapshot path")
+            if source.exists() and not destination.exists() and source != destination:
+                from snapshot import copy_generated_snapshot
+
+                copy_generated_snapshot(source, destination)
+                copied.append(destination)
+            continue
         if _copy_file_once(source, destination):
             copied.append(destination)
     return copied

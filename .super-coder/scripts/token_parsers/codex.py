@@ -23,7 +23,8 @@ from pathlib import Path
 from . import in_repo, norm_iso, row
 
 HARNESS = "codex"
-PARSER_VERSION = "1"
+PARSER_VERSION = "2"  # 2: validate title provenance, same usage counts as 1
+TITLE_ONLY_PREVIOUS_VERSION = "1"
 DATA_DIR = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
 TITLE_CAP = 500
 
@@ -49,6 +50,7 @@ def _parse_file(path: Path, log, repo_root) -> "dict | None":
     re-parse of every other project's codex history (hundreds of MB) just to
     re-discover their cwd is elsewhere."""
     meta = last_tc = title = model = None
+    title_at = None
     ts_first = ts_last = None
     try:
         fh = open(path, encoding="utf-8", errors="replace")
@@ -80,10 +82,12 @@ def _parse_file(path: Path, log, repo_root) -> "dict | None":
             elif (title is None and t == "response_item"
                   and p.get("type") == "message" and p.get("role") == "user"):
                 title = _title_from(p)
+                if title is not None:
+                    title_at = norm_iso(ts)
     if meta is None:
         log(f"codex: {path.name}: no session_meta — format drift? skipped")
         return None
-    return {"meta": meta, "last_tc": last_tc, "title": title, "model": model,
+    return {"meta": meta, "last_tc": last_tc, "title": title, "title_at": title_at, "model": model,
             "started_at": norm_iso(ts_first), "ended_at": norm_iso(ts_last)}
 
 
@@ -103,7 +107,7 @@ def sweep(repo_root, since_epoch, log, cache=None) -> list[dict]:
             continue
         common = dict(harness=HARNESS, ref=str(path), parser_version=PARSER_VERSION,
                       provider=parsed["meta"].get("model_provider"),
-                      model=parsed["model"], title=parsed["title"],
+                      model=parsed["model"], title=parsed["title"], title_at=parsed["title_at"],
                       started_at=parsed["started_at"], ended_at=parsed["ended_at"],
                       cwd=cwd)
         total = (parsed["last_tc"] or {}).get("total_token_usage")

@@ -209,7 +209,10 @@
     ".super-coder/scripts/wake_seat.py",
     "tests/test_wake_seat.py",
     ".super-coder/migrations/0303_conversation_live_steers.sql",
-    "tests/test_conversation_live_steer.py"
+    "tests/test_conversation_live_steer.py",
+    ".super-coder/migrations/0305_run_inbox_ownership_index.sql",
+    ".super-coder/scripts/agent_evidence_retention.py",
+    "tests/test_agent_evidence_retention.py"
   ],
   "baseline_migration_ledger": {
     "count": 142,
@@ -248,6 +251,7 @@
     ".super-coder/docs/conversation-runtime.md",
     ".super-coder/docs/http-api.md",
     ".super-coder/docs/interface-trust-boundary.md",
+    ".super-coder/docs/managed-conversation-retention.md",
     ".super-coder/docs/manager.md",
     ".super-coder/docs/sprint-pr-watcher.md",
     ".super-coder/migrations/0001_seed_skills.sql",
@@ -347,6 +351,7 @@
     ".super-coder/scripts/install.py",
     ".super-coder/scripts/job.py",
     ".super-coder/scripts/live_model/__init__.py",
+    ".super-coder/scripts/managed_history.py",
     ".super-coder/scripts/mem.py",
     ".super-coder/scripts/migrate.py",
     ".super-coder/scripts/models.py",
@@ -420,6 +425,7 @@
     "tests/test_conversation_broker.py",
     "tests/test_conversation_diff_browser.py",
     "tests/test_conversation_launch.py",
+    "tests/test_conversation_retention.py",
     "tests/test_conversation_schema.py",
     "tests/test_conversation_ui.py",
     "tests/test_flavor_skill_packs.py",

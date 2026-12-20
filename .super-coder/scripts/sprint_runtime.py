@@ -14,6 +14,7 @@ from typing import Any
 import activity_monitor
 import conversation_broker
 import conversation_events
+import conversation_retention
 import db_driver
 import sprint_cleanup
 from sprint_domain import (
@@ -78,6 +79,7 @@ def enqueue_conversation_turn(
     idempotency_key: str,
     *,
     wake_message_ids: Sequence[int] = (),
+    retry_source_message_id: int | None = None,
 ) -> str:
     """Queue one engine-authored native turn using the wake's stable identity.
 
@@ -94,6 +96,14 @@ def enqueue_conversation_turn(
     con = db_driver.connect(db_path)
     try:
         with db_driver.write_transaction(con, "sprint.wake.enqueue_turn"):
+            if (
+                retry_source_message_id is not None
+                and not conversation_retention.message_is_fresh(con, retry_source_message_id)
+            ):
+                # A concurrent retention pass or the UTC boundary won the
+                # race with retry preparation. Leave the old receipt in place
+                # for retention to settle, without creating a new prompt.
+                return f"conversation-message:{retry_source_message_id}"
             conversation = con.execute(
                 "SELECT state FROM conversations WHERE conversation_id=?",
                 (conversation_id,),
@@ -106,7 +116,7 @@ def enqueue_conversation_turn(
                 )
             existing = con.execute(
                 "SELECT message_id,sender_kind,sender_ref,message_kind,body,"
-                "request_hash FROM conversation_messages "
+                "request_hash,content_expired_at FROM conversation_messages "
                 "WHERE conversation_id=? AND idempotency_key=?",
                 (conversation_id, idempotency_key),
             ).fetchone()
@@ -115,33 +125,38 @@ def enqueue_conversation_turn(
                     existing["sender_kind"],
                     existing["sender_ref"],
                     existing["message_kind"],
-                    existing["body"],
                     existing["request_hash"],
                 )
                 expected = (
                     "engine",
                     "sprint-runtime",
                     "prompt",
-                    prompt,
                     request_hash,
                 )
-                if actual != expected:
+                if actual != expected or (
+                    existing["content_expired_at"] is None and existing["body"] != prompt
+                ):
                     raise SprintInvariantError(
                         "Sprint wake idempotency key was reused with different input"
                     )
                 message_id = int(existing["message_id"])
+                if existing["content_expired_at"] is not None:
+                    return f"conversation-message:{message_id}"
             else:
                 message_id = int(
                     con.execute(
                         "INSERT INTO conversation_messages "
                         "(conversation_id,sender_kind,sender_ref,message_kind,body,"
-                        "idempotency_key,request_hash,state) "
-                        "VALUES (?,'engine','sprint-runtime','prompt',?,?,?,'queued')",
+                        "idempotency_key,request_hash,state,created_at) "
+                        "VALUES (?,'engine','sprint-runtime','prompt',?,?,?,'queued',"
+                        "COALESCE((SELECT created_at FROM conversation_messages WHERE message_id=?),"
+                        "datetime('now')))",
                         (
                             conversation_id,
                             prompt,
                             idempotency_key,
                             request_hash,
+                            retry_source_message_id,
                         ),
                     ).lastrowid
                 )

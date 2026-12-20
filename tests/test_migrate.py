@@ -179,7 +179,7 @@ class AtomicMigrateTests(unittest.TestCase):
         old_backups = []
         for index in range(6):
             old = backup_dir / f"shell_db.premigrate.20000101_00000{index}.db"
-            old.write_bytes(b"old")
+            migrate.db_backup.write_backup(Path(self.db), old)
             old_backups.append(old)
         preupdate = backup_dir / "shell_db.preupdate.20000101_000000.db"
         preupdate.write_bytes(b"separate lifecycle")

@@ -376,6 +376,8 @@ def read_meter(con, conversation_id: str) -> dict[str, Any]:
     rows = con.execute(
         "SELECT sequence,event_type,payload,created_at "
         "FROM conversation_events WHERE conversation_id=? "
+        "AND sequence>(SELECT retired_through_sequence FROM conversations "
+        "WHERE conversation_id=conversation_events.conversation_id) "
         f"AND event_type IN ({marks}) ORDER BY sequence DESC LIMIT ?",
         (conversation_id, *METER_EVENT_TYPES, METER_EVENT_LIMIT),
     ).fetchall()

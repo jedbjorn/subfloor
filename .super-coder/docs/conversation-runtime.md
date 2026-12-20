@@ -9,13 +9,13 @@ authority and session minting live in
 
 
 A browser chat is a real native harness process, launched by the API server in
-the shell's worktree. Four in-process services keep those processes honest: they
-dispatch turns, watch for output, terminate what outlives its turn, and displace
-a chat that has gone silent. None of it is a separate daemon — all of it lives
+the shell's worktree. In-process services dispatch turns, watch for output, terminate what outlives
+its turn, displace a chat that has gone silent, and expire stored conversation
+content. None of it is a separate daemon — all of it lives
 inside the review server and dies with it. The governing invariants: **nothing
 alive may be invisible, and nothing visible may be nameless.**
 
-## The four services
+## Runtime services
 
 All are started from `start_runtime_services()` in `api/server.py` after the TCP
 bind succeeds, so a losing duplicate process never dispatches a queued prompt.
@@ -25,6 +25,7 @@ bind succeeds, so a losing duplicate process never dispatches a queued prompt.
 | Conversation broker (`scripts/conversation_broker.py`) | `conversation-broker` | commit-woken; 10 s heartbeat, 5 s lease recovery | claiming queued turns, launching the harness, streaming normalized events, finishing runs |
 | Conversation reaper (`scripts/conversation_reaper.py`) | `conversation-reaper` | 60 s sweep | signalling process groups no chat links any more |
 | Activity monitor (`scripts/activity_monitor.py`) | inside `sprint-runtime` | 5 s pulse | the chat inactivity ceiling and failed engine-wake recovery |
+| Conversation retention (`scripts/conversation_retention.py`) | `conversation-retention` | startup, then 60 s after each sweep | engine transcript and upload expiry; native reference retirement |
 | Active-chat registry (`scripts/active_chat_registry.py`) | — | called by the others | the one-active-chat-per-shell link and its process identity |
 
 The broker is **commit-woken, not interval-polled**: routine dispatch follows
@@ -742,3 +743,116 @@ Durable liveness lives in `daemon_heartbeats`: the broker writes
   signalling by pid number alone.
 - **One active chat per shell**, and the reaper never re-finishes a run it did
   not own.
+
+## Rolling conversation retention
+
+The engine content boundary is 30 consecutive days in UTC. Content created
+at or before the cutoff is due, including content in starred and open chats.
+Chat activity, starring, reopening, and duplicate uploads leave the original
+creation clock intact. A renamed title has its own clock.
+
+Migration 0304 adds age indexes and one-way expiration markers. Messages retain
+their IDs, states, idempotency keys, request hashes and causal links, with expired bodies replaced
+by `[Expired conversation content]`. The message API returns
+`content_expired_at`. Event sequences, types, timestamps and foreign keys remain
+stable. Expired payloads retain only allowlisted structural metadata, token
+counts and process identity evidence. Free-form error text, command lines,
+nested response material and old title copies in events are removed. Boot
+snapshot copies expire once their native reference is retired. Durable shell
+memory and the underlying work, Sprint, wake and run ledgers still have their
+own lifecycles.
+
+The server starts a background worker after binding the listener. It takes
+short SQLite write transactions with at most 32 rows per indexed content
+category and yields between full batches. Expired prompts cannot be newly
+leased or steered, including when a broker recovers an aged lease.
+Undispatched expired prompts are cancelled, and their outstanding wake
+receipts are settled as blocked with `CONVERSATION_CONTENT_EXPIRED`. Fresh
+queued work remains ordered. An automatic busy wake retry inherits the
+original prompt's creation timestamp.
+
+A live or lingering run keeps its conversation evidence and uploads until its
+durable process/run links are released. Titles expire independently. The reaper
+also checks up to 32 terminal process links per heartbeat that are excluded
+from its normal signal ladder, including existing `run.interrupted` and
+`run.reaped` outcomes. An outcome event alone provides no proof of exit.
+The recorded PID incarnation must have disappeared or been recycled and its
+group must be absent. Kernel existence queries use signal zero, which delivers
+no signal. Live, ambiguous or inaccessible identities and live continuation
+links remain protective. A verified exit clears only matching terminal and
+registry identities, records the original PID/ticks/group in a process-ended
+event, and leaves the original terminal outcome intact. An unresolved link
+without trustworthy group evidence may still defer cleanup.
+
+When the oldest native binding evidence or its bound boot copy reaches the
+cutoff, dispatch waits for retirement. Retirement clears the current session
+pointer in the same transaction that records the retired reference and last
+native event sequence. The next fresh normal turn starts a new native
+session. If a fresh trigger has already been leased and its session or boot
+crosses the age boundary before launch, the broker defers the same unstarted
+lease and retries its preparation after retirement. The message, outbox,
+wake receipts and original creation clock stay intact. Other live or
+lingering identities continue to fence retirement. Exact resume and exact
+boot bytes continue for unexpired bindings.
+Legacy databases infer the binding age from the earliest matching run trigger
+and fall back to chat creation if there is no run evidence. An old legacy chat
+with incomplete provenance can consequently start a new session conservatively.
+
+Uploads live under `shared/chat-uploads/<conversation_id>/`. The engine records
+creation time against a hash of the generated filename, so touching a tracked
+file cannot extend its retention. Legacy attachments without a record use
+their existing mtime as the available creation evidence. A descriptor-based
+sweep recognizes generated upload and partial-file names and skips symlinks,
+hardlinks and unrelated filenames. A per-chat database fence prevents new
+dispatch while eligible files are being removed. File IO runs outside the
+SQLite writer transaction. Eager cleanup on Close continues for owned
+uploads once the run/process fence permits it. The periodic worker recovers
+crash-left sweep fences individually after an eligible directory succeeds or
+its absence is verified. An error in another directory cannot hold that
+chat's fence. Recovery shares the file lock with active sweeps in the bound
+server; offline operations require the existing maintenance authority.
+
+### Policy interface and limits
+
+Other retention owners can import `scripts/conversation_retention.py`:
+
+- `cutoff(now=None)` returns the inclusive, timezone-aware UTC boundary.
+  `cutoff_stamp()` is its SQLite-compatible representation.
+- `dry_run(con, now=...)` returns content-free due, ready and deferred counts
+  per category from a consistent read view. `boot_sessions` counts native
+  references affected by old boot copies, so its counts can overlap
+  `sessions` and `boot`.
+- `run_batch(con, now=..., limit=32)` applies one bounded transaction on an
+  explicitly supplied migrated connection. It is safe to repeat and returns
+  per-category counts. Use the existing maintenance authority for offline
+  calls. The service logs aggregate counts and WAL checkpoint status.
+- `retired_sessions(con)` yields conversation ID, harness, worktree, retired
+  native reference and retirement time. Historical `conversation_runs` still
+  identify before/after sessions, native turns and transcript paths.
+- `retire_native_session_in_transaction(con, chat_id, session_ref, now=...)`
+  lets a harness cleanup owner compare and retire a current reference when
+  its own creation evidence proves expiry. Invoke under
+  `db_driver.write_transaction`; a false result means the pointer changed or
+  work still holds it. Notify the broker after a successful commit. A retired
+  reference supplies ownership evidence, and native deletion must additionally
+  verify the harness-specific path, other owners and active references.
+- `scripts/conversation_uploads.py:sweep(con, repo_root, now=..., dry_run=True)`
+  counts eligible owned files and those deferred by a live run. The ordinary
+  scheduled sweep skips live directories until the runtime releases them.
+
+Logical engine expiration is enforced at the next successful sweep while the
+server is running, with bounded catch-up after downtime or upgrade. Busy
+writers, active readers and in-flight work can delay deletion. SQLite secure
+deletion is enabled on the scrub connection and the worker attempts a
+nonblocking WAL truncate. A reader holding old WAL frames can delay truncation.
+Earlier free-page remnants, filesystem snapshots, external copies and storage
+device recovery are outside that SQLite guarantee.
+
+The policy covers the engine-owned data and upload tree. The native harness
+stores, derived analytics/title copies, managed backup and restore, and older
+generated snapshots need their own retention passes using the same cutoff
+and ownership evidence. Retired session evidence and upload creation records
+are included in the normal instance snapshot table order; transient upload
+sweep fences are excluded. Existing snapshots and backups may still contain
+pre-expiry bytes until their lifecycle owner handles them. Retention is
+inactive while the server is offline. No database or worktree is wiped.
