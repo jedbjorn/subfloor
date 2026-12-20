@@ -4654,6 +4654,7 @@ class ConversationEventStreamTest(ConversationApiCase):
 
         body, closed = asyncio.run(exercise())
         self.assertTrue(closed)
+        self.assertNotIn(conversation_id, conversation_events._ACTIVE)
         self.assertIn(b"Content-Type: text/event-stream", body)
         self.assertIn(b"id: 2", body)
         self.assertIn(b"event: session.started", body)
@@ -4663,6 +4664,89 @@ class ConversationEventStreamTest(ConversationApiCase):
         self.assertNotIn(b"native-secret", body)
         self.assertNotIn(b"also-secret", body)
         self.assertNotIn(b"credential-secret", body)
+
+    def test_commit_between_replay_query_and_wait_wakes_stream(self) -> None:
+        conversation_id = self.create()["conversation_id"]
+        query = conversation_routes._event_batch
+        committed = False
+
+        def query_then_commit(chat_id, after):
+            nonlocal committed
+            events = query(chat_id, after)
+            if not committed:
+                self.assertEqual(events, [])
+                con = self.connect()
+                try:
+                    con.execute(
+                        "INSERT INTO conversation_events "
+                        "(conversation_id,sequence,event_type,payload) "
+                        "VALUES (?,2,'session.started','{}')",
+                        (conversation_id,),
+                    )
+                    con.commit()
+                finally:
+                    con.close()
+                conversation_events.notify(conversation_id)
+                committed = True
+            return events
+
+        async def exercise():
+            writer = _DisconnectingWriter()
+            with mock.patch.object(
+                conversation_routes, "_event_batch", side_effect=query_then_commit
+            ):
+                await asyncio.wait_for(
+                    conversation_routes.stream_events(
+                        "GET",
+                        f"/api/conversations/{conversation_id}/events?after=1",
+                        self.headers(),
+                        writer,
+                    ),
+                    timeout=2,
+                )
+            self.assertTrue(writer.closed)
+            self.assertIn(b"id: 2", writer.body)
+            self.assertNotIn(conversation_id, conversation_events._ACTIVE)
+
+        asyncio.run(exercise())
+
+    def test_cancelled_idle_stream_releases_subscription_and_waiter(self) -> None:
+        conversation_id = self.create()["conversation_id"]
+
+        async def exercise():
+            writer = _DisconnectingWriter()
+            loop = asyncio.get_running_loop()
+            waiting = asyncio.Event()
+            returned = asyncio.Event()
+            wait = conversation_events.Subscription.wait
+
+            def observed_wait(subscription, after, timeout):
+                loop.call_soon_threadsafe(waiting.set)
+                try:
+                    return wait(subscription, after, timeout)
+                finally:
+                    loop.call_soon_threadsafe(returned.set)
+
+            with mock.patch.object(conversation_events.Subscription, "wait", observed_wait):
+                task = asyncio.create_task(
+                    conversation_routes.stream_events(
+                        "GET",
+                        f"/api/conversations/{conversation_id}/events?after=1",
+                        self.headers(),
+                        writer,
+                    )
+                )
+                try:
+                    await asyncio.wait_for(waiting.wait(), timeout=2)
+                    self.assertIn(conversation_id, conversation_events._ACTIVE)
+                finally:
+                    task.cancel()
+                    await task
+                await asyncio.wait_for(returned.wait(), timeout=2)
+            self.assertTrue(writer.closed)
+            self.assertNotIn(conversation_id, conversation_events._ACTIVE)
+
+        asyncio.run(exercise())
 
     def test_stream_authorization_errors_use_uniform_envelope(self) -> None:
         conversation_id = self.create()["conversation_id"]

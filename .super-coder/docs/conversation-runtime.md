@@ -31,6 +31,54 @@ The broker is **commit-woken, not interval-polled**: routine dispatch follows
 startup, a post-commit `notify_commit()`, or a worker's terminal notify, and its
 timers exist only for bounded crash reconciliation.
 
+## Conversation stream retention
+
+The Codex app-server shares one stdout pipe for RPC replies and native
+notifications. A run can emit notifications before its `turn/start` reply
+while the broker is still waiting to start the stream. The reader admits
+notifications into an ordered, per-app-server backlog of at most 4,096 frames
+and 8 MiB of serialized JSON payload. It can dispatch replies, including Stop
+and steer acknowledgements, even when the consumer is paused. Native item and
+turn snapshots retain the metadata used by normalization and steering. The
+backlog excludes repeated full item text, tool outputs and ignored notification
+types. History RPC replies retain their full native results.
+
+When either limit would be exceeded, the transport stops its owned app-server
+process group and reports `HARNESS_NOTIFICATION_OVERLOAD`. Already admitted
+notifications are available in order before the stream error. Outstanding and
+subsequent RPCs receive the transport error promptly unless their reply was
+already delivered. A lost steering reply remains uncertain under decision #496.
+Check the broker's event-persistence health before retrying an overloaded turn.
+No overflow queue or disk spool is used. The byte limit covers queued payloads.
+Additional memory consists of bounded per-frame queue overhead, the frames being
+decoded by the reader and consumer, and the broker's separate bounded event queue.
+The size of an individual native JSON frame and full history reply depends on
+the harness.
+
+SSE wake generations exist only while at least one authorized stream holds a
+subscription for that chat. Each stream registers before its replay query and
+captures the generation before every query. A commit between a query and its
+wait therefore wakes that stream immediately. Each commit wakes the listeners
+for its own chat. Each disconnect or cancellation releases the listener's
+outstanding wait. The last one removes the chat's wake state. Durable sequences
+remain in the database for later reconnects.
+
+Reproduce the deterministic retention and SSE lifecycle checks with
+
+```bash
+./.subfloor/dev-kit test -s -q tests/test_conversation_stream_bounds.py \
+  tests/test_conversation_api.py::ConversationEventStreamTest
+```
+
+The synthetic app-server sends 1,025 small deltas before a start reply and
+also attempts 8,192 deltas with 8 KiB bodies while the consumer is paused.
+The offered payload exceeds 64 MiB. The retained serialized backlog is at most
+8 MiB. The count-limited burst, oversized frame, stalled broker producer,
+concurrent RPCs, EOF, cancellation and process cleanup are checked in the same
+fixture.
+The wake-state test notifies 10,000 distinct chats with and without listeners
+and requires zero retained entries after the listeners close.
+
 ## The state machines
 
 `scripts/conversation_state.py` holds the vocabulary, mirrored by migration 0132
