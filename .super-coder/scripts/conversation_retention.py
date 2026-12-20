@@ -77,7 +77,9 @@ def message_is_fresh(con, message_id: int, *, now: datetime | None = None) -> bo
     )
 
 
-def quiescent_sql(chat_id: str, *, unstarted_lease: int | None = None) -> str:
+def quiescent_sql(
+    chat_id: str, *, unstarted_lease: int | None = None, native_indexes: bool = False
+) -> str:
     """DB-only fence: leave live and lingering native work to its owner.
 
     Only the broker's checked, unstarted lease may be excluded when retiring
@@ -89,11 +91,18 @@ def quiescent_sql(chat_id: str, *, unstarted_lease: int | None = None) -> str:
             f" AND NOT (live.run_id={int(unstarted_lease)} AND live.state='leased' "
             "AND live.started_at IS NULL)"
         )
+    # Native sweeps require migration 0307. Keep their live-turn lookup on
+    # the partial index even when ANALYZE estimates every historical turn
+    # belongs to the same conversation.
+    live_index = " INDEXED BY idx_native_retention_chat_busy" if native_indexes else ""
+    active_index = (
+        " INDEXED BY sqlite_autoindex_active_shell_chats_1" if native_indexes else ""
+    )
     return (
-        "NOT EXISTS (SELECT 1 FROM conversation_runs live "
+        f"NOT EXISTS (SELECT 1 FROM conversation_runs live{live_index} "
         f"WHERE live.conversation_id={chat_id} AND "
         f"(({live_state}) OR live.process_pid IS NOT NULL)) "
-        "AND NOT EXISTS (SELECT 1 FROM active_shell_chats active "
+        f"AND NOT EXISTS (SELECT 1 FROM active_shell_chats active{active_index} "
         f"WHERE active.chat_id={chat_id} AND active.process_pid IS NOT NULL)"
     )
 
@@ -279,6 +288,7 @@ def retire_native_session_in_transaction(
     session_ref: str,
     *,
     now: datetime | None = None,
+    native_indexes: bool = False,
 ) -> bool:
     """Compare-and-retire a proven native ref inside a caller's write transaction.
 
@@ -286,7 +296,9 @@ def retire_native_session_in_transaction(
     reaches the boundary before the engine's. False means no permission to
     delete was acquired: the pointer changed or a run/process still owns it.
     """
-    return _retire_session(con, chat_id, session_ref, now=now)
+    return _retire_session(
+        con, chat_id, session_ref, now=now, native_indexes=native_indexes
+    )
 
 
 def _retire_session(
@@ -296,6 +308,7 @@ def _retire_session(
     *,
     now: datetime | None,
     unstarted_lease: int | None = None,
+    native_indexes: bool = False,
 ) -> bool:
     if not con.in_transaction:
         raise RuntimeError("native retirement requires a write transaction")
@@ -308,7 +321,9 @@ def _retire_session(
         "FROM conversation_events WHERE conversation_id=?) "
         "WHERE conversation_id=? AND harness_session_ref=? AND "
         + quiescent_sql(
-            "conversations.conversation_id", unstarted_lease=unstarted_lease
+            "conversations.conversation_id",
+            unstarted_lease=unstarted_lease,
+            native_indexes=native_indexes,
         ),
         (chat_id, chat_id, session_ref),
     ).rowcount

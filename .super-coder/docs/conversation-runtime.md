@@ -922,9 +922,12 @@ Migration 0307 adds reference-first indexes for current and retired chat
 references, turn references before and after execution, agent references,
 and live or lingering chat turns. Native retention combines exact reference
 lookups before checking chat ownership and liveness. Dangling reference checks
-also use indexed probes. Unrelated ledger history does not require scanning
-every turn within the engine fence's query budget. Large histories of the
-same reference or continuation family can still exhaust that budget and defer.
+also use indexed probes. The native fence pins the exact lookup indexes,
+reference-first join order and live-turn index for both dry-run and retirement
+checks, including when planner statistics estimate low selectivity. A ledger
+without migration 0307 defers native retirement until upgraded. Large histories
+of the same reference or continuation family can still exhaust that budget and
+defer.
 
 The pass checks the engine's exact current and retired chat references, live
 and lingering process links, and agent run and continuation ledgers. A
