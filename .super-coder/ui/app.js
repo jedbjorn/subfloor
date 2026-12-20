@@ -67,7 +67,17 @@ function localFileHref(href) {
   if (!isFileUrl && (!/^\/[^/]+\/./.test(head) || ENGINE_PATH.test(head))) return href;
   const split = tailAt < 0 ? null : localFileRoute(head);
   if (split) return split + href.slice(tailAt);
-  return localFileRoute(href) || href;
+  const routed = localFileRoute(href);
+  if (routed) return routed;
+  // A local `file:///` link to code or Markdown (`file:///repo/app.py:3`)
+  // becomes its plain absolute path, which the chat source viewer opens;
+  // DOMPurify would drop the `file:` URL. `file://host/…` names another
+  // machine and is left as written, for DOMPurify to drop.
+  if (isFileUrl && tailAt < 0) {
+    const path = href.replace(/^file:\/\/(localhost)?/i, "");
+    if (/^\/[^/]+\/./.test(path) && !ENGINE_PATH.test(path)) return path;
+  }
+  return href;
 }
 
 // Markdown → sanitized HTML via the vendored marked + DOMPurify (the same
@@ -77,6 +87,49 @@ function localFileHref(href) {
 // `<a>`/`<img>` as well as markdown. Every link but an in-app `#` anchor opens
 // in a new tab with rel=noopener.
 marked.setOptions({ gfm: true, breaks: true });
+// `[Open](/work/out/Release review.html)`: CommonMark ends a link destination
+// at the first space, so a shell's path with an unescaped space would render as
+// literal brackets. A destination that is a disk path (absolute, `./`,
+// `file://` or `dir/…`) ending in a file name is taken whole. Anything marked's
+// own link tokenizer accepts (titles with escapes, `<…>`, web URLs) is
+// returned exactly as marked parses it, so a valid link or image renders as it
+// always did. Block code and code spans are tokenized before any inline
+// extension can see them.
+const MD_SPACED_PATH_LINK =
+  /^(!?)\[([^\[\]\n]+)\]\(((?:file:\/\/(?:localhost)?)?(?:\.?\/)?[^\s()<>"`]+(?: +[^\s()<>"`]+)+?)\)/;
+marked.use({ extensions: [{
+  name: "spacedPathLink",
+  level: "inline",
+  start(src) {
+    const at = src.search(/!?\[[^\[\]\n]+\]\([^()\n<>"`]* /);
+    return at < 0 ? undefined : at;
+  },
+  tokenizer(src) {
+    const match = MD_SPACED_PATH_LINK.exec(src);
+    if (!match) return undefined;
+    // Valid Markdown (`![Shot](/a.png 'Bob\'s shot')`) is marked's to parse.
+    const valid = this.lexer.tokenizer.link(src);
+    if (valid) return valid;
+    const destination = match[3];
+    // A spaced image embed is not valid Markdown; it stays the literal text
+    // marked always showed. Turning it into an <img> would fetch the file
+    // before anyone asked for it.
+    if (match[1]) return { type: "text", raw: match[0], text: match[0] };
+    if (/^[a-z][a-z0-9+.-]*:/i.test(destination) && !/^file:\/\//i.test(destination))
+      return undefined;
+    if (!destination.includes("/")
+      || !/\.[A-Za-z0-9]{1,12}(?::[1-9]\d*(?::[1-9]\d*)?)?$/.test(destination))
+      return undefined;
+    return {
+      type: "link",
+      raw: match[0],
+      href: encodeURI(destination).replace(/%25/g, "%"),
+      title: null,
+      text: match[2],
+      tokens: this.lexer.inlineTokens(match[2]),
+    };
+  },
+}] });
 DOMPurify.addHook("uponSanitizeAttribute", (_node, data) => {
   if (data.attrName === "href" || data.attrName === "src")
     data.attrValue = localFileHref(data.attrValue);
@@ -6012,11 +6065,217 @@ function chatLocalFileTarget(anchor) {
   };
 }
 
+// A path a shell wrote in chat → `{ href, source }` for its link, or null.
+// `kind` is where the path was found, strictest last:
+// - "link": a Markdown destination the shell chose to link. Any file name.
+// - "code": the whole of an inline code span. Absolute, `file://` or `./`
+//   paths to any file; `dir/…` relative paths only to served pages and media.
+// - "text": bare prose. Absolute or `file://` paths to any file; relative
+//   paths only to served pages and media.
+// Literal spaces outside a link need a served suffix (or, in code, a
+// `:line` citation with spaces only in its directories) and an absolute,
+// `./` or `shared/` start; `%20` is
+// unambiguous anywhere. A path must name a file in a directory
+// (`/repo/app.py`, not `/2` or `/usr/bin`); `..` and engine routes are refused.
+// Absolute: served pages and media → `/api/local-file/…`; code, Markdown and
+// `path:line[:column]` citations → the source viewer.
+// Relative: the browser never knows the chat's worktree. A page or media link
+// goes to `/api/conversations/{id}/file/<path>`, which the server serves from
+// the worktree of the conversation it authorizes, at click time, so a page's
+// own relative assets get the same check; code and Markdown open the source
+// viewer with `relative`. The engine's own relative routes (`signin.html`,
+// `vendor/…`, `api/…`) are not project files and are left alone.
+const CHAT_PATH_CITATION = /:([1-9]\d*)(?::([1-9]\d*))?$/;
+const CHAT_PATH_FILENAME = /\/?[^/]*[^/.]\.[A-Za-z0-9]{1,12}$/;
+const CHAT_DOMAIN_LIKE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,24}$/i;
+// Where a path written with literal spaces may start outside a link: an
+// absolute path, `./…`, or the `shared/` handoff folder. Anything else with
+// spaces reads as prose (`and/or 24/7 x.html`).
+const CHAT_SPACED_PATH_START = /^(?:\/|\.\/|shared\/)/;
+// The engine's static pages and route prefixes (`_STATIC`, `/vendor/`,
+// `/api/`, `/_sc/` in api/server.py): a relative link to one is the GUI's.
+const CHAT_ENGINE_FILES = new Set([
+  "index.html", "app.js", "theme.js", "style.css",
+  "signin.html", "signin.js", "signin.css",
+]);
+function chatEngineRelative(relative) {
+  const first = relative.split(/[/?#]/, 1)[0];
+  return /^(?:api|_sc|vendor)$/.test(first)
+    || (!relative.includes("/") && CHAT_ENGINE_FILES.has(first));
+}
+function chatPathHref(raw, conversationId, kind) {
+  let text = String(raw ?? "").trim();
+  if (!text || text.length > 1024 || /[\n\r\t<>"`|\\]/.test(text)) return null;
+  const isFileUrl = /^file:\/\//i.test(text);
+  if (isFileUrl) text = text.replace(/^file:\/\/(localhost)?/i, "");
+  else if (/^[a-z][a-z0-9+.-]*:/i.test(text)) return null;
+  const spaced = /\s/.test(text);  // as written: `%20` is not ambiguous
+  try { text = decodeURIComponent(text); } catch { /* keep it as written */ }
+  const cited = text.match(CHAT_PATH_CITATION);
+  const path = cited ? text.slice(0, cited.index) : text;
+  if (!CHAT_PATH_FILENAME.test(path) || /\/\.{1,2}(\/|$)|^\.\.?\/\.\.?(\/|$)/.test(path)) return null;
+  const served = !cited && LOCAL_FILE_SUFFIX.test(path);
+  // A spaced citation in code may have spaces in its directories only
+  // (`/repo/my dir/app.py:2`), not in a command (`/usr/bin/env x run.py:2`).
+  const spacedCitation = kind === "code" && cited && !/\s/.test(path.split("/").pop());
+  if (kind !== "link" && spaced
+    && (!(served || spacedCitation) || !CHAT_SPACED_PATH_START.test(path)
+      || /\s[/-]|\s\s/.test(path)))
+    return null;
+  const line = cited ? Number(cited[1]) : null;
+  const column = cited?.[2] ? Number(cited[2]) : null;
+  if (path.startsWith("/")) {
+    if (path.startsWith("//") || !/^\/[^/]+\/./.test(path) || ENGINE_PATH.test(path))
+      return null;
+    const href = path.split("/").map(encodeURIComponent).join("/");
+    if (served) return { href: localFileHref(href), source: null };
+    return { href: href + (cited ? cited[0] : ""), source: { path, line, column } };
+  }
+  if (isFileUrl || !/^cv_[0-9a-f]{32}$/.test(conversationId || "")) return null;
+  const explicit = path.startsWith("./");
+  const relative = explicit ? path.slice(2) : path;
+  const parts = relative.split("/");
+  if (parts.some((part) => !part || part === "." || part === "..")) return null;
+  if (chatEngineRelative(relative)) return null;
+  if (kind !== "link" && !served && !(kind === "code" && explicit)) return null;
+  if (kind !== "link" && !explicit && parts.length < 2) return null;
+  if (!explicit && parts.length > 1 && CHAT_DOMAIN_LIKE.test(parts[0])) return null;
+  const base = `/api/conversations/${conversationId}`;
+  if (served) return { href: `${base}/file/${parts.map(encodeURIComponent).join("/")}`, source: null };
+  return {
+    href: `${base}/source?relative=${encodeURIComponent(relative)}`,
+    source: { relative, line, column },
+  };
+}
+
+function chatPathAnchor(link) {
+  const anchor = document.createElement("a");
+  anchor.setAttribute("href", link.href);
+  anchor.setAttribute("target", "_blank");
+  anchor.setAttribute("rel", "noopener noreferrer");
+  if (link.source) anchor.chatSource = link.source;
+  return anchor;
+}
+
+// One bare path in prose, from a candidate start: the longest run without
+// spaces, cut at an unbalanced `)` or at a `,`/`;` that starts another path
+// after a file name (`(/r/a.html),/r/b.png` and `shared/a.html;shared/b.png`
+// are two; `shared/a,b.html` is one), less trailing punctuation; failing that,
+// from an absolute, `./` or `shared/` start, the shortest spaced run ending
+// in a served suffix — so `…/Today and the Agent/Today and the Agent.html`
+// links whole while `/r/a.html and b.html` stops at `a.html`.
+const CHAT_PATH_TRAIL = /[.,;:!?'"’”)\]}*_]/;
+// A relative path's first directory, which may be percent-escaped
+// (`Review%20Notes/b.png`), as a bare start and after a `,`/`;` split.
+const CHAT_RELATIVE_DIR_START = /^(?:[\w.-]|%[0-9A-Fa-f]{2})+\/[^/]/;
+let chatSpacedPath = null;  // built on first use, from LOCAL_FILE_SUFFIX
+function chatSpacedPathPattern() {
+  chatSpacedPath ||= new RegExp(String.raw`^[^\s<>"'\`|]+?(?: [^\s/<>"'\`|-][^\s<>"'\`|]*?)*?\.(?:`
+    + LOCAL_FILE_SUFFIX.source.slice(3, -2)
+    + String.raw`)(?=$|[\s)\]},;:!?'"’”*_]|\.(?:$|\s))`, "i");
+  return chatSpacedPath;
+}
+function chatPathRun(token) {
+  let depth = 0;
+  for (let i = 0; i < token.length; i += 1) {
+    const char = token[i];
+    if (char === "(") depth += 1;
+    else if (char === ")" && --depth < 0) return token.slice(0, i);
+    else if ((char === "," || char === ";")
+      && (/^(?:file:\/\/|\.?\/)/i.test(token.slice(i + 1))
+        || (CHAT_RELATIVE_DIR_START.test(token.slice(i + 1))
+          && CHAT_PATH_FILENAME.test(token.slice(0, i)))))
+      return token.slice(0, i);
+  }
+  return token;
+}
+function chatTrimPathTrail(token) {
+  while (token && CHAT_PATH_TRAIL.test(token.slice(-1))) {
+    if (token.endsWith(")")
+      && (token.match(/\(/g) || []).length >= (token.match(/\)/g) || []).length)
+      break;
+    token = token.slice(0, -1);
+  }
+  return token;
+}
+function chatBarePathAt(text, start, conversationId) {
+  const rest = text.slice(start, start + 1024);
+  const token = chatTrimPathTrail(chatPathRun(rest.match(/^[^\s<>"'`|]+/)?.[0] || ""));
+  let link = token && chatPathHref(token, conversationId, "text");
+  if (link) return { length: token.length, link };
+  const spaced = /^(?:file:\/\/|\/|\.\/|shared\/)/i.test(rest)
+    && rest.match(chatSpacedPathPattern())?.[0];
+  link = spaced && spaced !== token && chatPathHref(spaced, conversationId, "text");
+  return link ? { length: spaced.length, link } : null;
+}
+
+const CHAT_BARE_PATH_START =
+  /(?<![^\s(\[{"'“‘«,;])(?:file:\/\/(?:localhost)?\/|\.\/|\/(?!\/)|(?:[\w.-]|%[0-9A-Fa-f]{2})+\/(?!\/))/g;
+const CHAT_NO_AUTOLINK = "a, pre, code, kbd, samp, script, style, textarea, button";
+
+// Bare and `inline code` paths in a rendered chat message become links, as
+// the operator guide promises. Runs on sanitized DOM: fenced blocks, existing
+// anchors and code that is not wholly a path are left alone, no new markup is
+// parsed, and no path is fetched until the operator clicks it.
+function chatAutolinkPaths(content, conversationId) {
+  for (const code of [...content.querySelectorAll("code")]) {
+    if (code.closest("pre, a")) continue;
+    const link = chatPathHref(code.textContent, conversationId, "code");
+    if (!link) continue;
+    const anchor = chatPathAnchor(link);
+    code.replaceWith(anchor);
+    anchor.append(code);
+  }
+  const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+  const texts = [];
+  while (walker.nextNode()) texts.push(walker.currentNode);
+  for (const node of texts) {
+    if (node.parentElement?.closest(CHAT_NO_AUTOLINK)) continue;
+    const text = node.nodeValue;
+    if (!text.includes("/")) continue;
+    const fragment = document.createDocumentFragment();
+    let from = 0;
+    CHAT_BARE_PATH_START.lastIndex = 0;
+    for (let match; (match = CHAT_BARE_PATH_START.exec(text));) {
+      if (match.index < from) continue;
+      const found = chatBarePathAt(text, match.index, conversationId);
+      if (!found) continue;
+      fragment.append(text.slice(from, match.index));
+      const anchor = chatPathAnchor(found.link);
+      anchor.textContent = text.slice(match.index, match.index + found.length);
+      fragment.append(anchor);
+      from = match.index + found.length;
+      CHAT_BARE_PATH_START.lastIndex = from;
+    }
+    if (!from) continue;
+    fragment.append(text.slice(from));
+    node.replaceWith(fragment);
+  }
+}
+
+// A Markdown link the shell wrote relative to its worktree (`shared/x.html`,
+// `./docs/a.md`) would otherwise resolve against the GUI's own URL. A
+// `#fragment` is kept for a page; a query means nothing to a file.
+function chatResolveRelativeLink(anchor, conversationId) {
+  const raw = anchor.getAttribute("href") || "";
+  if (!raw || /^(?:[a-z][a-z0-9+.-]*:|[/#?])/i.test(raw)) return;
+  const tailAt = raw.search(/[?#]/);
+  const link = chatPathHref(tailAt < 0 ? raw : raw.slice(0, tailAt), conversationId, "link");
+  if (!link) return;
+  const fragment = raw.indexOf("#");
+  const tail = fragment < 0 || link.source ? "" : raw.slice(fragment);
+  anchor.setAttribute("href", link.href + tail);
+  anchor.setAttribute("target", "_blank");
+  anchor.setAttribute("rel", "noopener noreferrer");
+  if (link.source) anchor.chatSource = link.source;
+}
+
 async function openChatSourceModal(conversation, target) {
   try {
-    const source = await chatApi(
-      `/conversations/${conversation.conversation_id}/source?path=${encodeURIComponent(target.path)}`,
-    );
+    const base = `/conversations/${conversation.conversation_id}`;
+    const source = await chatApi(target.relative
+      ? `${base}/source?relative=${encodeURIComponent(target.relative)}`
+      : `${base}/source?path=${encodeURIComponent(target.path)}`);
     const viewer = el("div", { className: "chat-source-viewer" });
     let selected = null;
     if (/\.(md|markdown)$/i.test(source.relative_path)) {
@@ -6057,8 +6316,11 @@ async function openChatSourceModal(conversation, target) {
 
 function chatWireLocalFileLinks(content, conversation) {
   if (typeof content.querySelectorAll !== "function") return;
+  const conversationId = conversation?.conversation_id || "";
+  chatAutolinkPaths(content, conversationId);
   for (const anchor of content.querySelectorAll("a[href]")) {
-    const target = chatLocalFileTarget(anchor);
+    chatResolveRelativeLink(anchor, conversationId);
+    const target = anchor.chatSource || chatLocalFileTarget(anchor);
     if (!target) continue;
     anchor.classList.add("chat-local-file-link");
     anchor.title = "Open local file";

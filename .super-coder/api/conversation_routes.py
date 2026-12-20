@@ -26,7 +26,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 ENGINE = Path(__file__).resolve().parents[1]
 REPO_ROOT = ENGINE.parent
@@ -73,6 +73,7 @@ _TRANSCRIPT_PATH = re.compile(
     r"^/api/conversations/(cv_[0-9a-f]{32})/transcript$"
 )
 _SOURCE_PATH = re.compile(r"^/api/conversations/(cv_[0-9a-f]{32})/source$")
+_FILE_PATH = re.compile(r"^/api/conversations/(cv_[0-9a-f]{32})/file/(.+)$")
 _UPLOADS_PATH = re.compile(
     r"^/api/conversations/(cv_[0-9a-f]{32})/uploads$"
 )
@@ -675,18 +676,115 @@ def _require_conversation(con, conversation_id: str, owner_user_id: int):
     return row
 
 
+def _relative_components(raw: str) -> list[str]:
+    """One worktree-relative path (`shared/a.html`, `./src/app.py`) as safe
+    components: no absolute path, `..`, `.` or empty component, backslash or
+    NUL, so the joined path stays lexically inside the worktree. The message
+    names no path."""
+    raw = raw.removeprefix("./")
+    parts = raw.split("/")
+    if (not raw or len(raw) > 1024 or raw.startswith("/") or "\\" in raw
+            or "\0" in raw or any(part in ("", ".", "..") for part in parts)):
+        raise ApiError(422, "SOURCE_PATH_INVALID", "relative must be a path inside the worktree")
+    if parts[0] == _OTHER_CHECKOUTS:
+        raise ApiError(403, "SOURCE_OUTSIDE_WORKTREE",
+                       "relative path is outside this conversation's worktree")
+    return parts
+
+
+# Where the other chats' checkouts live, under the project root.
+_OTHER_CHECKOUTS = ".sc-worktrees"
+
+
+def inside_other_checkouts(resolved: str, worktree: str) -> bool:
+    """Whether a resolved path lies in `<worktree>/.sc-worktrees` — under that
+    name or wherever the directory itself now resolves (a relocated
+    container left behind as a symlink, or any alias leading there). Only a
+    chat whose worktree is the project root has one; its relative links
+    must not reach another chat's checkout."""
+    container = os.path.join(worktree, _OTHER_CHECKOUTS)
+    return any(resolved == base or resolved.startswith(base + os.sep)
+               for base in {container, os.path.realpath(container)})
+
+
+def _relative_parts(query) -> list[str]:
+    """The source route's `relative` query value: exactly one, checked by
+    `_relative_components`."""
+    values = query.get("relative")
+    if values is None or len(values) != 1 or not values[0]:
+        raise ApiError(422, "SOURCE_PATH_INVALID", "relative must be provided once")
+    return _relative_components(values[0])
+
+
+def is_relative_file(path: str) -> bool:
+    """`/api/conversations/{cv}/file/<relative path>` — served by server.py,
+    which owns the local-file gates, after `relative_file_target` says yes."""
+    return _FILE_PATH.fullmatch(path) is not None
+
+
+def relative_file_target(method: str, path: str, headers_raw: str) -> tuple:
+    """`(worktree, components)` for a chat's relative link to a page,
+    picture, video or PDF, or an error response.
+
+    Same checks as every conversation route: the allowed host, a signed-in
+    operator session (no Bearer), and a conversation this user owns — another
+    user's chat answers exactly like a missing one. The worktree comes from
+    the stored conversation, never from the request, and is not echoed.
+    """
+    headers = _parse_headers(headers_raw)
+    if not _host_ok(headers):
+        return _err(403, "HOST_NOT_ALLOWED", "conversation API serves 127.0.0.1/localhost only")
+    match = _FILE_PATH.fullmatch(urlsplit(path).path)  # keeps `;` in names
+    con = _db()
+    try:
+        try:
+            operator = _operator(con, headers)
+            if method != "GET":
+                raise ApiError(405, "METHOD_NOT_ALLOWED", "file links are read-only")
+            conversation = _require_conversation(con, match.group(1), operator["user_id"])
+            parts = _relative_components(unquote(match.group(2)))
+        except ApiError as exc:
+            return _api_error(exc)
+        except Exception:  # noqa: BLE001 — uniform boundary for handler faults
+            return _err(500, "INTERNAL_ERROR", "conversation request failed")
+    finally:
+        con.close()
+    return conversation["worktree"], parts
+
+
 def _source_projection(con, conversation_id: str, owner_user_id: int, query) -> dict:
     conversation = _require_conversation(con, conversation_id, owner_user_id)
+    # The canonical worktree recorded at creation is the authority. It is not
+    # re-resolved: if it, or a directory above it, is now a symlink (say, to
+    # another checkout), every citation fails closed instead of following it.
+    worktree = Path(os.path.normpath(conversation["worktree"]))
+    try:
+        moved = worktree.resolve(strict=False) != worktree
+    except (OSError, RuntimeError):
+        moved = True
+    if moved:
+        raise ApiError(
+            403,
+            "SOURCE_OUTSIDE_WORKTREE",
+            "source path is outside this conversation's worktree",
+        )
     values = query.get("path")
-    if values is None or len(values) != 1 or not values[0]:
+    relative_request = values is None and query.get("relative") is not None
+    if relative_request:
+        # A relative citation from the transcript, resolved here against the
+        # chat's own worktree; the checks below apply unchanged.
+        requested = worktree.joinpath(*_relative_parts(query))
+    elif values is None or len(values) != 1 or not values[0]:
         raise ApiError(422, "SOURCE_PATH_INVALID", "path must be provided once")
-
-    requested = Path(values[0])
+    else:
+        requested = Path(values[0])
     if not requested.is_absolute():
         raise ApiError(422, "SOURCE_PATH_INVALID", "path must be absolute")
-    worktree = Path(conversation["worktree"]).resolve(strict=False)
     try:
-        requested.resolve(strict=False).relative_to(worktree)
+        inside = requested.resolve(strict=False)
+        inside.relative_to(worktree)
+        if relative_request and inside_other_checkouts(str(inside), str(worktree)):
+            raise ValueError("another checkout")
     except ValueError as exc:
         raise ApiError(
             403,
@@ -706,6 +804,10 @@ def _source_projection(con, conversation_id: str, owner_user_id: int, query) -> 
         try:
             opened = Path(os.readlink(f"/proc/self/fd/{descriptor}")).resolve(strict=True)
             relative = opened.relative_to(worktree)
+            # Like a relative media link: a chat whose worktree is the
+            # project root does not reach another chat's checkout this way.
+            if relative_request and inside_other_checkouts(str(opened), str(worktree)):
+                raise ValueError("another checkout")
         except (OSError, RuntimeError, ValueError) as exc:
             raise ApiError(
                 403,

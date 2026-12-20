@@ -687,9 +687,57 @@ alone. Long histories page: **Load earlier messages** walks backwards, a `↓`
 button jumps to the latest, and when the window is trimmed the view says so
 rather than pretending the history is gone — nothing durable is deleted. A
 failed prompt gets a **Retry** that refills the composer with the original
-text. Absolute file paths in output become links: clicking one opens the file
-read-only, with the cited line selected and centred, or rendered as Markdown for
-`.md` files.
+text.
+
+**File links.** File paths in a chat become links, whether the shell wrote a
+labelled link, a bare absolute path, an `inline code` path or a local
+`file:///` URL. Paths may contain `%20` and may sit next to punctuation, so
+`(/repo/a.html),/repo/b.png` is two links. HTML pages, images, video and PDF
+open in a new tab through the signed-in `/api/local-file/` route. They must be
+inside the directory Subfloor runs from, and their scripts are blocked. Code
+and Markdown open read-only in the source viewer. A `path:line[:column]`
+citation selects and centres that line. This works for a `file:///` citation
+and for one in inline code with spaces in its directories, such as
+`/repo/my dir/app.py:2:3`. It applies to live replies, streamed updates,
+reloaded chats and older messages. A link is fetched only when you click it.
+A valid Markdown image embed, such as `![Shot](/repo/shot.png "Caption")`, is
+different: it still loads as an image when the message renders, as before.
+
+A relative path such as `shared/report.html` or `./out/chart.png` opens the
+file in the chat's own worktree. The browser is not told that worktree. On
+click, the server finds it from the conversation you own and serves the file
+from it. A symlink there that leads out of the worktree, into another
+checkout, the project folder or anywhere else, is refused. A page's own images
+and styles load the same way. For a non-admin shell that worktree is
+`.sc-worktrees/<shell>`, whose `shared/` is a different folder from the
+project's `shared/` handoff folder at the repository root. The worktree's copy
+is the one that opens. If it is missing and the project folder has a file with
+that name, the tab shows "Not in this chat's worktree" with a separate link to
+the project copy.
+
+An absolute path is not limited to the chat's worktree. It opens exactly that
+file if it is inside the directory Subfloor runs from, or shows a plain
+not-found message.
+
+Limits:
+
+- These stay text: ordinary prose such as `and/or`, and paths inside fenced
+  code, code snippets and existing links.
+- Relative links to the GUI's own files keep their meaning: `signin.html`,
+  `./index.html`, `vendor/…`, `api/…` and `_sc/…`.
+- In prose or inline code, a relative path becomes a link only for a page,
+  image, video or PDF.
+- Outside a link, a path written with literal spaces must start with `/`, `./`
+  or `shared/` and end in one of those types. In inline code it may instead be
+  a citation whose spaces are only in its directories.
+- A bare path with spaces is matched to the first such ending, so a labelled
+  link with `%20` is the exact form.
+- A `file://` URL that names another host stays text.
+
+To hand a result to you, a shell writes it inside the project, checks the
+exact file with `realpath` and `test -f`, and replies with a labelled Markdown
+link such as `[Open report]`. The link's destination is that absolute path with
+spaces written as `%20`: `/work/project/shared/Release%20review.html`.
 
 **Diff** is a read-only projection of the same conversation's live worktree,
 branch, or pull request. Switching to Diff does not stop the run or open a

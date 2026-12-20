@@ -199,6 +199,7 @@ the last column. Every write additionally needs this origin's `Origin`.
 | `/api/docs` | session | specs and docs with feature/work-stream metadata for `#view-docs` |
 | `/api/documents/{id}` | session | full document row |
 | `/api/documents/{id}/open` | session | `302` to a rendered-markdown URL |
+| `/api/local-file/{absolute path}` | session; cross-site `Sec-Fetch-Site` refused | an HTML page, image, video or PDF a chat links to (`api/server.py` `_LOCAL_FILE_TYPES`). The resolved file must be a regular file inside the directory Subfloor runs from, at most 256 MiB. Served `no-store`, `nosniff`, with a CSP that blocks scripts, connections, forms and framing. `404` names the gate that refused. The Chats transcript rewrites absolute file links to this route; relative ones use `/api/conversations/{cv}/file/…` |
 | `/api/flags` | session | `#view-flags` |
 | `/api/dependencies` | session | dependencies declared in the project's tracked `package.json`, `requirements.txt`, `pyproject.toml`, `go.mod` and `Cargo.toml` files, read on each request; nothing is indexed. A configured `work_repo` the server cannot reach (for example one outside the Docker sandbox's mounts) returns `error` naming the path, with no rows and no fallback. `#view-dependencies` |
 | `/api/analytics/{sessions,tokens,usage,filters}` | session | `#view-analytics`; all take the shared filter query |
@@ -251,12 +252,13 @@ the Chats rail in the GUI. Conversation ids are `cv_` + 32 hex.
 |---|---|
 | `GET /api/conversations` | list, paged (`cursor`, `limit` ≤ 200) |
 | `POST /api/conversations` | create; body carries the shell, harness and model binding; honors `Idempotency-Key` replay |
-| `GET /api/conversations/{cv}` | the conversation projection (state, process, binding) |
+| `GET /api/conversations/{cv}` | the conversation projection (state, process, binding); it names no worktree or other host directory |
 | `PATCH /api/conversations/{cv}` | close/reopen and operational fields |
 | `GET /api/conversations/{cv}/messages` | message projections |
 | `POST /api/conversations/{cv}/messages` | queue a user turn; durable before dispatch; returns its queue position |
 | `GET /api/conversations/{cv}/transcript?cursor=` | bounded transcript projection with an explicit truncation record |
-| `GET /api/conversations/{cv}/source` | source projection for the chat |
+| `GET /api/conversations/{cv}/source` | source projection for the chat: `path=` an absolute path, or `relative=` a path the server resolves against the chat's own worktree (no `..`, `.`, empty or absolute component; `422 SOURCE_PATH_INVALID`). Either must stay inside the worktree recorded when the chat was created (`403 SOURCE_OUTSIDE_WORKTREE`); if that directory or one above it is now a symlink, every citation is refused rather than followed. A chat recorded at the project root cannot cite into `.sc-worktrees/` with `relative=`, by that name, through a link to it, or where it has moved |
+| `GET /api/conversations/{cv}/file/{relative path}` | a transcript's relative link to a page, image, video or PDF, served from the chat's own stored worktree with the `/api/local-file` gates, types and headers, plus one more: the resolved file must be inside that worktree, so a symlink to another checkout, the project folder or anywhere else is a `404`. A chat whose worktree is the Subfloor directory still cannot reach `.sc-worktrees/`, by that name, through a link to it, or where it has moved. The worktree recorded at creation stays the authority: if it or a directory above it has been replaced by a symlink, every relative file is refused. A page's relative assets resolve to this route and get the same owner check. Path segments are percent-encoded; same validation as `relative=` on `/source`. Another user's chat answers like a missing one (`404 CONVERSATION_NOT_FOUND`). When a `shared/<name>` file is truly missing, the `404` is an HTML page naming `shared/<name>`, with a separate link to the absolute `REPO_ROOT/shared/<name>` only if that copy is a regular file inside the real project `shared/` folder. Nothing is substituted |
 | `POST /api/conversations/{cv}/uploads` | raw image bytes, not JSON — routed before the body parse; extension inferred from content |
 | `POST /api/conversations/{cv}/interruptions` | interrupt or replay the live run |
 | `POST /api/conversations/{cv}/compactions` | ask the chat's harness to compact its stored session now (the compact button); empty body, `Idempotency-Key` required; `202` with the queued request, `409` when the harness has no trigger, the chat has no session, a turn is in flight or a compaction is already pending |
