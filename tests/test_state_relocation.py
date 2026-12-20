@@ -227,6 +227,9 @@ class UpdateRestorePointTests(RelocationFixture):
         for path in reversed(old):
             self.create_database(path, "old")
             os.utime(path, (10, 10))
+            rebuild.db_backup_mod.register_backup(
+                rebuild.managed_history.OwnedCopy.attest(path), self.state.database
+            )
 
         self.assert_cutover(ordinary_backup=True)
         retained = set(self.state.backups.glob("shell_db.preupdate.*.db"))

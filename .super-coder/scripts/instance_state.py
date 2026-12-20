@@ -765,24 +765,24 @@ def active_backup_paths(
     if override is not None:
         if not override.is_absolute():
             override = root / override
-        override = override.resolve()
+        override = override.absolute()
     state = private_state or _bound_private_state(root / ".super-coder")
     if state is not None and active_database_path(
         root / ".super-coder", private_state=state
     ) == state.database:
         return ActiveBackupPaths(
             override=override,
-            home=state.backups.resolve(),
-            local=state.backups.resolve(),
+            home=state.backups.absolute(),
+            local=state.backups.absolute(),
         )
     home = Path(env.get("HOME") or Path.home()).expanduser()
     if not home.is_absolute():
         home = root / home
-    home = home.resolve()
+    home = home.absolute()
     return ActiveBackupPaths(
         override=override,
-        home=(home / "db_backups" / root.name).resolve(),
-        local=(root / ".sc-state" / "db_backups").resolve(),
+        home=(home / "db_backups" / root.name).absolute(),
+        local=(root / ".sc-state" / "db_backups").absolute(),
     )
 
 

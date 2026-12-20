@@ -28,6 +28,7 @@ from __future__ import annotations
 import shutil
 import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -42,6 +43,7 @@ import callable_floor  # noqa: E402
 import db_backup as db_backup_mod  # noqa: E402
 import engine_manifest  # noqa: E402
 import instance_state  # noqa: E402
+import managed_history  # noqa: E402
 import rebuild as rebuild_mod  # noqa: E402  (BACKUP_DIR, backup_db, prune_backups, KEEP_BACKUPS)
 import state_relocation  # noqa: E402
 import update as update_mod  # noqa: E402  (materialize_engine, super_coder_remote, git)
@@ -67,7 +69,7 @@ def backup_current_db() -> None:
     if not DB_PATH.exists():
         return
     target = rebuild_mod.backup_dir()
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     dst = target / f"shell_db.prerollback.{ts}.db"
     rebuild_mod.backup_db(dst)
     rebuild_mod.prune_backups("shell_db.prerollback", target)
@@ -75,11 +77,21 @@ def backup_current_db() -> None:
 
 
 def restore_db(src: Path) -> None:
-    for suffix in ("-wal", "-shm"):
-        p = Path(str(DB_PATH) + suffix)
-        if p.exists():
-            p.unlink()
-    shutil.copy2(src, DB_PATH)
+    # Stage and scrub at the restore clock, even when the backup was fresh
+    # when written. Keep the saved schema floor for the paired engine.
+    entry = managed_history.OwnedCopy.attest(src)
+    with managed_history.staging(DB_PATH) as candidate:
+        with entry.open() as source, candidate.open("xb") as output:
+            shutil.copyfileobj(source, output, length=128 * 1024)
+        with closing(sqlite3.connect(candidate)) as con:
+            con.execute("PRAGMA journal_mode=DELETE")
+            managed_history.scrub(con)
+            con.execute("VACUUM")
+            if con.execute("PRAGMA quick_check").fetchone()[0] != "ok" or con.execute("PRAGMA foreign_key_check").fetchone():
+                raise sqlite3.IntegrityError("rollback candidate failed integrity checks")
+        candidate.chmod(0o600)
+        managed_history.prepare_restore_destination(DB_PATH)
+        managed_history.publish(candidate, DB_PATH, replace=DB_PATH.exists())
     print(f"→ restored DB from {src.name}")
 
 
@@ -282,6 +294,7 @@ def _main_under_lease(argv: list[str]) -> int:
                  "restore point found in "
                  f"{rebuild_mod.backup_dir()} — nothing to roll back to.")
 
+    db_backup_mod.require_restore_owner(src, DB_PATH, REPO_ROOT)
     print("→ rolling back the last update (DB + engine pair-restore)")
     backup_current_db()
     restore_db(src)

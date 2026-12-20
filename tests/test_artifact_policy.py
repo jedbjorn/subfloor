@@ -132,21 +132,21 @@ class ArtifactPolicyTest(unittest.TestCase):
 
     def test_localization_copies_durable_files_once_and_leaves_map_files(self):
         self.write_json(artifact_policy.INSTANCE_CONFIG, {"artifact_mode": "local"})
-        (self.state / "content.sql").write_text("content-v1")
+        (self.state / "content.sql").write_text("-- content-v1\nBEGIN;\nCOMMIT;\n")
         (self.state / "map_content.sql").write_text("map-v1")
         (self.state / "map.config.json").write_text("{}")
         (self.state / "map.db").write_bytes(b"legacy")
 
         copied = artifact_policy.prepare_local_state()
         self.assertEqual(copied, [self.state / "local" / "content.sql"])
-        self.assertEqual((self.state / "local" / "content.sql").read_text(), "content-v1")
+        self.assertEqual((self.state / "local" / "content.sql").read_text(), "-- content-v1\nBEGIN;\nCOMMIT;\n")
         # The removed map's leftovers are neither copied nor deleted.
         self.assertFalse((self.state / "local" / "map").exists())
         self.assertEqual((self.state / "map.db").read_bytes(), b"legacy")
 
-        (self.state / "content.sql").write_text("content-v2")
+        (self.state / "content.sql").write_text("-- content-v2\nBEGIN;\nCOMMIT;\n")
         self.assertEqual(artifact_policy.prepare_local_state(), [])
-        self.assertEqual((self.state / "local" / "content.sql").read_text(), "content-v1")
+        self.assertEqual((self.state / "local" / "content.sql").read_text(), "-- content-v1\nBEGIN;\nCOMMIT;\n")
 
 
 class RenderPathContainmentTest(unittest.TestCase):

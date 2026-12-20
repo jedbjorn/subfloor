@@ -14,14 +14,18 @@ fork offline.
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import sys
 import time
 from collections.abc import Mapping
+from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 import instance_state
+import managed_history
 
 KEEP_BACKUPS = 5
 
@@ -43,6 +47,7 @@ def candidate_dirs(
 
 
 def _probe_writable(directory: Path) -> None:
+    managed_history.safe_directory(directory)
     directory.mkdir(parents=True, exist_ok=True)
     probe = directory / f".sc-write-probe-{os.getpid()}-{time.time_ns()}"
     fd: int | None = None
@@ -62,8 +67,8 @@ def select_backup_dir(
     for candidate in candidate_dirs(repo_root, environ):
         try:
             _probe_writable(candidate)
-        except OSError as exc:
-            failures.append(f"{candidate}: {exc.strerror or exc}")
+        except (OSError, ValueError) as exc:
+            failures.append(f"{candidate}: {exc}")
             continue
         return candidate
     detail = "\n  - ".join(failures)
@@ -88,12 +93,127 @@ def latest_backup(
     matches: list[Path] = []
     for directory in candidate_dirs(repo_root, environ):
         try:
-            matches.extend(directory.glob(pattern))
-        except OSError:
+            managed_history.safe_directory(directory)
+            matches.extend(path for path in directory.glob(pattern)
+                           if not path.is_symlink() and path.is_file())
+        except (OSError, ValueError):
             continue
     if not matches:
         return None
     return max(matches, key=lambda path: (path.stat().st_mtime_ns, path.name))
+
+
+def _receipt(path: Path) -> Path:
+    return path.with_name(path.name + ".sc-owner")
+
+
+def _identity(path: Path) -> dict:
+    info = managed_history.safe_file(path)
+    return {"device": info.st_dev, "inode": info.st_ino,
+            "size": info.st_size, "mtime_ns": info.st_mtime_ns}
+
+
+def _read_receipt(path: Path) -> dict:
+    receipt = _receipt(path)
+    if managed_history.safe_file(receipt).st_size > 4096:
+        raise ValueError("oversized backup receipt")
+    with managed_history.OwnedCopy.attest(receipt).open() as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError("invalid backup receipt")
+    return data
+
+
+def _write_receipt(path: Path, owner: Path, identities: list[dict]) -> None:
+    receipt = _receipt(path)
+    owner_key = str(owner.absolute())
+    if receipt.exists() or receipt.is_symlink():
+        if _read_receipt(path).get("owner") != owner_key:
+            raise ValueError("backup receipt belongs to a different owner")
+    payload = {"owner": owner_key, "identities": identities}
+    with managed_history.staging(receipt) as candidate:
+        candidate.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(candidate, 0o600)
+        managed_history.publish(candidate, receipt, replace=receipt.exists())
+
+
+def register_backup(entry: managed_history.OwnedCopy, owner: Path) -> None:
+    """Record lifecycle provenance from the creator or an attested inventory."""
+    entry.check()
+    _write_receipt(entry.path, owner, [_identity(entry.path)])
+
+
+def registered_backup(path: Path, owner: Path) -> managed_history.OwnedCopy | None:
+    try:
+        data = _read_receipt(path)
+        if data["owner"] != str(owner.absolute()) or _identity(path) not in data["identities"]:
+            return None
+        entry = managed_history.OwnedCopy.attest(path)
+        entry.check()
+        return entry
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def require_restore_owner(path: Path, owner: Path, repo_root: Path) -> managed_history.OwnedCopy:
+    entry = registered_backup(path, owner)
+    if entry is not None:
+        return entry
+    paths = instance_state.active_backup_paths(repo_root)
+    # The canonical instance-owned backup directory is distinct from a
+    # configured shared override or the historical name-keyed home store.
+    if (path.parent.absolute() == paths.local.absolute()
+            and not _receipt(path).exists() and not _receipt(path).is_symlink()):
+        entry = managed_history.OwnedCopy.attest(path)
+        entry.check()
+        return entry
+    raise BackupDestinationError(
+        "restore point ownership is unproved; attest the existing copy through "
+        "the managed backup inventory before restoring"
+    )
+
+
+def prune_owned(directory: Path, prefix: str, owner: Path, keep: int) -> None:
+    if keep < 1:
+        raise ValueError("keep must preserve at least one backup")
+    backups = [path for path in directory.glob(f"{prefix}.*.db")
+               if registered_backup(path, owner) is not None]
+    backups.sort(key=lambda path: (path.stat().st_mtime_ns, path.name))
+    for path in backups[:-keep]:
+        if registered_backup(path, owner) is not None:
+            path.unlink()
+            _receipt(path).unlink(missing_ok=True)
+
+
+def write_backup(src: Path, dst: Path, *, owner: Path | None = None) -> None:
+    """WAL-safe, scrubbed copy, published only after SQLite closes it."""
+    managed_history.safe_file(src)
+    if dst.exists() or dst.is_symlink() or _receipt(dst).exists() or _receipt(dst).is_symlink():
+        raise FileExistsError(f"backup destination already exists: {dst.name}")
+    with managed_history.staging(dst) as candidate:
+        with closing(sqlite3.connect(src.absolute().as_uri() + "?mode=ro", uri=True)) as con:
+            managed_history.copy_connection(con, candidate)
+        # Install the creation receipt before publishing the DB. A crash can
+        # leave a receipt without a file, but cannot leave an unsigned copy.
+        _write_receipt(dst, owner or src, [_identity(candidate)])
+        managed_history.publish(candidate, dst)
+
+
+def maintain_backup(entry: managed_history.OwnedCopy, owner: Path, *, now=None,
+                    dry_run=False, compact=False):
+    """Maintain a single registered or independently attested restore point."""
+    def before_publish(candidate):
+        # Both identities are valid across a crash between receipt and DB
+        # publication. The next successful maintenance compacts the receipt.
+        _write_receipt(entry.path, owner, [_identity(entry.path), _identity(candidate)])
+
+    counts, updated = managed_history.maintain_database(
+        entry, now=now, dry_run=dry_run, compact=compact,
+        before_publish=before_publish,
+    )
+    if not dry_run and (updated != entry or registered_backup(entry.path, owner) is None):
+        register_backup(updated, owner)
+    return counts, updated
 
 
 def backup_database(
@@ -103,22 +223,16 @@ def backup_database(
     *,
     keep: int = KEEP_BACKUPS,
 ) -> Path | None:
-    """Create a WAL-safe SQLite online backup and prune old same-prefix files."""
+    """Create a WAL-safe SQLite online backup and prune owned same-prefix files."""
     if not src.exists():
         return None
+    if not prefix or not prefix.isascii() or not prefix.replace("-", "").isalnum():
+        raise ValueError("invalid backup prefix")
     _probe_writable(directory)
-    stamp = time.strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     dst = directory / f"shell_db.{prefix}.{stamp}.db"
-    src_con = sqlite3.connect(src)
-    dst_con = sqlite3.connect(dst)
-    try:
-        with dst_con:
-            src_con.backup(dst_con)
-    finally:
-        dst_con.close()
-        src_con.close()
-    for old in sorted(directory.glob(f"shell_db.{prefix}.*.db"))[:-keep]:
-        old.unlink(missing_ok=True)
+    write_backup(src, dst)
+    prune_owned(directory, f"shell_db.{prefix}", src, keep)
     return dst
 
 
@@ -145,7 +259,7 @@ def main(argv: list[str]) -> int:
             else:
                 print(f"→ DB backed up -> {result}")
             return 0
-    except (BackupDestinationError, instance_state.InstanceStateError, OSError, sqlite3.Error) as exc:
+    except (BackupDestinationError, instance_state.InstanceStateError, OSError, sqlite3.Error, ValueError) as exc:
         print(f"backup: {exc}", file=sys.stderr)
         return 1
     print("db_backup.py: invalid arguments", file=sys.stderr)

@@ -135,6 +135,21 @@ def prepare_local_state() -> list[Path]:
         (STATE_DIR / "skills_retired.json", LOCAL_DIR / "skills_retired.json"),
     ]
     for source, destination in pairs:
+        if source == STATE_DIR / "content.sql":
+            # The historical generated source may be a separate restore
+            # point. Do not follow links when adopting it into private state.
+            import managed_history
+
+            managed_history.safe_directory(source.parent)
+            managed_history.safe_directory(destination.parent)
+            if source.is_symlink() or destination.is_symlink():
+                raise ArtifactPolicyError("linked snapshot path")
+            if source.exists() and not destination.exists() and source != destination:
+                from snapshot import copy_generated_snapshot
+
+                copy_generated_snapshot(source, destination)
+                copied.append(destination)
+            continue
         if _copy_file_once(source, destination):
             copied.append(destination)
     return copied
