@@ -380,16 +380,31 @@ def safe_file(path: Path):
 
 
 @contextmanager
-def copy_lock(path: Path, *, blocking=True):
+def copy_lock(path: Path, *, blocking=True, legacy_content_lock=False):
     """Use one safe advisory lock for operations on a managed destination."""
     safe_directory(path.parent)
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         info = os.fstat(fd)
+        mode = stat.S_IMODE(info.st_mode)
+        # The former content lock used open('a+'), so a normal group-sharing
+        # umask could leave 0664 (or 0660). Only that established lock may
+        # be tightened, and only after acquiring its original inode's lock.
+        upgrade = legacy_content_lock and path.name == ".content-write.lock" and mode in {0o660, 0o664}
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_nlink != 1 or info.st_mode & 0o022):
+                or info.st_nlink != 1 or mode & 0o022 and not upgrade):
             raise ValueError("unsafe managed copy lock")
         flock(fd, LOCK_EX | (0 if blocking else LOCK_NB))
+        current = os.fstat(fd)
+        named = path.lstat()
+        mode = stat.S_IMODE(current.st_mode)
+        upgrade = legacy_content_lock and path.name == ".content-write.lock" and mode in {0o660, 0o664}
+        if (not stat.S_ISREG(current.st_mode) or current.st_uid != os.getuid()
+                or current.st_nlink != 1 or (current.st_dev, current.st_ino) != (named.st_dev, named.st_ino)
+                or mode & 0o022 and not upgrade):
+            raise ValueError("managed copy lock identity changed")
+        if upgrade:
+            os.fchmod(fd, 0o600)
         yield
     finally:
         os.close(fd)

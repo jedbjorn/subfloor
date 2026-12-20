@@ -106,7 +106,7 @@ def content_write_lock(*, repo_root=None, blocking=True):
 
     path = instance_state.active_snapshot_lock_path(repo_root or REPO_ROOT)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with copy_lock(path, blocking=blocking):
+    with copy_lock(path, blocking=blocking, legacy_content_lock=True):
         yield
 
 

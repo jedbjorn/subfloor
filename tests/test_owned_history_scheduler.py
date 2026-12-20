@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -12,6 +13,7 @@ import tracemalloc
 import unittest
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from fcntl import LOCK_EX, flock
 from pathlib import Path
 from unittest import mock
 
@@ -525,6 +527,60 @@ class ScheduledHistoryTest(unittest.TestCase):
                 self.assertFalse(any(counts.values()))
                 self.assertEqual(same, updated)
                 self.assertEqual(db_backup._receipt(legacy).read_bytes(), receipt)
+
+    def test_original_content_lock_upgrade_preserves_inode_and_ownership(self):
+        run(self.con, self.engine, 1)
+        self._snapshot(self.state.snapshot)
+        lock = self.state.snapshot_lock
+        old_umask = os.umask(0o002)
+        try:
+            with lock.open("a+") as original:
+                flock(original.fileno(), LOCK_EX)
+                self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o664)
+                inode = lock.stat().st_ino
+                with self.assertRaises(BlockingIOError):
+                    with artifact_policy.content_write_lock(repo_root=self.repo, blocking=False):
+                        self.fail("original lock must exclude the new owner")
+                self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o664)
+        finally:
+            os.umask(old_umask)
+        with artifact_policy.content_write_lock(repo_root=self.repo):
+            self.assertEqual(lock.stat().st_ino, inode)
+            self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+        scheduler = owned_history_scheduler.OwnedHistoryScheduler(self.database, self.repo, threading.Event())
+        self.addCleanup(scheduler.close)
+        self.assertTrue(scheduler._maintain("snapshot", self.state.snapshot, self.state.backups, NOW))
+        with closing(sqlite3.connect(":memory:")) as restored:
+            apply_schema(restored)
+            snapshot.load_generated_snapshot(restored, self.state.snapshot)
+            expired(restored, 1)
+        # Other lock types stay strict, and links or foreign ownership may
+        # never be repaired merely because the name is the content lock.
+        unrelated = self.state.root / "unrelated.lock"
+        unrelated.write_text("fixture")
+        unrelated.chmod(0o664)
+        with self.assertRaises(ValueError):
+            with managed_history.copy_lock(unrelated, legacy_content_lock=True):
+                self.fail("unrelated lock must not be upgraded")
+        lock.chmod(0o664)
+        with mock.patch.object(managed_history.os, "getuid", return_value=os.getuid() + 1):
+            with self.assertRaises(ValueError):
+                with artifact_policy.content_write_lock(repo_root=self.repo):
+                    self.fail("foreign owner must not be upgraded")
+        alias = self.state.root / "hardlink"
+        os.link(lock, alias)
+        with self.assertRaises(ValueError):
+            with artifact_policy.content_write_lock(repo_root=self.repo):
+                self.fail("hardlinked lock must not be upgraded")
+        self.assertEqual(stat.S_IMODE(alias.stat().st_mode), 0o664)
+        alias.unlink()
+        lock.unlink()
+        lock.symlink_to(unrelated)
+        with self.assertRaises(OSError):
+            with artifact_policy.content_write_lock(repo_root=self.repo):
+                self.fail("symlinked lock must not be upgraded")
+        self.assertEqual(stat.S_IMODE(unrelated.stat().st_mode), 0o664)
+        self.assertEqual(unrelated.read_text(), "fixture")
 
     def test_copy_lock_contention_and_bounded_streaming(self):
         # 12 MiB of expired payload, kept on disk and streamed by the actual
