@@ -2,6 +2,7 @@
 """Shared and native contract tests for Feature #24 conversation adapters."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -15,6 +16,7 @@ import threading
 import tracemalloc
 import unittest
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -3632,6 +3634,223 @@ class ConversationAdapterTest(unittest.TestCase):
         self.assertEqual(list(root.parent.glob(".sc-kimi-discovery-*")), [])
         with self.assertRaisesRegex(AdapterError, "session ref is ambiguous"):
             adapter.resume(turn.session_ref, self.context, "another prompt")
+
+    def test_kimi_incomplete_snapshot_never_binds_existing_prompt(self) -> None:
+        adapter, runner = self.build("kimi")
+        old_ref = runner.session_ref()
+        target, _ = runner.write_session(
+            runner.sessions_root, old_ref, self.root, "repeat", prompt_time=1000,
+            directory="wd_test_0",
+        )
+        runner.queue(write_identity=False)
+        scandir = os.scandir
+        failed = False
+
+        def fail_once(path):
+            nonlocal failed
+            if path == str(target.parent) and not failed:
+                failed = True
+                raise PermissionError("pre-launch bucket scan failed")
+            return scandir(path)
+
+        with (
+            mock.patch.object(kimi_adapter.os, "scandir", side_effect=fail_once),
+            self.assertRaisesRegex(AdapterError, "pre-launch bucket scan failed"),
+        ):
+            adapter.start(self.context, "repeat")
+        self.assertTrue(failed)
+        self.assertEqual(runner.calls, [])
+        self.assertEqual(runner.processes, [])
+
+    def test_kimi_partial_snapshot_closes_scan_and_spilled_index(self) -> None:
+        adapter, runner = self.build("kimi")
+        root = runner.sessions_root
+        target, _ = runner.write_session(root, runner.session_ref(), self.root, "repeat", prompt_time=1)
+        scandir = os.scandir
+        closed = False
+
+        @contextmanager
+        def partial_scan():
+            nonlocal closed
+            with scandir(target.parent) as entries:
+                def interrupted():
+                    yield next(entries)
+                    raise OSError(errno.EIO, "pre-launch scan interrupted")
+
+                try:
+                    yield interrupted()
+                finally:
+                    closed = True
+
+        def fail_bucket(path):
+            return partial_scan() if path == str(target.parent) else scandir(path)
+
+        with (
+            mock.patch.object(kimi_adapter.os, "scandir", side_effect=fail_bucket),
+            mock.patch.object(kimi_adapter._SessionSnapshot, "MEMORY_PATHS", 0),
+            self.assertRaisesRegex(AdapterError, "pre-launch scan interrupted"),
+        ):
+            adapter.start(self.context, "repeat")
+        self.assertTrue(closed)
+        self.assertEqual(runner.calls, [])
+        self.assertEqual(list(root.parent.glob(".sc-kimi-discovery-*")), [])
+
+    def test_kimi_partial_poll_discards_match_and_retries_complete_scan(self) -> None:
+        for ambiguous, persistent in ((False, False), (True, False), (True, True)):
+            with self.subTest(ambiguous=ambiguous, persistent=persistent):
+                adapter, runner = self.build("kimi")
+                root = runner.sessions_root
+                runner.queue(candidate_worktrees=[self.root] * (2 if ambiguous else 1))
+                scandir = os.scandir
+                failures = 0
+                closed = 0
+
+                @contextmanager
+                def partial_scan(path):
+                    nonlocal closed
+                    with scandir(path) as entries:
+                        def interrupted():
+                            yield next(entries)
+                            raise PermissionError("partial poll scan failed")
+
+                        try:
+                            yield interrupted()
+                        finally:
+                            closed += 1
+
+                def fail_poll(path):
+                    nonlocal failures
+                    if path == str(root) and runner.calls and (persistent or not failures):
+                        failures += 1
+                        return partial_scan(path)
+                    return scandir(path)
+
+                with mock.patch.object(kimi_adapter.os, "scandir", side_effect=fail_poll):
+                    if ambiguous:
+                        detail = "partial poll scan failed" if persistent else "multiple new Kimi sessions"
+                        with self.assertRaisesRegex(AdapterError, detail):
+                            adapter.start(self.context, "repeat")
+                        self.assertTrue(runner.processes[-1].terminated)
+                        self.assertTrue(runner.processes[-1].waited)
+                    else:
+                        turn = adapter.start(self.context, "repeat")
+                        self.assertEqual(turn.session_ref, runner.processes[-1].cancel_wire.parents[2].name)
+                        self.assertIsNone(turn.opaque.poll())
+                self.assertGreaterEqual(failures, 1)
+                self.assertEqual(closed, failures)
+
+    def test_kimi_initial_missing_root_is_allowed_but_interrupted_scan_is_not(self) -> None:
+        adapter, runner = self.build("kimi")
+        root = runner.sessions_root
+        self.assertFalse(root.exists())
+        turn = adapter.start(self.context, "first")
+        self.assertTrue(adapter.inspect(turn.session_ref, self.context).exists)
+        scandir = os.scandir
+        bucket = Path(turn.metadata["session_path"]).parent
+
+        for failed_path in (root, bucket):
+            with self.subTest(path=failed_path):
+                def interrupted(path):
+                    if path == str(failed_path):
+                        raise FileNotFoundError("interrupted existing directory lookup")
+                    return scandir(path)
+
+                with (
+                    mock.patch.object(kimi_adapter.os, "scandir", side_effect=interrupted),
+                    self.assertRaisesRegex(AdapterError, "interrupted existing directory lookup"),
+                ):
+                    adapter.start(self.context, "first")
+        self.assertEqual(len(runner.calls), 1)
+
+    def test_kimi_inspection_and_resume_reject_incomplete_lookup(self) -> None:
+        adapter, runner = self.build("kimi")
+        root = runner.sessions_root
+        ref = runner.session_ref()
+        runner.write_session(root, ref, self.root, "first", prompt_time=1, directory="wd_first")
+        runner.write_session(root, ref, self.root, "first", prompt_time=1, directory="wd_second")
+        scandir = os.scandir
+        closed = 0
+
+        @contextmanager
+        def partial_scan():
+            nonlocal closed
+            with scandir(root) as entries:
+                def interrupted():
+                    yield next(entries)
+                    raise PermissionError("partial lookup scan failed")
+
+                try:
+                    yield interrupted()
+                finally:
+                    closed += 1
+
+        def fail_root(path):
+            return partial_scan() if path == str(root) else scandir(path)
+
+        for operation in (lambda: adapter.inspect(ref, self.context),
+                          lambda: adapter.resume(ref, self.context, "next")):
+            with (
+                mock.patch.object(kimi_adapter.os, "scandir", side_effect=fail_root),
+                self.assertRaisesRegex(AdapterError, "cannot search Kimi session store"),
+            ):
+                operation()
+            with self.assertRaisesRegex(AdapterError, "session ref is ambiguous"):
+                operation()
+            original_stat = Path.stat
+
+            for failure in (PermissionError("candidate permission failure"),
+                            FileNotFoundError("interrupted candidate stat")):
+                def fail_candidate(path, *args, **kwargs):
+                    if path == root / "wd_second" / ref and kwargs.get("follow_symlinks", True):
+                        raise failure
+                    return original_stat(path, *args, **kwargs)
+
+                with (
+                    mock.patch.object(Path, "stat", fail_candidate),
+                    self.assertRaisesRegex(AdapterError, "cannot search Kimi session store"),
+                ):
+                    operation()
+        self.assertEqual(closed, 2)
+        self.assertEqual(runner.calls, [])
+
+    def test_kimi_unavailable_alias_is_an_incomplete_scan(self) -> None:
+        adapter, runner = self.build("kimi")
+        root = runner.sessions_root
+        root.mkdir(parents=True)
+        (root / "wd_unavailable").symlink_to(self.root / "missing-bucket", target_is_directory=True)
+        with self.assertRaisesRegex(AdapterError, "cannot snapshot Kimi session store"):
+            adapter.start(self.context, "repeat")
+        self.assertEqual(runner.calls, [])
+
+    def test_kimi_read_only_parent_uses_private_sessions_scratch(self) -> None:
+        for writable in (True, False):
+            with self.subTest(writable=writable):
+                adapter, runner = self.build("kimi")
+                root = runner.sessions_root
+                old_ref = runner.session_ref()
+                runner.write_session(root, old_ref, self.root, "repeat", prompt_time=1)
+                temporary_directory = tempfile.TemporaryDirectory
+                attempted = []
+
+                def create_scratch(*args, **kwargs):
+                    attempted.append(kwargs["dir"])
+                    if kwargs["dir"] == root.parent or not writable:
+                        raise OSError(errno.EROFS, "read-only scratch volume")
+                    return temporary_directory(*args, **kwargs)
+
+                with (
+                    mock.patch.object(kimi_adapter._SessionSnapshot, "MEMORY_PATHS", 0),
+                    mock.patch.object(kimi_adapter.tempfile, "TemporaryDirectory", side_effect=create_scratch),
+                ):
+                    if writable:
+                        turn = adapter.start(self.context, "repeat")
+                        self.assertNotEqual(turn.session_ref, old_ref)
+                    else:
+                        with self.assertRaisesRegex(AdapterError, "read-only scratch volume"):
+                            adapter.start(self.context, "repeat")
+                        self.assertEqual(runner.calls, [])
+                self.assertEqual(attempted, [root.parent, root])
+                self.assertEqual(list(root.glob(".sc-kimi-discovery-*")), [])
 
     def test_kimi_discovery_spill_reaps_ambiguous_noncanonical_sessions(self) -> None:
         adapter, runner = self.build("kimi")

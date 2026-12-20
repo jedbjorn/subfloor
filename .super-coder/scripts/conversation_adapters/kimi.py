@@ -2,12 +2,14 @@
 """Kimi process-per-turn conversation adapter."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import queue
 import re
 import signal
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -297,7 +299,9 @@ class _SessionSnapshot:
                 scratch = self.stack.enter_context(tempfile.TemporaryDirectory(
                     prefix=".sc-kimi-discovery-", dir=self.root.parent,
                 ))
-            except PermissionError:
+            except OSError as exc:
+                if not isinstance(exc, PermissionError) and exc.errno != errno.EROFS:
+                    raise
                 # The sessions directory can be writable even if its parent
                 # is read-only. Keep the index outside the wd_* namespace.
                 scratch = self.stack.enter_context(tempfile.TemporaryDirectory(
@@ -488,33 +492,48 @@ class KimiAdapter(ConversationAdapter):
         return command
 
     @staticmethod
-    def _directory_entries(root: str, prefix: str) -> Iterator[os.DirEntry[str]]:
+    def _directory_entries(
+        root: str, prefix: str, *, allow_missing: bool = False,
+    ) -> Iterator[os.DirEntry[str]]:
         try:
-            with os.scandir(root) as entries:
-                for entry in entries:
-                    if not entry.name.startswith(prefix):
-                        continue
-                    try:
-                        if entry.is_dir():
-                            yield entry
-                    except OSError:
-                        continue
-        except OSError:
-            return
+            scan = os.scandir(root)
+        except FileNotFoundError:
+            if allow_missing:
+                # A first launch may have no sessions root. An interrupted
+                # scan of a root that exists is still an incomplete scan.
+                try:
+                    os.stat(root)
+                except FileNotFoundError:
+                    return
+            raise
+        with scan as entries:
+            for entry in entries:
+                if not entry.name.startswith(prefix):
+                    continue
+                # The ordinary directory fast path uses dirent type data.
+                # is_dir() can suppress ENOENT for an entry that vanished or
+                # a symlink whose target is unavailable. Explicitly stat
+                # these entries so they cannot silently disappear from a
+                # supposedly complete enumeration.
+                if entry.is_dir(follow_symlinks=False) or stat.S_ISDIR(entry.stat().st_mode):
+                    yield entry
 
     @classmethod
     def _session_dirs(cls, root: Path) -> Iterator[tuple[str, str]]:
         # The workspace slug is only a hint. Legacy and aliased buckets can
         # contain sessions for the same cwd. Enumerate every bucket on each
         # pass: directory timestamps alone cannot prove membership unchanged.
-        for bucket in cls._directory_entries(os.path.realpath(root), "wd_"):
-            parent = (os.path.realpath(bucket.path) if bucket.is_symlink()
-                      else bucket.path)
-            for entry in cls._directory_entries(parent, "session_"):
-                if entry.is_symlink():
-                    yield os.path.split(os.path.realpath(entry.path))
-                else:
-                    yield parent, entry.name
+        canonical_root = os.path.realpath(root, strict=os.path.ALLOW_MISSING)
+        with closing(cls._directory_entries(canonical_root, "wd_", allow_missing=True)) as buckets:
+            for bucket in buckets:
+                parent = (os.path.realpath(bucket.path, strict=True) if bucket.is_symlink()
+                          else bucket.path)
+                with closing(cls._directory_entries(parent, "session_")) as entries:
+                    for entry in entries:
+                        if entry.is_symlink():
+                            yield os.path.split(os.path.realpath(entry.path, strict=True))
+                        else:
+                            yield parent, entry.name
 
     @staticmethod
     def _state_worktree(session_dir: Path) -> Path:
@@ -744,38 +763,50 @@ class KimiAdapter(ConversationAdapter):
         last_store_error: AdapterError | None = None
         while True:
             match: tuple[Path, int, int] | None = None
-            for parent, name in self._session_dirs(root):
-                if existing.contains(parent, name) or not SESSION_REF.fullmatch(name):
-                    continue
-                session_dir = Path(parent) / name
-                try:
-                    stored_worktree = self._state_worktree(session_dir)
-                except AdapterError as exc:
-                    last_store_error = exc
-                    continue
-                if stored_worktree != worktree:
-                    continue
-                wire = self._wire_path(session_dir)
-                try:
-                    prompts = self._matching_prompts(
-                        wire,
-                        message,
-                        start_offset=0,
-                        known_markers=set(),
-                    )
-                except AdapterError as exc:
-                    last_store_error = exc
-                    continue
-                for prompt_time, offset in prompts:
-                    candidate = (session_dir, prompt_time, offset)
-                    # Several directory aliases can resolve to the same
-                    # session. Distinct markers still fail closed.
-                    if match is not None and candidate != match:
-                        raise AdapterError(
-                            "HARNESS_SESSION_DISCOVERY_FAILED",
-                            "multiple new Kimi sessions matched the dispatched prompt",
-                        )
-                    match = candidate
+            try:
+                with closing(self._session_dirs(root)) as sessions:
+                    for parent, name in sessions:
+                        if existing.contains(parent, name) or not SESSION_REF.fullmatch(name):
+                            continue
+                        session_dir = Path(parent) / name
+                        try:
+                            stored_worktree = self._state_worktree(session_dir)
+                        except AdapterError as exc:
+                            last_store_error = exc
+                            continue
+                        if stored_worktree != worktree:
+                            continue
+                        wire = self._wire_path(session_dir)
+                        try:
+                            prompts = self._matching_prompts(
+                                wire,
+                                message,
+                                start_offset=0,
+                                known_markers=set(),
+                            )
+                        except AdapterError as exc:
+                            last_store_error = exc
+                            continue
+                        for prompt_time, offset in prompts:
+                            candidate = (session_dir, prompt_time, offset)
+                            # Several aliases can resolve to the same session.
+                            # Distinct markers still fail closed.
+                            if match is not None and candidate != match:
+                                raise AdapterError(
+                                    "HARNESS_SESSION_DISCOVERY_FAILED",
+                                    "multiple new Kimi sessions matched the dispatched prompt",
+                                )
+                            match = candidate
+            except OSError as exc:
+                # A partially enumerated store cannot establish uniqueness.
+                # Discard evidence from this pass and retry within the usual
+                # identity deadline, keeping the complete pre-launch snapshot.
+                match = None
+                last_store_error = AdapterError(
+                    "HARNESS_SESSION_DISCOVERY_FAILED",
+                    f"cannot scan Kimi session store: {exc}",
+                    retryable=True,
+                )
             if match is not None:
                 return match
             poll = getattr(process, "poll", None)
@@ -807,24 +838,42 @@ class KimiAdapter(ConversationAdapter):
         root: Path,
         session_ref: str,
     ) -> Path | None:
+        match: Path | None = None
         try:
-            matches = [
-                path.resolve()
-                for path in root.glob(f"wd_*/{session_ref}")
-                if path.is_dir()
-            ]
+            canonical_root = os.path.realpath(root, strict=os.path.ALLOW_MISSING)
+            with closing(self._directory_entries(canonical_root, "wd_", allow_missing=True)) as buckets:
+                for bucket in buckets:
+                    path = Path(bucket.path) / session_ref
+                    try:
+                        mode = path.stat().st_mode
+                    except FileNotFoundError:
+                        # A missing ref is ordinary only if the bucket itself
+                        # is still available and the entry really is absent.
+                        # A dangling alias or interrupted lookup is uncertain.
+                        try:
+                            path.lstat()
+                        except FileNotFoundError:
+                            pass
+                        else:
+                            raise
+                        if not stat.S_ISDIR(os.stat(bucket.path).st_mode):
+                            raise NotADirectoryError(bucket.path)
+                        continue
+                    if not stat.S_ISDIR(mode):
+                        continue
+                    if match is not None:
+                        raise AdapterError(
+                            "HARNESS_SESSION_INSPECTION_FAILED",
+                            f"Kimi session ref is ambiguous: {session_ref}",
+                        )
+                    match = path.resolve(strict=True)
         except OSError as exc:
             raise AdapterError(
                 "HARNESS_SESSION_INSPECTION_FAILED",
                 f"cannot search Kimi session store: {root}",
                 retryable=True,
             ) from exc
-        if len(matches) > 1:
-            raise AdapterError(
-                "HARNESS_SESSION_INSPECTION_FAILED",
-                f"Kimi session ref is ambiguous: {session_ref}",
-            )
-        return matches[0] if matches else None
+        return match
 
     def _discover_resume(
         self,
@@ -941,8 +990,9 @@ class KimiAdapter(ConversationAdapter):
             try:
                 existing = _SessionSnapshot(root, stack)
                 try:
-                    for parent, name in self._session_dirs(root):
-                        existing.add(parent, name)
+                    with closing(self._session_dirs(root)) as sessions:
+                        for parent, name in sessions:
+                            existing.add(parent, name)
                 except (OSError, sqlite3.Error) as exc:
                     raise AdapterError(
                         "HARNESS_SESSION_DISCOVERY_FAILED",
