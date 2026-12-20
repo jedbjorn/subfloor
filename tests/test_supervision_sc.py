@@ -43,6 +43,8 @@ class SupervisionFixture:
             "artifact_policy.py",
             "callable_floor.py",
             "db_backup.py",
+            "managed_history.py",
+            "conversation_retention.py",
             "cli_entry.py",
             "docker_cache.py",
             "engine_manifest.py",

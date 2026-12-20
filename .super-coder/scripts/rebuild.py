@@ -56,8 +56,10 @@ def bind_state_targets(*, database: Path, snapshot: Path) -> None:
     SNAPSHOT = Path(snapshot)
 
 
-def latest_preupdate_backup(repo_root: Path) -> Path | None:
-    return db_backup_mod.latest_backup(repo_root, "shell_db.preupdate.*.db")
+def latest_preupdate_backup(repo_root: Path, *, owner: Path | None = None) -> Path | None:
+    return db_backup_mod.latest_backup(
+        repo_root, "shell_db.preupdate.*.db", owner=DB_PATH if owner is None else owner
+    )
 
 
 class PreupdateBackupMismatch(state_relocation.RelocationError):
@@ -87,7 +89,7 @@ def _promote_legacy_update_restore_point(target: Path) -> None:
         return
     if latest_preupdate_backup(REPO_ROOT):
         return
-    legacy = db_backup_mod.latest_backup(REPO_ROOT, "shell_db.prerebuild.*.db")
+    legacy = db_backup_mod.latest_backup(REPO_ROOT, "shell_db.prerebuild.*.db", owner=DB_PATH)
     if legacy is None:
         return
     promoted_name = legacy.name.replace(

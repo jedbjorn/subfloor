@@ -57,10 +57,10 @@ BACKUP_DIR = rebuild_mod.BACKUP_DIR
 
 
 def latest_db_restore_point() -> Path | None:
-    paired = rebuild_mod.latest_preupdate_backup(REPO_ROOT)
+    paired = rebuild_mod.latest_preupdate_backup(REPO_ROOT, owner=DB_PATH)
     if paired is not None:
         return paired
-    return db_backup_mod.latest_backup(REPO_ROOT, "shell_db.prerebuild.*.db")
+    return db_backup_mod.latest_backup(REPO_ROOT, "shell_db.prerebuild.*.db", owner=DB_PATH)
 
 
 def backup_current_db() -> None:
@@ -76,10 +76,12 @@ def backup_current_db() -> None:
     print(f"→ backed up current DB -> {dst}")
 
 
-def restore_db(src: Path) -> None:
+def restore_db(src: Path, *, ownership: managed_history.OwnedCopy | None = None) -> None:
     # Stage and scrub at the restore clock, even when the backup was fresh
     # when written. Keep the saved schema floor for the paired engine.
-    entry = managed_history.OwnedCopy.attest(src)
+    entry = ownership or managed_history.OwnedCopy.attest(src)
+    if entry.path != src.absolute():
+        raise ValueError("restore ownership does not match the selected point")
     with managed_history.staging(DB_PATH) as candidate:
         with entry.open() as source, candidate.open("xb") as output:
             shutil.copyfileobj(source, output, length=128 * 1024)
@@ -294,10 +296,10 @@ def _main_under_lease(argv: list[str]) -> int:
                  "restore point found in "
                  f"{rebuild_mod.backup_dir()} — nothing to roll back to.")
 
-    db_backup_mod.require_restore_owner(src, DB_PATH, REPO_ROOT)
+    entry = db_backup_mod.require_restore_owner(src, DB_PATH, REPO_ROOT)
     print("→ rolling back the last update (DB + engine pair-restore)")
     backup_current_db()
-    restore_db(src)
+    restore_db(src, ownership=entry)
 
     if prev_sha:
         reconstruct_legacy_if_required(prev_sha, lease_held=True)

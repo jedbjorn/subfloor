@@ -109,9 +109,12 @@ operator inspection. Do not blindly delete unrecognized staging paths.
 
 ## Coverage and integration limits
 
-The existing restore selector still orders preupdate/legacy prerebuild points
-by their saved mtime. Shared-directory legacy backups have no reliable owner
-metadata. Register them only after independent creation/relocation records or
+The restore selector orders preupdate/legacy prerebuild points by their saved
+mtime, excluding only independently registered foreign files in shared
+locations. Unknown, linked, damaged or missing receipt-backed candidates remain
+in the ranking. The receipt's original mtime prevents a backdated damaged
+point from silently falling behind an older restore point. Shared-directory
+legacy backups have no reliable owner metadata. Register them only after independent creation/relocation records or
 operator inventory establish provenance. An ambiguous selected restore point
 fails closed until the existing owner registers it. A dedicated canonical
 instance backup directory can still select its own unregistered legacy point.

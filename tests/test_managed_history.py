@@ -414,3 +414,155 @@ def test_relocation_backup_retains_verified_restore_floor(tmp_path):
     receipt = {"backup": str(backup), "database": original, "backup_database": scrubbed}
     assert state_relocation._recovered_backup(state, receipt) == backup
     assert db_backup.registered_backup(backup, state.database) is not None
+
+
+def _registered_point(source, path, stamp):
+    db_backup.write_backup(source, path)
+    os.utime(path, ns=(stamp, stamp))
+    db_backup.register_backup(managed_history.OwnedCopy.attest(path), source)
+    return path
+
+
+@pytest.mark.parametrize("prefix", ["preupdate", "prerebuild"])
+def test_rollback_ranks_only_nonforeign_restore_points(tmp_path, prefix):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    a, b = repo / "a.db", repo / "b.db"
+    for path, value in ((a, "A"), (b, "B")):
+        with sqlite3.connect(path) as con:
+            con.execute("CREATE TABLE durable(value)")
+            con.execute("INSERT INTO durable VALUES (?)", (value,))
+    own = _registered_point(a, shared / f"shell_db.{prefix}.a.db", 100)
+    foreign = _registered_point(b, shared / f"shell_db.{prefix}.b.db", 200)
+    # A foreign paired backup must not suppress the legacy fallback either.
+    if prefix == "prerebuild":
+        _registered_point(b, shared / "shell_db.preupdate.b.db", 300)
+    with mock.patch.multiple(rollback, REPO_ROOT=repo, DB_PATH=a), mock.patch.dict(
+        os.environ, {"SC_DB_BACKUP_DIR": str(shared), "HOME": str(tmp_path / "home")}
+    ):
+        assert rollback.latest_db_restore_point() == own
+        entry = db_backup.require_restore_owner(own, a, repo)
+        assert entry.path == own
+        with mock.patch.multiple(rollback.rebuild_mod, REPO_ROOT=repo, DB_PATH=a):
+            if prefix == "preupdate":
+                rollback.rebuild_mod._require_preupdate_backup(own)
+        rollback.restore_db(own, ownership=entry)
+        with sqlite3.connect(a) as con:
+            assert con.execute("SELECT value FROM durable").fetchone()[0] == "A"
+    assert own.stat().st_mtime_ns == 100
+    assert foreign.stat().st_mtime_ns == 200
+
+
+@pytest.mark.parametrize("damage", ["missing", "backdated", "unproved", "linked", "bad-receipt-backdated"])
+def test_invalid_newest_pair_does_not_fall_back(tmp_path, damage):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    source = repo / "a.db"
+    with sqlite3.connect(source) as con:
+        con.execute("CREATE TABLE durable(value)")
+    older = _registered_point(source, shared / "shell_db.preupdate.older.db", 100)
+    legacy = _registered_point(source, shared / "shell_db.prerebuild.legacy.db", 150)
+    newest = shared / "shell_db.preupdate.newest.db"
+    if damage == "unproved":
+        newest.write_bytes(b"unproved")
+        os.utime(newest, ns=(300, 300))
+    else:
+        _registered_point(source, newest, 300)
+        if damage == "missing":
+            newest.unlink()
+        elif damage in {"backdated", "bad-receipt-backdated"}:
+            newest.write_bytes(b"invalid")
+            os.utime(newest, ns=(1, 1))
+            if damage == "bad-receipt-backdated":
+                newest.with_name(newest.name + ".sc-owner").write_text("invalid receipt")
+        else:
+            newest.unlink()
+            newest.symlink_to(older)
+    with mock.patch.multiple(rollback, REPO_ROOT=repo, DB_PATH=source), mock.patch.dict(
+        os.environ, {"SC_DB_BACKUP_DIR": str(shared), "HOME": str(tmp_path / "home")}
+    ):
+        assert rollback.latest_db_restore_point() == newest
+        with pytest.raises(db_backup.BackupDestinationError):
+            db_backup.require_restore_owner(newest, source, repo)
+    assert older.stat().st_mtime_ns == 100
+    assert legacy.stat().st_mtime_ns == 150
+
+
+def test_legacy_skill_snapshot_literal_forms_remain_restricted(tmp_path):
+    path = tmp_path / "legacy.sql"
+    database = tmp_path / "candidate.db"
+    with sqlite3.connect(database) as con:
+        con.execute("CREATE TABLE skills (skill_id INTEGER PRIMARY KEY, name TEXT UNIQUE, description TEXT, common INTEGER)")
+        con.execute("CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT)")
+        con.execute("CREATE TABLE shell_skills (shell_id INTEGER, skill_id INTEGER)")
+        path.write_text("BEGIN;\nINSERT OR IGNORE INTO users (user_id, username) VALUES (1,'one'), (2,'two');\n"
+                        "INSERT INTO skills (name, description, common) VALUES ('old','new',1) "
+                        "ON CONFLICT(name) DO UPDATE SET description='literal, value; safe', common=0;\n"
+                        "INSERT OR IGNORE INTO shell_skills (shell_id, skill_id) SELECT 1, skill_id FROM skills WHERE name='old';\nCOMMIT;\n")
+        snapshot.load_generated_snapshot(con, path)
+        snapshot.load_generated_snapshot(con, path)
+        assert con.execute("SELECT description, common FROM skills").fetchone() == ("literal, value; safe", 0)
+        assert con.execute("SELECT count(*) FROM users").fetchone()[0] == 2
+        for unsafe in (
+            "INSERT INTO skills (name, description, common) VALUES ('old','new',1) ON CONFLICT(name) DO UPDATE SET description=(SELECT username FROM users);",
+            "INSERT OR IGNORE INTO users (user_id, username) VALUES (3,random());",
+            "INSERT OR IGNORE INTO shell_skills (shell_id, skill_id) SELECT 1, skill_id FROM skills WHERE name='old' OR 1=1;",
+        ):
+            path.write_text(unsafe)
+            with pytest.raises(ValueError):
+                snapshot.load_generated_snapshot(con, path)
+        assert con.execute("SELECT count(*) FROM users").fetchone()[0] == 2
+
+
+def test_invalid_foreign_receipt_cannot_exclude_newest_candidate(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    a, b = repo / "a.db", repo / "b.db"
+    for path in (a, b):
+        with closing(sqlite3.connect(path)) as con:
+            con.execute("CREATE TABLE durable(value)")
+    _registered_point(a, shared / "shell_db.preupdate.a.db", 100)
+    foreign = _registered_point(b, shared / "shell_db.preupdate.b.db", 200)
+    receipt = foreign.with_name(foreign.name + ".sc-owner")
+    data = json.loads(receipt.read_text())
+    data["identities"].append({"invalid": 1})
+    receipt.write_text(json.dumps(data))
+    with mock.patch.multiple(rollback, REPO_ROOT=repo, DB_PATH=a), mock.patch.dict(
+        os.environ, {"SC_DB_BACKUP_DIR": str(shared), "HOME": str(tmp_path / "home")}
+    ):
+        assert rollback.latest_db_restore_point() == foreign
+        with pytest.raises(db_backup.BackupDestinationError):
+            db_backup.require_restore_owner(foreign, a, repo)
+        with pytest.raises(db_backup.BackupDestinationError):
+            db_backup.require_restore_owner(foreign, b, repo)
+
+
+def test_restore_rejects_replaced_inode_after_owner_gate(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    source = repo / "a.db"
+    with closing(sqlite3.connect(source)) as con, con:
+        con.execute("CREATE TABLE durable(value)")
+        con.execute("INSERT INTO durable VALUES ('outgoing')")
+    point = _registered_point(source, shared / "shell_db.preupdate.a.db", 100)
+    with mock.patch.multiple(rollback, REPO_ROOT=repo, DB_PATH=source), mock.patch.dict(
+        os.environ, {"SC_DB_BACKUP_DIR": str(shared), "HOME": str(tmp_path / "home")}
+    ):
+        entry = db_backup.require_restore_owner(point, source, repo)
+        replacement = shared / "replacement.db"
+        with closing(sqlite3.connect(replacement)) as con, con:
+            con.execute("CREATE TABLE durable(value)")
+            con.execute("INSERT INTO durable VALUES ('foreign')")
+        replacement.replace(point)
+        before = source.read_bytes()
+        with pytest.raises(ValueError, match="identity changed"):
+            rollback.restore_db(point, ownership=entry)
+        assert source.read_bytes() == before

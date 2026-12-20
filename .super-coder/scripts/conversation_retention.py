@@ -12,9 +12,6 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import conversation_events
-import db_driver
-
 MAX_AGE = timedelta(days=30)
 BATCH_SIZE = 32
 SWEEP_SECONDS = 60
@@ -412,6 +409,9 @@ def run_batch(
     con, *, now: datetime | None = None, limit: int = BATCH_SIZE
 ) -> dict[str, int]:
     """One bounded, restartable SQLite transaction. No filesystem IO inside it."""
+    import conversation_events
+    import db_driver
+
     if limit <= 0 or limit > BATCH_SIZE:
         raise ValueError(f"batch limit must be between 1 and {BATCH_SIZE}")
     now = utcnow() if now is None else now
@@ -450,6 +450,7 @@ class RetentionService(threading.Thread):
         self.stopping.set()
 
     def run(self) -> None:
+        import db_driver
         from conversation_broker import notify_commit
         from conversation_uploads import sweep
 

@@ -469,13 +469,16 @@ def _recovered_backup(state: instance_state.InstanceState, receipt: dict) -> Pat
         return None
     try:
         _ensure_private_directory(state.backups, create=False)
-        # Rollback copies the main file alone. A WAL must not supply any rows.
-        wal = Path(str(backup) + "-wal")
-        if wal.exists() and wal.stat().st_size:
+        # An independently verified relocation receipt supports legacy copies
+        # without an adjacent ownership receipt. A present but invalid receipt
+        # must force a fresh backup before migration.
+        managed_history.OwnedCopy.attest(backup).check()
+        marker = backup.with_name(backup.name + ".sc-owner")
+        if (marker.exists() or marker.is_symlink()) and db_backup.registered_backup(backup, state.database) is None:
             return None
         if database_fingerprint(backup) == receipt.get("backup_database", receipt["database"]):
             return backup
-    except (OSError, sqlite3.Error, RelocationError):
+    except (OSError, sqlite3.Error, RelocationError, ValueError):
         pass  # Update will take its ordinary backup before migration.
     return None
 

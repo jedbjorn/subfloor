@@ -1709,8 +1709,9 @@ def migrate_with_service_cutover(*, backup: bool = True, reconcile=None) -> None
         sys.exit(
             f"update: {exc}\n"
             "  The runtime remains stopped. The database migration has not started.\n"
-            "  Inspect backup timestamps and ordering. The newest modification time "
-            "wins, with ties broken by filename.\n"
+            "  Inspect backup timestamps, ownership receipts and ordering. Valid points "
+            "use modification time, with ties broken by filename. Damaged points can retain "
+            "their recorded ordering.\n"
             "  Preserve all backups and resolve the ordering issue before retrying ./sc update."
         )
     except (

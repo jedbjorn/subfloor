@@ -82,25 +82,43 @@ def latest_backup(
     repo_root: Path,
     pattern: str,
     environ: Mapping[str, str] | None = None,
+    *,
+    owner: Path | None = None,
 ) -> Path | None:
-    """Find the newest matching backup across every configured candidate.
+    """Find the newest non-foreign candidate across the configured locations.
 
-    The writable destination may change between update and rollback (for
-    example, a later seat adds ``SC_DB_BACKUP_DIR``, or home becomes
-    read-only). Discovery therefore reads all candidate directories instead of
-    hiding an existing restore point behind the currently selected writer.
+    Ownership is used only to exclude a proved foreign file in a shared
+    directory. An unknown or damaged candidate must remain in the ranking so
+    the restore-owner gate can refuse it instead of restoring an older DB.
+    Receipt timestamps also protect missing or backdated damaged candidates.
     """
-    matches: list[Path] = []
-    for directory in candidate_dirs(repo_root, environ):
+    paths = instance_state.active_backup_paths(repo_root, environ)
+    selected = None
+    selected_key = None
+    for directory in paths.candidates:
         try:
             managed_history.safe_directory(directory)
-            matches.extend(path for path in directory.glob(pattern)
-                           if not path.is_symlink() and path.is_file())
+            candidates = set(directory.glob(pattern))
+            if owner is not None:
+                candidates.update(
+                    receipt.with_name(receipt.name.removesuffix(".sc-owner"))
+                    for receipt in directory.glob(pattern + ".sc-owner")
+                )
         except (OSError, ValueError):
             continue
-    if not matches:
-        return None
-    return max(matches, key=lambda path: (path.stat().st_mtime_ns, path.name))
+        for path in candidates:
+            if owner is None:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                stamp = path.stat().st_mtime_ns
+            else:
+                stamp = _restore_rank(path, owner, shared=directory != paths.local)
+                if stamp is None:
+                    continue
+            key = (stamp, path.name)
+            if selected_key is None or key > selected_key:
+                selected, selected_key = path, key
+    return selected
 
 
 def _receipt(path: Path) -> Path:
@@ -118,8 +136,21 @@ def _read_receipt(path: Path) -> dict:
     if managed_history.safe_file(receipt).st_size > 4096:
         raise ValueError("oversized backup receipt")
     with managed_history.OwnedCopy.attest(receipt).open() as handle:
-        data = json.load(handle)
+        raw = handle.read(4097)
+    if len(raw) > 4096:
+        raise ValueError("oversized backup receipt")
+    data = json.loads(raw)
     if not isinstance(data, dict):
+        raise ValueError("invalid backup receipt")
+    owner = data.get("owner")
+    identities = data.get("identities")
+    if (not isinstance(owner, str) or "\x00" in owner or not Path(owner).is_absolute()
+            or not isinstance(identities, list) or not 1 <= len(identities) <= 2
+            or any(not isinstance(identity, dict)
+                   or set(identity) != {"device", "inode", "size", "mtime_ns"}
+                   or any(type(value) is not int for value in identity.values())
+                   or any(identity[key] < 0 for key in ("device", "inode", "size"))
+                   for identity in identities)):
         raise ValueError("invalid backup receipt")
     return data
 
@@ -146,13 +177,47 @@ def register_backup(entry: managed_history.OwnedCopy, owner: Path) -> None:
 def registered_backup(path: Path, owner: Path) -> managed_history.OwnedCopy | None:
     try:
         data = _read_receipt(path)
-        if data["owner"] != str(owner.absolute()) or _identity(path) not in data["identities"]:
+        if data["owner"] != str(owner.absolute()):
             return None
         entry = managed_history.OwnedCopy.attest(path)
-        entry.check()
-        return entry
+        info = entry.check()
+        identity = {"device": info.st_dev, "inode": info.st_ino,
+                    "size": info.st_size, "mtime_ns": info.st_mtime_ns}
+        return entry if identity in data["identities"] else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def _restore_rank(path: Path, owner: Path, *, shared: bool) -> int | None:
+    """Return the chronological rank, or None for a proved foreign copy."""
+    try:
+        info = path.lstat()
+        stamp = info.st_mtime_ns
+    except FileNotFoundError:
+        # A published receipt without its DB is a failed or missing restore
+        # point. It must not silently enable a fallback to an older floor.
+        stamp = None
+    try:
+        data = _read_receipt(path)
+        recorded_owner = data["owner"]
+        identities = data["identities"]
+    except (OSError, ValueError, KeyError, TypeError):
+        # An invalid receipt cannot establish foreign ownership. If its DB is
+        # missing too, use the receipt's own ordering evidence.
+        try:
+            receipt_stamp = _receipt(path).lstat().st_mtime_ns
+        except FileNotFoundError:
+            if stamp is None:
+                raise
+            return stamp
+        return receipt_stamp if stamp is None else max(stamp, receipt_stamp)
+    entry = registered_backup(path, Path(recorded_owner))
+    if entry is not None:
+        if shared and recorded_owner != str(owner.absolute()):
+            return None
+        return entry.check().st_mtime_ns
+    recorded_stamp = max(identity["mtime_ns"] for identity in identities)
+    return recorded_stamp if stamp is None else max(stamp, recorded_stamp)
 
 
 def require_restore_owner(path: Path, owner: Path, repo_root: Path) -> managed_history.OwnedCopy:

@@ -604,11 +604,22 @@ def persist_instance(con) -> Path:
 # Accept the finite SQL grammar emitted by this serializer, including the
 # older literal-only form. Never feed an existing file to executescript.
 _IDENT = r'(?:[A-Za-z_][A-Za-z_0-9]*|"[A-Za-z_][A-Za-z_0-9]*")'
-_LITERAL = r"(?:NULL|[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?|X'[0-9a-fA-F]*'|'(?:[^']+|'')*')"
+_LITERAL = r"(?:NULL|[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?|X'[0-9a-fA-F]*'|'(?:[^']++|'')*+')"
 _LIST = rf"{_LITERAL}(?:\s*,\s*{_LITERAL})*"
-_INSERT = re.compile(rf"INSERT INTO (?P<table>{_IDENT})\s*\((?P<cols>{_IDENT}(?:\s*,\s*{_IDENT})*)\)\s*VALUES\s*\({_LIST}\)(?P<upsert> ON CONFLICT\(name\) DO UPDATE SET [a-z_]+=[a-z_.]+(?:,\s*[a-z_]+=[a-z_.]+)*)?;", re.I)
+_VALUES = rf"\({_LIST}\)(?:\s*,\s*\({_LIST}\))*"
+_ASSIGNMENT = rf"(?P<lhs>[a-z_][a-z_0-9]*)\s*=\s*(?P<rhs>excluded\.[a-z_][a-z_0-9]*|{_LITERAL})"
+_ASSIGNMENT_PATTERN = re.compile(_ASSIGNMENT, re.I)
+# Legacy skill snapshots also used literal assignments and batched VALUES.
+# Only those finite forms are accepted; no arbitrary expressions or queries.
+_ASSIGNMENT_TEXT = rf"[a-z_][a-z_0-9]*\s*=\s*(?:excluded\.[a-z_][a-z_0-9]*|{_LITERAL})"
+_INSERT = re.compile(
+    rf"INSERT(?P<ignore> OR IGNORE)? INTO (?P<table>{_IDENT})\s*"
+    rf"\((?P<cols>{_IDENT}(?:\s*,\s*{_IDENT})*)\)\s*VALUES\s*{_VALUES}"
+    rf"(?:\s+ON CONFLICT\(name\) DO UPDATE SET (?P<upsert>{_ASSIGNMENT_TEXT}"
+    rf"(?:\s*,\s*{_ASSIGNMENT_TEXT})*))?;", re.I,
+)
 _DELETE = re.compile(rf"DELETE FROM (?P<table>{_IDENT})(?: WHERE name NOT IN \({_LIST}\))?;", re.I)
-_GRANT = re.compile(rf"INSERT INTO (shell_skills \(shell_id, skill_id\)|flavor_skills \(flavor, skill_id\)) SELECT {_LITERAL}, skill_id FROM skills WHERE name={_LITERAL};", re.I)
+_GRANT = re.compile(rf"INSERT(?: OR IGNORE)? INTO (shell_skills \(shell_id, skill_id\)|flavor_skills \(flavor, skill_id\)) SELECT {_LITERAL}, skill_id FROM skills WHERE name={_LITERAL};", re.I)
 _SPRINT_UPDATE = re.compile(rf"UPDATE sprints SET lifecycle='(?:armed|paused|completed|aborted)'(?:, terminal_outcome={_LITERAL})? WHERE sprint_id={_LITERAL};", re.I)
 
 
@@ -654,13 +665,16 @@ def load_generated_snapshot(con, path: Path, *, ownership=None):
                     cols = {col.strip().strip('"').lower() for col in insert["cols"].split(",")}
                     if table not in PER_INSTANCE_TABLES or not cols <= set(_table_columns(con, table)):
                         raise ValueError("snapshot: unsupported table or column")
+                    if insert["ignore"] and table not in {"users", "shells", "shell_skills", "flavor_skills"}:
+                        raise ValueError("snapshot: unsupported conflict policy")
                     if insert["upsert"]:
-                        assignments = insert["upsert"].split(" SET ", 1)[1].split(",")
-                        if table != "skills" or any(
-                            lhs.strip() not in cols or rhs.strip() != "excluded." + lhs.strip()
-                            for lhs, rhs in (part.split("=") for part in assignments)
-                        ):
+                        if table != "skills":
                             raise ValueError("snapshot: unsupported upsert")
+                        for assignment in _ASSIGNMENT_PATTERN.finditer(insert["upsert"]):
+                            lhs = assignment["lhs"].lower()
+                            rhs = assignment["rhs"].lower()
+                            if lhs not in cols or (rhs.startswith("excluded.") and rhs != "excluded." + lhs):
+                                raise ValueError("snapshot: unsupported upsert")
                     if table == "conversations":
                         legacy_title |= "title_created_at" not in cols
                         legacy_session |= "session_bound_at" not in cols
