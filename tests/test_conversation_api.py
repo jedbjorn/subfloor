@@ -1873,6 +1873,82 @@ class ConversationResourceTest(ConversationApiCase):
             + quote(str(source), safe=""))
         self.assertEqual(status, 200, payload)
 
+    def test_source_fails_closed_when_the_recorded_worktree_is_replaced(self) -> None:
+        """Creation records the canonical worktree. If that directory, or one
+        above it, is later replaced by a symlink to another checkout, the
+        recorded path stays the authority: citations fail closed instead of
+        reading the other checkout's bytes, and nothing names a path."""
+        conversation_id = self.create(key="replaced-source")["conversation_id"]
+        checkouts = self.root / ".sc-worktrees"
+        worktree = checkouts / "dev"
+        (worktree / "shared").mkdir()
+        (worktree / "shared" / "wt.py").write_text("OWN BYTES\n")
+        sibling = self.root / "sibling-checkouts"
+        (sibling / "dev" / "shared").mkdir(parents=True)
+        (sibling / "dev" / "shared" / "wt.py").write_text("FOREIGN BYTES\n")
+        base = f"/api/conversations/{conversation_id}/source"
+        requests = {
+            "relative": base + "?relative=shared%2Fwt.py",
+            "absolute": base + "?path=" + quote(str(worktree / "shared" / "wt.py"), safe=""),
+        }
+
+        def read_all(expect_status):
+            for label, path in requests.items():
+                with self.subTest(label=label, expect=expect_status):
+                    status, _, payload = self.request("GET", path)
+                    self.assertEqual(status, expect_status, payload)
+                    text = json.dumps(payload)
+                    self.assertNotIn("FOREIGN", text)
+                    if expect_status == 200:
+                        self.assertEqual(payload["content"], "OWN BYTES\n")
+                    else:
+                        self.assertEqual(payload["error"]["code"], "SOURCE_OUTSIDE_WORKTREE")
+                        self.assertNotIn(str(self.root), text)
+
+        read_all(200)
+        # The worktree itself replaced by a link to another checkout.
+        worktree.rename(checkouts / "dev-saved")
+        worktree.symlink_to(sibling / "dev", target_is_directory=True)
+        read_all(403)
+        worktree.unlink()
+        (checkouts / "dev-saved").rename(worktree)
+        read_all(200)
+        # A directory above it replaced the same way.
+        checkouts.rename(self.root / "checkouts-saved")
+        checkouts.symlink_to(sibling, target_is_directory=True)
+        read_all(403)
+        checkouts.unlink()
+        (self.root / "checkouts-saved").rename(checkouts)
+        read_all(200)
+
+    def test_a_project_root_chat_cites_relatively_only_outside_other_checkouts(self) -> None:
+        """A chat whose recorded worktree is the project root resolves
+        relative citations there, but not into `.sc-worktrees/` (another
+        chat's checkout), matching relative media links. Its absolute
+        `path=` citations keep their existing reach."""
+        with closing(self.connect()) as con:
+            conversation_id = self.seed_conversation(
+                con, number=883, shell_id=2, state="closed", worktree=str(self.root))
+            con.commit()
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "guide.py").write_text("GUIDE\n")
+        other = self.root / ".sc-worktrees" / "other"
+        other.mkdir(parents=True)
+        (other / "x.py").write_text("OTHER CHECKOUT\n")
+        (self.root / "docs" / "linked.py").symlink_to(other / "x.py")
+        base = f"/api/conversations/{conversation_id}/source"
+        status, _, payload = self.request("GET", base + "?relative=docs%2Fguide.py")
+        self.assertEqual((status, payload.get("content")), (200, "GUIDE\n"))
+        for relative in (".sc-worktrees/other/x.py", "docs/linked.py"):
+            with self.subTest(relative=relative):
+                status, _, error = self.request(
+                    "GET", base + "?relative=" + quote(relative, safe=""))
+                self.assertEqual(status, 403, error)
+                self.assertNotIn("OTHER CHECKOUT", json.dumps(error))
+        status, _, payload = self.request(
+            "GET", base + "?path=" + quote(str(other / "x.py"), safe=""))
+        self.assertEqual((status, payload.get("content")), (200, "OTHER CHECKOUT\n"))
+
     def test_source_reads_only_regular_utf8_files_inside_conversation_worktree(
         self,
     ) -> None:

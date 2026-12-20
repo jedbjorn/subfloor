@@ -319,6 +319,68 @@ class ConversationFileTest(ServedAssetTestCase):
         self.assertIsNone(data)
         self.assertEqual(reason, server._LOCAL_FILE_MISSING)
 
+    def test_a_replaced_worktree_or_parent_fails_closed(self):
+        """The worktree recorded at creation stays the authority. Replace it,
+        or the directory above it, with a symlink to another checkout: its
+        pages and media are refused, nothing of the other checkout is sent,
+        no project copy is offered, and no path is named. Restored, it works
+        again."""
+        checkouts = self.root / ".sc-worktrees"
+        foreign = self.root / "foreign-checkouts" / "dev" / "shared"
+        (foreign / "Team Review").mkdir(parents=True)
+        (foreign / "Team Review" / "Team Review.html").write_text("FOREIGN PAGE")
+        (foreign / "Team Review" / "shot one.png").write_bytes(b"FOREIGN PNG")
+        (foreign / "both.html").write_text("FOREIGN COPY")
+        requests = ("shared/Team Review/Team Review.html", "shared/Team Review/shot one.png",
+                    "shared/both.html", "shared/root only.html")
+
+        def refused():
+            for relative in requests:
+                with self.subTest(relative=relative):
+                    response = self.get(self.file(relative))
+                    self.assert_refused(response, b"FOREIGN")
+                    self.assertEqual(response[2], b"outside this chat's worktree")
+
+        self.worktree.rename(checkouts / "dev-saved")
+        self.worktree.symlink_to(foreign.parent, target_is_directory=True)
+        refused()
+        self.worktree.unlink()
+        (checkouts / "dev-saved").rename(self.worktree)
+        checkouts.rename(self.root / "checkouts-saved")
+        checkouts.symlink_to(foreign.parent.parent, target_is_directory=True)
+        refused()
+        checkouts.unlink()
+        (self.root / "checkouts-saved").rename(checkouts)
+        self.assertEqual(self.get(self.file("shared/both.html"))[:3:2],
+                         (200, b"WORKTREE COPY"))
+
+    def test_a_semicolon_is_part_of_the_file_name_on_both_routes(self):
+        """`asset;v2.png` is one file name. `urlparse` would cut the last
+        segment at `;` and serve `asset` — here `pic.png`, a real file with
+        other bytes. Literal and `%3B` forms give the right bytes on the
+        relative and the absolute route; a query is split off; a `%253B`
+        is decoded once, so it names no file."""
+        folder = self.worktree / "shared" / "params"
+        folder.mkdir()
+        (folder / "pic.png").write_bytes(b"PREFIX FILE")
+        (folder / "pic.png;v2.png").write_bytes(b"PNG-V2")
+        relative = f"/api/conversations/{self.OWN}/file/shared/params/"
+        absolute = "/api/local-file" + quote(str(folder)) + "/"
+        for base in (relative, absolute):
+            for name in ("pic.png;v2.png", "pic.png%3Bv2.png", "pic.png;v2.png?cache=1"):
+                with self.subTest(route=base[:20], name=name):
+                    status, headers, body = self.get(base + name)
+                    self.assertEqual((status, body), (200, b"PNG-V2"))
+                    self.assertEqual(headers["Content-Type"], "image/png")
+                    self.assertIn("script-src 'none'", headers["Content-Security-Policy"])
+            with self.subTest(route=base[:20], name="double-encoded"):
+                status, _, body = self.get(base + "pic.png%253Bv2.png")
+                self.assertEqual(status, 404)
+                self.assertNotIn(b"PNG-V2", body)
+                self.assertNotIn(b"PREFIX", body)
+            # the prefix itself is still its own file
+            self.assertEqual(self.get(base + "pic.png")[:3:2], (200, b"PREFIX FILE"))
+
     def test_the_worktree_copy_wins_over_the_project_copy(self):
         self.assertEqual(self.get(self.file("shared/both.html"))[:3:2],
                          (200, b"WORKTREE COPY"))

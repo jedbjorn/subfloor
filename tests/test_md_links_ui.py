@@ -368,6 +368,52 @@ console.log(JSON.stringify([
     assert "<img" not in got[9]
 
 
+def test_prose_scan_splits_pairs_with_an_escaped_first_directory():
+    """The same scan `chatAutolinkPaths` runs over a text node: every start
+    `CHAT_BARE_PATH_START` finds, then `chatBarePathAt`. A percent-escaped
+    first directory (`Review%20Notes/`) starts a relative path on its own and
+    after a `,`/`;` split; punctuation inside one file name stays."""
+    got = run_js(r"""
+const scan = (text) => {
+  const found = [];
+  let from = 0;
+  CHAT_BARE_PATH_START.lastIndex = 0;
+  for (let match; (match = CHAT_BARE_PATH_START.exec(text));) {
+    if (match.index < from) continue;
+    const hit = chatBarePathAt(text, match.index, "cv_" + "a".repeat(32));
+    if (!hit) continue;
+    found.push([text.slice(match.index, match.index + hit.length), hit.link.href]);
+    from = match.index + hit.length;
+    CHAT_BARE_PATH_START.lastIndex = from;
+  }
+  return found;
+};
+console.log(JSON.stringify([
+  "shared/a.html,Review%20Notes/b.png",
+  "shared/a.html;Review%20Notes/b.png",
+  "See Review%20Notes/b.png now",
+  "shared/a.html,shared/b.png",
+  "shared/a,b.html", "shared/a;b.png", "shared/a.html,b%20c.png",
+  "100%25/x.html", "bad%zz/x.html",
+].map(scan)));
+""")
+    file = f"/api/conversations/{CV}/file/"
+    assert got == [
+        [["shared/a.html", file + "shared/a.html"],
+         ["Review%20Notes/b.png", file + "Review%20Notes/b.png"]],
+        [["shared/a.html", file + "shared/a.html"],
+         ["Review%20Notes/b.png", file + "Review%20Notes/b.png"]],
+        [["Review%20Notes/b.png", file + "Review%20Notes/b.png"]],
+        [["shared/a.html", file + "shared/a.html"], ["shared/b.png", file + "shared/b.png"]],
+        [["shared/a,b.html", file + "shared/a%2Cb.html"]],
+        [["shared/a;b.png", file + "shared/a%3Bb.png"]],
+        [["shared/a.html,b%20c.png", file + "shared/a.html%2Cb%20c.png"]],
+        [["100%25/x.html", file + "100%25/x.html"]],
+        # an invalid escape is not a directory start, and nothing inside it is
+        [],
+    ]
+
+
 def test_bare_paths_stop_at_punctuation_and_prose():
     got = run_js(r"""
 const at = (text) => {

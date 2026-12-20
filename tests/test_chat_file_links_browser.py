@@ -592,6 +592,44 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
         self.assertEqual(set(self.page_fetches(report)), {shot})
         self.assertEqual(set(self.reads), {str(self.shot)})
 
+    def test_a_replaced_worktree_fails_closed(self):
+        """The chat's recorded worktree is replaced by a symlink to another
+        checkout holding files with the same names. Clicking a relative page,
+        its media and a relative source citation shows none of the other
+        checkout's bytes, offers no project copy and names no path."""
+        sibling = self.root / ".sc-worktrees" / "sibling"
+        (sibling / "shared").mkdir(parents=True)
+        (sibling / "shared" / "wt.html").write_text("<title>FOREIGN</title>")
+        (sibling / "shared" / "wt.png").write_bytes(PNG)
+        (sibling / "shared" / "wt.py").write_text("FOREIGN = 1\n")
+        (self.root / "shared" / "wt.html").write_text("<title>Project copy</title>")
+        self.agent.rename(self.agent.with_name("agent-7-saved"))
+        self.agent.symlink_to(sibling, target_is_directory=True)
+        chats = [{"name": "moved", "conversation": AGENT_CHAT, "text": (
+            "[Report](shared/wt.html) and [Shot](shared/wt.png) and "
+            "[Code](shared/wt.py:1)")}]
+        clicks = [
+            {"bubble": "moved", "text": "Report", "expect": "tab",
+             "follow": "#project-shared"},
+            {"bubble": "moved", "text": "Shot", "expect": "tab"},
+            {"bubble": "moved", "text": "Code", "expect": "modal"},
+        ]
+        report = self.run_browser(clicks, chats)
+        results = {c["text"]: c for c in report["clicks"]}
+        for label in ("Report", "Shot"):
+            with self.subTest(click=label):
+                tab = results[label]["tab"]
+                self.assertEqual(tab["status"], 404)
+                self.assertEqual(tab["text"], "outside this chat's worktree")
+                self.assertEqual(tab["links"], [])
+                self.assertNotEqual(tab["title"], "FOREIGN")
+                self.assertEqual(tab["images"], [])
+        self.assertIsNone(results["Report"]["followed"])
+        self.assertIsNone(results["Code"]["modal"])
+        self.assertEqual(len(report["toasts"]), 1)
+        self.assertNotIn("FOREIGN", report["toasts"][0])
+        self.assertNotIn(str(self.root), report["toasts"][0])
+
     def test_relative_shared_links_in_a_separate_worktree(self):
         """Production shape: the project handoff folder `REPO_ROOT/shared`
         and a chat running in its own worktree, whose `shared/` holds one
@@ -615,6 +653,18 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
         (wt / "shared" / "a.html").write_text("<title>Pair A</title>")
         (wt / "shared" / "b.png").write_bytes(PNG)
         (wt / "shared" / "x,y.html").write_text("<title>Comma name</title>")
+        (wt / "Review Notes").mkdir()
+        (wt / "Review Notes" / "b.png").write_bytes(PNG)
+        # A page whose images name `pic.png;v2.png`, literally and as `%3B`;
+        # `pic.png` is a real file that is not an image, so a server that cut
+        # the name at `;` would serve it and the image would not load.
+        params = wt / "shared" / "params"
+        params.mkdir()
+        (params / "page.html").write_text(
+            '<title>Params</title><img src="pic.png;v2.png" alt="literal">'
+            '<img src="pic.png%3Bv2.png" alt="escaped">')
+        (params / "pic.png").write_bytes(b"NOT AN IMAGE")
+        (params / "pic.png;v2.png").write_bytes(PNG)
         project_one = self.root / "shared" / "one.html"
         project_one.write_text("<title>Project copy</title>")
         root_only_dir = self.root / "shared" / "Root Only Review"
@@ -634,6 +684,7 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             f"Encoded: {encoded}.",
             f"[One](shared/one.html) and [Root only]({root_only_rel.replace(' ', '%20')})",
             "[Linked](shared/linked.html)",
+            f"[Params rel](shared/params/page.html) and [Params abs]({params}/page.html)",
             f"Exact miss: {wt}/{root_only_rel}",
             (f"[Cite](file://{wt}/my dir/tool.py:3) and "
              f"[Remote](file://other.example{wt}/my dir/tool.py:3)"),
@@ -647,6 +698,9 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             "Semicolon shared/a.html;shared/b.png",
             f"Mixed {wt}/shared/a.html,shared/b.png",
             "Kept shared/x,y.html",
+            "Escaped comma shared/a.html,Review%20Notes/b.png",
+            "Escaped semicolon shared/a.html;Review%20Notes/b.png",
+            "Escaped start Review%20Notes/b.png",
         ])
         chats = [
             {"name": "wt", "conversation": AGENT_CHAT, "text": text},
@@ -664,6 +718,8 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             {"bubble": "wt", "text": f"{wt}/{root_only_rel}", "expect": "tab",
              "follow": "#project-shared"},
             {"bubble": "wt", "text": "Cite", "expect": "modal"},
+            {"bubble": "wt", "text": "Params rel", "expect": "tab"},
+            {"bubble": "wt", "text": "Params abs", "expect": "tab"},
             {"bubble": "wt-stream", "text": spaced, "expect": "tab"},
             {"bubble": "pairs", "text": "shared/a.html", "expect": "tab"},
             {"bubble": "pairs", "text": "shared/b.png", "expect": "tab"},
@@ -672,6 +728,11 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             {"bubble": "pairs", "text": f"{wt}/shared/a.html", "expect": "tab"},
             {"bubble": "pairs", "text": "shared/b.png", "expect": "tab", "nth": 2},
             {"bubble": "pairs", "text": "shared/x,y.html", "expect": "tab"},
+            {"bubble": "pairs", "text": "shared/a.html", "expect": "tab", "nth": 2},
+            {"bubble": "pairs", "text": "Review%20Notes/b.png", "expect": "tab"},
+            {"bubble": "pairs", "text": "shared/a.html", "expect": "tab", "nth": 3},
+            {"bubble": "pairs", "text": "Review%20Notes/b.png", "expect": "tab", "nth": 1},
+            {"bubble": "pairs", "text": "Review%20Notes/b.png", "expect": "tab", "nth": 2},
         ]
         report = self.run_browser(clicks, chats)
         notes_link = relative_file(AGENT_CHAT, spaced)
@@ -683,6 +744,8 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             ("One", relative_file(AGENT_CHAT, "shared/one.html")),
             ("Root only", relative_file(AGENT_CHAT, root_only_rel)),
             ("Linked", relative_file(AGENT_CHAT, "shared/linked.html")),
+            ("Params rel", relative_file(AGENT_CHAT, "shared/params/page.html")),
+            ("Params abs", route(params / "page.html")),
             (f"{wt}/{root_only_rel}", route(wt / root_only_rel)),
             ("Cite", f"{quote(str(wt))}/my%20dir/tool.py:3"),
             ("Remote", None),  # a file URL naming another host stays dropped
@@ -694,12 +757,16 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             [(spaced, notes_link)])
         a_link = relative_file(AGENT_CHAT, "shared/a.html")
         b_link = relative_file(AGENT_CHAT, "shared/b.png")
+        notes_b = relative_file(AGENT_CHAT, "Review Notes/b.png")
         self.assertEqual(
             [(a["text"], a["href"]) for a in report["render"]["bubbles"]["pairs"]["anchors"]],
             [("shared/a.html", a_link), ("shared/b.png", b_link),
              ("shared/a.html", a_link), ("shared/b.png", b_link),
              (f"{wt}/shared/a.html", route(wt / "shared" / "a.html")), ("shared/b.png", b_link),
-             ("shared/x,y.html", relative_file(AGENT_CHAT, "shared/x,y.html"))])
+             ("shared/x,y.html", relative_file(AGENT_CHAT, "shared/x,y.html")),
+             ("shared/a.html", a_link), ("Review%20Notes/b.png", notes_b),
+             ("shared/a.html", a_link), ("Review%20Notes/b.png", notes_b),
+             ("Review%20Notes/b.png", notes_b)])
         self.assertEqual(self.page_fetches(report), [])
 
         results = {(c["bubble"], c["text"]): c for c in report["clicks"]}
@@ -717,9 +784,17 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
         self.assertEqual([(t["status"], t["href"]) for t in pair_tabs], [
             (200, a_link), (200, b_link), (200, a_link), (200, b_link),
             (200, route(wt / "shared" / "a.html")), (200, b_link),
-            (200, relative_file(AGENT_CHAT, "shared/x,y.html"))])
+            (200, relative_file(AGENT_CHAT, "shared/x,y.html")),
+            (200, a_link), (200, notes_b), (200, a_link), (200, notes_b), (200, notes_b)])
         self.assertEqual([t["title"] for t in pair_tabs if t["href"].endswith(".html")],
-                         ["Pair A", "Pair A", "Pair A", "Comma name"])
+                         ["Pair A", "Pair A", "Pair A", "Comma name", "Pair A", "Pair A"])
+        # A `;` in a sibling image's name is part of the name on both routes:
+        # both images load (the `pic.png` prefix is not an image).
+        for label in ("Params rel", "Params abs"):
+            with self.subTest(click=label):
+                tab = results[("wt", label)]["tab"]
+                self.assertEqual((tab["status"], tab["title"]), (200, "Params"))
+                self.assertEqual(tab["images"], [True, True])
         # The worktree copy wins over the project's conflicting copy.
         one = results[("wt", "One")]["tab"]
         self.assertEqual((one["status"], one["title"]), (200, "Worktree copy"))

@@ -6165,6 +6165,9 @@ function chatPathAnchor(link) {
 // in a served suffix — so `…/Today and the Agent/Today and the Agent.html`
 // links whole while `/r/a.html and b.html` stops at `a.html`.
 const CHAT_PATH_TRAIL = /[.,;:!?'"’”)\]}*_]/;
+// A relative path's first directory, which may be percent-escaped
+// (`Review%20Notes/b.png`), as a bare start and after a `,`/`;` split.
+const CHAT_RELATIVE_DIR_START = /^(?:[\w.-]|%[0-9A-Fa-f]{2})+\/[^/]/;
 let chatSpacedPath = null;  // built on first use, from LOCAL_FILE_SUFFIX
 function chatSpacedPathPattern() {
   chatSpacedPath ||= new RegExp(String.raw`^[^\s<>"'\`|]+?(?: [^\s/<>"'\`|-][^\s<>"'\`|]*?)*?\.(?:`
@@ -6180,7 +6183,7 @@ function chatPathRun(token) {
     else if (char === ")" && --depth < 0) return token.slice(0, i);
     else if ((char === "," || char === ";")
       && (/^(?:file:\/\/|\.?\/)/i.test(token.slice(i + 1))
-        || (/^[\w.-]+\/[^/]/.test(token.slice(i + 1))
+        || (CHAT_RELATIVE_DIR_START.test(token.slice(i + 1))
           && CHAT_PATH_FILENAME.test(token.slice(0, i)))))
       return token.slice(0, i);
   }
@@ -6207,7 +6210,7 @@ function chatBarePathAt(text, start, conversationId) {
 }
 
 const CHAT_BARE_PATH_START =
-  /(?<![^\s(\[{"'“‘«,;])(?:file:\/\/(?:localhost)?\/|\.\/|\/(?!\/)|[\w.-]+\/(?!\/))/g;
+  /(?<![^\s(\[{"'“‘«,;])(?:file:\/\/(?:localhost)?\/|\.\/|\/(?!\/)|(?:[\w.-]|%[0-9A-Fa-f]{2})+\/(?!\/))/g;
 const CHAT_NO_AUTOLINK = "a, pre, code, kbd, samp, script, style, textarea, button";
 
 // Bare and `inline code` paths in a rendered chat message become links, as

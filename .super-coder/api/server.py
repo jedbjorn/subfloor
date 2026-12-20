@@ -39,7 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs, quote, unquote
+from urllib.parse import urlparse, urlsplit, parse_qs, quote, unquote
 from html import escape as _html_escape
 
 ENGINE = Path(__file__).resolve().parents[1]
@@ -292,7 +292,11 @@ def _open_local_file(raw: str, within: str | None = None) -> tuple:
     a symlink there cannot reach a sibling checkout, the project or anything
     else under the Subfloor directory. A worktree that is the Subfloor
     directory itself still excludes the other chats' `.sc-worktrees/`.
-    Absolute links pass no `within` and keep the project-wide gate.
+    `within` is the canonical path recorded when the conversation was
+    created, and it stays the authority: if it, or a directory above it, has
+    since been replaced by a symlink, it is not re-resolved to wherever that
+    now points; the request fails closed. Absolute links pass no `within`
+    and keep the project-wide gate.
 
     The containment check and the read must be about the SAME file: a check
     on the path followed by a plain open lets a directory be swapped for a
@@ -311,7 +315,13 @@ def _open_local_file(raw: str, within: str | None = None) -> tuple:
     if not resolved.startswith(root + os.sep):
         return None, "outside the Subfloor directory", None
     if within is not None:
-        scope = os.path.realpath(within)
+        scope = os.path.normpath(within)
+        try:
+            moved = not os.path.isabs(scope) or os.path.realpath(scope) != scope
+        except (OSError, ValueError):
+            moved = True
+        if moved:
+            return None, _LOCAL_FILE_OUTSIDE_WORKTREE, None
         if scope != root and not scope.startswith(root + os.sep):
             return None, "outside the Subfloor directory", None
         nested = os.path.join(root, ".sc-worktrees") + os.sep
@@ -414,6 +424,8 @@ def _serve_conversation_file(method: str, path: str, headers_raw: str) -> tuple:
     through the same gates as `/api/local-file`, confined to that worktree,
     with the same headers. A page's own relative assets resolve back to this
     route, so each one gets the same checks."""
+    # `urlsplit`, not `urlparse`: a `;` is part of a file name
+    # (`asset;v2.png`), not path parameters to discard.
     target = conversation_routes.relative_file_target(method, path, headers_raw)
     if isinstance(target[0], int):
         return target
@@ -5961,7 +5973,10 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_local_file(self, path: str):
         """GET one on-disk file a shell linked in chat (`_LOCAL_FILE_TYPES`).
         The path after the prefix is absolute, so a page's relative links
-        resolve to its sibling files through this same route."""
+        resolve to its sibling files through this same route. The path is
+        re-read with `urlsplit`: `urlparse` drops everything after a `;` in
+        the last segment, so `asset;v2.png` would have named `asset`."""
+        path = urlsplit(self.path).path
         data, ctype_or_reason = _read_local_file(
             unquote(path[len("/api/local-file"):]))
         if data is None:
@@ -6997,7 +7012,7 @@ def dispatch_http(method: str, path: str, headers_raw: str,
         )
     ):
         return review_routes.handle(method, path, headers_raw, body)
-    if conversation_routes.is_relative_file(parsed.path):
+    if conversation_routes.is_relative_file(urlsplit(path).path):
         return _serve_conversation_file(method, path, headers_raw)
     if parsed.path.startswith("/api/conversations"):
         return conversation_routes.handle(method, path, headers_raw, body)
