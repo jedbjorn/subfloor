@@ -24,7 +24,11 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+import pytest
 
 ENGINE = Path(__file__).resolve().parents[1] / ".super-coder"
 SCHEMA = ENGINE / "schema.sql"
@@ -38,6 +42,7 @@ from token_parsers import claude as p_claude  # noqa: E402
 from token_parsers import codex as p_codex  # noqa: E402
 from token_parsers import kimi as p_kimi  # noqa: E402
 from token_parsers import opencode as p_opencode  # noqa: E402
+from token_parsers import vibe as p_vibe
 
 
 def build_engine_db(path: Path) -> None:
@@ -700,6 +705,384 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(json.loads(con.execute(
             "SELECT usage_json FROM run_agents WHERE run_id=41").fetchone()[0])["input_tokens"],
             140)
+
+
+@pytest.fixture
+def history_sources(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    db = tmp_path / "engine.sqlite3"
+    build_engine_db(db)
+    monkeypatch.setattr(analytics, "DB_PATH", db)
+    monkeypatch.setattr(analytics, "REPO_ROOT", repo)
+    for parser in (p_claude, p_codex, p_kimi, p_vibe):
+        monkeypatch.setattr(parser, "DATA_DIR", home / parser.HARNESS)
+    monkeypatch.setattr(p_opencode, "DB", home / "opencode.sqlite3")
+    now = datetime.now(UTC).replace(microsecond=0)
+    end = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    sources = {}
+    with closing(sqlite3.connect(p_opencode.DB)) as con, con:
+        con.execute("CREATE TABLE session (id, directory, title, model, time_created, time_updated, "
+                    "tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write)")
+        for label, days in (("expired", 30), ("recent", 29)):
+            created = now - timedelta(days=days)
+            start = created.strftime("%Y-%m-%dT%H:%M:%SZ")
+            claude = p_claude.DATA_DIR / p_claude._encode(str(repo)) / (label + ".jsonl")
+            claude.parent.mkdir(parents=True, exist_ok=True)
+            claude.write_text(user_line("claude-" + label, str(repo), start) + "\n"
+                              + usage_line(label, cwd=str(repo), ts=end) + "\n")
+            codex = p_codex.DATA_DIR / "2026/01/01" / ("rollout-" + label + ".jsonl")
+            codex.parent.mkdir(parents=True, exist_ok=True)
+            codex.write_text("\n".join(map(json.dumps, [
+                {"type": "session_meta", "timestamp": start,
+                 "payload": {"cwd": str(repo), "model_provider": "openai"}},
+                {"type": "response_item", "timestamp": start,
+                 "payload": {"type": "message", "role": "user", "content": "codex-" + label}},
+                {"type": "turn_context", "payload": {"model": "gpt-test"}},
+                {"type": "event_msg", "timestamp": end, "payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": 100, "output_tokens": 10}}}},
+            ])))
+            kimi = p_kimi.DATA_DIR / "wd_test" / ("session_" + label)
+            wire = kimi / "agents/main/wire.jsonl"
+            wire.parent.mkdir(parents=True)
+            (kimi / "state.json").write_text(json.dumps({
+                "cwd": str(repo), "createdAt": int(created.timestamp() * 1000),
+                "updatedAt": int(now.timestamp() * 1000), "title": "kimi-" + label,
+            }))
+            wire.write_text(json.dumps({"type": "usage.record", "model": "kimi-test",
+                                        "usage": {"inputOther": 100, "output": 10}}))
+            vibe = p_vibe.DATA_DIR / label / "meta.json"
+            vibe.parent.mkdir(parents=True)
+            vibe.write_text(json.dumps({
+                "environment": {"working_directory": str(repo)}, "title": "vibe-" + label,
+                "start_time": start, "end_time": end, "config": {"active_model": "vibe-test"},
+                "stats": {"session_prompt_tokens": 100, "session_completion_tokens": 10},
+            }))
+            con.execute("INSERT INTO session VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
+                label, str(repo), "opencode-" + label, '{"id":"oc-test","providerID":"test"}',
+                int(created.timestamp() * 1000), int(now.timestamp() * 1000), 100, 10, 0, 0, 0))
+            sources[label] = (claude, codex, kimi / "state.json", wire, vibe)
+    for paths in sources.values():
+        for path in paths:
+            os.utime(path, (now.timestamp() - 10, now.timestamp() - 10))
+    return db, repo, now, sources
+
+
+def test_conversation_title_expiry_all_harnesses(history_sources, monkeypatch):
+    db, repo, now, sources = history_sources
+    clock = [now - timedelta(days=1)]
+    monkeypatch.setattr(analytics.retention, "utc_now", lambda: clock[0])
+
+    def usage():
+        with closing(sqlite3.connect(db)) as con:
+            con.row_factory = sqlite3.Row
+            return [dict(r) for r in con.execute("SELECT * FROM session_token_usage ORDER BY usage_id")]
+
+    analytics.sweep(quiet=True)
+    original = usage()
+    assert len(original) == 10
+    assert {r["title"] for r in original} == {
+        f"{h}-{label}" for h in analytics.token_parsers.HARNESSES for label in sources}
+    with closing(sqlite3.connect(db)) as con, con:
+        version, payload = con.execute("SELECT parser_version, payload FROM analytics_parse_cache").fetchone()
+        assert version == p_claude.CACHE_VERSION
+        assert "claude-expired" not in payload and "claude-recent" not in payload
+        cache = json.loads(payload)
+        old_entry = cache["files"][str(sources["expired"][0])]
+        # Simulate the legacy cache shipped before retention.
+        old_entry["state"]["title"] = "claude-expired"
+        del old_entry["state"]["title_at"]
+        con.execute("UPDATE analytics_parse_cache SET parser_version=?, payload=?",
+                    (p_claude.TITLE_ONLY_PREVIOUS_VERSION, json.dumps(cache)))
+        # The API's read guard works even before a scheduled write.
+        con.row_factory = sqlite3.Row
+        cutoff = (now - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_cards = [c for c in server.get_analytics_sessions(con, {"days": ["183"]})["sessions"]
+                     if c["started_at"] == cutoff]
+        assert len(old_cards) == 5 and all(c["title"] is None for c in old_cards)
+
+    clock[0] = now
+    # Database-only maintenance also works when an instance is stopped. No
+    # parser loading, native stat/walk, or usage re-aggregation is required.
+    with closing(sqlite3.connect(db)) as idle, monkeypatch.context() as m:
+        # A long-lived connection with no active read transaction should
+        # not leave the old text in the WAL after successful maintenance.
+        idle.execute("PRAGMA journal_mode=WAL")
+        m.setattr(analytics, "_load_parsers", lambda *args: pytest.fail("native sweep"))
+        assert analytics.expire_history(db, repo_root=repo) == 5
+        assert analytics.expire_history(db, repo_root=repo) == 0
+        wal = db.with_name(db.name + "-wal")
+        assert not wal.exists() or wal.stat().st_size == 0
+    with closing(sqlite3.connect(db)) as con:
+        version, payload = con.execute("SELECT parser_version, payload FROM analytics_parse_cache").fetchone()
+        assert version == p_claude.CACHE_VERSION
+        assert "claude-expired" not in payload and "claude-recent" not in payload
+        entry = json.loads(payload)["files"][str(sources["expired"][0])]
+        assert entry["offset"] == old_entry["offset"]
+        assert entry["state"]["per_model"] == old_entry["state"]["per_model"]
+        assert entry["state"]["title_seen"]
+    expected = [{**r, "title": None} if r["title"].endswith("-expired") else r for r in original]
+    assert usage() == expected
+
+    # A content-free cache needs no JSON decode during subsequent maintenance.
+    with monkeypatch.context() as m:
+        m.setattr(analytics.json, "loads", lambda *args: pytest.fail("cache decoded"))
+        assert analytics.expire_history(db, repo_root=repo) == 0
+
+    # Incremental and full sweeps cannot reimport old titles, even while the
+    # native files still exist with current activity and recent mtimes.
+    assert analytics.sweep(quiet=True)["updated"] == 0
+    # Force Claude's dir aggregation with cached state: the recent title is
+    # recovered from the ledger without re-reading its transcript.
+    with monkeypatch.context() as m:
+        m.setattr(analytics, "_since_fn", lambda *args: lambda ref: None)
+        m.setattr(p_claude, "_parse_into", lambda *args: pytest.fail("cached transcript reread"))
+        assert analytics.sweep(only="claude", quiet=True)["updated"] == 2
+    analytics.sweep(quiet=True, full=True)
+    for actual, prior in zip(usage(), expected):
+        assert {k: v for k, v in actual.items() if k != "captured_at"} == {
+            k: v for k, v in prior.items() if k != "captured_at"}
+
+    # Native deletion is independent. A full sweep retains the ledger spend
+    # for vanished sessions, including their now-null titles.
+    for path in sources["expired"]:
+        path.unlink()
+    with closing(sqlite3.connect(p_opencode.DB)) as con, con:
+        con.execute("DELETE FROM session WHERE id='expired'")
+    analytics.sweep(quiet=True, full=True)
+    assert len(usage()) == 10
+    assert {r["title"] for r in usage()} == {None} | {
+        f"{h}-recent" for h in analytics.token_parsers.HARNESSES}
+    assert sum(r["input_tokens"] for r in usage()) == sum(r["input_tokens"] for r in original)
+    assert all(f"{h}-expired".encode() not in db.read_bytes()
+               for h in analytics.token_parsers.HARNESSES)
+
+
+def test_title_bound_and_native_tail_reimport(history_sources, monkeypatch):
+    db, _, now, sources = history_sources
+    monkeypatch.setattr(analytics.retention, "utc_now", lambda: now)
+    analytics.sweep(quiet=True)
+    # A source retaining just a recent tail must not reset the old session's
+    # lifetime, even on repeated full sweeps.
+    vibe = sources["expired"][-1]
+    meta = json.loads(vibe.read_text())
+    meta["start_time"] = (now - timedelta(days=1)).isoformat()
+    vibe.write_text(json.dumps(meta))
+    for _ in range(2):
+        analytics.sweep(only="vibe", quiet=True, full=True)
+        with closing(sqlite3.connect(db)) as con:
+            assert con.execute("SELECT title FROM session_token_usage WHERE harness='vibe' "
+                               "AND harness_session_ref=?", (str(vibe),)).fetchone()[0] is None
+    # A recent session header can contain a copied older prompt.
+    codex = sources["recent"][1]
+    records = [json.loads(line) for line in codex.read_text().splitlines()]
+    records[1]["timestamp"] = (now - timedelta(days=31)).isoformat()
+    codex.write_text("\n".join(map(json.dumps, records)))
+    analytics.sweep(only="codex", quiet=True, full=True)
+    with closing(sqlite3.connect(db)) as con:
+        assert con.execute("SELECT title FROM session_token_usage WHERE harness='codex' "
+                           "AND harness_session_ref=?", (str(codex),)).fetchone()[0] is None
+
+
+def test_upgrade_revalidates_recent_prompt_titles_without_reparsing_old_spend(history_sources, monkeypatch):
+    db, repo, now, sources = history_sources
+    monkeypatch.setattr(analytics.retention, "utc_now", lambda: now - timedelta(days=1))
+    analytics.sweep(quiet=True)
+    with closing(sqlite3.connect(db)) as con, con:
+        for parser in (p_claude, p_codex):
+            con.execute("UPDATE session_token_usage SET parser_version=? WHERE harness=?",
+                        (parser.TITLE_ONLY_PREVIOUS_VERSION, parser.HARNESS))
+        payload = con.execute("SELECT payload FROM analytics_parse_cache").fetchone()[0]
+        cache = json.loads(payload)
+        for label in sources:
+            state = cache["files"][str(sources[label][0])]["state"]
+            state["title"] = "claude-" + label
+            del state["title_at"]
+        con.execute("UPDATE analytics_parse_cache SET parser_version=?, payload=?",
+                    (p_claude.TITLE_ONLY_PREVIOUS_VERSION, json.dumps(cache)))
+    monkeypatch.setattr(analytics.retention, "utc_now", lambda: now)
+    # Startup/standalone maintenance removes unverified prompt titles even
+    # if their session header is recent, pending validation from native data.
+    assert analytics.expire_history(db, repo_root=repo) == 7
+    with closing(sqlite3.connect(db)) as con:
+        assert con.execute("SELECT COUNT(title) FROM session_token_usage WHERE "
+                           "harness IN ('claude','codex')").fetchone()[0] == 0
+    parsed = []
+    original_parse = p_claude._parse_into
+    def track_parse(path, *args):
+        parsed.append(path)
+        return original_parse(path, *args)
+    monkeypatch.setattr(p_claude, "_parse_into", track_parse)
+    original_codex = p_codex._parse_file
+    def track_codex(path, *args):
+        parsed.append(path)
+        return original_codex(path, *args)
+    monkeypatch.setattr(p_codex, "_parse_file", track_codex)
+    analytics.sweep(quiet=True)
+    assert set(parsed) == set(sources["recent"][:2])
+    with closing(sqlite3.connect(db)) as con:
+        assert {r[0] for r in con.execute("SELECT title FROM session_token_usage WHERE title IS NOT NULL")} == {
+            f"{h}-recent" for h in analytics.token_parsers.HARNESSES}
+        assert con.execute("SELECT COUNT(*), SUM(input_tokens) FROM session_token_usage").fetchone() == (10, 1000)
+
+
+def test_scoped_sweep_failure_and_api_startup_expire_all_harnesses(history_sources, monkeypatch):
+    db, _, now, _ = history_sources
+    clock = [now - timedelta(days=1)]
+    monkeypatch.setattr(analytics.retention, "utc_now", lambda: clock[0])
+    analytics.sweep(quiet=True)
+    clock[0] = now
+
+    def failed(*args, **kwargs):
+        raise OSError("synthetic native store unavailable")
+
+    monkeypatch.setattr(p_kimi, "sweep", failed)
+    assert analytics.sweep(only="kimi", quiet=True)["notes"]
+    with closing(sqlite3.connect(db)) as con, con:
+        assert con.execute("SELECT COUNT(title) FROM session_token_usage").fetchone()[0] == 5
+        # Simulate an old restored DB copy after the previous cleanup.
+        con.execute("UPDATE session_token_usage SET title='startup-sentinel' WHERE title IS NULL")
+    monkeypatch.setattr(server, "DB_PATH", db)
+    monkeypatch.setattr(server, "_CSP", server._CSP)
+    monkeypatch.setattr(server.ports_mod, "stored_engine_ops_port", lambda: None)
+    monkeypatch.setattr(server, "require_current_schema", lambda path: None)
+    # Stop at the next startup step, without launching runtime services.
+    monkeypatch.setattr(server.backfill_shell_api_keys, "backfill", failed)
+    with pytest.raises(OSError, match="synthetic native store unavailable"):
+        server._run_server(0)
+    with closing(sqlite3.connect(db)) as con:
+        assert con.execute("SELECT COUNT(title) FROM session_token_usage").fetchone()[0] == 5
+        assert con.execute("SELECT COUNT(*) FROM session_token_usage").fetchone()[0] == 10
+
+
+@pytest.mark.parametrize("alias", [False, True], ids=["direct", "symlink"])
+def test_engine_expiry_retries_wal_after_reader_releases(tmp_path, alias):
+    real_db = tmp_path / "engine.sqlite3"
+    build_engine_db(real_db)
+    db = real_db
+    if alias:
+        db = tmp_path / "engine-alias.sqlite3"
+        db.symlink_to(real_db.name)
+    wal = real_db.with_name(real_db.name + "-wal")
+    title = "old-vibe-engine-wal-sentinel"
+    at = datetime.now(UTC)
+    with closing(sqlite3.connect(db)) as keeper, closing(sqlite3.connect(db)) as reader:
+        keeper.execute("PRAGMA journal_mode=WAL")
+        keeper.execute("PRAGMA wal_autocheckpoint=0")
+        keeper.execute(
+            "INSERT INTO session_token_usage(harness,harness_session_ref,title,started_at,input_tokens) "
+            "VALUES ('vibe','synthetic',?,?,17)", (title, (at - timedelta(days=31)).isoformat()))
+        keeper.commit()
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT title FROM session_token_usage").fetchone()[0] == title
+        assert analytics.expire_history(db, repo_root=tmp_path, at=at) == 1
+        assert keeper.execute("SELECT title,input_tokens FROM session_token_usage").fetchone() == (None, 17)
+        assert reader.execute("SELECT title FROM session_token_usage").fetchone()[0] == title
+        assert title.encode() in wal.read_bytes()
+        reader.rollback()
+
+        assert analytics.expire_history(db, repo_root=tmp_path, at=at) == 0
+        assert wal.stat().st_size == 0
+        assert title.encode() not in real_db.read_bytes()
+
+        # Routine maintenance on an empty WAL does not invoke a checkpoint.
+        commands = []
+        keeper.set_trace_callback(commands.append)
+        analytics.retention.checkpoint_content(keeper)
+        assert not any("wal_checkpoint" in command for command in commands)
+
+
+def _startup_until_backfill(db, monkeypatch):
+    monkeypatch.setattr(server, "DB_PATH", db)
+    monkeypatch.setattr(server, "_CSP", server._CSP)
+    monkeypatch.setattr(server.ports_mod, "stored_engine_ops_port", lambda: None)
+    with closing(sqlite3.connect(db)) as con, con:
+        con.executemany("INSERT OR IGNORE INTO schema_migrations(filename) VALUES (?)",
+                        [(migration.name,) for migration in MIGRATIONS.glob("*.sql")])
+
+    def stop_after_cleanup(path):
+        assert path == str(db)
+        raise RuntimeError("synthetic stop before provisioning")
+
+    monkeypatch.setattr(server.backfill_shell_api_keys, "backfill", stop_after_cleanup)
+    with pytest.raises(RuntimeError, match="synthetic stop before provisioning"):
+        server._run_server(0)
+
+
+@pytest.mark.parametrize("corruption", ["cwd", "utf8", "token-map"])
+def test_startup_discards_corrupt_legacy_cache_and_expires_titles(tmp_path, monkeypatch, corruption):
+    db = tmp_path / "engine.sqlite3"
+    build_engine_db(db)
+    monkeypatch.setattr(analytics, "REPO_ROOT", tmp_path)
+    path = tmp_path / "projects" / p_claude._encode(str(tmp_path)) / "synthetic.jsonl"
+    old = (datetime.now(UTC) - timedelta(days=31)).isoformat()
+    if corruption == "cwd":
+        payload = json.dumps({"files": {str(path): {
+            "state": {"title": "corrupt-cache-sentinel", "cwd": ["invalid"]}}}}).encode()
+    elif corruption == "utf8":
+        payload = b'{"title":"corrupt-cache-sentinel\xff"}'
+    else:
+        payload = json.dumps({"files": {str(path): {
+            "size": 20, "offset": 20, "mtime": 1.0,
+            "state": {"title": "corrupt-cache-sentinel", "cwd": str(tmp_path),
+                      "ts_first": old, "ts_last": old, "bad": 0,
+                      "per_model": {"synthetic": {"message": "invalid token map"}}}}}}).encode()
+    with closing(sqlite3.connect(db)) as con, con:
+        con.execute("INSERT INTO session_token_usage(harness,harness_session_ref,title,started_at,input_tokens) "
+                    "VALUES ('vibe','synthetic','old-title-sentinel',?,23)", (old,))
+        con.execute("INSERT INTO analytics_parse_cache(harness,parser_version,payload) "
+                    "VALUES ('claude','2',CAST(? AS TEXT))", (payload,))
+
+    _startup_until_backfill(db, monkeypatch)
+    with closing(sqlite3.connect(db)) as con:
+        assert con.execute("SELECT title,input_tokens FROM session_token_usage").fetchone() == (None, 23)
+        assert con.execute("SELECT COUNT(*) FROM analytics_parse_cache").fetchone()[0] == 0
+    assert b"corrupt-cache-sentinel" not in db.read_bytes()
+    assert b"old-title-sentinel" not in db.read_bytes()
+
+
+def test_routine_expiry_does_not_read_unrelated_cache_payload(tmp_path):
+    db = tmp_path / "engine.sqlite3"
+    build_engine_db(db)
+    with closing(sqlite3.connect(db)) as con, con:
+        # A foreign cache is outside this collector's roster. Its invalid
+        # UTF-8 would fail a SELECT that materializes every payload.
+        con.execute("INSERT INTO analytics_parse_cache(harness,parser_version,payload) "
+                    "VALUES ('unrelated','1',CAST(X'FF' AS TEXT))")
+    assert analytics.expire_history(db, repo_root=tmp_path) == 0
+    with closing(sqlite3.connect(db)) as con:
+        assert con.execute("SELECT harness FROM analytics_parse_cache").fetchall() == [("unrelated",)]
+
+
+@pytest.mark.parametrize("failure", [
+    sqlite3.OperationalError("database is locked: private-sentinel"),
+    RuntimeError("analytics failure: private-sentinel"),
+])
+def test_startup_defers_analytics_failure_without_logging_content(tmp_path, monkeypatch, caplog, failure):
+    db = tmp_path / "engine.sqlite3"
+    build_engine_db(db)
+
+    def failed(database):
+        assert database == db
+        raise failure
+
+    monkeypatch.setattr(analytics, "expire_history", failed)
+    _startup_until_backfill(db, monkeypatch)
+    assert "Analytics history expiry deferred" in caplog.text
+    assert "private-sentinel" not in caplog.text
+
+
+def test_title_clock_boundary():
+    now = datetime(2026, 12, 20, 12, tzinfo=UTC)
+    assert not analytics.retention.fresh("2026-11-20T13:00:00+01:00", now)
+    assert analytics.retention.fresh("2026-11-20T13:00:01+01:00", now)
+    assert not analytics.retention.fresh("2026-11-20T12:00:00Z", now)
+    assert not analytics.retention.fresh(None, now)
+    assert not analytics.retention.fresh("invalid", now)
+    assert not analytics.retention.fresh("2026-12-20T12:00:01Z", now)
 
 
 if __name__ == "__main__":

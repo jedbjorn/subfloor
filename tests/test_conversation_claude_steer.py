@@ -702,8 +702,9 @@ class DeferredTest(ClaudeSteerCase):
         release = conversation_broker.BrokerStore.release_steer
 
         def recording(store, run, message):
+            result = release(store, run, message)
             released.append(message)
-            return release(store, run, message)
+            return result
 
         with mock.patch.object(conversation_broker.BrokerStore, "release_steer", recording):
             _RacingWindowAdapter.lies = 2

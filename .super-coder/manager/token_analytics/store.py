@@ -3,6 +3,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
 
+import analytics_retention as retention
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
   project TEXT PRIMARY KEY, repo TEXT,
@@ -50,6 +52,7 @@ def now():
 def connect(database):
     con = sqlite3.connect(database, timeout=30)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA secure_delete=ON")
     return con
 
 
@@ -85,9 +88,11 @@ def ingest(con, p):
     for table in ("usage", "features", "specs"):
         if table == "usage" or table in p:   # a failed side-read keeps its last rows
             con.execute(f"DELETE FROM {table} WHERE project=?", (name,))
+    at = retention.utc_now()
     con.executemany(
         f"INSERT INTO usage(project, {', '.join(USAGE_COLS)}) VALUES (?{', ?' * len(USAGE_COLS)})",
-        [[name] + [u.get(c) for c in USAGE_COLS] for u in p["usage"]])
+        [[name] + [retention.retained_title(u, at) if c == "title" else u.get(c)
+                   for c in USAGE_COLS] for u in p["usage"]])
     if "activity" in p:   # absent = the read failed: keep the last good rows
         con.execute("DELETE FROM activity WHERE project=?", (name,))
         con.executemany("INSERT INTO activity VALUES (?,?,?,?,?)",
@@ -136,7 +141,7 @@ def sessions(con, q):
     where, params = _where(q)
     cards = rows(con.execute(
         f"SELECT u.project, u.harness, u.harness_session_ref, MIN({TS}) AS started_at, "
-        "MAX(u.ended_at) AS ended_at, MAX(u.title) AS title, "
+        f"MAX(u.ended_at) AS ended_at, MAX({retention.title_projection('u')}) AS title, "
         "GROUP_CONCAT(DISTINCT u.model) AS models, GROUP_CONCAT(DISTINCT u.provider) AS providers, "
         "SUM(u.input_tokens) AS input_tokens, SUM(u.output_tokens) AS output_tokens, "
         "SUM(u.cache_read_tokens) AS cache_read_tokens, SUM(u.cache_write_tokens) AS cache_write_tokens, "

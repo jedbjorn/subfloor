@@ -76,6 +76,7 @@ def sweep(repo_root, since_epoch, log, cache=None) -> list[dict]:
             rows.append(row(
                 harness=HARNESS, ref=s["id"], parser_version=PARSER_VERSION,
                 provider=provider, model=model, title=s["title"],
+                title_at=iso_utc((s["time_created"] or 0) / 1000 or None),
                 started_at=iso_utc((s["time_created"] or 0) / 1000 or None),
                 ended_at=iso_utc(updated or None),
                 input_tokens=s["tokens_input"],

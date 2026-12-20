@@ -55,6 +55,7 @@ def sweep(repo_root, since_epoch, log, cache=None) -> list[dict]:
             harness=HARNESS, ref=str(meta_path), parser_version=PARSER_VERSION,
             provider=_provider(cfg, model), model=model,
             title=meta.get("title"),
+            title_at=norm_iso(meta.get("start_time")),
             started_at=norm_iso(meta.get("start_time")),
             ended_at=norm_iso(meta.get("end_time")),
             input_tokens=prompt, output_tokens=completion,

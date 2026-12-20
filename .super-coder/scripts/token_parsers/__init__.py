@@ -21,7 +21,8 @@ Contract — every module exposes:
                files). Loud by design.
   cache        dict — parser-owned incremental state, mutated in place; the
                collector persists it per harness (analytics_parse_cache,
-               migration 0073) pinned to PARSER_VERSION, and passes {} on a
+               migration 0073) pinned to CACHE_VERSION (or PARSER_VERSION
+               when there is no separate cache pin), and passes {} on a
                version mismatch or --full. A DISPOSABLE accelerator, never a
                source of truth: parsers must produce identical rows with
                cache={}. Only claude uses it today (per-file byte-offset
@@ -33,16 +34,22 @@ reasoning_tokens, status ('ok'|'partial'|'no_usage'), parser_version, cwd
 (transient). Token-class rule: NULL means "not exposed by this harness",
 0 means "measured zero" — never write zeros as if measured.
 
+Prompt-derived titles also carry title_at (transient), the prompt's creation
+timestamp. Native titles use the session creation timestamp as their bound.
+Claude's title_cached flag allows replay of a still-fresh ledger title when
+its content-free parse cache has already seen the first prompt.
+
 reasoning_tokens is informational and ALWAYS a subset of output_tokens
 (codex reports it that way natively; a parser whose source reports
 reasoning separately folds it into output_tokens — see opencode). Total
 spend is therefore input + output + cache_read + cache_write, never
 + reasoning.
 
-PARSER_VERSION doubles as the incrementality pin: the collector skips a
-ref only when its stored rows carry the CURRENT version, so bumping it
-forces a full re-parse and count-affecting fixes reach already-swept
-sessions.
+PARSER_VERSION doubles as the incrementality pin: bumping it forces a
+re-parse so count-affecting fixes reach already-swept sessions. A parser
+may declare TITLE_ONLY_PREVIOUS_VERSION when only title provenance changed;
+the collector then keeps the previous version's watermarks for expired
+sessions, whose spend is already correct.
 """
 from __future__ import annotations
 
@@ -81,14 +88,15 @@ def in_repo(cwd: "str | None", repo_root) -> bool:
 
 
 def row(*, harness: str, ref: str, parser_version: str, provider=None,
-        model=None, title=None, started_at=None, ended_at=None,
+        model=None, title=None, title_at=None, title_cached=False, started_at=None, ended_at=None,
         input_tokens=None, output_tokens=None, cache_read_tokens=None,
         cache_write_tokens=None, reasoning_tokens=None, status="ok",
         cwd=None) -> dict:
     return {
         "harness": harness, "harness_session_ref": ref,
         "parser_version": parser_version, "provider": provider,
-        "model": model, "title": (title or None),
+        "model": model, "title": (title or None), "title_at": title_at,
+        "title_cached": title_cached,
         "started_at": started_at, "ended_at": ended_at,
         "input_tokens": input_tokens, "output_tokens": output_tokens,
         "cache_read_tokens": cache_read_tokens,

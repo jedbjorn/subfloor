@@ -6,10 +6,11 @@ import subprocess
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
+from analytics_retention import title_projection
 from instance_state import active_database_path
 
-USAGE_SQL = """
-SELECT u.usage_id, u.harness, u.harness_session_ref, u.provider, u.model, u.title,
+USAGE_SQL = f"""
+SELECT u.usage_id, u.harness, u.harness_session_ref, u.provider, u.model, {title_projection("u", engine=True)} AS title,
        u.started_at, u.ended_at, u.input_tokens, u.output_tokens,
        u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens,
        u.status, u.captured_at, u.archive_id,
