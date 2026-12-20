@@ -242,7 +242,7 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             shutil.copy(UI / "vendor" / name, vendor / name)
         (self.ui / "index.html").write_text(INDEX)
 
-    def fixture(self) -> dict:
+    def fixture(self, chats: list[dict] | None = None) -> dict:
         r = str(self.root)
         weekly = str(self.weekly)
         weekly_encoded = quote(weekly)
@@ -278,7 +278,7 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             f"![Chart]({self.weekly.parent}/chart.png)",
         ])
         return {
-            "chats": [
+            "chats": chats or [
                 {"name": "reply", "worktree": r, "text": reply},
                 {"name": "stream", "worktree": r, "streamFrom": "Writing the report…",
                  "text": f"Done: [Open weekly]({weekly}) and `{r}/shared/app-audit-2026-01-02.html`"},
@@ -296,9 +296,9 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             },
         }
 
-    def run_browser(self, clicks: list[dict]) -> dict:
+    def run_browser(self, clicks: list[dict], chats: list[dict] | None = None) -> dict:
         (self.ui / "app.js").write_text(
-            "const FIXTURE = " + json.dumps(self.fixture()) + ";\n"
+            "const FIXTURE = " + json.dumps(self.fixture(chats)) + ";\n"
             + SHIPPED + "\n" + HARNESS)
         name, value = self.browser.cookie.split("=", 1)
         with tempfile.TemporaryDirectory() as profile:
@@ -345,10 +345,11 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             "Open weekly": weekly,                    # labelled, unescaped spaces
             "Encoded weekly": weekly,                 # labelled, encoded
             f"file://{r}/shared/report.html": rep,    # file:/// URL
-            "Relative report": rep,                   # worktree-relative link
-            "Dot audit": audit,                       # ./ link
-            "shared/report.html": rep,                # bare relative
-            "./shared/shot.png": shot,
+            # worktree-relative `shared/…`, marked for the miss page
+            "Relative report": rep + "?shared=report.html",
+            "Dot audit": audit + "?shared=app-audit-2026-01-02.html",
+            "shared/report.html": rep + "?shared=report.html",
+            "./shared/shot.png": shot + "?shared=shot.png",
             f"{r}/shared/shot.png": shot,             # inside parentheses
             f"{r}/src/app.py:2:3": quote(f"{r}/src/app.py") + ":2:3",
             "app line": f"{r}/src/app.py:2",
@@ -359,11 +360,10 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             "Status": "/api/status",
         }
         self.assertEqual({k: v["href"] for k, v in got.items()}, expected)
-        # Bare, `file://`, labelled relative, bare relative and quoted:
-        # `"…report.html";` shares its text with the first, so the dict above
-        # holds one of the two.
+        # Bare, `file://` and quoted: `"…report.html";` shares its text with
+        # the first, so the dict above holds one of the two.
         self.assertEqual(
-            [a["href"] for a in bubbles["reply"]["anchors"]].count(rep), 5)
+            [a["href"] for a in bubbles["reply"]["anchors"]].count(rep), 3)
         for text, anchor in got.items():
             with self.subTest(text=text):
                 if text == "Top":
@@ -382,7 +382,7 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
                          {"Open weekly": weekly,
                           f"{r}/shared/app-audit-2026-01-02.html": audit})
         # Relative links resolve against the chat's own worktree.
-        agent = route(self.agent_report)
+        agent = route(self.agent_report) + "?shared=wt.html"
         self.assertEqual([(a["text"], a["href"]) for a in bubbles["agent"]["anchors"]],
                          [("Agent report", agent), ("./shared/wt.html", agent)])
         # A chat projection without a worktree still links absolute paths and
@@ -452,6 +452,117 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
         self.assertEqual(sorted(set(self.reads)), sorted({
             str(self.weekly), str(self.weekly.parent / "chart.png"), str(self.audit),
             str(self.report), str(self.agent_report)}))
+
+
+    def test_relative_shared_links_in_a_separate_worktree(self):
+        """Production shape: the project handoff folder `REPO_ROOT/shared`
+        and a chat running in its own worktree, whose `shared/` holds one
+        report (also in the project folder, as a different copy); a second
+        report exists only in the project folder. The worktree copy opens;
+        the project-only report misses honestly and its miss page names the
+        project copy as a separate link that works; an exact absolute link to
+        the missing file fails without an offer; spaced and encoded relative
+        paths in prose, code and a streamed update link and open."""
+        r = str(self.root)
+        wt = self.agent
+        notes = wt / "shared" / "Team Review Notes"
+        notes.mkdir()
+        (notes / "Team Review Notes.html").write_text("<title>Worktree notes</title>")
+        (wt / "shared" / "one.html").write_text("<title>Worktree copy</title>")
+        project_one = self.root / "shared" / "one.html"
+        project_one.write_text("<title>Project copy</title>")
+        root_only = self.root / "shared" / "root-only.html"
+        root_only.write_text("<title>Project only</title>")
+        spaced = "shared/Team Review Notes/Team Review Notes.html"
+        encoded = spaced.replace(" ", "%20")
+        text = "\n".join([
+            f"Bare spaced: {spaced}",
+            f"Code spaced: `./{spaced}`",
+            f"Encoded: {encoded}.",
+            "[One](shared/one.html) and [Root only](shared/root-only.html)",
+            f"Exact miss: {wt}/shared/root-only.html",
+            f"[Cite](file://{r}/src/app.py:3) and [Remote](file://other.example{r}/src/app.py:3)",
+            "```",
+            spaced,
+            "```",
+            f"Snippet `open {spaced} now` and prose shared/ is where/when reports go.",
+        ])
+        chats = [
+            {"name": "wt", "worktree": str(wt), "text": text},
+            {"name": "wt-stream", "worktree": str(wt), "streamFrom": "Writing…",
+             "text": f"Ready: {spaced}"},
+        ]
+        clicks = [
+            {"bubble": "wt", "text": spaced, "expect": "tab"},
+            {"bubble": "wt", "text": f"./{spaced}", "expect": "tab"},
+            {"bubble": "wt", "text": encoded, "expect": "tab"},
+            {"bubble": "wt", "text": "One", "expect": "tab"},
+            {"bubble": "wt", "text": "Root only", "expect": "tab", "follow": "#project-shared"},
+            {"bubble": "wt", "text": f"{wt}/shared/root-only.html", "expect": "tab",
+             "follow": "#project-shared"},
+            {"bubble": "wt", "text": "Cite", "expect": "modal"},
+            {"bubble": "wt-stream", "text": spaced, "expect": "tab"},
+        ]
+        report = self.run_browser(clicks, chats)
+        self.assertEqual(report["errors"], [])
+        notes_href = (route(notes / "Team Review Notes.html")
+                      + "?shared=" + quote("Team Review Notes/Team Review Notes.html", safe=""))
+        got = [(a["text"], a["href"]) for a in report["render"]["wt"]["anchors"]]
+        self.assertEqual(got, [
+            (spaced, notes_href),
+            (f"./{spaced}", notes_href),
+            (encoded, notes_href),
+            ("One", route(wt / "shared" / "one.html") + "?shared=one.html"),
+            ("Root only", route(wt / "shared" / "root-only.html") + "?shared=root-only.html"),
+            (f"{wt}/shared/root-only.html", route(wt / "shared" / "root-only.html")),
+            ("Cite", f"{r}/src/app.py:3"),
+            ("Remote", None),  # a file URL naming another host stays dropped
+        ])
+        self.assertEqual(report["render"]["wt"]["preAnchors"], 0)
+        self.assertEqual(
+            [(a["text"], a["href"]) for a in report["render"]["wt-stream"]["anchors"]],
+            [(spaced, notes_href)])
+        self.assertEqual(
+            [p for p in report["fetchedBeforeClicks"] if not p.startswith("/vendor/")
+             and p not in {"/app.js", "/favicon.ico"}], [])
+
+        results = {(c["bubble"], c["text"]): c for c in report["clicks"]}
+        for key in [("wt", spaced), ("wt", f"./{spaced}"), ("wt", encoded),
+                    ("wt-stream", spaced)]:
+            with self.subTest(click=key):
+                tab = results[key]["tab"]
+                self.assertEqual((tab["status"], tab["title"]), (200, "Worktree notes"))
+                self.assertEqual(tab["href"], notes_href)
+        # The worktree copy wins over the project's conflicting copy.
+        one = results[("wt", "One")]["tab"]
+        self.assertEqual((one["status"], one["title"]), (200, "Worktree copy"))
+        # The project-only report: an honest miss that names the project copy
+        # as a different file, and that link works through the gated route.
+        miss = results[("wt", "Root only")]
+        self.assertEqual(miss["tab"]["status"], 404)
+        self.assertEqual(miss["tab"]["title"], "Not in this chat's worktree")
+        self.assertIn(f"No such file: {wt}/shared/root-only.html", miss["tab"]["text"])
+        self.assertIn("different copy", miss["tab"]["text"])
+        self.assertEqual(miss["tab"]["links"], [route(root_only)])
+        self.assertEqual(miss["followed"]["status"], 200)
+        self.assertEqual(miss["followed"]["title"], "Project only")
+        self.assertEqual(miss["followed"]["href"], route(root_only))
+        # An exact absolute link stays exact: a plain miss, nothing offered.
+        exact = results[("wt", f"{wt}/shared/root-only.html")]
+        self.assertEqual(exact["tab"]["status"], 404)
+        self.assertEqual(exact["tab"]["links"], [])
+        self.assertEqual(exact["tab"]["text"], "no such file on the API server's filesystem")
+        self.assertIsNone(exact["followed"])
+        # A local file:/// citation keeps its source target.
+        cite = results[("wt", "Cite")]["modal"]
+        self.assertEqual((cite["title"], cite["selected"]), ("src/app.py", "3"))
+        self.assertEqual(report["toasts"], [])
+        # The project's conflicting copy was never read; the misses were
+        # tried at the worktree path only, and the project-only report was
+        # read once, when its link was clicked.
+        self.assertNotIn(str(project_one), self.reads)
+        self.assertEqual(self.reads.count(str(root_only)), 1)
+        self.assertEqual(self.reads.count(str(wt / "shared" / "root-only.html")), 2)
 
 
 if __name__ == "__main__":

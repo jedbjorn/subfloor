@@ -67,7 +67,17 @@ function localFileHref(href) {
   if (!isFileUrl && (!/^\/[^/]+\/./.test(head) || ENGINE_PATH.test(head))) return href;
   const split = tailAt < 0 ? null : localFileRoute(head);
   if (split) return split + href.slice(tailAt);
-  return localFileRoute(href) || href;
+  const routed = localFileRoute(href);
+  if (routed) return routed;
+  // A local `file:///` link to code or Markdown (`file:///repo/app.py:3`)
+  // becomes its plain absolute path, which the chat source viewer opens;
+  // DOMPurify would drop the `file:` URL. `file://host/…` names another
+  // machine and is left as written, for DOMPurify to drop.
+  if (isFileUrl && tailAt < 0) {
+    const path = href.replace(/^file:\/\/(localhost)?/i, "");
+    if (/^\/[^/]+\/./.test(path) && !ENGINE_PATH.test(path)) return path;
+  }
+  return href;
 }
 
 // Markdown → sanitized HTML via the vendored marked + DOMPurify (the same
@@ -6056,30 +6066,38 @@ function chatLocalFileTarget(anchor) {
 //   paths to any file; `dir/…` relative paths only to served pages and media.
 // - "text": bare prose. Absolute or `file://` paths to any file; relative
 //   paths only to served pages and media.
+// Literal spaces outside a link need an absolute, `./` or `shared/` start and
+// a served suffix; `%20` is unambiguous anywhere.
 // Relative paths resolve against the chat's own worktree (`conversation
 // .worktree`), never the page URL. A path must name a file in a directory
-// (`/repo/app.py`, not `/2` or `/usr/bin`); outside a link, a space is
-// allowed only in an absolute path to a served file; `..` and engine routes
-// are refused. Served pages
+// (`/repo/app.py`, not `/2` or `/usr/bin`); `..` and engine routes are
+// refused. Served pages
 // and media become `/api/local-file/…`; everything else (code, Markdown,
 // `path:line[:column]` citations) stays an absolute path for the source viewer.
 const CHAT_PATH_CITATION = /:([1-9]\d*)(?::([1-9]\d*))?$/;
 const CHAT_PATH_FILENAME = /\/?[^/]*[^/.]\.[A-Za-z0-9]{1,12}$/;
 const CHAT_DOMAIN_LIKE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,24}$/i;
+// Where a path written with literal spaces may start outside a link: an
+// absolute path, `./…`, or the `shared/` handoff folder. Anything else with
+// spaces reads as prose (`and/or 24/7 x.html`).
+const CHAT_SPACED_PATH_START = /^(?:\/|\.\/|shared\/)/;
 function chatPathHref(raw, worktree, kind) {
   let text = String(raw ?? "").trim();
   if (!text || text.length > 1024 || /[\n\r\t<>"`|\\]/.test(text)) return null;
   const isFileUrl = /^file:\/\//i.test(text);
   if (isFileUrl) text = text.replace(/^file:\/\/(localhost)?/i, "");
   else if (/^[a-z][a-z0-9+.-]*:/i.test(text)) return null;
+  const spaced = /\s/.test(text);  // as written: `%20` is not ambiguous
   try { text = decodeURIComponent(text); } catch { /* keep it as written */ }
   const cited = text.match(CHAT_PATH_CITATION);
   const path = cited ? text.slice(0, cited.index) : text;
   if (!CHAT_PATH_FILENAME.test(path) || /\/\.{1,2}(\/|$)|^\.\.?\/\.\.?(\/|$)/.test(path)) return null;
   const served = !cited && LOCAL_FILE_SUFFIX.test(path);
-  if (kind !== "link" && /\s/.test(path)
-    && (!served || !path.startsWith("/") || /\s[/-]|\s\s/.test(path))) return null;
+  if (kind !== "link" && spaced
+    && (!served || !CHAT_SPACED_PATH_START.test(path) || /\s[/-]|\s\s/.test(path)))
+    return null;
   let absolute;
+  let shared = "";
   if (path.startsWith("/")) {
     if (path.startsWith("//") || !/^\/[^/]+\/./.test(path) || ENGINE_PATH.test(path))
       return null;
@@ -6096,9 +6114,18 @@ function chatPathHref(raw, worktree, kind) {
     if (kind !== "link" && !explicit && parts.length < 2) return null;
     if (!explicit && parts.length > 1 && CHAT_DOMAIN_LIKE.test(parts[0])) return null;
     absolute = `${root}/${relative}`;
+    // `shared/…` is a name for two folders: this worktree's and the project
+    // handoff folder (`<repo root>/shared`). The worktree's copy is what opens;
+    // the marker lets the server's 404, and only that, name the project copy
+    // as a separate link (`_project_shared_alternate` in api/server.py).
+    if (served && parts.length > 1 && parts[0] === "shared")
+      shared = parts.slice(1).join("/");
   }
   const href = absolute.split("/").map(encodeURIComponent).join("/");
-  return cited ? href + cited[0] : localFileHref(href);
+  if (cited) return href + cited[0];
+  const routed = localFileHref(href);
+  return shared && routed.startsWith("/api/local-file/")
+    ? `${routed}?shared=${encodeURIComponent(shared)}` : routed;
 }
 
 function chatPathAnchor(href) {
@@ -6111,7 +6138,8 @@ function chatPathAnchor(href) {
 
 // One bare path in prose, from a candidate start: the longest run without
 // spaces, less trailing punctuation (a `)` only when unbalanced); failing that,
-// for an absolute path, the shortest spaced run ending in a served suffix — so
+// from an absolute, `./` or `shared/` start, the shortest spaced run ending
+// in a served suffix — so
 // `…/Today and the Agent/Today and the Agent.html` links whole while
 // `/r/a.html and b.html` stops at `a.html`.
 const CHAT_PATH_TRAIL = /[.,;:!?'"’”)\]}*_]/;
@@ -6136,7 +6164,8 @@ function chatBarePathAt(text, start, worktree) {
   const token = chatTrimPathTrail(rest.match(/^[^\s<>"'`|]+/)?.[0] || "");
   let href = token && chatPathHref(token, worktree, "text");
   if (href) return { length: token.length, href };
-  const spaced = /^(?:file:\/\/|\/)/i.test(rest) && rest.match(chatSpacedPathPattern())?.[0];
+  const spaced = /^(?:file:\/\/|\/|\.\/|shared\/)/i.test(rest)
+    && rest.match(chatSpacedPathPattern())?.[0];
   href = spaced && spaced !== token && chatPathHref(spaced, worktree, "text");
   return href ? { length: spaced.length, href } : null;
 }
@@ -6193,7 +6222,10 @@ function chatResolveRelativeLink(anchor, worktree) {
   const tailAt = raw.search(/[?#]/);
   const href = chatPathHref(tailAt < 0 ? raw : raw.slice(0, tailAt), worktree, "link");
   if (!href) return;
-  const tail = tailAt < 0 || !href.startsWith("/api/local-file/") ? "" : raw.slice(tailAt);
+  // A query would collide with the `?shared=` marker and means nothing to a
+  // file on disk; a `#fragment` is kept.
+  const fragment = raw.indexOf("#");
+  const tail = fragment < 0 || !href.startsWith("/api/local-file/") ? "" : raw.slice(fragment);
   anchor.setAttribute("href", href + tail);
   anchor.setAttribute("target", "_blank");
   anchor.setAttribute("rel", "noopener noreferrer");

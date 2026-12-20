@@ -39,7 +39,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs, quote, unquote
+from html import escape as _html_escape
 
 ENGINE = Path(__file__).resolve().parents[1]
 REPO_ROOT = ENGINE.parent
@@ -282,29 +283,29 @@ _LOCAL_FILE_CSP = (
     "frame-ancestors 'none'")
 
 
-def _read_local_file(raw: str) -> tuple:
-    """`(bytes, content-type)` for one decoded absolute path, or
-    `(None, <the gate that said no>)`.
+def _open_local_file(raw: str) -> tuple:
+    """`(fd, stat, content-type)` for one decoded absolute path, or
+    `(None, <the gate that said no>, None)`. The caller closes the fd.
 
     The containment check and the read must be about the SAME file: a check
     on the path followed by a plain open lets a directory be swapped for a
-    symlink out of the root in between. So the read walks down from the root
+    symlink out of the root in between. So the open walks down from the root
     one component at a time with `O_NOFOLLOW` — the resolved path has no
     symlinks left, so meeting one means the tree changed under us — and the
-    type and size are taken from the open descriptor, with a bounded read.
+    type and size are taken from the open descriptor.
     """
     if not raw.startswith("/"):
-        return None, "not an absolute path"
+        return None, "not an absolute path", None
     root = os.path.realpath(REPO_ROOT)
     try:
         resolved = os.path.realpath(raw)
     except (OSError, ValueError):
-        return None, "unresolvable path"
+        return None, "unresolvable path", None
     if not resolved.startswith(root + os.sep):
-        return None, "outside the Subfloor directory"
+        return None, "outside the Subfloor directory", None
     ctype = _LOCAL_FILE_TYPES.get(Path(resolved).suffix.lower())
     if ctype is None:
-        return None, "file type not served (html, images, video, pdf only)"
+        return None, "file type not served (html, images, video, pdf only)", None
     parts = resolved[len(root) + 1:].split(os.sep)
     flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     fd = -1
@@ -317,21 +318,87 @@ def _read_local_file(raw: str) -> tuple:
             os.close(fd)
             fd = nxt
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            return None, "no such file on the API server's filesystem"
-        if info.st_size > _LOCAL_FILE_MAX_BYTES:
-            return None, "file larger than 256 MiB"
-        with os.fdopen(fd, "rb") as f:
-            fd = -1
-            data = f.read(_LOCAL_FILE_MAX_BYTES + 1)
     except (OSError, ValueError):
-        return None, "no such file on the API server's filesystem"
-    finally:
         if fd >= 0:
             os.close(fd)
+        return None, _LOCAL_FILE_MISSING, None
+    if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        return None, _LOCAL_FILE_MISSING, None
+    if info.st_size > _LOCAL_FILE_MAX_BYTES:
+        os.close(fd)
+        return None, "file larger than 256 MiB", None
+    return fd, info, ctype
+
+
+_LOCAL_FILE_MISSING = "no such file on the API server's filesystem"
+
+
+def _read_local_file(raw: str) -> tuple:
+    """`(bytes, content-type)` for one decoded absolute path, or
+    `(None, <the gate that said no>)`, through `_open_local_file`'s gates and
+    with a bounded read."""
+    fd, info_or_reason, ctype = _open_local_file(raw)
+    if fd is None:
+        return None, info_or_reason
+    try:
+        with os.fdopen(fd, "rb") as f:
+            data = f.read(_LOCAL_FILE_MAX_BYTES + 1)
+    except (OSError, ValueError):
+        return None, _LOCAL_FILE_MISSING
     if len(data) > _LOCAL_FILE_MAX_BYTES:
         return None, "file larger than 256 MiB"
     return data, ctype
+
+
+def _project_shared_alternate(raw: str, relative: str) -> str | None:
+    """The project handoff copy to OFFER when a chat's relative `shared/…`
+    link misses in its own worktree, or None.
+
+    Subfloor's handoff folder is `REPO_ROOT/shared`; every non-admin chat
+    runs in its own worktree, whose `shared/` is a different folder. The chat
+    marks a link it resolved from a relative `shared/<relative>` with
+    `?shared=<relative>`. The worktree copy always wins, and nothing is
+    substituted: the miss stays a 404 and this copy is only named on it, as a
+    separate link that goes through every gate again when clicked. Offered
+    only if `raw` really ends in that relative name, the copy is a different
+    file, and it passes the same gates now (inside the Subfloor directory, a
+    served type, a regular file, no symlink).
+    """
+    parts = relative.split("/")
+    if not relative or any(part in ("", ".", "..") for part in parts):
+        return None
+    if not raw.endswith("/shared/" + relative):
+        return None
+    candidate = os.path.join(os.path.realpath(REPO_ROOT), "shared", *parts)
+    if os.path.realpath(raw) == candidate:
+        return None
+    fd, _, _ = _open_local_file(candidate)
+    if fd is None:
+        return None
+    os.close(fd)
+    return candidate
+
+
+def _local_file_url(path: str) -> str:
+    return "/api/local-file" + quote(path)
+
+
+def _project_shared_miss_page(raw: str, alternate: str) -> bytes:
+    """A 404 body that says the chat's file is missing and names the
+    project's copy as a different file — never a silent substitute."""
+    missing = _html_escape(raw)
+    other = _html_escape(alternate)
+    return (
+        "<!doctype html><meta charset=\"utf-8\">"
+        "<title>Not in this chat's worktree</title>"
+        "<h1>Not in this chat's worktree</h1>"
+        f"<p>No such file: <code>{missing}</code></p>"
+        "<p>The project's shared folder has a file with the same name. It is a "
+        "different copy, so check that it is the one you want:</p>"
+        f"<p><a id=\"project-shared\" href=\"{_html_escape(_local_file_url(alternate))}\">"
+        f"Open the project shared copy: <code>{other}</code></a></p>"
+    ).encode()
 
 # The localhost authorities for the socket sources in the CSP below. No
 # `[::1]`: a CSP host-source has no grammar for a bracketed IPv6 literal, so
@@ -5862,15 +5929,24 @@ class Handler(BaseHTTPRequestHandler):
         """GET one on-disk file a shell linked in chat (`_LOCAL_FILE_TYPES`).
         The path after the prefix is absolute, so a page's relative links
         resolve to its sibling files through this same route."""
-        data, ctype_or_reason = _read_local_file(
-            unquote(path[len("/api/local-file"):]))
-        if data is None:
-            return self._send(404, ctype_or_reason, "text/plain")
-        return self._send(200, data, ctype_or_reason, headers={
+        raw = unquote(path[len("/api/local-file"):])
+        data, ctype_or_reason = _read_local_file(raw)
+        headers = {
             "Cache-Control": "no-store",
             "Content-Security-Policy": _LOCAL_FILE_CSP,
             "X-Content-Type-Options": "nosniff",
-        })
+        }
+        if data is None:
+            relative = parse_qs(urlparse(self.path).query).get("shared", [""])
+            alternate = (
+                _project_shared_alternate(raw, relative[0])
+                if ctype_or_reason == _LOCAL_FILE_MISSING and len(relative) == 1
+                else None)
+            if alternate:
+                return self._send(404, _project_shared_miss_page(raw, alternate),
+                                  "text/html; charset=utf-8", headers=headers)
+            return self._send(404, ctype_or_reason, "text/plain")
+        return self._send(200, data, ctype_or_reason, headers=headers)
 
     def do_HEAD(self):
         """Vendored assets answer HEAD; everything else keeps the 405.

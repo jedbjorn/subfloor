@@ -94,6 +94,16 @@ async function settledPage(cdp, targetId) {
   return sessionId;
 }
 
+const PAGE_STATE = `(() => ({
+  href: location.pathname + location.search,
+  status: performance.getEntriesByType("navigation")[0]?.responseStatus ?? null,
+  title: document.title,
+  text: (document.body?.innerText || "").slice(0, 400),
+  links: [...document.querySelectorAll("a[href]")].map((a) => a.getAttribute("href")),
+  openerIsNull: window.opener === null,
+  images: [...document.images].map((image) => image.complete && image.naturalWidth > 0),
+}))()`;
+
 async function main() {
   const { proc, ws: wsUrl } = launch();
   const report = { clicks: [] };
@@ -144,14 +154,35 @@ async function main() {
       if (created) {
         const tab = created.params.targetInfo.targetId;
         const tabSession = await settledPage(cdp, tab);
-        entry.tab = await evaluate(cdp, tabSession, `(() => ({
-          href: location.pathname,
-          status: performance.getEntriesByType("navigation")[0]?.responseStatus ?? null,
-          title: document.title,
-          text: (document.body?.innerText || "").slice(0, 200),
-          openerIsNull: window.opener === null,
-          images: [...document.images].map((image) => image.complete && image.naturalWidth > 0),
-        }))()`);
+        entry.tab = await evaluate(cdp, tabSession, PAGE_STATE);
+        // A link on the opened page (the miss page's project copy), clicked
+        // like an operator would, in the same tab.
+        if (click.follow) {
+          const at = await evaluate(cdp, tabSession, `(() => {
+            const node = document.querySelector(${JSON.stringify(click.follow)});
+            if (!node) return null;
+            const rect = node.getBoundingClientRect();
+            return { x: rect.left + 4, y: rect.top + rect.height / 2 };
+          })()`);
+          if (at) {
+            const before = entry.tab.href;
+            for (const type of ["mousePressed", "mouseReleased"]) {
+              await cdp.send("Input.dispatchMouseEvent", {
+                type, x: at.x, y: at.y, button: "left", clickCount: 1,
+              }, tabSession);
+            }
+            for (let i = 0; i < 100; i += 1) {
+              const moved = await evaluate(cdp, tabSession,
+                `location.pathname + location.search !== ${JSON.stringify(before)}`
+                + " && document.readyState === 'complete'").catch(() => false);
+              if (moved) break;
+              await sleep(100);
+            }
+            entry.followed = await evaluate(cdp, tabSession, PAGE_STATE);
+          } else {
+            entry.followed = null;
+          }
+        }
         await cdp.send("Target.closeTarget", { targetId: tab });
       }
       entry.modal = await evaluate(cdp, sessionId, "window.harness.modalState()");

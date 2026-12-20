@@ -199,7 +199,7 @@ the last column. Every write additionally needs this origin's `Origin`.
 | `/api/docs` | session | specs and docs with feature/work-stream metadata for `#view-docs` |
 | `/api/documents/{id}` | session | full document row |
 | `/api/documents/{id}/open` | session | `302` to a rendered-markdown URL |
-| `/api/local-file/{absolute path}` | session; cross-site `Sec-Fetch-Site` refused | an HTML page, image, video or PDF a chat links to (`api/server.py` `_LOCAL_FILE_TYPES`). The resolved file must be a regular file inside the directory Subfloor runs from, at most 256 MiB. Served `no-store`, `nosniff`, with a CSP that blocks scripts, connections, forms and framing. `404` names the gate that refused. The Chats transcript rewrites file links to this route |
+| `/api/local-file/{absolute path}` | session; cross-site `Sec-Fetch-Site` refused | an HTML page, image, video or PDF a chat links to (`api/server.py` `_LOCAL_FILE_TYPES`). The resolved file must be a regular file inside the directory Subfloor runs from, at most 256 MiB. Served `no-store`, `nosniff`, with a CSP that blocks scripts, connections, forms and framing. `404` names the gate that refused. The Chats transcript rewrites file links to this route. A link the transcript resolved from a relative `shared/<name>` carries `?shared=<name>`. On a miss in the chat's worktree, the `404` is then an HTML page naming the missing file, with a separate link to `REPO_ROOT/shared/<name>` if that file passes every gate. Nothing is substituted, and a link without the marker gets the plain `404` |
 | `/api/flags` | session | `#view-flags` |
 | `/api/dependencies` | session | dependencies declared in the project's tracked `package.json`, `requirements.txt`, `pyproject.toml`, `go.mod` and `Cargo.toml` files, read on each request; nothing is indexed. A configured `work_repo` the server cannot reach (for example one outside the Docker sandbox's mounts) returns `error` naming the path, with no rows and no fallback. `#view-dependencies` |
 | `/api/analytics/{sessions,tokens,usage,filters}` | session | `#view-analytics`; all take the shared filter query |
@@ -252,7 +252,7 @@ the Chats rail in the GUI. Conversation ids are `cv_` + 32 hex.
 |---|---|
 | `GET /api/conversations` | list, paged (`cursor`, `limit` ≤ 200) |
 | `POST /api/conversations` | create; body carries the shell, harness and model binding; honors `Idempotency-Key` replay |
-| `GET /api/conversations/{cv}` | the conversation projection (state, process, binding, `worktree` — the root the transcript resolves a shell's relative file links against) |
+| `GET /api/conversations/{cv}` | the conversation projection (state, process, binding). It includes `worktree`, the chat's own checkout, which the transcript resolves a shell's relative file links against. The list carries it too. Both are scoped to the session's user, so another user's chat and its worktree are neither listed nor found (`404`). No native session reference is projected |
 | `PATCH /api/conversations/{cv}` | close/reopen and operational fields |
 | `GET /api/conversations/{cv}/messages` | message projections |
 | `POST /api/conversations/{cv}/messages` | queue a user turn; durable before dispatch; returns its queue position |

@@ -172,3 +172,93 @@ class LocalFileRouteTest(ServedAssetTestCase):
         os.mkfifo(self.files / "pipe.mp4")
         data, _ = server._read_local_file(str(self.files / "pipe.mp4"))
         self.assertIsNone(data)
+
+
+class ProjectSharedMissTest(ServedAssetTestCase):
+    """A chat's relative `shared/x.html` resolves into its OWN worktree. When
+    that file is missing and the project handoff folder (`REPO_ROOT/shared`)
+    has one by the same name, the 404 names it as a separate link — never a
+    substitute, never without the marker, never past a gate."""
+
+    def setUp(self):
+        super().setUp()
+        base = Path(self.tmp.name)
+        self.root = base / "subfloor"
+        self.project = self.root / "shared"
+        self.worktree = self.root / ".sc-worktrees" / "dev"
+        (self.worktree / "shared").mkdir(parents=True)
+        self.project.mkdir()
+        (self.worktree / "shared" / "both.html").write_text("WORKTREE COPY")
+        (self.project / "both.html").write_text("PROJECT COPY")
+        (self.project / "root only.html").write_text("PROJECT ONLY")
+        self.outside = base / "elsewhere"
+        self.outside.mkdir()
+        patch = mock.patch.object(server, "REPO_ROOT", self.root)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def marked(self, path: Path, relative: str) -> str:
+        return "/api/local-file" + quote(str(path)) + "?shared=" + quote(relative, safe="")
+
+    def test_the_worktree_copy_wins(self):
+        status, _, body = self.get(
+            self.marked(self.worktree / "shared" / "both.html", "both.html"))
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"WORKTREE COPY")
+
+    def test_a_miss_names_the_project_copy_without_serving_it(self):
+        miss = self.worktree / "shared" / "root only.html"
+        status, headers, body = self.get(self.marked(miss, "root only.html"))
+        self.assertEqual(status, 404)
+        self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
+        self.assertIn("script-src 'none'", headers["Content-Security-Policy"])
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        page = body.decode()
+        self.assertIn("Not in this chat's worktree", page)
+        self.assertIn(f"No such file: <code>{miss}</code>", page)
+        alternate = "/api/local-file" + quote(str(self.project / "root only.html"))
+        self.assertIn(f'href="{alternate}"', page)
+        self.assertNotIn("PROJECT ONLY", page)
+        # Following it goes through the gates again and serves that copy.
+        status, _, body = self.get(alternate)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"PROJECT ONLY")
+
+    def test_the_path_is_escaped_on_the_miss_page(self):
+        name = '<img src=x onerror="a">.html'
+        (self.project / name).write_text("PROJECT")
+        status, _, body = self.get(self.marked(self.worktree / "shared" / name, name))
+        self.assertEqual(status, 404)
+        self.assertNotIn(b"<img", body)
+        self.assertIn(b"&lt;img src=x onerror=&quot;a&quot;&gt;.html", body)
+
+    def test_no_offer_without_every_condition(self):
+        wt = self.worktree / "shared"
+        (self.outside / "shared").mkdir()
+        (self.outside / "shared" / "x.html").write_text(CANARY)
+        (self.outside / "leak.html").write_text(CANARY)
+        (self.project / "link.html").symlink_to(self.outside / "leak.html")
+        (self.project / "dir.html").mkdir()
+        (self.project / "key.txt").write_text(CANARY)
+        cases = {
+            # an exact link stays exact: no marker, no offer
+            "unmarked": "/api/local-file" + quote(str(wt / "root only.html")),
+            "no project copy": self.marked(wt / "nowhere.html", "nowhere.html"),
+            "marker names another file": self.marked(wt / "root only.html", "both.html"),
+            "dot-dot marker": self.marked(wt / "x.html", "../shared/root only.html"),
+            "the project copy itself": self.marked(self.project / "gone.html", "gone.html"),
+            "outside the directory": self.marked(self.outside / "shared" / "y.html", "y.html"),
+            "symlink out": self.marked(wt / "link.html", "link.html"),
+            "a directory": self.marked(wt / "dir.html", "dir.html"),
+            "two markers": self.marked(wt / "root only.html", "root only.html")
+                           + "&shared=root%20only.html",
+            "not a served type": "/api/local-file" + quote(str(wt / "key.txt"))
+                                 + "?shared=key.txt",
+        }
+        for label, url in cases.items():
+            with self.subTest(case=label):
+                status, headers, body = self.get(url)
+                self.assertEqual(status, 404)
+                self.assertEqual(headers["Content-Type"], "text/plain")
+                self.assertNotIn(b"project shared", body)
+                self.assertNotIn(b"CANARY", body)

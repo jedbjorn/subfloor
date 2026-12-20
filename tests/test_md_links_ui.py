@@ -100,7 +100,27 @@ def test_code_citations_web_engine_and_anchor_links_are_left_alone():
              "/signin.html?next=/index.html", "/?next=/repo/x.png",
              "/api/x?p=/repo/y.png"]
     got = run_js(f"console.log(JSON.stringify({json.dumps(hrefs)}.map(localFileHref)));")
-    assert got == hrefs
+    # A local `file:///` code link becomes the plain path the viewer opens.
+    assert got == [h if h != "file:///repo/app.py" else "/repo/app.py" for h in hrefs]
+
+
+def test_local_file_urls_keep_their_source_target_and_nothing_else_revives():
+    """DOMPurify drops `file:` URLs, so a labelled `file:///repo/app.py:3`
+    citation lost its href. A LOCAL file URL (`file:///`, `file://localhost/`)
+    becomes its absolute path; a remote host, a UNC-style path, an engine
+    route and a URL with a query or fragment are left for DOMPurify."""
+    hrefs = ["file:///repo/app.py:3", "file://localhost/repo/notes.md",
+             "file:///repo/my%20dir/app.py:3:9", "file://evil.example/repo/app.py",
+             "file:////host/share/app.py", "file:///api/x.py", "file:///app.py",
+             "file:///repo/app.py#L3", "file:///repo/app.py?x=1"]
+    got = run_js(f"console.log(JSON.stringify({json.dumps(hrefs)}.map(localFileHref)));")
+    assert got == ["/repo/app.py:3", "/repo/notes.md", "/repo/my%20dir/app.py:3:9",
+                   *hrefs[3:]]
+    got = run_js(r"""
+const a = (href) => ({ getAttribute: () => href });
+console.log(JSON.stringify(chatLocalFileTarget(a(sanitized("href", "file:///repo/app.py:3")))));
+""")
+    assert got == {"path": "/repo/app.py", "line": 3, "column": None}
 
 
 def test_the_rewrite_runs_inside_the_sanitizer_so_raw_html_is_covered():
@@ -196,6 +216,10 @@ console.log(JSON.stringify([
     assert got[12] == "<p>![Shot](/repo/a b.png)</p>\n"
 
 
+TEAM_REVIEW = ("/api/local-file/wt/shared/Team%20Review/Team%20Review.html"
+               "?shared=Team%20Review%2FTeam%20Review.html")
+
+
 def test_chat_path_hrefs_for_each_place_a_path_is_written():
     """`chatPathHref(raw, worktree, kind)`: served pages and media go to the
     file route, code and citations stay for the source viewer, relative paths
@@ -213,13 +237,26 @@ def test_chat_path_hrefs_for_each_place_a_path_is_written():
         ("/repo/docs/guide.md", "text", "/repo/docs/guide.md"),
         ("/repo/report.html:12", "text", "/repo/report.html:12"),
         # relative, against the worktree
-        ("shared/report.html", "text", "/api/local-file/wt/shared/report.html"),
-        ("./shared/report.html", "text", "/api/local-file/wt/shared/report.html"),
-        ("shared/report.html", "code", "/api/local-file/wt/shared/report.html"),
+        # `shared/…` served files carry the marker the server's 404 reads.
+        ("shared/report.html", "text",
+         "/api/local-file/wt/shared/report.html?shared=report.html"),
+        ("./shared/report.html", "text",
+         "/api/local-file/wt/shared/report.html?shared=report.html"),
+        ("shared/report.html", "code",
+         "/api/local-file/wt/shared/report.html?shared=report.html"),
+        ("shared/a b.html", "link", "/api/local-file/wt/shared/a%20b.html?shared=a%20b.html"),
+        ("shared/Team Review/Team Review.html", "text",
+         TEAM_REVIEW),
+        ("shared/Team%20Review/Team%20Review.html", "text",
+         TEAM_REVIEW),
+        ("./shared/Team Review/Team Review.html", "code",
+         TEAM_REVIEW),
+        ("out/Team%20Review.html", "text", "/api/local-file/wt/out/Team%20Review.html"),
+        ("./out/a b.html", "code", "/api/local-file/wt/out/a%20b.html"),
+        ("shared/notes.py", "link", "/wt/shared/notes.py"),
         ("./src/app.py:3", "code", "/wt/src/app.py:3"),
         ("docs/guide.md", "link", "/wt/docs/guide.md"),
         ("report.html", "link", "/api/local-file/wt/report.html"),
-        ("shared/a b.html", "link", "/api/local-file/wt/shared/a%20b.html"),
         # refused
         ("/usr/bin", "text", None),
         ("/2.png", "text", None),
@@ -237,7 +274,9 @@ def test_chat_path_hrefs_for_each_place_a_path_is_written():
         ("shared/notes.py", "code", None),
         ("report.html", "text", None),
         ("report.html", "code", None),
-        ("shared/a b.html", "text", None),
+        ("out/a b.html", "text", None),
+        ("cp a.html shared/b.html", "code", None),
+        ("shared/a b.py", "code", None),
         ("/repo/app notes.py", "text", None),
         ("/repo/a.html --flag", "code", None),
         ("/repo/a.html /repo/b.html", "code", None),
@@ -267,6 +306,8 @@ console.log(JSON.stringify([
   "/repo/Team Review/Team Review.html is ready",
   "/repo/Team Review/Team Review.html.",
   "/repo/a b /repo/c.html", "and/or 24/7 x.html", "/repo/notes",
+  "shared/Team Review/Team Review.html is ready", "./out/a b.html.",
+  "docs/Team Review.html",
 ].map(at)));
 """)
     # A download-style `shot (1).png` is one file; its `)` is balanced.
@@ -274,4 +315,5 @@ console.log(JSON.stringify([
                    "/repo/a.html", "/repo/app.py:42", "/repo/a.html",
                    "/repo/Team Review/Team Review.html",
                    "/repo/Team Review/Team Review.html",
-                   None, None, None]
+                   None, None, None,
+                   "shared/Team Review/Team Review.html", "./out/a b.html", None]

@@ -50,9 +50,10 @@ def test_explicit_launch_seat_overrides_inherited_seat(flavor, headless, expecte
         assert "your own bounded monitors" not in block
         # The report handoff (flag #903): a persistent in-worktree file,
         # checked, linked with a label and an encoded absolute path.
-        assert "inside your own worktree, not `/tmp`" in block
-        assert "`test -f`" in block
-        assert "[Open report](/abs/worktree/shared/Release%20review.html)" in block
+        assert "not `/tmp`" in block
+        assert "`shared/` and `<repo root>/shared` are different folders" in block
+        assert "`realpath <file>` and `test -f`" in block
+        assert "[Open report](/abs/path/shared/Release%20review.html)" in block
         assert "Files for the FnB" not in run_seat.CLI_SEAT
 
 

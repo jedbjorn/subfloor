@@ -310,6 +310,7 @@ class ConversationApiCase(unittest.TestCase):
         state: str = "closed",
         starred: bool = False,
         activity: str | None = None,
+        worktree: str | None = None,
     ) -> str:
         conversation_id = f"cv_{number:032x}"
         timestamp = activity or f"2026-07-30 12:{number % 60:02d}:00"
@@ -323,7 +324,7 @@ class ConversationApiCase(unittest.TestCase):
                 conversation_id,
                 shell_id,
                 owner_user_id,
-                str(self.root / ".sc-worktrees" / "dev"),
+                worktree or str(self.root / ".sc-worktrees" / "dev"),
                 state,
                 f"Fixture {number}",
                 int(starred),
@@ -1772,6 +1773,43 @@ class ConversationResourceTest(ConversationApiCase):
         con.close()
         self.assertEqual(count, 1)
         self.assertEqual(tuple(event), (1, "conversation.created"))
+
+    def test_worktree_is_projected_only_to_the_chat_owner(self) -> None:
+        """The worktree rides on the owner's own projections; another user's
+        chat — and so its worktree — is absent from the list and refused on
+        lookup, without native identity on any of them."""
+        own = self.create(key="own-worktree")
+        foreign_worktree = str(self.root / ".sc-worktrees" / "someone-else")
+        with closing(self.connect()) as con:
+            foreign_id = self.seed_conversation(
+                con, number=882, shell_id=2, owner_user_id=2, state="idle",
+                worktree=foreign_worktree)
+            con.execute(
+                "UPDATE conversations SET harness_session_ref=? "
+                "WHERE conversation_id=?",
+                ("native-foreign-ref", foreign_id),
+            )
+            con.commit()
+        listed = []
+        for query in ("limit=100", "open=true&limit=100", "starred=false&limit=100",
+                      "shell_id=2&limit=100"):
+            status, _, page = self.request("GET", f"/api/conversations?{query}")
+            self.assertEqual(status, 200, page)
+            listed.append(page)
+            body = json.dumps(page)
+            self.assertNotIn(foreign_id, body)
+            self.assertNotIn(foreign_worktree, body)
+            self.assertNotIn("native-foreign-ref", body)
+        self.assertIn(own["conversation_id"],
+                      [item["conversation_id"] for item in listed[0]["items"]])
+        status, _, error = self.request("GET", f"/api/conversations/{foreign_id}")
+        self.assertEqual(status, 404, error)
+        self.assertEqual(error["error"]["code"], "CONVERSATION_NOT_FOUND")
+        self.assertNotIn(foreign_worktree, json.dumps(error))
+        status, _, error = self.request(
+            "GET", f"/api/conversations/{foreign_id}/source?path="
+            f"{quote(foreign_worktree + '/a.py', safe='')}")
+        self.assertEqual(status, 404, error)
 
     def test_source_reads_only_regular_utf8_files_inside_conversation_worktree(
         self,

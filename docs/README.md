@@ -690,21 +690,36 @@ failed prompt gets a **Retry** that refills the composer with the original
 text.
 
 **File links.** File paths in a chat become links, whether the shell wrote a
-labelled link, a bare absolute path, an `inline code` path or a `file:///` URL.
-Paths may contain spaces or `%20`, and may sit next to punctuation. A relative
-path such as `shared/report.html` or `./shared/report.html` resolves against
-the chat's own worktree. HTML pages, images, video and PDF open in a new tab
-through the signed-in `/api/local-file/` route. They must be inside the
-directory Subfloor runs from, and their scripts are blocked. Code and Markdown
-open read-only in the source viewer. A `path:line[:column]` citation selects
-and centres that line. Paths inside fenced code, code snippets, existing links
-and ordinary prose such as `and/or` stay text. Nothing is fetched until you
-click. This applies to live replies, streamed updates, reloaded chats and older
-messages.
+labelled link, a bare absolute path, an `inline code` path or a local
+`file:///` URL. Paths may contain `%20` and may sit next to punctuation. HTML
+pages, images, video and PDF open in a new tab through the signed-in
+`/api/local-file/` route. They must be inside the directory Subfloor runs from,
+and their scripts are blocked. Code and Markdown open read-only in the source
+viewer. A `path:line[:column]` citation, including a `file:///` one, selects
+and centres that line. This applies to live replies, streamed updates,
+reloaded chats and older messages. Nothing is fetched until you click.
 
-To hand a result to you, a shell writes it to a file inside its own worktree
-and checks that the file exists. It then replies with a labelled Markdown link,
-such as `[Open report]`, whose destination is the file's absolute path with
+A relative path such as `shared/report.html` or `./out/chart.png` resolves
+against the chat's own worktree, never another checkout. For a non-admin shell
+that worktree is `.sc-worktrees/<shell>`, whose `shared/` is a different
+folder from the project's `shared/` handoff folder at the repository root.
+The worktree's copy is the one that opens. If it is missing and the project
+folder has a file with that name, the tab shows "Not in this chat's worktree"
+with a separate link to the project copy. A link to an exact absolute path
+opens exactly that file, or a plain not-found message.
+
+Limits: ordinary prose such as `and/or` stays text, and so do paths inside
+fenced code, code snippets and existing links. In prose or inline code, a
+relative path becomes a link only for a page, image, video or PDF. A path
+written with literal spaces outside a link must start with `/`, `./` or
+`shared/` and end in one of those types. A bare path with spaces is matched to
+the first such ending, so a labelled link with `%20` is the exact form. A
+`file://` URL that names another host stays text. A relative link in a chat
+whose worktree the GUI does not know stays as written.
+
+To hand a result to you, a shell writes it inside the project, checks the
+exact file with `realpath` and `test -f`, and replies with a labelled Markdown
+link such as `[Open report]`. The link's destination is that absolute path with
 spaces written as `%20`: `/work/project/shared/Release%20review.html`.
 
 **Diff** is a read-only projection of the same conversation's live worktree,
