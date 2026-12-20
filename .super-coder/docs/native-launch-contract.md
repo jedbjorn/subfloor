@@ -130,7 +130,21 @@ A shared reference predating a new root launch is stale and refuses continuation
 Malformed observed metadata preserves results and terminal delivery while
 refusing an unverified continuation.
 For verified shared artifacts, the helper checks the original ref and birth
-before continuation, including a bounded archive lookup for Codex. An effective
+before continuation. For Codex, the three UTC creation-date directories
+(the launch date and its two neighbors) are the authoritative current lookup.
+All entries in those directories share a 4096-entry budget. A unique verified
+current rollout completes lookup without opening the archive directory. A
+duplicate, malformed or unsafe current candidate, or an exhausted current
+budget, refuses verification. Only an absent current reference permits flat
+archive fallback, with a separate 4096-entry budget; a previously recorded
+exact path can be verified directly if the current reference is absent.
+Continuation repeats the current uniqueness check and compares the original
+birth clock. Archived aliases are not enumerated when a current rollout or a
+previously verified exact archived path establishes identity. An oversized
+archive without a current or previously verified exact path remains unverified.
+Kimi's bounded search across `wd_*` directories has no independent archive
+tier; a large sessions directory can exhaust its lookup budget.
+An effective
 shared location change refuses a tracked continuation. Pre-upgrade refs without
 receipts retain the existing lineage cutoff and native exact-resume command.
 

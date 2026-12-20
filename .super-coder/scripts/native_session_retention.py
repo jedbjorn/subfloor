@@ -1002,32 +1002,43 @@ def _positive_binding(row, now) -> bool:
         return False
 
 
-# Start at the native reference and use the covering lookup indexes. The
-# UNION deduplicates a chat whose exact ref occurs in several ledger sources.
+# Migration 0307 supplies the reference indexes. Pin the exact probes and
+# join order because low-selectivity ANALYZE estimates can prefer scanning
+# unrelated history. The UNION deduplicates references from multiple sources.
 _CHAT_REFERENCES = (
     "WITH matching(conversation_id) AS ("
-    "SELECT conversation_id FROM conversations WHERE harness=? AND harness_session_ref=? "
-    "UNION SELECT DISTINCT conversation_id FROM conversation_retired_sessions WHERE session_ref=? "
-    "UNION SELECT DISTINCT conversation_id FROM conversation_runs WHERE harness_session_before=? "
-    "UNION SELECT DISTINCT conversation_id FROM conversation_runs WHERE harness_session_after=?) "
+    "SELECT conversation_id FROM conversations INDEXED BY idx_native_retention_chat_ref WHERE harness=? AND harness_session_ref=? "
+    "UNION SELECT DISTINCT conversation_id FROM conversation_retired_sessions INDEXED BY idx_native_retention_retired_ref WHERE session_ref=? "
+    "UNION SELECT DISTINCT conversation_id FROM conversation_runs INDEXED BY idx_native_retention_run_before WHERE harness_session_before=? "
+    "UNION SELECT DISTINCT conversation_id FROM conversation_runs INDEXED BY idx_native_retention_run_after WHERE harness_session_after=?) "
     "SELECT c.conversation_id,c.harness_session_ref,"
-    + policy.quiescent_sql("c.conversation_id")
+    + policy.quiescent_sql("c.conversation_id", native_indexes=True)
     + " AS quiet "
-    "FROM matching m JOIN conversations c ON c.conversation_id=m.conversation_id WHERE c.harness=? LIMIT 2"
+    "FROM matching m CROSS JOIN conversations c INDEXED BY sqlite_autoindex_conversations_1 "
+    "ON c.conversation_id=m.conversation_id WHERE c.harness=? LIMIT 2"
+)
+
+# Each arm is a separate indexed probe. A missing parent makes even an
+# otherwise unrelated harness unverified, so do not filter by harness.
+_UNVERIFIED_CHAT_REFERENCE = (
+    "SELECT 1 FROM conversation_runs r INDEXED BY idx_conversation_runs_conversation_run WHERE r.conversation_id=? AND NOT EXISTS (SELECT 1 FROM conversations c INDEXED BY sqlite_autoindex_conversations_1 WHERE c.conversation_id=r.conversation_id) "
+    "UNION ALL SELECT 1 FROM conversation_runs r INDEXED BY idx_native_retention_run_before WHERE r.harness_session_before=? AND NOT EXISTS (SELECT 1 FROM conversations c INDEXED BY sqlite_autoindex_conversations_1 WHERE c.conversation_id=r.conversation_id) "
+    "UNION ALL SELECT 1 FROM conversation_runs r INDEXED BY idx_native_retention_run_after WHERE r.harness_session_after=? AND NOT EXISTS (SELECT 1 FROM conversations c INDEXED BY sqlite_autoindex_conversations_1 WHERE c.conversation_id=r.conversation_id) "
+    "UNION ALL SELECT 1 FROM conversation_retired_sessions t INDEXED BY sqlite_autoindex_conversation_retired_sessions_1 WHERE t.conversation_id=? AND NOT EXISTS (SELECT 1 FROM conversations c INDEXED BY sqlite_autoindex_conversations_1 WHERE c.conversation_id=t.conversation_id) "
+    "UNION ALL SELECT 1 FROM conversation_retired_sessions t INDEXED BY idx_native_retention_retired_ref WHERE t.session_ref=? AND NOT EXISTS (SELECT 1 FROM conversations c INDEXED BY sqlite_autoindex_conversations_1 WHERE c.conversation_id=t.conversation_id) "
+    "UNION ALL SELECT 1 FROM active_shell_chats a INDEXED BY sqlite_autoindex_active_shell_chats_1 WHERE a.chat_id=? AND NOT EXISTS (SELECT 1 FROM conversations c INDEXED BY sqlite_autoindex_conversations_1 WHERE c.conversation_id=a.chat_id) LIMIT 1"
+)
+
+_AGENT_REFERENCES = (
+    "SELECT a.run_id FROM run_agents a INDEXED BY idx_native_retention_agent_ref "
+    "WHERE a.harness=? AND a.session_ref=? LIMIT 2"
 )
 
 
 def _unverified_chat_reference(engine, owner, ref) -> bool:
-    # Each arm is a separate indexed probe. A missing parent makes even an
-    # otherwise unrelated harness unverified, so do not filter by harness.
     return (
         engine.execute(
-            "SELECT 1 FROM conversation_runs r WHERE r.conversation_id=? AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.conversation_id=r.conversation_id) "
-            "UNION ALL SELECT 1 FROM conversation_runs r WHERE r.harness_session_before=? AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.conversation_id=r.conversation_id) "
-            "UNION ALL SELECT 1 FROM conversation_runs r WHERE r.harness_session_after=? AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.conversation_id=r.conversation_id) "
-            "UNION ALL SELECT 1 FROM conversation_retired_sessions t WHERE t.conversation_id=? AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.conversation_id=t.conversation_id) "
-            "UNION ALL SELECT 1 FROM conversation_retired_sessions t WHERE t.session_ref=? AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.conversation_id=t.conversation_id) "
-            "UNION ALL SELECT 1 FROM active_shell_chats a WHERE a.chat_id=? AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.conversation_id=a.chat_id) LIMIT 1",
+            _UNVERIFIED_CHAT_REFERENCE,
             (owner, ref, ref, owner, ref, owner),
         ).fetchone()
         is not None
@@ -1065,14 +1076,17 @@ _REPLACEMENT_FIELDS = (
     "substr(r.cwd,1,1)<>'/' OR instr(r.cwd,?)>0 OR instr(r.cwd,?)>0 OR "
     "instr(COALESCE(a.worktree,''),?)>0 OR instr(COALESCE(a.worktree,''),?)>0 OR "
     "(r.turn_run_id IS NOT NULL AND NOT EXISTS ("
-    "SELECT 1 FROM conversation_runs cr JOIN conversations c USING(conversation_id) "
+    "SELECT 1 FROM conversation_runs cr CROSS JOIN conversations c INDEXED BY sqlite_autoindex_conversations_1 USING(conversation_id) "
     "WHERE cr.run_id=r.turn_run_id AND cr.harness_session_before IS NOT ? "
     "AND cr.harness_session_after IS NOT ? AND c.harness_session_ref IS NOT ? "
     "AND NOT EXISTS (SELECT 1 FROM conversation_retired_sessions t "
     "WHERE t.conversation_id=c.conversation_id AND t.session_ref=?)))) AS connected"
 )
 
-_AGENT_FAMILY = "WITH RECURSIVE family(id) AS (SELECT ? UNION SELECT a.run_id FROM run_agents a JOIN family f ON a.continues_run_id=f.id) "
+_AGENT_FAMILY = (
+    "WITH RECURSIVE family(id) AS (SELECT ? UNION SELECT a.run_id FROM family f "
+    "CROSS JOIN run_agents a INDEXED BY idx_run_agents_continues ON a.continues_run_id=f.id) "
+)
 
 
 def _distinct_replacement(engine, row, root_id, now) -> bool:
@@ -1094,7 +1108,8 @@ def _distinct_replacement(engine, row, root_id, now) -> bool:
         # A genuinely absent root must not have dangling agent facts/children.
         return (
             engine.execute(
-                "SELECT 1 FROM run_agents WHERE run_id=? OR continues_run_id=? LIMIT 1",
+                "SELECT 1 FROM run_agents WHERE run_id=? UNION ALL "
+                "SELECT 1 FROM run_agents INDEXED BY idx_run_agents_continues WHERE continues_run_id=? LIMIT 1",
                 (root_id, root_id),
             ).fetchone()
             is None
@@ -1113,7 +1128,8 @@ def _distinct_replacement(engine, row, root_id, now) -> bool:
     ):
         return (
             engine.execute(
-                "SELECT 1 FROM run_agents WHERE continues_run_id=? LIMIT 1", (root_id,)
+                "SELECT 1 FROM run_agents INDEXED BY idx_run_agents_continues WHERE continues_run_id=? LIMIT 1",
+                (root_id,),
             ).fetchone()
             is None
         )
@@ -1618,7 +1634,7 @@ class NativeStores:
         ):
             return "conflicting_conversation_reference"
         agents = engine.execute(
-            "SELECT a.run_id FROM run_agents a WHERE a.harness=? AND a.session_ref=? LIMIT 2",
+            _AGENT_REFERENCES,
             (harness, ref),
         ).fetchall()
         if surface != "agent" and agents:
@@ -1679,19 +1695,19 @@ class NativeStores:
                 return "reused_agent_owner"
             if engine.execute(
                 chain
-                + "SELECT 1 FROM run_agents a WHERE a.harness=? AND a.session_ref=? AND a.run_id NOT IN family LIMIT 1",
+                + "SELECT 1 FROM run_agents a INDEXED BY idx_native_retention_agent_ref WHERE a.harness=? AND a.session_ref=? AND a.run_id NOT IN family LIMIT 1",
                 (root_id, harness, ref),
             ).fetchone():
                 return "conflicting_agent_reference"
             if engine.execute(
                 chain
-                + "SELECT 1 FROM run_agents a JOIN family f ON a.run_id=f.id WHERE a.session_ref IS NOT NULL AND (a.harness<>? OR a.session_ref IS NOT ?) LIMIT 1",
+                + "SELECT 1 FROM family f CROSS JOIN run_agents a ON a.run_id=f.id WHERE a.session_ref IS NOT NULL AND (a.harness<>? OR a.session_ref IS NOT ?) LIMIT 1",
                 (root_id, harness, ref),
             ).fetchone():
                 return "changed_agent_reference"
             if engine.execute(
                 chain
-                + "SELECT 1 FROM runs r JOIN family f ON r.run_id=f.id WHERE r.state IN ('registered','running') LIMIT 1",
+                + "SELECT 1 FROM family f CROSS JOIN runs r ON r.run_id=f.id WHERE r.state IN ('registered','running') LIMIT 1",
                 (root_id,),
             ).fetchone():
                 return "live_agent_run"
@@ -1709,7 +1725,7 @@ class NativeStores:
                 # different current pointer stays untouched.
                 chat = engine.execute(
                     "SELECT conversation_id,harness_session_ref,"
-                    + policy.quiescent_sql("c.conversation_id")
+                    + policy.quiescent_sql("c.conversation_id", native_indexes=True)
                     + ",c.created_at FROM conversations c WHERE conversation_id=? AND harness=?",
                     (owner, harness),
                 ).fetchone()
@@ -1747,7 +1763,7 @@ class NativeStores:
                 return "reused_conversation_owner"
             if chats[0][1] == ref:
                 if not dry_run and not policy.retire_native_session_in_transaction(
-                    engine, owner, ref, now=now
+                    engine, owner, ref, now=now, native_indexes=True
                 ):
                     return "lost_retirement_fence"
             elif (
@@ -1851,8 +1867,8 @@ class NativeStores:
                 and row["session_ref"]
             ):
                 _opencode_family(lease, row["session_ref"])
-            # Old ledgers may lack native-reference lookup indexes. Bound
-            # even a full metadata scan and defer rather than hold the writer.
+            # Exact reference probes require migration 0307. Retain the query
+            # budget for large matching families and defer on missing indexes.
             try:
                 if dry_run:
                     reason = self._budgeted_fence(engine, row, now=now, dry_run=True)
