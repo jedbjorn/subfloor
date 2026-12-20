@@ -771,11 +771,23 @@ def _restore_legacy_markers(con, unmarked, now):
               AND NOT EXISTS (SELECT 1 FROM engine_wake_receipts w WHERE w.conversation_message_id=conversation_messages.message_id AND w.settled_at IS NULL)
         """, params)
     if "conversation_events" in unmarked:
-        con.execute("""
-            UPDATE conversation_events SET content_expired_at=:stamp
-            WHERE content_expired_at IS NULL AND COALESCE(julianday(created_at),0)<=julianday(:boundary)
-              AND payload=(SELECT payload FROM conversation_retention_event_metadata WHERE event_id=conversation_events.event_id)
-        """, params)
+        # Reuse the canonical one-way event expiry writer. Keyset batches
+        # over immutable event IDs avoid holding history in Python or changing
+        # a cursor's eligibility while it is being consumed.
+        after = -(2 ** 63)
+        while after <= 2 ** 63 - 1:
+            rows = con.execute("""
+                SELECT event_id,conversation_id FROM conversation_events
+                WHERE event_id>=:after AND content_expired_at IS NULL
+                  AND COALESCE(julianday(created_at),0)<=julianday(:boundary)
+                  AND payload=(SELECT payload FROM conversation_retention_event_metadata WHERE event_id=conversation_events.event_id)
+                ORDER BY event_id LIMIT :limit
+            """, {**params, "after": after, "limit": managed_history.policy.BATCH_SIZE}).fetchall()
+            if not rows:
+                break
+            for row in rows:
+                managed_history.policy._expire_target(con, "events", row, params["stamp"])
+            after = rows[-1][0] + 1
     if "conversation_runs" in unmarked:
         con.execute("""
             UPDATE conversation_runs SET errors_expired_at=:stamp

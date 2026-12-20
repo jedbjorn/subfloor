@@ -345,6 +345,9 @@ def test_legacy_generated_snapshot_uses_rename_age(tmp_path):
             (CHAT,),
         )
         event(con, 4, "conversation.renamed", {"title": "fresh rename"}, FRESH)
+        # Exercise multiple canonical event-expiry batches on repeat maintenance.
+        for sequence in range(5, 75):
+            event(con, sequence, "usage", {"tokens": {"inputTokens": 1}, "detail": "old usage"}, OLD)
         con.commit()
         # Generate the pre-retention format directly from the legacy fixture.
         path.write_text("\n".join(snapshot._instance_lines(con, streaming=False)))
@@ -368,6 +371,7 @@ def test_legacy_generated_snapshot_uses_rename_age(tmp_path):
             assert legacy.execute("PRAGMA foreign_key_check").fetchall() == []
             assert legacy.execute("SELECT title FROM conversations").fetchone()[0] == "fresh rename"
             assert legacy.execute("SELECT body FROM conversation_messages ORDER BY message_id").fetchall() == [(managed_history.MARKER,), ("fresh prompt specimen",)]
+            assert legacy.execute("SELECT sum(json_extract(payload,'$.tokens.inputTokens')) FROM conversation_events WHERE event_type='usage'").fetchone()[0] == 193
     before = path.read_bytes()
     counts, same = snapshot.maintain_snapshot(updated, now=NOW)
     assert not any(counts.values()) and same == updated and path.read_bytes() == before
