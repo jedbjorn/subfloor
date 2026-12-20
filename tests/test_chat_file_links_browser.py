@@ -630,6 +630,35 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
         self.assertNotIn("FOREIGN", report["toasts"][0])
         self.assertNotIn(str(self.root), report["toasts"][0])
 
+    def test_a_project_root_chat_stays_out_of_a_relocated_container(self):
+        """The `.sc-worktrees` container is moved and left behind as a
+        symlink. A project-root chat's relative links into it — by name, by
+        its new name, page or source — open nothing of the other checkout."""
+        (self.root / ".sc-worktrees").rename(self.root / "moved")
+        (self.root / ".sc-worktrees").symlink_to(self.root / "moved")
+        chats = [{"name": "root", "conversation": ROOT_CHAT, "text": (
+            "[By name](.sc-worktrees/agent-7/shared/wt.html) and "
+            "[Moved](moved/agent-7/shared/wt.html) and "
+            "[Moved code](moved/agent-7/my%20dir/tool.py:2) and [Own](shared/report.html)")}]
+        clicks = [
+            {"bubble": "root", "text": "By name", "expect": "tab"},
+            {"bubble": "root", "text": "Moved", "expect": "tab"},
+            {"bubble": "root", "text": "Moved code", "expect": "modal"},
+            {"bubble": "root", "text": "Own", "expect": "tab"},
+        ]
+        report = self.run_browser(clicks, chats)
+        results = {c["text"]: c for c in report["clicks"]}
+        self.assertEqual(results["By name"]["tab"]["status"], 403)
+        self.assertEqual((results["Moved"]["tab"]["status"], results["Moved"]["tab"]["text"]),
+                         (404, "outside this chat's worktree"))
+        for label in ("By name", "Moved"):
+            self.assertNotIn("Agent worktree fixture", results[label]["tab"]["title"])
+            self.assertNotIn("Agent worktree fixture", results[label]["tab"]["text"])
+        self.assertIsNone(results["Moved code"]["modal"])
+        self.assertEqual(len(report["toasts"]), 1)
+        self.assertEqual((results["Own"]["tab"]["status"], results["Own"]["tab"]["title"]),
+                         (200, "Report fixture"))
+
     def test_relative_shared_links_in_a_separate_worktree(self):
         """Production shape: the project handoff folder `REPO_ROOT/shared`
         and a chat running in its own worktree, whose `shared/` holds one
@@ -660,11 +689,15 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
         # the name at `;` would serve it and the image would not load.
         params = wt / "shared" / "params"
         params.mkdir()
+        # The same for names whose `;`-cut stem is a review API suffix.
         (params / "page.html").write_text(
             '<title>Params</title><img src="pic.png;v2.png" alt="literal">'
-            '<img src="pic.png%3Bv2.png" alt="escaped">')
+            '<img src="pic.png%3Bv2.png" alt="escaped">'
+            '<img src="review-targets;v2.png"><img src="review-targets%3Bv2.png">'
+            '<img src="review-observations;v2.png"><img src="review-observations%3Bv2.png">')
         (params / "pic.png").write_bytes(b"NOT AN IMAGE")
-        (params / "pic.png;v2.png").write_bytes(PNG)
+        for name in ("pic.png", "review-targets", "review-observations"):
+            (params / f"{name};v2.png").write_bytes(PNG)
         project_one = self.root / "shared" / "one.html"
         project_one.write_text("<title>Project copy</title>")
         root_only_dir = self.root / "shared" / "Root Only Review"
@@ -794,7 +827,7 @@ class ChatFileLinksBrowserTest(ServedAssetTestCase):
             with self.subTest(click=label):
                 tab = results[("wt", label)]["tab"]
                 self.assertEqual((tab["status"], tab["title"]), (200, "Params"))
-                self.assertEqual(tab["images"], [True, True])
+                self.assertEqual(tab["images"], [True] * 6)
         # The worktree copy wins over the project's conflicting copy.
         one = results[("wt", "One")]["tab"]
         self.assertEqual((one["status"], one["title"]), (200, "Worktree copy"))

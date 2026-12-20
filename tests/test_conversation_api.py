@@ -1936,18 +1936,39 @@ class ConversationResourceTest(ConversationApiCase):
         other.mkdir(parents=True)
         (other / "x.py").write_text("OTHER CHECKOUT\n")
         (self.root / "docs" / "linked.py").symlink_to(other / "x.py")
+        (self.root / "alias").symlink_to(self.root / ".sc-worktrees")
+        # An internal directory alias stays valid (a final symlink never was).
+        (self.root / "docs-alias").symlink_to(self.root / "docs")
         base = f"/api/conversations/{conversation_id}/source"
-        status, _, payload = self.request("GET", base + "?relative=docs%2Fguide.py")
+
+        def cites(relative):
+            return self.request("GET", base + "?relative=" + quote(relative, safe=""))
+
+        for relative in ("docs/guide.py", "docs-alias/guide.py"):
+            status, _, payload = cites(relative)
+            self.assertEqual((status, payload.get("content")), (200, "GUIDE\n"))
+        cases = (".sc-worktrees/other/x.py", "docs/linked.py", "alias/other/x.py")
+        for container in ("real", "relocated"):
+            if container == "relocated":
+                # The container moved and left behind as a symlink.
+                (self.root / ".sc-worktrees").rename(self.root / "moved")
+                (self.root / ".sc-worktrees").symlink_to(self.root / "moved")
+                cases += ("moved/other/x.py",)
+            for relative in cases:
+                with self.subTest(relative=relative, container=container):
+                    status, _, error = cites(relative)
+                    self.assertEqual(status, 403, error)
+                    self.assertNotIn("OTHER CHECKOUT", json.dumps(error))
+                    self.assertNotIn(str(self.root), json.dumps(error))
+        status, _, payload = cites("docs/guide.py")
         self.assertEqual((status, payload.get("content")), (200, "GUIDE\n"))
-        for relative in (".sc-worktrees/other/x.py", "docs/linked.py"):
-            with self.subTest(relative=relative):
-                status, _, error = self.request(
-                    "GET", base + "?relative=" + quote(relative, safe=""))
-                self.assertEqual(status, 403, error)
-                self.assertNotIn("OTHER CHECKOUT", json.dumps(error))
+        # Absolute citations keep their existing reach.
         status, _, payload = self.request(
-            "GET", base + "?path=" + quote(str(other / "x.py"), safe=""))
+            "GET", base + "?path=" + quote(str(self.root / "moved" / "other" / "x.py"), safe=""))
         self.assertEqual((status, payload.get("content")), (200, "OTHER CHECKOUT\n"))
+        # The media route refuses the container by name before resolving.
+        status, _, error = self.relative_file(conversation_id, ".sc-worktrees/other/x.html")
+        self.assertEqual((status, error["error"]["code"]), (403, "SOURCE_OUTSIDE_WORKTREE"))
 
     def test_source_reads_only_regular_utf8_files_inside_conversation_worktree(
         self,

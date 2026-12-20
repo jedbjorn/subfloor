@@ -13,6 +13,8 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
+import unittest
 from pathlib import Path
 from unittest import mock
 from urllib.parse import quote
@@ -296,12 +298,40 @@ class ConversationFileTest(ServedAssetTestCase):
         self.assertEqual((status, body), (200, b"FOREIGN REPORT"))
 
     def test_a_chat_in_the_project_root_does_not_reach_other_checkouts(self):
-        self.assertEqual(self.get(self.file("shared/root only.html", self.ROOT_CHAT))[:3:2],
-                         (200, b"PROJECT ONLY"))
+        """A project-root chat's relative links stay out of `.sc-worktrees/`:
+        by that name (refused before resolution), through any alias, and
+        after the container itself is relocated and left behind as a
+        symlink. Its own files and valid internal links still open."""
+        def opens(relative, body):
+            self.assertEqual(self.get(self.file(relative, self.ROOT_CHAT))[:3:2], (200, body))
+
+        def refused(relative):
+            status, _, body = self.get(self.file(relative, self.ROOT_CHAT))
+            self.assertIn(status, (403, 404))
+            self.assertNotIn(b"FOREIGN", body)
+            self.assertNotIn(str(self.root).encode(), body)
+
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "internal.html").symlink_to(self.project / "root only.html")
         (self.project / "linked.html").symlink_to(self.sibling / "shared" / "report.html")
-        for relative in (".sc-worktrees/other/shared/report.html", "shared/linked.html"):
-            with self.subTest(relative=relative):
-                self.assert_refused(self.get(self.file(relative, self.ROOT_CHAT)))
+        (self.root / "alias").symlink_to(self.root / ".sc-worktrees")
+        opens("shared/root only.html", b"PROJECT ONLY")
+        opens("docs/internal.html", b"PROJECT ONLY")
+        cases = (".sc-worktrees/other/shared/report.html", "shared/linked.html",
+                 "alias/other/shared/report.html")
+        for relative in cases:
+            with self.subTest(relative=relative, container="real"):
+                refused(relative)
+        (self.root / ".sc-worktrees").rename(self.root / "moved")
+        (self.root / ".sc-worktrees").symlink_to(self.root / "moved")
+        for relative in (*cases, "moved/other/shared/report.html"):
+            with self.subTest(relative=relative, container="relocated"):
+                refused(relative)
+        opens("shared/root only.html", b"PROJECT ONLY")
+        # Absolute links keep their project-wide reach (#499).
+        self.assertEqual(self.get("/api/local-file" + quote(
+            str(self.root / "moved" / "other" / "shared" / "report.html")))[:3:2],
+            (200, b"FOREIGN REPORT"))
 
     def test_a_directory_replaced_by_a_link_after_resolution_is_refused(self):
         """The race: the path resolves inside the worktree, then a directory
@@ -317,7 +347,50 @@ class ConversationFileTest(ServedAssetTestCase):
         with mock.patch.object(server.os.path, "realpath", side_effect=stale):
             data, reason = server._read_local_file(pre_swap, str(self.worktree))
         self.assertIsNone(data)
-        self.assertEqual(reason, server._LOCAL_FILE_MISSING)
+        self.assertEqual(reason, server._LOCAL_FILE_OUTSIDE_WORKTREE)
+
+    def swap_on_first_walk(self, target: Path, replacement: Path):
+        """A scheduling hook: the first `os.open` of the descriptor walk (the
+        filesystem root) happens after validation, so replacing `target`
+        with a symlink to `replacement` there is the race, made exact."""
+        real = os.open
+        state = {"swapped": False}
+
+        def hook(path, *args, **kwargs):
+            if path == os.sep and not state["swapped"]:
+                state["swapped"] = True
+                target.rename(target.with_name(target.name + "-saved"))
+                target.symlink_to(replacement, target_is_directory=True)
+            return real(path, *args, **kwargs)
+
+        def restore():
+            if state["swapped"]:
+                target.unlink()
+                target.with_name(target.name + "-saved").rename(target)
+                state["swapped"] = False
+
+        return mock.patch.object(server.os, "open", side_effect=hook), restore
+
+    def test_the_worktree_replaced_during_a_request_is_refused_without_an_offer(self):
+        """Over the real route: validated against the real worktree, then the
+        worktree becomes a link to another checkout before the read. Neither
+        an existing nor a missing `shared/` file reads foreign bytes or gets
+        a project-copy offer; a real miss afterwards still gets its offer."""
+        foreign = self.root / "foreign-checkout"
+        (foreign / "shared").mkdir(parents=True)
+        (foreign / "shared" / "both.html").write_text("FOREIGN COPY")
+        for relative in ("shared/both.html", "shared/root only.html"):
+            with self.subTest(relative=relative):
+                patch, restore = self.swap_on_first_walk(self.worktree, foreign)
+                with patch:
+                    response = self.get(self.file(relative))
+                restore()
+                self.assert_refused(response)
+                self.assertEqual(response[2], b"outside this chat's worktree")
+        status, headers, _ = self.get(self.file("shared/root only.html"))
+        self.assertEqual((status, headers["Content-Type"]), (404, "text/html; charset=utf-8"))
+
+
 
     def test_a_replaced_worktree_or_parent_fails_closed(self):
         """The worktree recorded at creation stays the authority. Replace it,
@@ -364,6 +437,21 @@ class ConversationFileTest(ServedAssetTestCase):
         folder.mkdir()
         (folder / "pic.png").write_bytes(b"PREFIX FILE")
         (folder / "pic.png;v2.png").write_bytes(b"PNG-V2")
+        # Names whose `;`-cut stem is a review API suffix reach the file, not
+        # the review dispatcher; the review API paths still reach it.
+        review = mock.patch.object(server.review_routes, "handle", return_value=(
+            299, [("Content-Type", "text/plain")], b"REVIEW API"))
+        with review:
+            for name in ("review-targets", "review-observations"):
+                (folder / f"{name};v2.png").write_bytes(b"PNG-V2")
+                for form in (f"{name};v2.png", f"{name}%3Bv2.png"):
+                    with self.subTest(review=form):
+                        self.assertEqual(self.get(
+                            f"/api/conversations/{self.OWN}/file/shared/params/{form}")[:3:2],
+                            (200, b"PNG-V2"))
+                with self.subTest(review_api=name):
+                    self.assertEqual(self.get(f"/api/conversations/{self.OWN}/{name}")[:3:2],
+                                     (299, b"REVIEW API"))
         relative = f"/api/conversations/{self.OWN}/file/shared/params/"
         absolute = "/api/local-file" + quote(str(folder)) + "/"
         for base in (relative, absolute):
@@ -467,3 +555,45 @@ class ConversationFileTest(ServedAssetTestCase):
         _, _, foreign = self.get(self.file("shared/report.html", self.FOREIGN))
         _, _, missing = self.get(self.file("shared/report.html", "cv_" + "9" * 32))
         self.assertEqual(json.loads(foreign), json.loads(missing))
+
+
+class AncestorSwapTest(unittest.TestCase):
+    """The descriptor walk starts at the filesystem root, so a directory ABOVE
+    the project replaced by a link to another checkout between validation
+    and the read is refused — for relative (scoped) and absolute reads —
+    as a containment failure, with no descriptor left open."""
+
+    def test_an_ancestor_replaced_after_validation_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "Repos" / "project"
+            other = base / "OtherRepos" / "project"
+            for checkout, body in ((root, b"EXPECTED"), (other, b"OTHER")):
+                (checkout / "chat").mkdir(parents=True)
+                (checkout / "chat" / "a.html").write_bytes(body)
+            real = os.open
+
+            def hook(path, *args, **kwargs):
+                if path == os.sep and not (base / "Repos-saved").exists():
+                    (base / "Repos").rename(base / "Repos-saved")
+                    (base / "Repos").symlink_to(base / "OtherRepos")
+                return real(path, *args, **kwargs)
+
+            def restore():
+                (base / "Repos").unlink()
+                (base / "Repos-saved").rename(base / "Repos")
+
+            fds = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
+            with mock.patch.object(server, "REPO_ROOT", root):
+                self.assertEqual(server._read_local_file(str(root / "chat" / "a.html"),
+                                                         str(root / "chat")),
+                                 (b"EXPECTED", "text/html; charset=utf-8"))
+                for within, reason in ((str(root / "chat"), server._LOCAL_FILE_OUTSIDE_WORKTREE),
+                                       (None, "outside the Subfloor directory")):
+                    with self.subTest(within=within):
+                        with mock.patch.object(server.os, "open", side_effect=hook):
+                            got = server._read_local_file(str(root / "chat" / "a.html"), within)
+                        restore()
+                        self.assertEqual(got, (None, reason))
+            if fds is not None:
+                self.assertEqual(len(os.listdir("/proc/self/fd")), fds)

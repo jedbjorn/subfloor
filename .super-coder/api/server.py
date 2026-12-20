@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import gzip
 import hashlib
 import http.client
@@ -300,10 +301,13 @@ def _open_local_file(raw: str, within: str | None = None) -> tuple:
 
     The containment check and the read must be about the SAME file: a check
     on the path followed by a plain open lets a directory be swapped for a
-    symlink out of the root in between. So the open walks down from the root
-    one component at a time with `O_NOFOLLOW` — the resolved path has no
-    symlinks left, so meeting one means the tree changed under us — and the
-    type and size are taken from the open descriptor.
+    symlink in between — inside the root, or above it (`/work` turned into a
+    link to another checkout). So the open walks down from the filesystem
+    root through every component of the resolved path with `O_NOFOLLOW`. The
+    resolved path has no symlinks left, so meeting one (`ELOOP`, or
+    `ENOTDIR` for a directory) means the tree changed under us; that is a
+    containment refusal, never a "missing" that could earn a project-copy
+    offer. The type and size are taken from the open descriptor.
     """
     if not raw.startswith("/"):
         return None, "not an absolute path", None
@@ -324,28 +328,32 @@ def _open_local_file(raw: str, within: str | None = None) -> tuple:
             return None, _LOCAL_FILE_OUTSIDE_WORKTREE, None
         if scope != root and not scope.startswith(root + os.sep):
             return None, "outside the Subfloor directory", None
-        nested = os.path.join(root, ".sc-worktrees") + os.sep
         if (not resolved.startswith(scope + os.sep)
-                or (resolved.startswith(nested) and not scope.startswith(nested))):
+                or conversation_routes.inside_other_checkouts(resolved, scope)):
             return None, _LOCAL_FILE_OUTSIDE_WORKTREE, None
     ctype = _LOCAL_FILE_TYPES.get(Path(resolved).suffix.lower())
     if ctype is None:
         return None, "file type not served (html, images, video, pdf only)", None
-    parts = resolved[len(root) + 1:].split(os.sep)
-    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    parts = resolved.split(os.sep)[1:]
+    nofollow = os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    # `O_PATH` (Linux) walks directories the server may search but not list.
+    directory = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | nofollow
     fd = -1
     try:
-        fd = os.open(root, flags | os.O_DIRECTORY)
+        fd = os.open(os.sep, directory)
         for i, part in enumerate(parts):
             last = i == len(parts) - 1
-            nxt = os.open(part, flags | (os.O_NONBLOCK if last else os.O_DIRECTORY),
+            nxt = os.open(part, os.O_RDONLY | os.O_NONBLOCK | nofollow if last else directory,
                           dir_fd=fd)
-            os.close(fd)
-            fd = nxt
+            fd, previous = nxt, fd
+            os.close(previous)
         info = os.fstat(fd)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
         if fd >= 0:
             os.close(fd)
+        if getattr(exc, "errno", None) in (errno.ELOOP, errno.ENOTDIR):
+            return None, (_LOCAL_FILE_OUTSIDE_WORKTREE if within is not None
+                          else "outside the Subfloor directory"), None
         return None, _LOCAL_FILE_MISSING, None
     if not stat.S_ISREG(info.st_mode):
         os.close(fd)
@@ -7001,6 +7009,11 @@ def dispatch_http(method: str, path: str, headers_raw: str,
     if refusal is not None:
         return refusal
     parsed = urlparse(path)
+    # Before the review suffix checks below: `urlparse` drops a `;…` from the
+    # last segment, so a sibling asset named `review-targets;v2.png` would
+    # otherwise be taken for the review API.
+    if conversation_routes.is_relative_file(urlsplit(path).path):
+        return _serve_conversation_file(method, path, headers_raw)
     if parsed.path == "/api/diagnostics/request-timing":
         return request_timing.handle(method, headers_raw)
     if (
@@ -7012,8 +7025,6 @@ def dispatch_http(method: str, path: str, headers_raw: str,
         )
     ):
         return review_routes.handle(method, path, headers_raw, body)
-    if conversation_routes.is_relative_file(urlsplit(path).path):
-        return _serve_conversation_file(method, path, headers_raw)
     if parsed.path.startswith("/api/conversations"):
         return conversation_routes.handle(method, path, headers_raw, body)
     handler = _ShimHandler(method, path, headers_raw, body)

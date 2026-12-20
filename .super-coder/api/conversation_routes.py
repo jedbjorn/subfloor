@@ -686,7 +686,25 @@ def _relative_components(raw: str) -> list[str]:
     if (not raw or len(raw) > 1024 or raw.startswith("/") or "\\" in raw
             or "\0" in raw or any(part in ("", ".", "..") for part in parts)):
         raise ApiError(422, "SOURCE_PATH_INVALID", "relative must be a path inside the worktree")
+    if parts[0] == _OTHER_CHECKOUTS:
+        raise ApiError(403, "SOURCE_OUTSIDE_WORKTREE",
+                       "relative path is outside this conversation's worktree")
     return parts
+
+
+# Where the other chats' checkouts live, under the project root.
+_OTHER_CHECKOUTS = ".sc-worktrees"
+
+
+def inside_other_checkouts(resolved: str, worktree: str) -> bool:
+    """Whether a resolved path lies in `<worktree>/.sc-worktrees` — under that
+    name or wherever the directory itself now resolves (a relocated
+    container left behind as a symlink, or any alias leading there). Only a
+    chat whose worktree is the project root has one; its relative links
+    must not reach another chat's checkout."""
+    container = os.path.join(worktree, _OTHER_CHECKOUTS)
+    return any(resolved == base or resolved.startswith(base + os.sep)
+               for base in {container, os.path.realpath(container)})
 
 
 def _relative_parts(query) -> list[str]:
@@ -763,8 +781,9 @@ def _source_projection(con, conversation_id: str, owner_user_id: int, query) -> 
     if not requested.is_absolute():
         raise ApiError(422, "SOURCE_PATH_INVALID", "path must be absolute")
     try:
-        inside = requested.resolve(strict=False).relative_to(worktree)
-        if relative_request and inside.parts[:1] == (".sc-worktrees",):
+        inside = requested.resolve(strict=False)
+        inside.relative_to(worktree)
+        if relative_request and inside_other_checkouts(str(inside), str(worktree)):
             raise ValueError("another checkout")
     except ValueError as exc:
         raise ApiError(
@@ -787,7 +806,7 @@ def _source_projection(con, conversation_id: str, owner_user_id: int, query) -> 
             relative = opened.relative_to(worktree)
             # Like a relative media link: a chat whose worktree is the
             # project root does not reach another chat's checkout this way.
-            if relative_request and relative.parts[:1] == (".sc-worktrees",):
+            if relative_request and inside_other_checkouts(str(opened), str(worktree)):
                 raise ValueError("another checkout")
         except (OSError, RuntimeError, ValueError) as exc:
             raise ApiError(
