@@ -3662,6 +3662,260 @@ class ConversationAdapterTest(unittest.TestCase):
         self.assertEqual(runner.calls, [])
         self.assertEqual(runner.processes, [])
 
+    def test_kimi_incomplete_candidate_prevents_binding_other_match(self) -> None:
+        faults = {
+            "empty wire": "complete turn.prompt",
+            "missing wire": "cannot read Kimi main wire",
+            "partial wire": "partial record",
+            "missing prompt": "complete turn.prompt",
+            "malformed record": "malformed record",
+            "nonobject record": "malformed record",
+            "malformed marker": "malformed turn.prompt",
+            "empty prompt": "malformed turn.prompt",
+            "malformed text part": "malformed turn.prompt",
+            "partial state": "cannot read Kimi session state",
+            "missing state": "cannot read Kimi session state",
+        }
+        for fault, detail in faults.items():
+            with self.subTest(fault=fault):
+                adapter, runner = self.build("kimi")
+                runner.queue(state_schema="v2")
+                spawn = runner.spawn
+
+                def partial_spawn(*args, **kwargs):
+                    process = spawn(*args, **kwargs)
+                    wire = process.cancel_wire
+                    runner.write_session(
+                        runner.sessions_root, runner.session_ref(), self.root, "repeat",
+                        prompt_time=1000, directory="wd_test_0", state_schema="v2",
+                    )
+                    if fault == "partial state":
+                        (wire.parents[2] / "state.json").write_text("{")
+                    elif fault == "missing state":
+                        (wire.parents[2] / "state.json").unlink()
+                    elif fault == "missing wire":
+                        wire.unlink()
+                    else:
+                        contents = {
+                            "empty wire": b"",
+                            "partial wire": wire.read_bytes()[:-1],
+                            "missing prompt": b'{"type":"config.update"}\n',
+                            "malformed record": b'{\n',
+                            "nonobject record": b'[]\n',
+                            "malformed marker": b'{"type":"turn.prompt","input":[]}\n',
+                            "empty prompt": b'{"type":"turn.prompt","time":1000,"input":[{"type":"text","text":""}]}\n',
+                            "malformed text part": b'{"type":"turn.prompt","time":1000,"input":[{"type":"text","text":1},{"type":"text","text":"other"}]}\n',
+                        }
+                        wire.write_bytes(contents[fault])
+                    return process
+
+                with (
+                    mock.patch.object(runner, "spawn", side_effect=partial_spawn),
+                    self.assertRaisesRegex(AdapterError, detail),
+                ):
+                    adapter.start(self.context, "repeat")
+                self.assertTrue(runner.processes[-1].terminated)
+                self.assertTrue(runner.processes[-1].waited)
+
+    def test_kimi_candidate_retry_exposes_ambiguity_after_transient_fault(self) -> None:
+        for fault in ("partial wire", "partial state", "state open", "wire open"):
+            with self.subTest(fault=fault):
+                adapter, runner = self.build("kimi")
+                runner.queue(state_schema="v2")
+                spawn = runner.spawn
+                original_open = Path.open
+                wire = None
+                state = None
+                wire_bytes = b""
+                state_text = ""
+                open_failed = False
+                sleeps = 0
+
+                def partial_spawn(*args, **kwargs):
+                    nonlocal wire, state, wire_bytes, state_text
+                    process = spawn(*args, **kwargs)
+                    candidate_wire = process.cancel_wire
+                    candidate_state = candidate_wire.parents[2] / "state.json"
+                    wire_bytes = candidate_wire.read_bytes()
+                    state_text = candidate_state.read_text()
+                    runner.write_session(
+                        runner.sessions_root, runner.session_ref(), self.root, "repeat",
+                        prompt_time=1000, directory="wd_test_0", state_schema="v2",
+                    )
+                    wire, state = candidate_wire, candidate_state
+                    if fault == "partial wire":
+                        wire.write_bytes(wire_bytes[:-1])
+                    elif fault == "partial state":
+                        state.write_text("{")
+                    return process
+
+                def fail_read_once(path, mode="r", *args, **kwargs):
+                    nonlocal open_failed
+                    if mode.startswith("r") and not open_failed and (
+                        (fault == "wire open" and path == wire)
+                        or (fault == "state open" and path == state)
+                    ):
+                        open_failed = True
+                        raise PermissionError("transient candidate read failure")
+                    return original_open(path, mode, *args, **kwargs)
+
+                def finish_writes(_seconds):
+                    nonlocal sleeps
+                    sleeps += 1
+                    if fault == "partial wire":
+                        wire.write_bytes(wire_bytes)
+                    elif fault == "partial state":
+                        state.write_text(state_text)
+
+                with (
+                    mock.patch.object(runner, "spawn", side_effect=partial_spawn),
+                    mock.patch.object(Path, "open", fail_read_once),
+                    mock.patch.object(kimi_adapter.time, "sleep", side_effect=finish_writes),
+                    self.assertRaisesRegex(AdapterError, "multiple new Kimi sessions"),
+                ):
+                    adapter.start(self.context, "repeat")
+                self.assertEqual(sleeps, 1)
+                if fault.endswith("open"):
+                    self.assertTrue(open_failed)
+                self.assertTrue(runner.processes[-1].terminated)
+                self.assertTrue(runner.processes[-1].waited)
+
+    def test_kimi_candidate_retry_accepts_proven_nonmatches(self) -> None:
+        adapter, runner = self.build("kimi")
+        runner.queue(state_schema="v2")
+        spawn = runner.spawn
+        other_worktree = self.root / "other"
+        other_worktree.mkdir()
+        incomplete_wire = None
+        complete_bytes = b""
+        sleeps = 0
+
+        def partial_spawn(*args, **kwargs):
+            nonlocal incomplete_wire, complete_bytes
+            process = spawn(*args, **kwargs)
+            _, incomplete_wire = runner.write_session(
+                runner.sessions_root, runner.session_ref(), self.root, "other prompt",
+                prompt_time=1000, directory="wd_test_0", state_schema="v2",
+            )
+            # A complete nonmatching marker is insufficient while another
+            # wire record is partially written and might be a prompt.
+            complete_bytes = incomplete_wire.read_bytes() + b'{"type":"config.update"}\n'
+            incomplete_wire.write_bytes(complete_bytes[:-1])
+            _, unrelated_wire = runner.write_session(
+                runner.sessions_root, runner.session_ref(), other_worktree, "repeat",
+                prompt_time=1000, directory="wd_test_0", state_schema="v2",
+            )
+            unrelated_wire.unlink()
+            return process
+
+        def finish_writes(_seconds):
+            nonlocal sleeps
+            sleeps += 1
+            incomplete_wire.write_bytes(complete_bytes)
+
+        with (
+            mock.patch.object(runner, "spawn", side_effect=partial_spawn),
+            mock.patch.object(kimi_adapter.time, "sleep", side_effect=finish_writes),
+            mock.patch.object(kimi_adapter._SessionSnapshot, "MEMORY_PATHS", 0),
+        ):
+            turn = adapter.start(self.context, "repeat")
+        self.assertEqual(sleeps, 1)
+        self.assertEqual(turn.metadata["wire_path"], str(runner.processes[-1].cancel_wire))
+        self.assertIsNone(turn.opaque.poll())
+        self.assertEqual(list(runner.sessions_root.parent.glob(".sc-kimi-discovery-*")), [])
+
+    def test_kimi_unresolved_candidate_spill_failure_reaps_child(self) -> None:
+        adapter, runner = self.build("kimi")
+        spawn = runner.spawn
+
+        def partial_spawn(*args, **kwargs):
+            process = spawn(*args, **kwargs)
+            process.cancel_wire.write_bytes(b"")
+            return process
+
+        with (
+            mock.patch.object(runner, "spawn", side_effect=partial_spawn),
+            mock.patch.object(kimi_adapter._SessionSnapshot, "MEMORY_PATHS", 0),
+            mock.patch.object(kimi_adapter.tempfile, "TemporaryDirectory",
+                              side_effect=OSError(errno.EROFS, "unresolved index unavailable")),
+            self.assertRaisesRegex(AdapterError, "cannot track incomplete Kimi candidates"),
+        ):
+            adapter.start(self.context, "repeat")
+        self.assertTrue(runner.processes[-1].terminated)
+        self.assertTrue(runner.processes[-1].waited)
+
+    def test_kimi_candidate_disappearing_during_retry_does_not_prove_identity(self) -> None:
+        for lost_match in (False, True):
+            with self.subTest(lost_match=lost_match):
+                adapter, runner = self.build("kimi")
+                runner.queue(state_schema="v2")
+                spawn = runner.spawn
+                sleep = kimi_adapter.time.sleep
+                missing_session = None
+                incomplete_wire = None
+                complete_bytes = b""
+                moved = False
+
+                def partial_spawn(*args, **kwargs):
+                    nonlocal missing_session, incomplete_wire, complete_bytes
+                    process = spawn(*args, **kwargs)
+                    second, second_wire = runner.write_session(
+                        runner.sessions_root, runner.session_ref(), self.root, "repeat",
+                        prompt_time=1000, directory="wd_test_0", state_schema="v2",
+                    )
+                    actual_wire = process.cancel_wire
+                    missing_session = actual_wire.parents[2]
+                    incomplete_wire = second_wire if lost_match else actual_wire
+                    complete_bytes = incomplete_wire.read_bytes()
+                    incomplete_wire.write_bytes(b"")
+                    self.assertNotEqual(second, missing_session)
+                    return process
+
+                def change_store(seconds):
+                    nonlocal moved
+                    if not moved:
+                        missing_session.rename(self.root / f"moved-session-{lost_match}")
+                        if lost_match:
+                            incomplete_wire.write_bytes(complete_bytes)
+                        moved = True
+                    sleep(seconds)
+
+                detail = "multiple new Kimi sessions" if lost_match else "complete turn.prompt"
+                with (
+                    mock.patch.object(runner, "spawn", side_effect=partial_spawn),
+                    mock.patch.object(kimi_adapter.time, "sleep", side_effect=change_store),
+                    mock.patch.object(kimi_adapter._SessionSnapshot, "MEMORY_PATHS", 0),
+                    self.assertRaisesRegex(AdapterError, detail),
+                ):
+                    adapter.start(self.context, "repeat")
+                self.assertTrue(moved)
+                self.assertTrue(runner.processes[-1].terminated)
+                self.assertTrue(runner.processes[-1].waited)
+                self.assertEqual(list(runner.sessions_root.parent.glob(".sc-kimi-discovery-*")), [])
+
+    def test_kimi_incomplete_candidate_rejects_tentative_match_after_process_exit(self) -> None:
+        adapter, runner = self.build("kimi")
+        runner.queue(exit_before_identity=True, wait_code=1, state_schema="v2")
+        spawn = runner.spawn
+
+        def partial_spawn(*args, **kwargs):
+            process = spawn(*args, **kwargs)
+            runner.write_session(
+                runner.sessions_root, runner.session_ref(), self.root, "repeat",
+                prompt_time=1000, directory="wd_test_0", state_schema="v2",
+            )
+            process.cancel_wire.write_bytes(b"")
+            return process
+
+        with (
+            mock.patch.object(runner, "spawn", side_effect=partial_spawn),
+            mock.patch.object(kimi_adapter.time, "sleep") as sleep,
+            self.assertRaisesRegex(AdapterError, "complete turn.prompt"),
+        ):
+            adapter.start(self.context, "repeat")
+        sleep.assert_not_called()
+        self.assertTrue(runner.processes[-1].waited)
+
     def test_kimi_partial_snapshot_closes_scan_and_spilled_index(self) -> None:
         adapter, runner = self.build("kimi")
         root = runner.sessions_root

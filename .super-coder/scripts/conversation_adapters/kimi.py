@@ -272,11 +272,12 @@ AcpFactory = Callable[..., Any]
 
 
 class _SessionSnapshot:
-    """Exact pre-launch path membership, with bounded memory for large stores.
+    """Exact path membership, with bounded memory for large stores.
 
     Keep small stores in memory. Spill only path names to a private database
     on the session store's volume, avoiding the launch's possibly RAM-backed
-    TMPDIR. The database and its cache belong to this start call alone.
+    TMPDIR. Both the pre-launch snapshot and unresolved candidates use
+    per-start membership, released with the same cleanup stack.
     """
 
     MEMORY_PATHS = 2048
@@ -320,6 +321,24 @@ class _SessionSnapshot:
             return
         self.db.execute("INSERT OR IGNORE INTO existing VALUES (?, ?)",
                         (os.fsencode(parent), os.fsencode(name)))
+        if parent == self.cached_parent:
+            self.cached_parent = None
+            self.cached_names = None
+
+    def discard(self, parent: str, name: str) -> None:
+        if self.db is None:
+            self.paths.discard((parent, name))
+            return
+        self.db.execute("DELETE FROM existing WHERE parent = ? AND name = ?",
+                        (os.fsencode(parent), os.fsencode(name)))
+        if parent == self.cached_parent:
+            self.cached_parent = None
+            self.cached_names = None
+
+    def has_paths(self) -> bool:
+        if self.db is None:
+            return bool(self.paths)
+        return self.db.execute("SELECT 1 FROM existing LIMIT 1").fetchone() is not None
 
     def contains(self, parent: str, name: str) -> bool:
         if self.db is None:
@@ -540,7 +559,7 @@ class KimiAdapter(ConversationAdapter):
         state_path = session_dir / "state.json"
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise AdapterError(
                 "HARNESS_SESSION_INSPECTION_FAILED",
                 f"cannot read Kimi session state: {state_path}",
@@ -598,6 +617,7 @@ class KimiAdapter(ConversationAdapter):
         *,
         start_offset: int = 0,
         skip_partial_start: bool = False,
+        require_complete: bool = False,
     ) -> Iterator[tuple[int, Mapping[str, Any]]]:
         try:
             with wire.open("rb") as stream:
@@ -622,12 +642,36 @@ class KimiAdapter(ConversationAdapter):
                     if not line:
                         break
                     if not line.endswith(b"\n"):
+                        if require_complete:
+                            raise AdapterError(
+                                "HARNESS_SESSION_DISCOVERY_FAILED",
+                                f"Kimi main wire has a partial record: {wire}",
+                                retryable=True,
+                            )
                         break
                     try:
                         raw = json.loads(line)
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        continue
+                    except (ValueError, RecursionError) as exc:
+                        if require_complete:
+                            raise AdapterError(
+                                "HARNESS_SESSION_DISCOVERY_FAILED",
+                                f"Kimi main wire has a malformed record: {wire}",
+                                retryable=True,
+                            ) from exc
+                        if isinstance(exc, (UnicodeDecodeError, json.JSONDecodeError)):
+                            continue
+                        raise
                     del line
+                    if require_complete and (
+                        not isinstance(raw, dict)
+                        or not isinstance(raw.get("type"), str)
+                        or not raw["type"]
+                    ):
+                        raise AdapterError(
+                            "HARNESS_SESSION_DISCOVERY_FAILED",
+                            f"Kimi main wire has a malformed record: {wire}",
+                            retryable=True,
+                        )
                     if isinstance(raw, dict):
                         yield offset, raw
                     del raw
@@ -639,9 +683,19 @@ class KimiAdapter(ConversationAdapter):
             ) from exc
 
     @staticmethod
-    def _prompt_text(raw: Mapping[str, Any]) -> str | None:
+    def _prompt_text(
+        raw: Mapping[str, Any], *, require_complete: bool = False,
+    ) -> str | None:
         prompt_input = raw.get("input")
         if not isinstance(prompt_input, list):
+            return None
+        if require_complete and any(
+            not isinstance(part, dict)
+            or not isinstance(part.get("type"), str)
+            or not part["type"]
+            or (part["type"] == "text" and not isinstance(part.get("text"), str))
+            for part in prompt_input
+        ):
             return None
         parts = [
             part.get("text")
@@ -650,7 +704,10 @@ class KimiAdapter(ConversationAdapter):
             and part.get("type") == "text"
             and isinstance(part.get("text"), str)
         ]
-        return "".join(parts) if parts else None
+        prompt = "".join(parts) if parts else None
+        if require_complete and (prompt is None or not prompt.strip()):
+            return None
+        return prompt
 
     @classmethod
     def _prompt_markers(
@@ -679,34 +736,44 @@ class KimiAdapter(ConversationAdapter):
         *,
         start_offset: int,
         known_markers: set[tuple[int, int]],
+        require_complete: bool = False,
     ) -> list[tuple[int, int]]:
         matches: list[tuple[int, int]] = []
-        for offset, raw in cls._iter_wire_records(
-            wire,
-            start_offset=start_offset,
-        ):
-            if raw.get("type") != "turn.prompt":
-                continue
-            prompt_time = raw.get("time")
-            prompt_text = cls._prompt_text(raw)
-            if (
-                not isinstance(prompt_time, int)
-                or isinstance(prompt_time, bool)
-                or prompt_text is None
-            ):
-                raise AdapterError(
-                    "HARNESS_SESSION_DISCOVERY_FAILED",
-                    "Kimi emitted a malformed turn.prompt marker",
-                )
-            marker = (prompt_time, offset)
-            # Two matches already establish ambiguity. Continue validating
-            # the wire, including any malformed prompt later in it.
-            if (
-                len(matches) < 2
-                and marker not in known_markers
-                and prompt_text == message
-            ):
-                matches.append(marker)
+        saw_prompt = False
+        with closing(cls._iter_wire_records(
+            wire, start_offset=start_offset, require_complete=require_complete,
+        )) as records:
+            for offset, raw in records:
+                if raw.get("type") != "turn.prompt":
+                    continue
+                prompt_time = raw.get("time")
+                prompt_text = cls._prompt_text(raw, require_complete=require_complete)
+                if (
+                    not isinstance(prompt_time, int)
+                    or isinstance(prompt_time, bool)
+                    or prompt_text is None
+                    or (require_complete and prompt_time < 0)
+                ):
+                    raise AdapterError(
+                        "HARNESS_SESSION_DISCOVERY_FAILED",
+                        "Kimi emitted a malformed turn.prompt marker",
+                    )
+                saw_prompt = True
+                marker = (prompt_time, offset)
+                # Two matches already establish ambiguity. Continue validating
+                # the wire, including any malformed prompt later in it.
+                if (
+                    len(matches) < 2
+                    and marker not in known_markers
+                    and prompt_text == message
+                ):
+                    matches.append(marker)
+        if require_complete and not saw_prompt:
+            raise AdapterError(
+                "HARNESS_SESSION_DISCOVERY_FAILED",
+                f"Kimi main wire has no complete turn.prompt marker: {wire}",
+                retryable=True,
+            )
         return matches
 
     _cleanup_process = staticmethod(cleanup_owned_process)
@@ -760,9 +827,12 @@ class KimiAdapter(ConversationAdapter):
         process: Any,
     ) -> tuple[Path, int, int]:
         deadline = time.monotonic() + self.identity_timeout
-        last_store_error: AdapterError | None = None
+        last_store_error: str | None = None
+        unresolved = _SessionSnapshot(root, existing.stack)
+        observed_match: tuple[Path, int, int] | None = None
         while True:
             match: tuple[Path, int, int] | None = None
+            incomplete = False
             try:
                 with closing(self._session_dirs(root)) as sessions:
                     for parent, name in sessions:
@@ -771,48 +841,55 @@ class KimiAdapter(ConversationAdapter):
                         session_dir = Path(parent) / name
                         try:
                             stored_worktree = self._state_worktree(session_dir)
+                            prompts = []
+                            if stored_worktree == worktree:
+                                prompts = self._matching_prompts(
+                                    self._wire_path(session_dir),
+                                    message,
+                                    start_offset=0,
+                                    known_markers=set(),
+                                    require_complete=True,
+                                )
                         except AdapterError as exc:
-                            last_store_error = exc
+                            incomplete = True
+                            last_store_error = exc.detail
+                            try:
+                                unresolved.add(parent, name)
+                            except OSError as snapshot_error:
+                                raise AdapterError(
+                                    "HARNESS_SESSION_DISCOVERY_FAILED",
+                                    f"cannot track incomplete Kimi candidates: {snapshot_error}",
+                                    retryable=True,
+                                ) from snapshot_error
                             continue
-                        if stored_worktree != worktree:
-                            continue
-                        wire = self._wire_path(session_dir)
-                        try:
-                            prompts = self._matching_prompts(
-                                wire,
-                                message,
-                                start_offset=0,
-                                known_markers=set(),
-                            )
-                        except AdapterError as exc:
-                            last_store_error = exc
-                            continue
+                        unresolved.discard(parent, name)
                         for prompt_time, offset in prompts:
                             candidate = (session_dir, prompt_time, offset)
                             # Several aliases can resolve to the same session.
-                            # Distinct markers still fail closed.
-                            if match is not None and candidate != match:
+                            # A distinct marker is ambiguous even if the first
+                            # matched directory vanishes between retry passes.
+                            if observed_match is not None and candidate != observed_match:
                                 raise AdapterError(
                                     "HARNESS_SESSION_DISCOVERY_FAILED",
                                     "multiple new Kimi sessions matched the dispatched prompt",
                                 )
+                            observed_match = candidate
                             match = candidate
             except OSError as exc:
                 # A partially enumerated store cannot establish uniqueness.
                 # Discard evidence from this pass and retry within the usual
                 # identity deadline, keeping the complete pre-launch snapshot.
-                match = None
-                last_store_error = AdapterError(
-                    "HARNESS_SESSION_DISCOVERY_FAILED",
-                    f"cannot scan Kimi session store: {exc}",
-                    retryable=True,
-                )
-            if match is not None:
+                incomplete = True
+                last_store_error = f"cannot scan Kimi session store: {exc}"
+            # A matching prompt is only tentative until this pass excludes
+            # every other new session by cwd or complete prompt evidence.
+            # A previously incomplete candidate disappearing is still unknown.
+            if match is not None and not incomplete and not unresolved.has_paths():
                 return match
             poll = getattr(process, "poll", None)
             if callable(poll) and poll() is not None:
                 detail = (
-                    last_store_error.detail
+                    last_store_error
                     if last_store_error is not None
                     else "Kimi exited before native identity was captured"
                 )
@@ -822,7 +899,7 @@ class KimiAdapter(ConversationAdapter):
                 )
             if time.monotonic() >= deadline:
                 detail = (
-                    last_store_error.detail
+                    last_store_error
                     if last_store_error is not None
                     else "timed out discovering the new Kimi session"
                 )
