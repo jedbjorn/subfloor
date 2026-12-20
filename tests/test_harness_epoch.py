@@ -127,6 +127,15 @@ class HarnessEpochDockerfile(unittest.TestCase):
             with self.subTest(harness=name):
                 self.assertIn(name, baked)
 
+    def test_opencode_image_matches_managed_v1_server(self):
+        import install
+
+        version = install.OPENCODE_VERSION
+        run = next(run for run in self.harness_runs() if "opencode-install.sh" in run)
+        self.assertIn(f"bash /tmp/opencode-install.sh --version {version}", run)
+        self.assertIn(f'test "$(opencode --version)" = "{version}"', run)
+        self.assertIn("ENV OPENCODE_DISABLE_AUTOUPDATE=1", self.text)
+
     def test_every_harness_layer_references_the_epoch(self):
         """Declaring the ARG near a RUN is not enough — docker only reliably
         invalidates a layer whose COMMAND changes. Each harness RUN must expand

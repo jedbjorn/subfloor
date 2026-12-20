@@ -20,6 +20,34 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / ".super-coder" / "scripts"
 
 
+@pytest.mark.parametrize("version", ["1.19.5", "opencode v2.6.5"])
+def test_managed_opencode_requires_the_v1_server(tmp_path, version):
+    sys.path.insert(0, str(SCRIPTS))
+    import install
+
+    # An installer that exits successfully but leaves v2 cannot serve /provider.
+    curl = tmp_path / "curl"
+    curl.write_text("""#!/bin/sh
+cat <<'INSTALLER'
+[ "$*" = '--version 1.19.5' ] || exit 91
+mkdir -p "$HOME/.opencode/bin"
+printf '#!/bin/sh\\necho "%s"\\n' "$STUB_VERSION" > "$HOME/.opencode/bin/opencode"
+chmod +x "$HOME/.opencode/bin/opencode"
+INSTALLER
+""")
+    curl.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-o", "pipefail", "-c", install.HARNESS_INSTALL["opencode"]],
+        env={
+            "HOME": str(tmp_path),
+            "PATH": f"{tmp_path}:{tmp_path}/.opencode/bin:/usr/bin:/bin",
+            "STUB_VERSION": version,
+        },
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    assert (result.returncode == 0) == (version == "1.19.5"), result.stderr
+
+
 @pytest.mark.parametrize(("with_tty", "installer_rc"), [(False, 0), (True, 0), (True, 23)])
 def test_managed_codex_update_skips_prompt_and_preserves_failure(tmp_path, with_tty, installer_rc):
     curl = tmp_path / "curl"
@@ -315,7 +343,7 @@ def test_real_probe_and_conversion_disarm_after_malformed_claude_version():
         bin_dir.mkdir()
         for name in ("claude", "opencode", "codex", "vibe", "kimi"):
             binary = bin_dir / name
-            version = "printf '\\377'" if name == "claude" else "printf '1.2.3\\n'"
+            version = {"claude": "printf '\\377'", "opencode": "echo 1.19.5"}.get(name, "echo 1.2.3")
             binary.write_text(f"#!/bin/sh\nif [ \"$1\" = --version ]; then {version}; exit 0; fi\nexit 0\n")
             binary.chmod(0o755)
         curl = bin_dir / "curl"

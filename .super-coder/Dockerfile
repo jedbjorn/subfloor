@@ -221,15 +221,16 @@ ENV PATH=/home/${SC_USER}/.local/bin:/home/${SC_USER}/.opencode/bin:${PATH}
 # Vibe's installer self-bootstraps uv (astral.sh) then `uv tool install`s into
 # ~/.local/bin.
 # (kimi is baked earlier, in the root stage — see the comment there.)
-# SC_HARNESS_EPOCH is referenced so a rolled epoch re-runs these installers; they
-# resolve "latest" themselves, so the epoch is an expiry, not a version pin.
+# A rolled epoch re-runs these installers. OpenCode 2 removed the v1 server
+# routes used by Subfloor. Keep the release in sync with scripts/install.py.
+ENV OPENCODE_DISABLE_AUTOUPDATE=1
 RUN echo "harness epoch: ${SC_HARNESS_EPOCH}" \
  && curl -fsSL -o /tmp/claude-install.sh https://claude.ai/install.sh \
  && bash /tmp/claude-install.sh \
  && claude --version \
  && curl -fsSL -o /tmp/opencode-install.sh https://opencode.ai/install \
- && bash /tmp/opencode-install.sh \
- && opencode --version \
+ && bash /tmp/opencode-install.sh --version 1.19.5 \
+ && test "$(opencode --version)" = "1.19.5" \
  && curl -fsSL -o /tmp/codex-install.sh https://chatgpt.com/codex/install.sh \
  && sh /tmp/codex-install.sh \
  && codex_installed="$(readlink -f "$HOME/.local/bin/codex")" \

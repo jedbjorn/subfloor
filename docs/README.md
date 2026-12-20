@@ -524,7 +524,9 @@ foreign-ABI binary is fatal in a Linux container, and vibe's entry point carries
 an absolute shebang into a host interpreter), and docker caches those layers
 indefinitely.
 `SC_HARNESS_EPOCH` is their cache key. A normal restart gives it a unique value
-and reinstalls every harness at latest before replacing the running sandbox.
+and reinstalls the harnesses before replacing the running sandbox. OpenCode
+uses **1.19.5** because the adapter requires its v1 server API. Other harnesses
+use their vendor defaults.
 
 ```
 ./sc harness-status      # what the sandbox actually runs + is a rebuild owed

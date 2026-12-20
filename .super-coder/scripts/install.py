@@ -331,9 +331,15 @@ def detect_harness() -> str | None:
 # their own native scripts.
 # Every install remains best-effort: one unavailable vendor tool must not block
 # installation of the rest of Subfloor.
+# Keep in sync with Dockerfile. OpenCode 2 removed the v1 REST and SSE routes.
+OPENCODE_VERSION = "1.19.5"
 HARNESS_INSTALL = {
     "claude":   "curl -fsSL https://claude.ai/install.sh | bash",
-    "opencode": "curl -fsSL https://opencode.ai/install | bash",
+    "opencode": (
+        f"curl -fsSL https://opencode.ai/install | bash -s -- --version {OPENCODE_VERSION}"
+        ' && actual=$(PATH="$PATH:$HOME/.opencode/bin" opencode --version)'
+        f' && test "$actual" = "{OPENCODE_VERSION}"'
+    ),
     # The Codex installer can prompt via /dev/tty even with stdin redirected.
     "codex":    "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh",
     "vibe":     "curl -LsSf https://mistral.ai/vibe/install.sh | bash",
@@ -380,8 +386,7 @@ def _harness_installed(name: str) -> bool:
 # The epoch is that layer's cache key. `./sc restart`, `./sc update`, and
 # `./sc update-harnesses` roll it; `./sc build` passes it as
 # SC_HARNESS_EPOCH; the Dockerfile references it inside both harness RUNs, so a
-# changed value re-runs the installers (which resolve "latest" themselves —
-# the epoch is an expiry token, never a version pin).
+# changed value re-runs the installers with the image's version policy.
 #
 # MACHINE-scoped, not per-repo: every fork on a host shares the image tag, so
 # the harness layer is a machine fact and a per-repo file would let one fork
@@ -577,7 +582,7 @@ def update_harnesses() -> dict[str, str]:
 def ensure_harnesses() -> dict[str, str]:
     """Install every missing managed harness from its official distribution.
 
-    Native installers resolve their own current release. A failed install warns
+    Native installers use the managed release for each CLI. A failed install warns
     and continues because any one harness can be repaired independently.
     Returns ``{name: status}``.
     """

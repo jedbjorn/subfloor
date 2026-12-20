@@ -10,7 +10,7 @@
   "boot_artifact": "AGENTS.md",
   "emit": ["opencode.json"],
   "skill_dirs": [".claude/skills", ".opencode/skills"],
-  "env": { "OPENCODE_DISABLE_CLAUDE_CODE": "1" },
+  "env": { "OPENCODE_DISABLE_CLAUDE_CODE": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1" },
   "mcp": {
     "streamable_http": {
       "supported": true,
