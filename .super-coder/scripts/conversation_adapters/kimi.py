@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import re
 import signal
+import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -264,6 +268,77 @@ class KimiAcpClient:
 AcpFactory = Callable[..., Any]
 
 
+class _SessionSnapshot:
+    """Exact pre-launch path membership, with bounded memory for large stores.
+
+    Keep small stores in memory. Spill only path names to a private database
+    on the session store's volume, avoiding the launch's possibly RAM-backed
+    TMPDIR. The database and its cache belong to this start call alone.
+    """
+
+    MEMORY_PATHS = 2048
+    BUCKET_CACHE_PATHS = 1024
+
+    def __init__(self, root: Path, stack: ExitStack) -> None:
+        self.root = root
+        self.stack = stack
+        self.paths: set[tuple[str, str]] = set()
+        self.db: sqlite3.Connection | None = None
+        self.cached_parent: str | None = None
+        self.cached_names: set[bytes] | None = None
+
+    def add(self, parent: str, name: str) -> None:
+        if self.db is None:
+            self.paths.add((parent, name))
+            if len(self.paths) <= self.MEMORY_PATHS:
+                return
+            try:
+                scratch = self.stack.enter_context(tempfile.TemporaryDirectory(
+                    prefix=".sc-kimi-discovery-", dir=self.root.parent,
+                ))
+            except PermissionError:
+                # The sessions directory can be writable even if its parent
+                # is read-only. Keep the index outside the wd_* namespace.
+                scratch = self.stack.enter_context(tempfile.TemporaryDirectory(
+                    prefix=".sc-kimi-discovery-", dir=self.root,
+                ))
+            self.db = sqlite3.connect(Path(scratch) / "paths.sqlite")
+            self.stack.callback(self.db.close)
+            self.db.execute("PRAGMA cache_size = -1024")
+            self.db.execute("PRAGMA journal_mode = OFF")
+            self.db.execute("CREATE TABLE existing (parent BLOB, name BLOB, "
+                            "PRIMARY KEY (parent, name)) WITHOUT ROWID")
+            self.db.executemany("INSERT INTO existing VALUES (?, ?)", (
+                (os.fsencode(p), os.fsencode(n)) for p, n in self.paths
+            ))
+            self.paths.clear()
+            return
+        self.db.execute("INSERT OR IGNORE INTO existing VALUES (?, ?)",
+                        (os.fsencode(parent), os.fsencode(name)))
+
+    def contains(self, parent: str, name: str) -> bool:
+        if self.db is None:
+            return (parent, name) in self.paths
+        # A normal bucket needs one lookup, even when it contains many old
+        # sessions. Very large buckets fall back to indexed membership tests.
+        if parent != self.cached_parent:
+            rows = self.db.execute(
+                "SELECT name FROM existing WHERE parent = ? LIMIT ?",
+                (os.fsencode(parent), self.BUCKET_CACHE_PATHS + 1),
+            ).fetchall()
+            self.cached_parent = parent
+            self.cached_names = (
+                {row[0] for row in rows}
+                if len(rows) <= self.BUCKET_CACHE_PATHS else None
+            )
+        if self.cached_names is not None:
+            return os.fsencode(name) in self.cached_names
+        return self.db.execute(
+            "SELECT 1 FROM existing WHERE parent = ? AND name = ?",
+            (os.fsencode(parent), os.fsencode(name)),
+        ).fetchone() is not None
+
+
 class KimiAdapter(ConversationAdapter):
     harness = "kimi"
     # Gate passed live on Kimi Code 2.5.3 (spec #275 AC9a): ``/compact`` over
@@ -389,15 +464,33 @@ class KimiAdapter(ConversationAdapter):
         return command
 
     @staticmethod
-    def _session_dirs(root: Path) -> set[Path]:
+    def _directory_entries(root: str, prefix: str) -> Iterator[os.DirEntry[str]]:
         try:
-            return {
-                path.resolve()
-                for path in root.glob("wd_*/session_*")
-                if path.is_dir()
-            }
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    if not entry.name.startswith(prefix):
+                        continue
+                    try:
+                        if entry.is_dir():
+                            yield entry
+                    except OSError:
+                        continue
         except OSError:
-            return set()
+            return
+
+    @classmethod
+    def _session_dirs(cls, root: Path) -> Iterator[tuple[str, str]]:
+        # The workspace slug is only a hint. Legacy and aliased buckets can
+        # contain sessions for the same cwd. Enumerate every bucket on each
+        # pass: directory timestamps alone cannot prove membership unchanged.
+        for bucket in cls._directory_entries(os.path.realpath(root), "wd_"):
+            parent = (os.path.realpath(bucket.path) if bucket.is_symlink()
+                      else bucket.path)
+            for entry in cls._directory_entries(parent, "session_"):
+                if entry.is_symlink():
+                    yield os.path.split(os.path.realpath(entry.path))
+                else:
+                    yield parent, entry.name
 
     @staticmethod
     def _state_worktree(session_dir: Path) -> Path:
@@ -457,12 +550,11 @@ class KimiAdapter(ConversationAdapter):
         return session_dir / "agents" / "main" / "wire.jsonl"
 
     @staticmethod
-    def _wire_records(
+    def _iter_wire_records(
         wire: Path,
         *,
         start_offset: int = 0,
-    ) -> list[tuple[int, Mapping[str, Any]]]:
-        records: list[tuple[int, Mapping[str, Any]]] = []
+    ) -> Iterator[tuple[int, Mapping[str, Any]]]:
         try:
             with wire.open("rb") as stream:
                 stream.seek(start_offset)
@@ -478,14 +570,19 @@ class KimiAdapter(ConversationAdapter):
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         continue
                     if isinstance(raw, dict):
-                        records.append((offset, raw))
+                        yield offset, raw
         except OSError as exc:
             raise AdapterError(
                 "HARNESS_SESSION_INSPECTION_FAILED",
                 f"cannot read Kimi main wire: {wire}",
                 retryable=True,
             ) from exc
-        return records
+
+    @classmethod
+    def _wire_records(
+        cls, wire: Path, *, start_offset: int = 0,
+    ) -> list[tuple[int, Mapping[str, Any]]]:
+        return list(cls._iter_wire_records(wire, start_offset=start_offset))
 
     @staticmethod
     def _prompt_text(raw: Mapping[str, Any]) -> str | None:
@@ -502,10 +599,14 @@ class KimiAdapter(ConversationAdapter):
         return "".join(parts) if parts else None
 
     @classmethod
-    def _prompt_markers(cls, wire: Path) -> set[tuple[int, int]]:
+    def _prompt_markers(
+        cls, wire: Path, *, start_offset: int,
+    ) -> set[tuple[int, int]]:
         markers: set[tuple[int, int]] = set()
-        for offset, raw in cls._wire_records(wire):
-            if raw.get("type") != "turn.prompt":
+        for offset, raw in cls._iter_wire_records(wire):
+            # Only markers at/after the resume boundary could match its
+            # discovery scan, including concurrent appends before spawn.
+            if offset < start_offset or raw.get("type") != "turn.prompt":
                 continue
             prompt_time = raw.get("time")
             if isinstance(prompt_time, int) and not isinstance(
@@ -524,7 +625,7 @@ class KimiAdapter(ConversationAdapter):
         known_markers: set[tuple[int, int]],
     ) -> list[tuple[int, int]]:
         matches: list[tuple[int, int]] = []
-        for offset, raw in cls._wire_records(
+        for offset, raw in cls._iter_wire_records(
             wire,
             start_offset=start_offset,
         ):
@@ -542,7 +643,13 @@ class KimiAdapter(ConversationAdapter):
                     "Kimi emitted a malformed turn.prompt marker",
                 )
             marker = (prompt_time, offset)
-            if marker not in known_markers and prompt_text == message:
+            # Two matches already establish ambiguity. Continue validating
+            # the wire, including any malformed prompt later in it.
+            if (
+                len(matches) < 2
+                and marker not in known_markers
+                and prompt_text == message
+            ):
                 matches.append(marker)
         return matches
 
@@ -588,7 +695,7 @@ class KimiAdapter(ConversationAdapter):
     def _discover_start(
         self,
         root: Path,
-        existing: set[Path],
+        existing: _SessionSnapshot,
         worktree: Path,
         message: str,
         process: Any,
@@ -596,10 +703,11 @@ class KimiAdapter(ConversationAdapter):
         deadline = time.monotonic() + self.identity_timeout
         last_store_error: AdapterError | None = None
         while True:
-            matches: list[tuple[Path, int, int]] = []
-            for session_dir in sorted(self._session_dirs(root) - existing):
-                if not SESSION_REF.fullmatch(session_dir.name):
+            match: tuple[Path, int, int] | None = None
+            for parent, name in self._session_dirs(root):
+                if existing.contains(parent, name) or not SESSION_REF.fullmatch(name):
                     continue
+                session_dir = Path(parent) / name
                 try:
                     stored_worktree = self._state_worktree(session_dir)
                 except AdapterError as exc:
@@ -618,17 +726,18 @@ class KimiAdapter(ConversationAdapter):
                 except AdapterError as exc:
                     last_store_error = exc
                     continue
-                matches.extend(
-                    (session_dir, prompt_time, offset)
-                    for prompt_time, offset in prompts
-                )
-            if len(matches) > 1:
-                raise AdapterError(
-                    "HARNESS_SESSION_DISCOVERY_FAILED",
-                    "multiple new Kimi sessions matched the dispatched prompt",
-                )
-            if matches:
-                return matches[0]
+                for prompt_time, offset in prompts:
+                    candidate = (session_dir, prompt_time, offset)
+                    # Several directory aliases can resolve to the same
+                    # session. Distinct markers still fail closed.
+                    if match is not None and candidate != match:
+                        raise AdapterError(
+                            "HARNESS_SESSION_DISCOVERY_FAILED",
+                            "multiple new Kimi sessions matched the dispatched prompt",
+                        )
+                    match = candidate
+            if match is not None:
+                return match
             poll = getattr(process, "poll", None)
             if callable(poll) and poll() is not None:
                 detail = (
@@ -785,20 +894,37 @@ class KimiAdapter(ConversationAdapter):
             )
         message = ensure_nonempty_message(message)
         env, root = self._environment(context)
-        existing = self._session_dirs(root)
         command = self._command(context, message, None)
-        process = self.runner.spawn(command, cwd=worktree, env=env)
-        try:
-            session_dir, prompt_time, prompt_offset = self._discover_start(
-                root,
-                existing,
-                worktree,
-                message,
-                process,
-            )
-        except Exception:
-            self._cleanup_process(process, self.identity_timeout)
-            raise
+        with ExitStack() as stack:
+            existing = _SessionSnapshot(root, stack)
+            try:
+                for parent, name in self._session_dirs(root):
+                    existing.add(parent, name)
+            except (OSError, sqlite3.Error) as exc:
+                raise AdapterError(
+                    "HARNESS_SESSION_DISCOVERY_FAILED",
+                    f"cannot snapshot Kimi session store: {exc}",
+                    retryable=True,
+                ) from exc
+            process = self.runner.spawn(command, cwd=worktree, env=env)
+            try:
+                session_dir, prompt_time, prompt_offset = self._discover_start(
+                    root,
+                    existing,
+                    worktree,
+                    message,
+                    process,
+                )
+            except sqlite3.Error as exc:
+                self._cleanup_process(process, self.identity_timeout)
+                raise AdapterError(
+                    "HARNESS_SESSION_DISCOVERY_FAILED",
+                    f"cannot read Kimi session snapshot: {exc}",
+                    retryable=True,
+                ) from exc
+            except Exception:
+                self._cleanup_process(process, self.identity_timeout)
+                raise
         return self._native_turn(
             process,
             worktree,
@@ -844,7 +970,7 @@ class KimiAdapter(ConversationAdapter):
                 f"cannot inspect Kimi main wire: {wire}",
                 retryable=True,
             ) from exc
-        known_markers = self._prompt_markers(wire)
+        known_markers = self._prompt_markers(wire, start_offset=start_offset)
         command = self._command(context, message, session_ref)
         process = self.runner.spawn(command, cwd=worktree, env=env)
         try:
