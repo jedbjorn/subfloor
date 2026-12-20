@@ -53,8 +53,12 @@ DRIVER = TESTS / "chat_file_links_cdp.cjs"
 
 
 def _chrome() -> str | None:
-    for name in (os.environ.get("SC_TEST_CHROMIUM"), "chromium", "chromium-browser",
-                 "google-chrome", "google-chrome-stable"):
+    # Ubuntu Actions runners publish the packaged Chrome as CHROME_BIN.
+    # Their standalone Chromium snapshot may have no usable sandbox.
+    for name in (
+        os.environ.get("SC_TEST_CHROMIUM"), os.environ.get("CHROME_BIN"),
+        "chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
+    ):
         if name and shutil.which(name):
             return shutil.which(name)
     return None
@@ -62,6 +66,16 @@ def _chrome() -> str | None:
 
 CHROME = _chrome()
 NODE = shutil.which("node")
+
+
+def test_browser_selection_prefers_explicit_override_then_runner_chrome():
+    with mock.patch.dict(os.environ, {"SC_TEST_CHROMIUM": "", "CHROME_BIN": "/runner/chrome"}), \
+            mock.patch.object(shutil, "which", side_effect=lambda name: name):
+        assert _chrome() == "/runner/chrome"
+        os.environ["SC_TEST_CHROMIUM"] = "/custom/chromium"
+        assert _chrome() == "/custom/chromium"
+        os.environ["SC_TEST_CHROMIUM"] = os.environ["CHROME_BIN"] = ""
+        assert _chrome() == "chromium"
 
 
 def _function(name: str) -> str:
