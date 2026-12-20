@@ -94,6 +94,7 @@ import seat_conversion
 import backfill_shell_api_keys  # noqa: E402  (startup key provisioning)
 import compaction_cards  # Harness cards: compaction settings + data, spec #275
 import compaction_settings  # per-harness compaction settings, spec #275
+import conversation_retention
 import conversation_broker  # noqa: E402  (Feature #24 durable turn service)
 import conversation_launch  # noqa: E402  (canonical shell launch preparation)
 import conversation_reaper  # noqa: E402  (Feature #31 orphan process ladder)
@@ -7087,6 +7088,7 @@ def start_runtime_services() -> None:
         runtime.stop()
         raise RuntimeError("Sprint runtime died during startup")
     sprint_pr_watcher.start_service(DB_PATH, repo_root=REPO_ROOT)
+    conversation_retention.start_service(DB_PATH, REPO_ROOT)
 
 
 def sprint_monitor_response(
@@ -7184,6 +7186,7 @@ def _run_server(port: int) -> int:
             )
         finally:
             oom_watcher.stop()
+            conversation_retention.stop_service()
             conversation_reaper.stop_service()
 
     print(

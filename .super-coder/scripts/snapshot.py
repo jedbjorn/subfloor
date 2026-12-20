@@ -161,6 +161,8 @@ PER_INSTANCE_TABLES = [
     # Immutable per-conversation boot snapshot: a child of conversations that
     # must survive rebuild with it, or every chat would rebind as legacy.
     "conversation_boot_snapshots",
+    "conversation_retired_sessions",
+    "conversation_upload_records",
     "conversation_messages",
     "conversation_runs",
     "conversation_events",

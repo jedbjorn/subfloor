@@ -2631,10 +2631,14 @@ class ProductionPulseTest(SprintWorkDispatchCase):
                 "start_service",
                 side_effect=lambda *_args, **_kwargs: order.append("watcher"),
             ) as watcher_start,
+            mock.patch.object(
+                server.conversation_retention, "start_service",
+                side_effect=lambda *_args, **_kwargs: order.append("retention"),
+            ) as retention_start,
         ):
             server.start_runtime_services()
 
-        self.assertEqual(["broker", "reaper", "sprint", "watcher"], order)
+        self.assertEqual(["broker", "reaper", "sprint", "watcher", "retention"], order)
         broker_start.assert_called_once_with(
             server.DB_PATH,
             launch_preparer=preparer,
@@ -2647,6 +2651,7 @@ class ProductionPulseTest(SprintWorkDispatchCase):
         runtime.wait_ready.assert_called_once()
         runtime.is_alive.assert_called_once_with()
         watcher_start.assert_called_once_with(server.DB_PATH, repo_root=server.REPO_ROOT)
+        retention_start.assert_called_once_with(server.DB_PATH, server.REPO_ROOT)
         # The production callback is `_on_listening`: what may happen only
         # once the port is held. It publishes the engine CLI credential and
         # then runs this combined startup function.

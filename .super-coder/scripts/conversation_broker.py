@@ -33,6 +33,7 @@ import compaction_settings
 import conversation_compaction
 import conversation_events
 import conversation_git_targets
+import conversation_retention
 import db_driver
 import route_transport
 import run_processes
@@ -55,13 +56,13 @@ from conversation_adapters.base import (
     TurnInputs,
     terminal_outcome,
 )
-from conversation_events import CONVERSATION_EVENT_TYPES
 from conversation_state import require_transition
 
 LIVE_RUN_STATES = frozenset({"leased", "starting", "running"})
 TERMINAL_RUN_STATES = frozenset({"succeeded", "failed", "cancelled", "unknown"})
 TERMINAL_MESSAGE_STATES = frozenset({"completed", "failed", "cancelled"})
 # A lingering process that only reports usage or its session is not new work.
+CONVERSATION_EVENT_TYPES = conversation_events.CONVERSATION_EVENT_TYPES
 QUIET_EVENTS = frozenset({"usage", "session.started"})
 DEFAULT_LEASE_SECONDS = 30
 DEFAULT_HEARTBEAT_SECONDS = 10
@@ -92,8 +93,8 @@ _STEER_HOST_SQL = (
     " ON active.shell_id=c.shell_id AND active.chat_id=c.conversation_id "
     "JOIN conversation_messages trigger_message "
     " ON trigger_message.message_id=r.trigger_message_id "
-    "WHERE r.run_id=? AND r.state='running' AND r.lease_owner=? "
-    "AND r.runner_ref=? AND c.state='running' "
+    "WHERE r.run_id=:run_id AND r.state='running' AND r.lease_owner=:owner "
+    "AND r.runner_ref=:run_ref AND c.state='running' "
     "AND COALESCE(s.flavor,'')<>'admin' "
     "AND NOT "
     + conversation_compaction.manual_compact_sql("trigger_message")
@@ -550,7 +551,9 @@ class BrokerStore:
                     "SELECT o.outbox_id,o.conversation_id,o.message_id,o.attempts,"
                     "c.shell_id,c.harness,c.provider,c.model,c.effort,"
                     "c.route_contract_version,c.route_binding,c.worktree,"
-                    "c.title,c.harness_session_ref,m.body,m.state AS message_state,"
+                    "CASE WHEN COALESCE(julianday(c.title_created_at),julianday(c.created_at),0)"
+                    ">julianday(:cutoff) THEN c.title END AS title,"
+                    "c.harness_session_ref,m.body,m.state AS message_state,"
                     + conversation_compaction.manual_compact_sql("m")
                     + " AS manual_compaction,"
                     "1+(SELECT COUNT(*) FROM conversation_events reopened "
@@ -574,7 +577,9 @@ class BrokerStore:
                     "  WHERE reopened.conversation_id=closing.conversation_id "
                     "  AND reopened.event_type='conversation.reopened'),0)"
                     ") "
-                    "AND m.state IN ('accepted','queued') "
+                    "AND m.state IN ('accepted','queued') AND "
+                    + conversation_retention.dispatch_fresh_sql("m", "c", ":cutoff")
+                    + " "
                     "AND NOT EXISTS ("
                     " SELECT 1 FROM conversation_messages earlier "
                     " WHERE earlier.conversation_id=m.conversation_id "
@@ -584,7 +589,8 @@ class BrokerStore:
                     " SELECT 1 FROM conversation_runs live "
                     " WHERE live.shell_id=c.shell_id "
                     " AND live.state IN ('leased','starting','running')) "
-                    "ORDER BY o.outbox_id LIMIT 1"
+                    "ORDER BY o.outbox_id LIMIT 1",
+                    {"cutoff": conversation_retention.cutoff_stamp(self.clock())},
                 ).fetchone()
                 if row is None:
                     return None
@@ -747,6 +753,30 @@ class BrokerStore:
         finally:
             con.close()
 
+    def _dispatch_row(self, con, run_id: int):
+        return con.execute(
+            "SELECT r.state,r.lease_owner,"
+            + conversation_retention.dispatch_fresh_sql("m", "c", ":cutoff")
+            + " AS fresh FROM conversation_runs r JOIN conversations c USING(conversation_id) "
+            "JOIN conversation_messages m ON m.message_id=r.trigger_message_id "
+            "WHERE r.run_id=:run_id",
+            {"cutoff": conversation_retention.cutoff_stamp(self.clock()), "run_id": run_id},
+        ).fetchone()
+
+    def check_dispatch_age(self, run_id: int) -> None:
+        con = self.connect()
+        try:
+            row = self._dispatch_row(con, run_id)
+            if row is None:
+                raise BrokerError("CONVERSATION_RUN_NOT_FOUND", str(run_id))
+            if not row["fresh"]:
+                raise BrokerError(
+                    conversation_retention.EXPIRED_CODE,
+                    "dispatch content or native session passed the retention boundary",
+                )
+        finally:
+            con.close()
+
     def mark_starting(self, run_id: int, owner: str) -> None:
         con = self.connect()
         now, expires = self._times()
@@ -755,14 +785,15 @@ class BrokerStore:
                 con,
                 "conversation.broker.mark_starting",
             ):
-                row = con.execute(
-                    "SELECT state,lease_owner FROM conversation_runs "
-                    "WHERE run_id=?",
-                    (run_id,),
-                ).fetchone()
+                row = self._dispatch_row(con, run_id)
                 if row is None:
                     raise BrokerError("CONVERSATION_RUN_NOT_FOUND", str(run_id))
                 require_transition("run", row["state"], "starting")
+                if not row["fresh"]:
+                    raise BrokerError(
+                        conversation_retention.EXPIRED_CODE,
+                        "dispatch content or native session passed the retention boundary",
+                    )
                 changed = con.execute(
                     "UPDATE conversation_runs SET state='starting',started_at=?,"
                     "heartbeat_at=?,lease_expires_at=? "
@@ -823,7 +854,7 @@ class BrokerStore:
                 "conversation.broker.mark_native_started",
             ):
                 row = con.execute(
-                    "SELECT r.state,r.conversation_id,r.shell_id,"
+                    "SELECT r.state,r.conversation_id,r.shell_id,r.trigger_message_id,"
                     "c.harness_session_ref,"
                     "c.harness,c.worktree "
                     "FROM conversation_runs r JOIN conversations c "
@@ -860,6 +891,15 @@ class BrokerStore:
                         f"conversation is bound to {current_session}, "
                         f"adapter returned {turn.session_ref}",
                     )
+                if current_session is None and con.execute(
+                    "SELECT 1 FROM conversation_retired_sessions "
+                    "WHERE conversation_id=? AND session_ref=?",
+                    (row["conversation_id"], turn.session_ref),
+                ).fetchone() is not None:
+                    raise BrokerInvariantError(
+                        "HARNESS_SESSION_RETIRED",
+                        "adapter returned a retired session reference for a fresh dispatch",
+                    )
                 require_transition("run", row["state"], "running")
                 transcript_offset = turn.metadata.get("transcript_offset")
                 changed = con.execute(
@@ -894,9 +934,11 @@ class BrokerStore:
                     )
                 con.execute(
                     "UPDATE conversations SET harness_session_ref=?,"
-                    "last_activity_at=?,version=version+1 "
-                    "WHERE conversation_id=?",
-                    (turn.session_ref, now, row["conversation_id"]),
+                    "session_bound_at=CASE WHEN harness_session_ref IS NULL THEN "
+                    "(SELECT created_at FROM conversation_messages WHERE message_id=?) "
+                    "ELSE session_bound_at END,"
+                    "last_activity_at=?,version=version+1 WHERE conversation_id=?",
+                    (turn.session_ref, row["trigger_message_id"], now, row["conversation_id"]),
                 )
                 active_chat_registry.set_process(
                     con,
@@ -928,7 +970,9 @@ class BrokerStore:
             row = con.execute(
                 "SELECT "
                 "(SELECT MAX(sequence) FROM conversation_events "
-                " WHERE conversation_id=? AND event_type='context.compacted') "
+                " WHERE conversation_id=? AND event_type='context.compacted' "
+                " AND sequence>(SELECT retired_through_sequence FROM conversations "
+                "WHERE conversation_id=conversation_events.conversation_id)) "
                 "AS compacted,"
                 "(SELECT MAX(sequence) FROM conversation_events "
                 " WHERE conversation_id=? AND event_type='message.reground') "
@@ -1842,6 +1886,7 @@ class BrokerStore:
         run_id: int,
         owner: str,
         run_ref: str,
+        cutoff: str,
     ) -> SteerCandidate | None:
         """The next queued message the running turn may take, in order.
 
@@ -1856,13 +1901,19 @@ class BrokerStore:
         the queue too: that line is added only to a message that starts a
         turn.
         """
-        host = con.execute(_STEER_HOST_SQL, (run_id, owner, run_ref)).fetchone()
+        host = con.execute(
+            _STEER_HOST_SQL + " AND "
+            + conversation_retention.dispatch_fresh_sql("trigger_message", "c", ":cutoff"),
+            {"run_id": run_id, "owner": owner, "run_ref": run_ref, "cutoff": cutoff},
+        ).fetchone()
         if host is None:
             return None
         regrounded = con.execute(
             "SELECT "
             "(SELECT MAX(sequence) FROM conversation_events "
-            " WHERE conversation_id=? AND event_type='context.compacted') "
+            " WHERE conversation_id=? AND event_type='context.compacted' "
+            " AND sequence>(SELECT retired_through_sequence FROM conversations "
+            "WHERE conversation_id=conversation_events.conversation_id)) "
             "AS compacted,"
             "(SELECT MAX(sequence) FROM conversation_events "
             " WHERE conversation_id=? AND event_type='message.reground') "
@@ -1879,6 +1930,9 @@ class BrokerStore:
         row = con.execute(
             "SELECT * FROM ("
             "SELECT m.message_id,m.body,m.sender_kind,o.state AS outbox_state,"
+            "m.content_expired_at IS NULL AND "
+            + conversation_retention.age_sql("m.created_at")
+            + ">julianday(?) AS fresh,"
             "EXISTS (SELECT 1 FROM conversation_steers held "
             " WHERE held.message_id=m.message_id AND held.run_id=? "
             " AND held.state='acknowledged') AS held,"
@@ -1898,10 +1952,11 @@ class BrokerStore:
             ") WHERE NOT held "
             "AND NOT (pr_notice AND COALESCE(outbox_state,'')='pending') "
             "ORDER BY message_id LIMIT 1",
-            (run_id, host["conversation_id"]),
+            (cutoff, run_id, host["conversation_id"]),
         ).fetchone()
         if (
             row is None
+            or not row["fresh"]
             or int(row["message_id"]) <= int(host["trigger_message_id"])
             or row["outbox_state"] != "pending"
             or not row["steerable"]
@@ -1924,7 +1979,9 @@ class BrokerStore:
         """Read-only look at the next message the running turn may take."""
         con = self.connect()
         try:
-            return self._steer_candidate_in(con, run_id, owner, run_ref)
+            return self._steer_candidate_in(
+                con, run_id, owner, run_ref, conversation_retention.cutoff_stamp(self.clock())
+            )
         finally:
             con.close()
 
@@ -1947,7 +2004,9 @@ class BrokerStore:
         now, expires = self._times()
         try:
             with db_driver.write_transaction(con, "conversation.broker.claim_steer"):
-                candidate = self._steer_candidate_in(con, run_id, owner, run_ref)
+                candidate = self._steer_candidate_in(
+                    con, run_id, owner, run_ref, conversation_retention.cutoff_stamp(self.clock())
+                )
                 if candidate is None or candidate.message_id != message_id:
                     return None
                 changed = con.execute(
@@ -3465,6 +3524,7 @@ class ConversationBroker(threading.Thread):
             if run.state == "leased":
                 try:
                     # Validate failures here are proven pre-dispatch.
+                    self.store.check_dispatch_age(run.run_id)
                     if self.launch_preparer is not None:
                         context, archive_id = self.launch_preparer(run)
                         self.store.bind_archive(
@@ -3527,7 +3587,13 @@ class ConversationBroker(threading.Thread):
                     if reground is not None
                     else run.body
                 )
-                self.store.mark_starting(run.run_id, self.owner)
+                try:
+                    self.store.mark_starting(run.run_id, self.owner)
+                except BrokerError as exc:
+                    if exc.code != conversation_retention.EXPIRED_CODE:
+                        raise
+                    self._finish_error(active, exc, proven=True)
+                    return
                 try:
                     if run.compaction:
                         turn = adapter.compact(run.session_before, context)

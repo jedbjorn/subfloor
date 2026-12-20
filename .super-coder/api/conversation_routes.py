@@ -17,7 +17,6 @@ import json
 import math
 import os
 import re
-import shutil
 import signal
 import stat
 import sys
@@ -43,6 +42,7 @@ import conversation_broker
 import conversation_compaction
 import conversation_events
 import conversation_git_targets
+import conversation_uploads
 import db_driver
 import instance_state
 import model_catalog
@@ -655,13 +655,14 @@ def _message_projection(row) -> dict:
         "state": row["state"],
         "created_at": row["created_at"],
         "completed_at": row["completed_at"],
+        "content_expired_at": row["content_expired_at"],
     }
 
 
 def _message_row(con, message_id: int):
     return con.execute(
         "SELECT message_id,conversation_id,sender_kind,sender_ref,message_kind,"
-        "body,caused_by_message_id,state,created_at,completed_at "
+        "body,caused_by_message_id,state,created_at,completed_at,content_expired_at "
         "FROM conversation_messages WHERE message_id=?",
         (message_id,),
     ).fetchone()
@@ -747,12 +748,6 @@ def _source_projection(con, conversation_id: str, owner_user_id: int, query) -> 
         "bytes": len(raw),
         "content": content,
     }
-
-
-def _chat_uploads_root() -> Path:
-    # <repo_root>/shared is the engine's ignored scratch/handoff dir that
-    # every seat can reach, so every harness can read an upload by path.
-    return run_mod.REPO_ROOT / "shared" / "chat-uploads"
 
 
 def _image_extension(raw: bytes) -> str | None:
@@ -842,18 +837,13 @@ def _create_upload(
             {"allowed_extensions": list(UPLOAD_EXTENSIONS)},
         )
     _sweep_chat_uploads(con, keep=conversation_id)
-    directory = _chat_uploads_root() / conversation_id
-    directory.mkdir(parents=True, exist_ok=True)
-    # Content-addressed: dropping the same file twice yields one file.  A
-    # document keeps its name after the hash so the agent sees what it is.
-    digest = hashlib.sha256(raw).hexdigest()[:32]
     stem = _upload_stem(name) if kind == "document" else ""
-    basename = f"{digest}-{stem}" if stem else digest
-    target = directory / f"{basename}.{extension}"
-    if not target.exists():
-        partial = directory / f".{target.name}.{uuid.uuid4().hex}.part"
-        partial.write_bytes(raw)
-        os.replace(partial, target)
+    try:
+        target = conversation_uploads.store(
+            con, run_mod.REPO_ROOT, conversation_id, raw, extension, stem
+        )
+    except OSError as exc:
+        raise ApiError(409, "UPLOAD_PATH_UNAVAILABLE", "upload storage unavailable") from exc
     return _json(
         201,
         {
@@ -866,29 +856,11 @@ def _create_upload(
 
 
 def _sweep_chat_uploads(con, keep: str | None = None) -> None:
-    """Delete the upload dirs of closed or unknown conversations.
-
-    A sweep rather than a hook on each close path: chats close from the FnB's
-    Close, from a replacement chat, and from broker recovery, and one pass
-    over the state column covers all of them.  ``keep`` spares the chat being
-    uploaded into, since a send to a closed chat reopens it.
-    """
-    root = _chat_uploads_root()
-    if not root.is_dir():
-        return
-    for entry in root.iterdir():
-        if not entry.is_dir() or not _ID.fullmatch(entry.name) or entry.name == keep:
-            continue
-        row = con.execute(
-            "SELECT state FROM conversations WHERE conversation_id=?",
-            (entry.name,),
-        ).fetchone()
-        if row is not None and row["state"] != "closed":
-            continue
-        try:
-            shutil.rmtree(entry)
-        except OSError as exc:
-            print(f"chat uploads: cannot remove {entry} ({exc})", flush=True)
+    counts = conversation_uploads.sweep(
+        con, run_mod.REPO_ROOT, keep=keep, closed_only=True
+    )
+    if counts["errors"]:
+        print(f"chat uploads: cleanup errors={counts['errors']}", flush=True)
 
 
 def _close_requested(con, conversation_id: str) -> bool:
@@ -2257,7 +2229,7 @@ def _list_messages(con, operator: dict, conversation_id: str, query):
     params.append(limit + 1)
     rows = con.execute(
         "SELECT message_id,conversation_id,sender_kind,sender_ref,message_kind,"
-        "body,caused_by_message_id,state,created_at,completed_at "
+        "body,caused_by_message_id,state,created_at,completed_at,content_expired_at "
         "FROM conversation_messages WHERE conversation_id=?"
         + position_clause
         + f" ORDER BY message_id {order.upper()} LIMIT ?",
