@@ -16,6 +16,7 @@ Instructions are brief lines of the form `NAME:value`:
   STDERR:<text>   a line on standard error  SESSION:<ref> report this session reference
   REPLAY:1        print the output recorded for this harness in harness_controls.json
 """
+import hashlib
 import json
 import os
 import re
@@ -54,8 +55,16 @@ def native_artifact(name, argv, instructions):
         meta = {"type": "session_meta", "payload": {"id": ref, "timestamp": timestamp,
                 "cli_version": NATIVE_VERSIONS[name]}}
     elif name == "kimi":
-        path = Path(os.environ["KIMI_CODE_HOME"]) / "sessions" / "wd_synthetic" / ref / "state.json"
-        meta = {"createdAt": birth.timestamp() * 1000, "id": ref}
+        ref = instructions.get("SESSION", option(argv, "-S") or ref)
+        cwd = Path.cwd()
+        normalized = str(cwd).replace("\\", "/").rstrip("/")
+        slug = re.sub(r"[^a-z0-9._-]+", "-", normalized.rsplit("/", 1)[-1].lower()).strip("-")
+        slug = slug[:40].strip("-")
+        if slug in {"", ".", ".."}:
+            slug = "workspace"
+        key = f"wd_{slug}_{hashlib.sha256(normalized.encode()).hexdigest()[:12]}"
+        path = Path(os.environ["KIMI_CODE_HOME"]) / "sessions" / key / ref / "state.json"
+        meta = {"createdAt": birth.timestamp() * 1000, "id": ref, "cwd": str(cwd)}
     elif name == "vibe":
         path = Path(os.environ["VIBE_SESSION_LOGGING__SAVE_DIR"]) / "session_20261220_000000_vibe" / "meta.json"
         meta = {"start_time": timestamp, "session_id": ref}
@@ -69,7 +78,7 @@ def native_artifact(name, argv, instructions):
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
         if instructions.get("MALFORMED") == "clock" and name == "kimi":
-            path.write_text(json.dumps({"id": ref, "createdAt": -1e300}) + "\n")
+            path.write_text(json.dumps({**meta, "createdAt": -1e300}) + "\n")
         elif "MALFORMED" in instructions:
             path.write_text("[" * 2000 + "0" + "]" * 2000 + "\n")
         else:
@@ -157,6 +166,8 @@ def main() -> int:
     if "NORESULT" in instructions:
         text = None
     session = None if "NOSESSION" in instructions else SESSION.get(name)
+    if name == "kimi" and session and os.environ.get("STUB_NATIVE_STORAGE") == "1":
+        session = option(argv, "-S") or session
     session = instructions.get("SESSION", session)
     if name == "claude":
         print(json.dumps({"type": "result", "result": text} if text else {"type": "result"}))

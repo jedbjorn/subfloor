@@ -427,7 +427,8 @@ def _timestamp(value, *, milliseconds=False) -> float:
 
 
 def _metadata(
-    lease: Lease | ArtifactDirectory, path: Path, harness: str, version: str
+    lease: Lease | ArtifactDirectory, path: Path, harness: str, version: str,
+    *, expected_cwd: Path | None = None,
 ) -> tuple[str, float]:
     """Read bounded primary birth metadata through the opened directory."""
     if harness == "opencode" and not isinstance(lease, Lease):
@@ -496,6 +497,26 @@ def _metadata(
                         meta = json.loads(raw)
                         if isinstance(meta, dict):
                             if harness == "kimi":
+                                if expected_cwd is not None:
+                                    # Kimi 2.5.3 local session metadata binds
+                                    # both the native ID and the originating
+                                    # workdir. Compare paths lexically: never
+                                    # resolve an arbitrary metadata-supplied path.
+                                    if meta.get("id", parts[-2]) != parts[-2] or (
+                                        version == "2.5.3"
+                                        and ("id" not in meta or "cwd" not in meta)
+                                    ):
+                                        raise StoreRefusal("unverified_native_birth")
+                                    for field in ("cwd", "workDir"):
+                                        if field not in meta:
+                                            continue
+                                        value = meta[field]
+                                        if (
+                                            not isinstance(value, str)
+                                            or not os.path.isabs(value)
+                                            or os.path.normpath(value) != str(expected_cwd)
+                                        ):
+                                            raise StoreRefusal("unverified_native_birth")
                                 return meta.get("id", parts[-2]), _timestamp(
                                     meta.get("createdAt"), milliseconds=True
                                 )

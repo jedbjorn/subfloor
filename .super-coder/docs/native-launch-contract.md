@@ -20,7 +20,8 @@ prepare_launch(*, stores: NativeStores | None, harness: str,
                cwd: Path, env: Mapping[str, str], started_at: datetime,
                session_ref: str | None = None, prior: dict | None = None,
                ownership_ref: str | None = None,
-               route: StorageRoute | None = None, now=None)
+               route: StorageRoute | None = None, now=None,
+               cancelled: Callable[[], bool] = lambda: False)
 # Context manager yielding NativeLaunch.
 # StorageRoute = Callable[[Path, Mapping[str, str]], dict[str, str]]
 
@@ -142,8 +143,23 @@ Continuation repeats the current uniqueness check and compares the original
 birth clock. Archived aliases are not enumerated when a current rollout or a
 previously verified exact archived path establishes identity. An oversized
 archive without a current or previously verified exact path remains unverified.
-Kimi's bounded search across `wd_*` directories has no independent archive
-tier; a large sessions directory can exhaust its lookup budget.
+Kimi Code 2.5.3 resolves resume IDs globally. The local workspace key uses
+the normalized working directory, but imported or older workspace keys can
+differ. The job helper therefore streams immediate workspace buckets via a
+descriptor for `sessions/` and probes only the requested session basename
+relative to each no-follow directory descriptor. It never enumerates the
+sessions inside a workspace. Only a hit performs the full mount, ownership,
+path and bounded state metadata checks. The entire scan must complete within
+five monotonic seconds, with a startup cancellation check between buckets.
+Memory is independent of the number of workspaces. A duplicate exact ref,
+unsafe link, malformed state, or interrupted scan refuses verification even
+when a prior receipt names a valid path. For 2.5.3, the verified state must
+include the exact ID and cwd; older supported layouts retain their compatible
+metadata checks. A supported Kimi continuation with missing prior birth must
+verify the current exact ref, original age and uniqueness before spawning.
+This is a cooperative filesystem deadline; an individual blocked filesystem
+operation can exceed it. The scan cannot provide an atomic snapshot of a
+shared home being concurrently modified by external writers.
 An effective
 shared location change refuses a tracked continuation. Pre-upgrade refs without
 receipts retain the existing lineage cutoff and native exact-resume command.
@@ -157,7 +173,7 @@ continue to use the normal shared native configuration for these launches.
 | --- | --- | --- |
 | Claude | Shared, pinned UUID and bounded first-entry metadata for the exact project transcript when present | `$CLAUDE_CONFIG_DIR` (default `~/.claude`), `projects/<encoded-cwd>/<ref>.jsonl`, project subagents, `history.jsonl`, `file-history`, `session-env`. Need a native session-only partition plus independent auth/settings/skills and telemetry ingest. Moving the config home affects login and user policy. |
 | Codex | Shared, thread ID from JSON output, exact rollout metadata if found in the creation-date directories or flat archive | `$CODEX_HOME` (default `~/.codex`), `sessions/YYYY/MM/DD/rollout-*-<ref>.jsonl`, `archived_sessions`, `session_index.jsonl`, `history.jsonl`, state and logs SQLite databases and sidecars (also `CODEX_SQLITE_HOME` or config `sqlite_home`). Need rollout/index storage separated from auth, config, hooks, skills and telemetry. |
-| Kimi | Shared, exact resume hint; bounded `wd_*` lookup of only that ref's `state.json` | `$KIMI_CODE_HOME` (default `~/.kimi-code`), `sessions/wd_*/<ref>/state.json`, agents' `wire.jsonl`, contexts and native logs. Need session-only storage separated from provider/model config, credentials and skills. |
+| Kimi | Shared, exact resume hint; deadline-bounded global workspace-bucket probe of only that ref's `state.json` | `$KIMI_CODE_HOME` (default `~/.kimi-code`), `sessions/wd_*/<ref>/state.json`, agents' `wire.jsonl`, contexts and native logs. Need session-only storage separated from provider/model config, credentials and skills. |
 | OpenCode | Shared, exact reported session ID and lexical DB location. No shared DB query; native creation time is unavailable | `$XDG_DATA_HOME/opencode` (default `~/.local/share/opencode`), `opencode.db` or `OPENCODE_DB`, WAL/SHM, storage, snapshot and log directories. 1.18.9's DB includes account tokens and a credential table, so overriding only the DB can lose auth or place credentials in disposable bytes. Need separated auth and native family storage, plus telemetry integration. |
 | Vibe | Manifest has no one-shot job surface. Terminal integration is a later owner | `$VIBE_HOME/logs/session` (default `~/.vibe/logs/session`), configured `session_logging.save_dir`, native session directories and last-session pointers. 2.22.0 supports the storage-only `VIBE_SESSION_LOGGING__SAVE_DIR` override. The owner must supply the effective `session_prefix` and enabled state, because the logging table uses replace merge. Preserve telemetry discovery and prove writer lifetime before activating the route. |
 
@@ -175,6 +191,10 @@ Public build references for the storage constraints and Vibe's supported path:
   and [SQLite/config controls](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/config/src/config_toml.rs).
 - [OpenCode 1.18.9 account schema](https://github.com/anomalyco/opencode/blob/v1.18.9/packages/core/src/account/sql.ts)
   and [credential migration](https://github.com/anomalyco/opencode/blob/v1.18.9/packages/core/src/database/migration/20260611035744_credential.ts).
+- Kimi Code 2.5.3 at commit `5af9942e9fb789b6a1530830575b3768499932e9`,
+  [workdir keys](https://github.com/MoonshotAI/kimi-code/blob/5af9942e9fb789b6a1530830575b3768499932e9/packages/agent-core-v2/src/_base/utils/workdir-slug.ts),
+  [global resume index](https://github.com/MoonshotAI/kimi-code/blob/5af9942e9fb789b6a1530830575b3768499932e9/packages/agent-core-v2/src/app/sessionManager/sessionManagerService.ts)
+  and [print-mode cwd check](https://github.com/MoonshotAI/kimi-code/blob/5af9942e9fb789b6a1530830575b3768499932e9/apps/kimi-code/src/cli/v2/run-v2-print.ts).
 - [Vibe 2.22.0 environment layer](https://github.com/mistralai/mistral-vibe/blob/v2.22.0/vibe/core/config/layers/environment.py)
   and [session logger](https://github.com/mistralai/mistral-vibe/blob/v2.22.0/vibe/core/session/session_logger.py).
 

@@ -13,10 +13,11 @@ import re
 import selectors
 import signal
 import sqlite3
+import stat
 import subprocess
 import time
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -28,6 +29,7 @@ import native_session_retention as native
 StorageRoute = Callable[[Path, Mapping[str, str]], dict[str, str]]
 _REF = re.compile(r"[A-Za-z0-9_-]+")
 _MAX_CANDIDATES = 4096
+_KIMI_LOOKUP_TIMEOUT = 5.0
 _VERSION_BYTES = 4096
 _VERSION_TIMEOUT = 3.0
 SHARED_REASONS = {
@@ -213,8 +215,6 @@ def _candidate_paths(
             directories = [
                 root / "sessions" / day.strftime("%Y/%m/%d") for day in sorted(days)
             ]
-    elif harness == "kimi":
-        directories = [root / "sessions"]
     else:
         return
     remaining = _MAX_CANDIDATES
@@ -226,19 +226,77 @@ def _candidate_paths(
                     if remaining < 0:
                         raise native.StoreRefusal("shared_lookup_budget")
                     if (
-                        harness == "codex"
-                        and entry.name.startswith("rollout-")
+                        entry.name.startswith("rollout-")
                         and entry.name.endswith(f"-{ref}.jsonl")
                     ):
                         yield directory / entry.name
-                    elif (
-                        harness == "kimi"
-                        and entry.name.startswith("wd_")
-                        and entry.is_dir(follow_symlinks=False)
-                    ):
-                        yield directory / entry.name / ref / "state.json"
         except FileNotFoundError:
             continue
+
+
+def _kimi_shared_primary(root, ref, cwd, version, *, cancelled):
+    """Find one exact native reference across workspace buckets, in bounded time.
+
+    Kimi 2.5.3 resolves resume IDs globally, and older/imported workspace
+    keys can differ from the current deterministic cwd slug. Probe only the
+    requested basename via directory descriptors. Full path and metadata
+    validation is needed only for a hit, not for thousands of misses.
+    """
+    deadline = time.monotonic() + _KIMI_LOOKUP_TIMEOUT
+
+    def check():
+        if cancelled():
+            raise native.StoreRefusal("shared_lookup_cancelled")
+        if time.monotonic() >= deadline:
+            raise native.StoreRefusal("shared_lookup_budget")
+
+    check()
+    expected_cwd = cwd.resolve(strict=True)
+    found = None
+    with ExitStack() as stack:
+        try:
+            root_fd = stack.enter_context(native._directory(root))
+            sessions = os.open("sessions", native._DIR, dir_fd=root_fd)
+        except FileNotFoundError:
+            check()
+            return None, None
+        stack.callback(os.close, sessions)
+        view = native.ArtifactDirectory(root, root_fd)
+        buckets = stack.enter_context(os.scandir(sessions))
+        for entry in buckets:
+            check()
+            if entry.is_symlink():
+                raise native.StoreRefusal("unsafe_native_artifact")
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            try:
+                bucket = os.open(entry.name, native._DIR, dir_fd=sessions)
+            except FileNotFoundError as exc:
+                raise native.StoreRefusal("shared_session_unverified") from exc
+            try:
+                try:
+                    info = os.stat(ref, dir_fd=bucket, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISDIR(info.st_mode):
+                    raise native.StoreRefusal("unsafe_native_artifact")
+                if found is not None:
+                    raise native.StoreRefusal("ambiguous_shared_reference")
+                path = root / "sessions" / entry.name / ref / "state.json"
+                try:
+                    native._native_path(view, "kimi", ref, path)
+                    actual, birth = native._metadata(
+                        view, path, "kimi", version, expected_cwd=expected_cwd
+                    )
+                except FileNotFoundError as exc:
+                    raise native.StoreRefusal("shared_session_unverified") from exc
+                if actual != ref:
+                    raise native.StoreRefusal("session_identity_mismatch")
+                found = (path, birth)
+            finally:
+                os.close(bucket)
+        check()
+    return found or (None, None)
 
 
 def _unique_shared_primary(harness, version, root, ref, paths):
@@ -268,7 +326,8 @@ def _unique_shared_primary(harness, version, root, ref, paths):
 
 
 def _shared_primary(
-    harness, version, root, ref, cwd, started, reported_path, *, prior_path=None
+    harness, version, root, ref, cwd, started, reported_path, *, prior_path=None,
+    cancelled=lambda: False,
 ):
     """Read bounded birth metadata of an exact ref, never a shared native DB."""
     if (
@@ -278,6 +337,11 @@ def _shared_primary(
         or harness == "opencode"
     ):
         return None, None
+    if harness == "kimi":
+        path, birth = _kimi_shared_primary(root, ref, cwd, version, cancelled=cancelled)
+        if reported_path is not None and path != reported_path:
+            raise native.StoreRefusal("session_identity_mismatch")
+        return path, birth
     if reported_path is not None:
         return _unique_shared_primary(harness, version, root, ref, [reported_path])
     current = _unique_shared_primary(
@@ -321,7 +385,9 @@ def _stamp(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, UTC).isoformat()
 
 
-def _verify_shared_prior(harness, root, ref, cwd, started_at, prior) -> str:
+def _verify_shared_prior(
+    harness, root, ref, cwd, started_at, prior, *, cancelled=lambda: False
+) -> str:
     # The original native build's metadata remains the evidence after a CLI
     # update. A moved Codex rollout may be found in its flat archive.
     try:
@@ -332,10 +398,11 @@ def _verify_shared_prior(harness, root, ref, cwd, started_at, prior) -> str:
             ref,
             cwd,
             started_at,
-            None if harness == "codex" else Path(prior["native_path"]),
+            None if harness in {"codex", "kimi"} else Path(prior["native_path"]),
             prior_path=Path(prior["native_path"]) if harness == "codex" else None,
+            cancelled=cancelled,
         )
-        if path is None and harness != "codex":
+        if path is None and harness not in {"codex", "kimi"}:
             path, birth = _shared_primary(
                 harness, prior.get("version"), root, ref, cwd, started_at, None
             )
@@ -456,6 +523,12 @@ class NativeLaunch:
                 receipt.update(native_path=str(path), created_at=_stamp(birth))
                 if birth < math.floor(self.started_at.timestamp()):
                     receipt["reason"] = "shared_reference_predates_launch"
+            elif (
+                self.harness == "kimi"
+                and session_ref is not None
+                and self.version in native.VERSIONS["kimi"]
+            ):
+                receipt["reason"] = "shared_evidence_unavailable"
         except (native.StoreRefusal, OSError, sqlite3.Error):
             # Shared launch compatibility is independent of evidence capture.
             receipt["reason"] = "shared_evidence_unavailable"
@@ -478,6 +551,7 @@ def prepare_launch(
     ownership_ref: str | None = None,
     route: StorageRoute | None = None,
     now=None,
+    cancelled: Callable[[], bool] = lambda: False,
 ):
     """Allocate/lease a session family, or explicitly record shared coverage.
 
@@ -600,9 +674,41 @@ def prepare_launch(
                 if not prior.get("native_path"):
                     raise native.StoreRefusal("shared_session_unverified")
                 path = _verify_shared_prior(
-                    harness, root, session_ref, cwd, started_at, prior
+                    harness, root, session_ref, cwd, started_at, prior, cancelled=cancelled
                 )
                 prior = {**prior, "native_path": path}
+        # A known receipt build is still usable if the current version probe
+        # failed, but an unsupported build cannot supply Kimi birth evidence.
+        kimi_version = (prior or {}).get("version")
+        if kimi_version not in native.VERSIONS["kimi"]:
+            kimi_version = version
+        if (
+            harness == "kimi" and session_ref is not None
+            and kimi_version in native.VERSIONS["kimi"]
+            and not (prior and prior.get("created_at"))
+        ):
+            # A pre-upgrade or incomplete receipt cannot bypass Kimi's global
+            # ambiguity and native-birth checks on the supported builds.
+            root, _ = _coverage(harness, env, cwd)
+            path, birth = _shared_primary(
+                harness, kimi_version, root, session_ref, cwd, started_at, None, cancelled=cancelled
+            )
+            if path is None or not _recordable_path(str(path)):
+                raise native.StoreRefusal("shared_session_unverified")
+            if birth <= policy.cutoff(now).timestamp():
+                raise native.StoreRefusal("session_retired")
+            if birth < math.floor(started_at.timestamp()):
+                raise native.StoreRefusal("stale_shared_reference")
+            if birth > math.ceil(now.timestamp()):
+                raise native.StoreRefusal("invalid_creation_evidence")
+            prior = {
+                **(prior or {}),
+                "mode": "shared",
+                "version": kimi_version,
+                "session_ref": session_ref,
+                "native_path": str(path),
+                "created_at": _stamp(birth),
+            }
         yield NativeLaunch(
             harness,
             version,
