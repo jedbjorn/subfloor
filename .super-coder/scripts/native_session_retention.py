@@ -490,7 +490,7 @@ def _metadata(
                             return meta.get("session_id", parts[-2]), _timestamp(
                                 meta.get("start_time")
                             )
-            except (ValueError, UnicodeError):
+            except (ValueError, UnicodeError, RecursionError):
                 pass
         raise StoreRefusal("unverified_native_birth")
     finally:

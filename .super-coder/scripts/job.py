@@ -954,6 +954,8 @@ def _launch_agent(args, *, harness, model, effort, base_commit, branch, label,
 
     if not (SC_API_TOKEN and SC_API_BASE):
         die('authenticated shell API is required; nothing was registered or started')
+    if (continues is None) != (resume_session is None):
+        die('native resume requires an authenticated continuation; nothing was registered or started')
     if args.timeout is not None and args.timeout <= 0:
         die('--timeout must be positive seconds; nothing was registered or started')
     try:

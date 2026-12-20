@@ -68,7 +68,10 @@ def native_artifact(name, argv, instructions):
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
-        path.write_text(json.dumps(meta) + "\n")
+        if "MALFORMED" in instructions:
+            path.write_text("[" * 2000 + "0" + "]" * 2000 + "\n")
+        else:
+            path.write_text(json.dumps(meta) + "\n")
     if name in {"claude", "codex"}:
         with path.open("a") as stream:
             stream.write(json.dumps({"type": "user", "synthetic": "transcript"}) + "\n")
@@ -81,6 +84,9 @@ def main() -> int:
     if argv == ["--version"]:
         # Only the supervisor's version probe carries this run marker. The
         # pre-registration and compatibility probes remain ordinary calls.
+        if os.environ.get("SC_JOB_AGENT_RUN") and os.environ.get("STUB_PROBE_TMP"):
+            with open(os.environ["STUB_PROBE_TMP"], "a") as handle:
+                handle.write(json.dumps({key: os.environ.get(key) for key in ("TMPDIR", "TMP", "TEMP")}) + "\n")
         if os.environ.get("SC_JOB_AGENT_RUN") and os.environ.get("STUB_VERSION_WAIT"):
             Path(os.environ["STUB_VERSION_WAIT"]).write_text(str(os.getpid()))
             time.sleep(20)

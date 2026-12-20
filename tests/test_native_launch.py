@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
 import sqlite3
@@ -67,6 +68,42 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
         self.config.write_text("synthetic auth and configuration sentinel")
         self.unrelated = home / "unrelated-session.jsonl"
         self.unrelated.write_text("unrelated synthetic transcript")
+
+    def test_detached_probe_and_launch_use_same_disk_scratch(self):
+        scratch = Path(self.temp.name) / "scratch"
+        scratch.mkdir(mode=0o700)
+        probes = Path(self.temp.name) / "probe-scratch.jsonl"
+        self.env.update(TMPDIR=str(scratch), STUB_PROBE_TMP=str(probes))
+        first = self.finished(self.launch("RESULT:first", harness="claude"))
+        second = self.finished(self.continue_run(first, "RESULT:second"))
+        expected = dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(scratch))
+        self.assertEqual([json.loads(line) for line in probes.read_text().splitlines()],
+                         [expected, expected])
+        for start in self.starts():
+            self.assertEqual({key: start["env"][key] for key in expected}, expected)
+        self.assertEqual(len(self.starts()), 2)
+        self.assertEqual(first["agent"]["native_launch"], second["agent"]["native_launch"])
+
+    def test_malformed_shared_metadata_preserves_result_and_refuses_resume(self):
+        first = self.finished(self.launch("MALFORMED:1\nRESULT:valid result", harness="claude"))
+        self.assertEqual(first["state"], "done")
+        self.assertEqual(self.store.result(first["run_id"], 1)["text"], "valid result")
+        self.assertIn("valid result", self.wake(first))
+        receipt = first["agent"]["native_launch"]
+        self.assertEqual(receipt["reason"], "shared_evidence_unavailable")
+        self.assertIsNone(receipt["created_at"])
+        refused = self.cli("continue", str(first["run_id"]), "--brief", "RESULT:no")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("shared_session_unverified", refused.stderr)
+        self.assertEqual(len(self.starts()), 1)
+
+    def test_fresh_agent_cannot_pass_resume_argument(self):
+        with mock.patch.object(job, "_api") as api, self.assertRaises(SystemExit) as refused:
+            job._launch_agent(argparse.Namespace(timeout=None), harness="claude", model="model-x",
+                              effort=None, base_commit=self.base, branch=None, label="synthetic",
+                              resume_session="old-session")
+        self.assertIn("authenticated continuation", str(refused.exception))
+        api.assert_not_called()
 
     def test_supported_job_harnesses_capture_shared_evidence_and_keep_original_owner(
         self,
@@ -291,7 +328,12 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
     def test_combined_agent_evidence_expiry_preserves_native_origin(self):
         # This test is also runnable on the combined archive before the
         # sibling evidence-retention changes have landed in this branch.
-        retention = pytest.importorskip("agent_evidence_retention")
+        try:
+            import agent_evidence_retention as retention
+        except ModuleNotFoundError as exc:
+            if exc.name != "agent_evidence_retention":
+                raise
+            self.skipTest("sibling evidence-retention changes are not in this tree")
         rows = []
         origins = {}
         for harness in ("claude", "codex", "kimi", "opencode"):

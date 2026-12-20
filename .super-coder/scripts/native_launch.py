@@ -478,6 +478,8 @@ def prepare_launch(
         raise native.StoreRefusal("session_retired")
     if prior and prior.get("reason") == "shared_reference_predates_launch":
         raise native.StoreRefusal("stale_shared_reference")
+    if session_ref is not None and prior and prior.get("reason") == "shared_evidence_unavailable":
+        raise native.StoreRefusal("shared_session_unverified")
     if (
         prior
         and session_ref is not None
