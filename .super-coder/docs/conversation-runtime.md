@@ -32,194 +32,6 @@ The broker is **commit-woken, not interval-polled**: routine dispatch follows
 startup, a post-commit `notify_commit()`, or a worker's terminal notify, and its
 timers exist only for bounded crash reconciliation.
 
-## Rolling conversation retention
-
-The engine content boundary is 30 consecutive days in UTC. Content created
-at or before the cutoff is due, including content in starred and open chats.
-Chat activity, starring, reopening, and duplicate uploads leave the original
-creation clock intact. A renamed title has its own clock.
-
-Migration 0304 adds age indexes and one-way expiration markers. Messages retain
-their IDs, states, idempotency keys, request hashes and causal links, with expired bodies replaced
-by `[Expired conversation content]`. The message API returns
-`content_expired_at`. Event sequences, types, timestamps and foreign keys remain
-stable. Expired payloads retain only allowlisted structural metadata, token
-counts and process identity evidence. Free-form error text, command lines,
-nested response material and old title copies in events are removed. Boot
-snapshot copies expire once their native reference is retired. Durable shell
-memory and the underlying work, Sprint, wake and run ledgers still have their
-own lifecycles.
-
-The server starts a background worker after binding the listener. It takes
-short SQLite write transactions with at most 32 rows per indexed content
-category and yields between full batches. Expired prompts cannot be newly
-leased or steered, including when a broker recovers an aged lease.
-Undispatched expired prompts are cancelled, and their outstanding wake
-receipts are settled as blocked with `CONVERSATION_CONTENT_EXPIRED`. Fresh
-queued work remains ordered. An automatic busy wake retry inherits the
-original prompt's creation timestamp.
-
-A live or lingering run keeps its conversation evidence and uploads until its
-durable process/run links are released. Titles expire independently. This
-avoids altering input or recovery evidence under a native worker. A stale
-process identity can also defer cleanup if the existing runtime has not yet
-proved and recorded its exit. An unresolved link may need ordinary Stop,
-Close or runtime recovery before retention can finish. No native process is
-signalled by retention.
-
-When the oldest native binding evidence or its bound boot copy reaches the
-cutoff, dispatch waits for retirement. Retirement clears the current session
-pointer in the same transaction that records the retired reference and last
-native event sequence. The next fresh normal turn starts a new native
-session. Exact resume and exact boot bytes continue for unexpired bindings.
-Legacy databases infer the binding age from the earliest matching run trigger
-and fall back to chat creation if there is no run evidence. An old legacy chat
-with incomplete provenance can consequently start a new session conservatively.
-
-Uploads live under `shared/chat-uploads/<conversation_id>/`. The engine records
-creation time against a hash of the generated filename, so touching a tracked
-file cannot extend its retention. Legacy attachments without a record use
-their existing mtime as the available creation evidence. A descriptor-based
-sweep recognizes generated upload and partial-file names and skips symlinks,
-hardlinks and unrelated filenames. A per-chat database fence prevents new
-dispatch while eligible files are being removed. File IO runs outside the
-SQLite writer transaction. Eager cleanup on Close continues for owned
-uploads once the run/process fence permits it.
-
-### Policy interface and limits
-
-Other retention owners can import `scripts/conversation_retention.py`:
-
-- `cutoff(now=None)` returns the inclusive, timezone-aware UTC boundary.
-  `cutoff_stamp()` is its SQLite-compatible representation.
-- `dry_run(con, now=...)` returns content-free due, ready and deferred counts
-  per category from a consistent read view. `boot_sessions` counts native
-  references affected by old boot copies, so its counts can overlap
-  `sessions` and `boot`.
-- `run_batch(con, now=..., limit=32)` applies one bounded transaction on an
-  explicitly supplied migrated connection. It is safe to repeat and returns
-  per-category counts. Use the existing maintenance authority for offline
-  calls. The service logs aggregate counts and WAL checkpoint status.
-- `retired_sessions(con)` yields conversation ID, harness, worktree, retired
-  native reference and retirement time. Historical `conversation_runs` still
-  identify before/after sessions, native turns and transcript paths.
-- `retire_native_session_in_transaction(con, chat_id, session_ref, now=...)`
-  lets a harness cleanup owner compare and retire a current reference when
-  its own creation evidence proves expiry. Invoke under
-  `db_driver.write_transaction`; a false result means the pointer changed or
-  work still holds it. Notify the broker after a successful commit. A retired
-  reference supplies ownership evidence, and native deletion must additionally
-  verify the harness-specific path, other owners and active references.
-- `scripts/conversation_uploads.py:sweep(con, repo_root, now=..., dry_run=True)`
-  counts eligible owned files and those deferred by a live run. The ordinary
-  scheduled sweep skips live directories until the runtime releases them.
-
-Logical engine expiration is enforced at the next successful sweep while the
-server is running, with bounded catch-up after downtime or upgrade. Busy
-writers, active readers and in-flight work can delay deletion. SQLite secure
-deletion is enabled on the scrub connection and the worker attempts a
-nonblocking WAL truncate. A reader holding old WAL frames can delay truncation.
-Earlier free-page remnants, filesystem snapshots, external copies and storage
-device recovery are outside that SQLite guarantee.
-
-The policy covers the engine-owned data and upload tree. The native harness
-stores use the ownership interface below. Derived analytics/title copies,
-managed backup and restore, and older generated snapshots need their own
-retention passes using the same cutoff and ownership evidence. Retired session evidence and upload creation records
-are included in the normal instance snapshot table order; transient upload
-sweep fences are excluded. Existing snapshots and backups may still contain
-pre-expiry bytes until their lifecycle owner handles them. Retention is
-inactive while the server is offline. No database or worktree is wiped.
-
-### Native session store retention
-
-`scripts/native_session_retention.py` runs a separate indexed pass in the
-retention worker. It can remove an exclusively allocated native session family
-at the inclusive UTC cutoff. The disposable store includes that family's
-nested agents, archives, session indexes and sidecars. A private OpenCode store
-must contain only the bound root session and its descendants. No shared native
-database is edited. The worker retires an exact browser binding through the
-engine transaction before deleting its bytes. It preserves newer engine
-messages and the historical run/session identity. Subagent continuation
-admission also checks the oldest launch clock in the original `run_agents`
-continuation lineage, including legacy references.
-
-The ownership index is local to the validated instance state directory, under
-`native-session-stores/ownership.sqlite`. It holds identity and time metadata,
-with durable retirement status and no transcript text. A store is an empty
-directory minted by `NativeStores.allocate()` before its first native launch.
-It cannot be adopted from a home path, encoded project path, analytics row,
-mtime, or historical run reference. The launch owner must use the following
-contract before the worker can dispose of any store.
-
-- Allocate against the canonical instance state and the observed, verified
-  harness build. Use the conversation ID, original agent run ID, or a minted
-  terminal/headless launch identity as the owner. Route a single native session
-  family into the new private store. The effective native home and any storage
-  overrides must stay inside the disposable directory. Shared credentials,
-  settings, skills and unrelated sessions cannot be copied into it.
-- Hold `NativeStores.lease()` for every launch, resume and compaction. Carry
-  the lease descriptor through any process that can outlive its supervisor,
-  or hold it until every descendant is proved gone. Resume with the exact
-  store ID, owner, harness build and session reference. A failed unbound
-  initial launch cannot reuse that store for a second session. Retired and
-  over-age stores refuse new leases, even if an old reference still exists.
-- Once the native session reports its identity, call `bind()` under that
-  lease with the observed primary native artifact path and native content
-  creation timestamp. Creation can be bound once. Neither activity nor a
-  filesystem timestamp can refresh it. The recognized paths are Claude's
-  `projects/<project>/<id>.jsonl`, Codex's rollout under `sessions` or
-  `archived_sessions`, Kimi's `sessions/wd_*/<id>/state.json`, Vibe's
-  `logs/session/<id>/meta.json`, and OpenCode's `opencode/opencode.db` in a
-  dedicated data home. Paths outside the leased inode and unknown layouts or
-  builds cannot establish disposal authority.
-
-The pass checks the engine's exact current and retired chat references, live
-and lingering process links, and agent run and continuation ledgers. A
-conflicting reference, unproven exit, held lease, replaced store inode, link,
-mount boundary, unknown build or missing receipt defers removal. Deletion
-walks the leased directory by descriptor without reading transcript bytes.
-The worker checks up to four indexed due stores per minute, with a bounded
-tree check of 4,096 entries and depth 32 per store. Oversized trees require an
-expanded, reviewed cleanup implementation. Deferrals retry hourly. A crash
-after retirement leaves the same store tombstone for retry. The small empty
-retired directory and identity record remain to fence subsequent access.
-
-`NativeStores.sweep(con, dry_run=True, now=...)` reports the total due and
-ready/deferred counts for a bounded candidate batch, with reason codes. It
-takes the same nonblocking lease and does not remove files or retire bindings.
-`legacy_deferrals(con, stores, now=...)` audits retired chat references and
-old root agent references lacking an allocation, by harness. It counts ledger
-evidence rows, not native files, and runs at startup and daily in the worker.
-Logs contain only counts and reason codes. Native paths and transcripts are
-never printed.
-
-**Launch integration still required.** Existing browser launches record exact
-Claude transcript paths using the effective launch environment, the native
-Codex rollout path when reported, and Kimi wire paths. The current managed
-OpenCode server uses a shared native DB. These paths and native IDs do not
-prove exclusive store ownership. Current browser, terminal, one-shot and
-`sc job agent` launches still use their existing native homes and have no
-exclusive-store lease. They therefore remain deferred for physical deletion,
-even after a browser pointer or an agent continuation has expired. Vibe is
-terminal-only in the shipped adapter. There is no complete inventory of old
-terminal/headless references, so the audit cannot count their native bytes.
-
-The launch owners must provision the isolated native homes with supported
-harness settings, preserve authentication and configuration independently,
-and perform the allocation, lease and binding above. Browser recovery must
-reuse the exact store ID (including host/container identity) and keep the
-lease across lingering processes. Job launch/continue must retain the origin
-run's store ID with its existing `run_agents.session_ref` and pass the lease
-through the supervisor. Terminal/headless launchers must capture the native
-identity and creation clock and prevent unleased resume. A shared OpenCode
-server needs per-family isolation or a supported exact-session deletion
-mechanism with durable ownership and equivalent liveness fencing. Native
-stores already created in shared homes need a proven migration or supported
-per-session purge; they cannot be retroactively claimed from cwd. Backup and
-restore must preserve provenance and retirement status without making old
-native bytes resumable. No isolated native home is enabled by this layer alone.
-
 ## The state machines
 
 `scripts/conversation_state.py` holds the vocabulary, mirrored by migration 0132
@@ -883,3 +695,205 @@ Durable liveness lives in `daemon_heartbeats`: the broker writes
   signalling by pid number alone.
 - **One active chat per shell**, and the reaper never re-finishes a run it did
   not own.
+
+## Rolling conversation retention
+
+The engine content boundary is 30 consecutive days in UTC. Content created
+at or before the cutoff is due, including content in starred and open chats.
+Chat activity, starring, reopening, and duplicate uploads leave the original
+creation clock intact. A renamed title has its own clock.
+
+Migration 0304 adds age indexes and one-way expiration markers. Messages retain
+their IDs, states, idempotency keys, request hashes and causal links, with expired bodies replaced
+by `[Expired conversation content]`. The message API returns
+`content_expired_at`. Event sequences, types, timestamps and foreign keys remain
+stable. Expired payloads retain only allowlisted structural metadata, token
+counts and process identity evidence. Free-form error text, command lines,
+nested response material and old title copies in events are removed. Boot
+snapshot copies expire once their native reference is retired. Durable shell
+memory and the underlying work, Sprint, wake and run ledgers still have their
+own lifecycles.
+
+The server starts a background worker after binding the listener. It takes
+short SQLite write transactions with at most 32 rows per indexed content
+category and yields between full batches. Expired prompts cannot be newly
+leased or steered, including when a broker recovers an aged lease.
+Undispatched expired prompts are cancelled, and their outstanding wake
+receipts are settled as blocked with `CONVERSATION_CONTENT_EXPIRED`. Fresh
+queued work remains ordered. An automatic busy wake retry inherits the
+original prompt's creation timestamp.
+
+A live or lingering run keeps its conversation evidence and uploads until its
+durable process/run links are released. Titles expire independently. The reaper
+also checks up to 32 terminal process links per heartbeat that are excluded
+from its normal signal ladder, including existing `run.interrupted` and
+`run.reaped` outcomes. An outcome event alone provides no proof of exit.
+The recorded PID incarnation must have disappeared or been recycled and its
+group must be absent. Kernel existence queries use signal zero, which delivers
+no signal. Live, ambiguous or inaccessible identities and live continuation
+links remain protective. A verified exit clears only matching terminal and
+registry identities, records the original PID/ticks/group in a process-ended
+event, and leaves the original terminal outcome intact. An unresolved link
+without trustworthy group evidence may still defer cleanup.
+
+When the oldest native binding evidence or its bound boot copy reaches the
+cutoff, dispatch waits for retirement. Retirement clears the current session
+pointer in the same transaction that records the retired reference and last
+native event sequence. The next fresh normal turn starts a new native
+session. If a fresh trigger has already been leased and its session or boot
+crosses the age boundary before launch, the broker defers the same unstarted
+lease and retries its preparation after retirement. The message, outbox,
+wake receipts and original creation clock stay intact. Other live or
+lingering identities continue to fence retirement. Exact resume and exact
+boot bytes continue for unexpired bindings.
+Legacy databases infer the binding age from the earliest matching run trigger
+and fall back to chat creation if there is no run evidence. An old legacy chat
+with incomplete provenance can consequently start a new session conservatively.
+
+Uploads live under `shared/chat-uploads/<conversation_id>/`. The engine records
+creation time against a hash of the generated filename, so touching a tracked
+file cannot extend its retention. Legacy attachments without a record use
+their existing mtime as the available creation evidence. A descriptor-based
+sweep recognizes generated upload and partial-file names and skips symlinks,
+hardlinks and unrelated filenames. A per-chat database fence prevents new
+dispatch while eligible files are being removed. File IO runs outside the
+SQLite writer transaction. Eager cleanup on Close continues for owned
+uploads once the run/process fence permits it. The periodic worker recovers
+crash-left sweep fences individually after an eligible directory succeeds or
+its absence is verified. An error in another directory cannot hold that
+chat's fence. Recovery shares the file lock with active sweeps in the bound
+server; offline operations require the existing maintenance authority.
+
+### Policy interface and limits
+
+Other retention owners can import `scripts/conversation_retention.py`:
+
+- `cutoff(now=None)` returns the inclusive, timezone-aware UTC boundary.
+  `cutoff_stamp()` is its SQLite-compatible representation.
+- `dry_run(con, now=...)` returns content-free due, ready and deferred counts
+  per category from a consistent read view. `boot_sessions` counts native
+  references affected by old boot copies, so its counts can overlap
+  `sessions` and `boot`.
+- `run_batch(con, now=..., limit=32)` applies one bounded transaction on an
+  explicitly supplied migrated connection. It is safe to repeat and returns
+  per-category counts. Use the existing maintenance authority for offline
+  calls. The service logs aggregate counts and WAL checkpoint status.
+- `retired_sessions(con)` yields conversation ID, harness, worktree, retired
+  native reference and retirement time. Historical `conversation_runs` still
+  identify before/after sessions, native turns and transcript paths.
+- `retire_native_session_in_transaction(con, chat_id, session_ref, now=...)`
+  lets a harness cleanup owner compare and retire a current reference when
+  its own creation evidence proves expiry. Invoke under
+  `db_driver.write_transaction`; a false result means the pointer changed or
+  work still holds it. Notify the broker after a successful commit. A retired
+  reference supplies ownership evidence, and native deletion must additionally
+  verify the harness-specific path, other owners and active references.
+- `scripts/conversation_uploads.py:sweep(con, repo_root, now=..., dry_run=True)`
+  counts eligible owned files and those deferred by a live run. The ordinary
+  scheduled sweep skips live directories until the runtime releases them.
+
+Logical engine expiration is enforced at the next successful sweep while the
+server is running, with bounded catch-up after downtime or upgrade. Busy
+writers, active readers and in-flight work can delay deletion. SQLite secure
+deletion is enabled on the scrub connection and the worker attempts a
+nonblocking WAL truncate. A reader holding old WAL frames can delay truncation.
+Earlier free-page remnants, filesystem snapshots, external copies and storage
+device recovery are outside that SQLite guarantee.
+
+The policy covers the engine-owned data and upload tree. The native harness
+stores use the ownership interface below. Derived analytics/title copies,
+managed backup and restore, and older generated snapshots need their own
+retention passes using the same cutoff and ownership evidence. Retired session evidence and upload creation records
+are included in the normal instance snapshot table order; transient upload
+sweep fences are excluded. Existing snapshots and backups may still contain
+pre-expiry bytes until their lifecycle owner handles them. Retention is
+inactive while the server is offline. No database or worktree is wiped.
+
+### Native session store retention
+
+`scripts/native_session_retention.py` runs a separate indexed pass in the
+retention worker. It can remove an exclusively allocated native session family
+at the inclusive UTC cutoff. The disposable store includes that family's
+nested agents, archives, session indexes and sidecars. A private OpenCode store
+must contain only the bound root session and its descendants. No shared native
+database is edited. The worker retires an exact browser binding through the
+engine transaction before deleting its bytes. It preserves newer engine
+messages and the historical run/session identity. Subagent continuation
+admission also checks the oldest launch clock in the original `run_agents`
+continuation lineage, including legacy references.
+
+The ownership index is local to the validated instance state directory, under
+`native-session-stores/ownership.sqlite`. It holds identity and time metadata,
+with durable retirement status and no transcript text. A store is an empty
+directory minted by `NativeStores.allocate()` before its first native launch.
+It cannot be adopted from a home path, encoded project path, analytics row,
+mtime, or historical run reference. The launch owner must use the following
+contract before the worker can dispose of any store.
+
+- Allocate against the canonical instance state and the observed, verified
+  harness build. Use the conversation ID, original agent run ID, or a minted
+  terminal/headless launch identity as the owner. Route a single native session
+  family into the new private store. The effective native home and any storage
+  overrides must stay inside the disposable directory. Shared credentials,
+  settings, skills and unrelated sessions cannot be copied into it.
+- Hold `NativeStores.lease()` for every launch, resume and compaction. Carry
+  the lease descriptor through any process that can outlive its supervisor,
+  or hold it until every descendant is proved gone. Resume with the exact
+  store ID, owner, harness build and session reference. A failed unbound
+  initial launch cannot reuse that store for a second session. Retired and
+  over-age stores refuse new leases, even if an old reference still exists.
+- Once the native session reports its identity, call `bind()` under that
+  lease with the observed primary native artifact path and native content
+  creation timestamp. Creation can be bound once. Neither activity nor a
+  filesystem timestamp can refresh it. The recognized paths are Claude's
+  `projects/<project>/<id>.jsonl`, Codex's rollout under `sessions` or
+  `archived_sessions`, Kimi's `sessions/wd_*/<id>/state.json`, Vibe's
+  `logs/session/<id>/meta.json`, and OpenCode's `opencode/opencode.db` in a
+  dedicated data home. Paths outside the leased inode and unknown layouts or
+  builds cannot establish disposal authority.
+
+The pass checks the engine's exact current and retired chat references, live
+and lingering process links, and agent run and continuation ledgers. A
+conflicting reference, unproven exit, held lease, replaced store inode, link,
+mount boundary, unknown build or missing receipt defers removal. Deletion
+walks the leased directory by descriptor without reading transcript bytes.
+The worker checks up to four indexed due stores per minute, with a bounded
+tree check of 4,096 entries and depth 32 per store. Oversized trees require an
+expanded, reviewed cleanup implementation. Deferrals retry hourly. A crash
+after retirement leaves the same store tombstone for retry. The small empty
+retired directory and identity record remain to fence subsequent access.
+
+`NativeStores.sweep(con, dry_run=True, now=...)` reports the total due and
+ready/deferred counts for a bounded candidate batch, with reason codes. It
+takes the same nonblocking lease and does not remove files or retire bindings.
+`legacy_deferrals(con, stores, now=...)` audits retired chat references and
+old root agent references lacking an allocation, by harness. It counts ledger
+evidence rows, not native files, and runs at startup and daily in the worker.
+Logs contain only counts and reason codes. Native paths and transcripts are
+never printed.
+
+**Launch integration still required.** Existing browser launches record exact
+Claude transcript paths using the effective launch environment, the native
+Codex rollout path when reported, and Kimi wire paths. The current managed
+OpenCode server uses a shared native DB. These paths and native IDs do not
+prove exclusive store ownership. Current browser, terminal, one-shot and
+`sc job agent` launches still use their existing native homes and have no
+exclusive-store lease. They therefore remain deferred for physical deletion,
+even after a browser pointer or an agent continuation has expired. Vibe is
+terminal-only in the shipped adapter. There is no complete inventory of old
+terminal/headless references, so the audit cannot count their native bytes.
+
+The launch owners must provision the isolated native homes with supported
+harness settings, preserve authentication and configuration independently,
+and perform the allocation, lease and binding above. Browser recovery must
+reuse the exact store ID (including host/container identity) and keep the
+lease across lingering processes. Job launch/continue must retain the origin
+run's store ID with its existing `run_agents.session_ref` and pass the lease
+through the supervisor. Terminal/headless launchers must capture the native
+identity and creation clock and prevent unleased resume. A shared OpenCode
+server needs per-family isolation or a supported exact-session deletion
+mechanism with durable ownership and equivalent liveness fencing. Native
+stores already created in shared homes need a proven migration or supported
+per-session purge; they cannot be retroactively claimed from cwd. Backup and
+restore must preserve provenance and retirement status without making old
+native bytes resumable. No isolated native home is enabled by this layer alone.

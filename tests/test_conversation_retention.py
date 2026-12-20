@@ -30,7 +30,7 @@ FRESH = "2026-11-20 12:00:01"
 CHAT = "cv_" + "1" * 32
 
 
-def seed(con):
+def seed(con, worktree="/synthetic"):
     con.execute("INSERT INTO users(user_id,username) VALUES(1,'synthetic')")
     con.execute(
         "INSERT INTO shells(shell_id,user_id,display_name,shortname,flavor,system_prompt) "
@@ -39,8 +39,8 @@ def seed(con):
     con.execute(
         "INSERT INTO conversations(conversation_id,shell_id,owner_user_id,harness,worktree,"
         "creation_idempotency_key,creation_request_hash,title,created_at,starred,harness_session_ref) "
-        "VALUES(?,1,1,'codex','/synthetic','create','hash','old title',?,1,'old-native')",
-        (CHAT, OLD),
+        "VALUES(?,1,1,'codex',?,'create','hash','old title',?,1,'old-native')",
+        (CHAT, str(worktree), OLD),
     )
     con.execute("INSERT INTO active_shell_chats(shell_id,chat_id) VALUES(1,?)", (CHAT,))
     con.commit()
@@ -679,6 +679,507 @@ def test_old_boot_retires_recent_binding_and_refuses_native_reuse(database):
                 worktree=Path("/synthetic"),
             ),
         )
+    assert (
+        con.execute("SELECT harness_session_ref FROM conversations").fetchone()[0]
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "event_type,state",
+    [
+        ("run.interrupted", "cancelled"),
+        ("run.reaped", "succeeded"),
+    ],
+)
+def test_terminal_process_links_unblock_expired_native_binding(
+    database, event_type, state
+):
+    from conversation_reaper import ConversationReaper, ReaperStore
+
+    con = database
+    old = message(
+        con,
+        "old terminal prompt",
+        OLD,
+        state=state if state == "cancelled" else "completed",
+    )
+    run = con.execute(
+        "INSERT INTO conversation_runs(conversation_id,shell_id,trigger_message_id,"
+        "state,lease_owner,lease_expires_at,started_at,ended_at,process_pid,"
+        "process_start_ticks,process_group_id,reaper_last_signal,reaper_signaled_at) "
+        "VALUES(?,1,?,?,'broker',?,?,?,4242,9001,4242,'SIGKILL',?)",
+        (CHAT, old, state, OLD, OLD, OLD, OLD),
+    ).lastrowid
+    event(con, 1, event_type, {"outcome": state}, OLD, msg=old, run=run)
+    if event_type == "run.interrupted":
+        con.execute(
+            "UPDATE active_shell_chats SET process_pid=4242,process_start_ticks=9001"
+        )
+    fresh = message(con, "fresh queued wake", FRESH, state="queued", sender="engine")
+    queue(con, fresh)
+    con.commit()
+    path = con.execute("PRAGMA database_list").fetchone()[2]
+    broker = BrokerStore(path, clock=lambda: NOW)
+    store = ReaperStore(path, clock=lambda: NOW)
+    assert store.candidates() == []
+    assert broker.claim_next("broker") is None
+    assert retention.dry_run(con, now=NOW)["sessions"] == {
+        "due": 1,
+        "ready": 0,
+        "deferred": 1,
+    }
+
+    def gone(_pid):
+        raise ProcessLookupError
+
+    # No signal ladder or real process probe is involved.
+    reaper = ConversationReaper(
+        path,
+        store=store,
+        clock=lambda: NOW,
+        identity_reader=gone,
+        group_absent=lambda group: group == 4242,
+        signal_group=lambda *_: pytest.fail("terminal reconciliation sent a signal"),
+    )
+    assert reaper.reconcile_terminal_links() == 1
+    assert reaper.reconcile_terminal_links() == 0
+    assert tuple(
+        con.execute(
+            "SELECT state,process_pid,process_start_ticks,process_group_id,reaper_last_signal "
+            "FROM conversation_runs WHERE run_id=?",
+            (run,),
+        ).fetchone()
+    ) == (state, None, None, None, "SIGKILL")
+    assert tuple(
+        con.execute(
+            "SELECT process_pid,process_start_ticks FROM active_shell_chats"
+        ).fetchone()
+    ) == (None, None)
+    proof = json.loads(
+        con.execute(
+            "SELECT payload FROM conversation_events WHERE event_type='run.process.ended' AND run_id=?",
+            (run,),
+        ).fetchone()[0]
+    )
+    assert (proof["pid"], proof["start_ticks"], proof["process_group_id"]) == (
+        4242,
+        9001,
+        4242,
+    )
+    assert retention.run_batch(con, now=NOW)["sessions"] == 1
+    claimed = broker.claim_next("broker")
+    assert (claimed.message_id, claimed.session_before, claimed.body) == (
+        fresh,
+        None,
+        "fresh queued wake",
+    )
+
+
+def test_terminal_link_probe_preserves_live_uncertain_group_and_replacement(database):
+    import process_identity
+    from conversation_reaper import ConversationReaper, ReaperStore
+
+    con = database
+    msg = message(con, "old terminal", OLD, state="cancelled")
+    run = con.execute(
+        "INSERT INTO conversation_runs(conversation_id,shell_id,trigger_message_id,"
+        "state,lease_owner,lease_expires_at,started_at,ended_at,process_pid,"
+        "process_start_ticks,process_group_id) VALUES(?,1,?,'cancelled','broker',?,?,?,4242,9001,4242)",
+        (CHAT, msg, OLD, OLD, OLD),
+    ).lastrowid
+    event(con, 1, "run.interrupted", {}, OLD, msg=msg, run=run)
+    con.execute(
+        "UPDATE active_shell_chats SET process_pid=4242,process_start_ticks=9001"
+    )
+    con.commit()
+    path = con.execute("PRAGMA database_list").fetchone()[2]
+    store = ReaperStore(path, clock=lambda: NOW)
+    process = process_identity.Process(9001, 1, 4242, False, "synthetic", 0)
+    reaper = ConversationReaper(
+        path,
+        store=store,
+        clock=lambda: NOW,
+        identity_reader=lambda _: process,
+        group_absent=lambda _: True,
+        signal_group=lambda *_: pytest.fail("terminal reconciliation sent a signal"),
+    )
+    assert reaper.reconcile_terminal_links() == 0
+
+    def uncertain(_):
+        raise PermissionError
+
+    reaper.identity_reader = uncertain
+    assert reaper.reconcile_terminal_links() == 0
+    reaper.identity_reader = lambda _: process._replace(start_ticks=9002, group=55)
+    reaper.group_absent = lambda _: False
+    assert reaper.reconcile_terminal_links() == 0
+    assert (
+        con.execute("SELECT process_pid FROM conversation_runs").fetchone()[0] == 4242
+    )
+    assert retention.run_batch(con, now=NOW)["sessions"] == 0
+
+    # A new registry incarnation must never be cleared by an older observation.
+    con.execute("UPDATE active_shell_chats SET process_start_ticks=9002")
+    con.commit()
+    reaper.group_absent = lambda _: True
+    assert reaper.reconcile_terminal_links() == 1
+    assert tuple(
+        con.execute(
+            "SELECT process_pid,process_start_ticks FROM active_shell_chats"
+        ).fetchone()
+    ) == (4242, 9002)
+    assert retention.run_batch(con, now=NOW)["sessions"] == 0
+
+
+def test_upload_crash_fence_recovers_despite_unrelated_directory_error(
+    database, tmp_path, monkeypatch
+):
+    from contextlib import contextmanager
+
+    con = database
+    root = tmp_path / "shared" / "chat-uploads"
+    (root / CHAT).mkdir(parents=True)
+    unrelated = "cv_" + "2" * 32
+    (root / unrelated).mkdir()
+    con.execute(
+        "INSERT INTO conversation_upload_sweeps(conversation_id) VALUES(?)", (CHAT,)
+    )
+    con.commit()
+    real_directory = conversation_uploads._directory
+
+    @contextmanager
+    def directory(parent, name, **kwargs):
+        if name == unrelated:
+            raise PermissionError("synthetic unrelated directory failure")
+        with real_directory(parent, name, **kwargs) as fd:
+            yield fd
+
+    monkeypatch.setattr(conversation_uploads, "_directory", directory)
+    counts = conversation_uploads.sweep(con, tmp_path, now=NOW)
+    assert counts["errors"] == 1
+    assert (
+        con.execute("SELECT conversation_id FROM conversation_upload_sweeps").fetchall()
+        == []
+    )
+
+
+@pytest.mark.parametrize("old_boot", [False, True])
+def test_fresh_leased_wake_retries_across_binding_boundary(database, old_boot):
+    con = database
+    current = NOW.isoformat()
+    con.execute(
+        "UPDATE conversations SET session_bound_at=? WHERE conversation_id=?",
+        (current if old_boot else FRESH, CHAT),
+    )
+    if old_boot:
+        con.execute(
+            "INSERT INTO conversation_boot_snapshots(conversation_id,content,content_sha256,"
+            "content_bytes,format_version,binding_origin,bound_at) VALUES(?,?,?,?,1,'new_conversation',?)",
+            (CHAT, "old boot", conversation_boot.content_digest("old boot"), 8, FRESH),
+        )
+    fresh = message(
+        con, "fresh wake crossing boundary", current, state="queued", sender="engine"
+    )
+    queue(con, fresh)
+    wake = con.execute(
+        "INSERT INTO wake_message(receiver_shell_id,message_kind,body,declared_type,idempotency_key) "
+        "VALUES(1,'result','durable run evidence','re-enter','wake')"
+    ).lastrowid
+    con.execute(
+        "INSERT INTO engine_wake_receipts(message_id,conversation_message_id) VALUES(?,?)",
+        (wake, fresh),
+    )
+    con.commit()
+    clock = [NOW]
+    path = con.execute("PRAGMA database_list").fetchone()[2]
+    broker = BrokerStore(path, clock=lambda: clock[0])
+    run = broker.claim_next("broker")
+    assert run.session_before == "old-native"
+    clock[0] += timedelta(seconds=2)
+    with pytest.raises(BrokerError, match="CONVERSATION_CONTENT_EXPIRED"):
+        broker.mark_starting(run.run_id, "broker")
+    assert broker.retry_retention_boundary(run.run_id, "broker", 1)
+    assert tuple(
+        con.execute(
+            "SELECT state,harness_session_before FROM conversation_runs WHERE run_id=?",
+            (run.run_id,),
+        ).fetchone()
+    ) == ("leased", None)
+    assert tuple(
+        con.execute(
+            "SELECT state,body,content_expired_at FROM conversation_messages"
+        ).fetchone()
+    ) == ("running", "fresh wake crossing boundary", None)
+    assert tuple(
+        con.execute(
+            "SELECT conversation_message_id,settled_at,blocked_reason FROM engine_wake_receipts"
+        ).fetchone()
+    ) == (fresh, None, None)
+    assert (
+        con.execute("SELECT harness_session_ref FROM conversations").fetchone()[0]
+        is None
+    )
+    assert (
+        con.execute("SELECT count(*) FROM conversation_boot_snapshots").fetchone()[0]
+        == 0
+    )
+    assert [row["session_ref"] for row in retention.retired_sessions(con)] == [
+        "old-native"
+    ]
+    clock[0] += timedelta(seconds=2)
+    recovered = broker.adopt_recoverable("new-broker", startup=True, limit=1)
+    assert [
+        (item.run_id, item.message_id, item.session_before) for item in recovered
+    ] == [(run.run_id, fresh, None)]
+    broker.mark_starting(run.run_id, "new-broker")
+    assert (
+        con.execute(
+            "SELECT state FROM conversation_runs WHERE run_id=?", (run.run_id,)
+        ).fetchone()[0]
+        == "starting"
+    )
+
+
+def test_terminal_link_release_cannot_strip_active_continuation(database):
+    from conversation_reaper import ConversationReaper, ReaperStore
+
+    con = database
+    old = message(con, "finished prompt", OLD, state="cancelled")
+    live = message(con, "active prompt", FRESH, state="running")
+    terminal = con.execute(
+        "INSERT INTO conversation_runs(conversation_id,shell_id,trigger_message_id,state,"
+        "lease_owner,lease_expires_at,started_at,ended_at,process_pid,process_start_ticks,process_group_id) "
+        "VALUES(?,1,?,'cancelled','broker',?,?,?,4242,9001,4242)",
+        (CHAT, old, OLD, OLD, OLD),
+    ).lastrowid
+    event(con, 1, "run.interrupted", {}, OLD, msg=old, run=terminal)
+    active = con.execute(
+        "INSERT INTO conversation_runs(conversation_id,shell_id,trigger_message_id,state,"
+        "lease_owner,lease_expires_at,started_at,process_pid,process_start_ticks,process_group_id) "
+        "VALUES(?,1,?,'running','broker',?,?,4242,9001,4242)",
+        (CHAT, live, FRESH, FRESH),
+    ).lastrowid
+    con.execute(
+        "UPDATE active_shell_chats SET process_pid=4242,process_start_ticks=9001"
+    )
+    con.commit()
+    path = con.execute("PRAGMA database_list").fetchone()[2]
+    store = ReaperStore(path, clock=lambda: NOW)
+
+    def gone(_):
+        raise ProcessLookupError
+
+    reaper = ConversationReaper(
+        path,
+        store=store,
+        clock=lambda: NOW,
+        identity_reader=gone,
+        group_absent=lambda _: True,
+        signal_group=lambda *_: pytest.fail("terminal reconciliation sent a signal"),
+    )
+    assert reaper.reconcile_terminal_links() == 0
+    assert [
+        tuple(row)
+        for row in con.execute(
+            "SELECT run_id,state,process_pid FROM conversation_runs ORDER BY run_id"
+        )
+    ] == [(terminal, "cancelled", 4242), (active, "running", 4242)]
+    assert tuple(
+        con.execute(
+            "SELECT process_pid,process_start_ticks FROM active_shell_chats"
+        ).fetchone()
+    ) == (4242, 9001)
+    assert retention.run_batch(con, now=NOW)["sessions"] == 0
+
+
+def test_worker_reprepares_without_sending_old_native_binding(tmp_path):
+    from conversation_broker import ConversationBroker, _ActiveRun
+    from test_conversation_broker import FakeAdapter
+
+    path = tmp_path / "worker.db"
+    with closing(db_driver.connect(path)) as con:
+        apply_schema(con)
+        seed(con, tmp_path)
+        con.execute(
+            "UPDATE conversations SET session_bound_at=? WHERE conversation_id=?",
+            (FRESH, CHAT),
+        )
+        con.execute(
+            "INSERT INTO shell_memory_archives(archive_id,shell_id,session_id,date) "
+            "VALUES(42,1,'0042','2026-12-20'),(43,1,'0043','2026-12-20')"
+        )
+        msg = message(con, "fresh prompt", NOW.isoformat(), state="queued")
+        queue(con, msg)
+        con.commit()
+        clock = [NOW]
+        store = BrokerStore(path, clock=lambda: clock[0])
+        run = store.claim_next("broker")
+        adapter = FakeAdapter(native_session_ref="new-native")
+        prepared = []
+
+        def prepare(leased):
+            prepared.append(leased.session_before)
+            if len(prepared) == 1:
+                clock[0] += timedelta(seconds=2)
+            return leased.context(), 41 + len(prepared)
+
+        worker = ConversationBroker(
+            path,
+            store=store,
+            owner="broker",
+            launch_preparer=prepare,
+            adapter_factory=lambda _: adapter,
+            recovery_seconds=1,
+            seat_probe=lambda _: [],
+        )
+        worker._execute(_ActiveRun(run=run))
+        assert (adapter.started, adapter.resumed) == (0, 0)
+        assert tuple(
+            con.execute(
+                "SELECT state,harness_session_before,archive_id FROM conversation_runs"
+            ).fetchone()
+        ) == ("leased", None, 42)
+        clock[0] += timedelta(seconds=2)
+        recovered = store.adopt_recoverable("broker", startup=False, limit=1)
+        assert [item.session_before for item in recovered] == [None]
+        worker._execute(_ActiveRun(run=recovered[0]))
+        assert (adapter.started, adapter.resumed, prepared) == (
+            1,
+            0,
+            ["old-native", None],
+        )
+        assert tuple(
+            con.execute(
+                "SELECT state,harness_session_after,archive_id FROM conversation_runs"
+            ).fetchone()
+        ) == ("succeeded", "new-native", 43)
+        assert tuple(
+            con.execute("SELECT state,body FROM conversation_messages").fetchone()
+        ) == ("completed", "fresh prompt")
+        assert [
+            row[0]
+            for row in con.execute(
+                "SELECT archive_id FROM shell_memory_archives ORDER BY archive_id"
+            )
+        ] == [42, 43]
+
+
+def test_terminal_link_scan_rotates_past_live_identities(database, monkeypatch):
+    import conversation_reaper
+    import process_identity
+    from conversation_reaper import ConversationReaper, ReaperStore
+
+    con = database
+    ids = []
+    for pid in (4242, 4243, 4244):
+        msg = message(con, f"terminal {pid}", OLD, state="cancelled")
+        run = con.execute(
+            "INSERT INTO conversation_runs(conversation_id,shell_id,trigger_message_id,"
+            "state,lease_owner,lease_expires_at,started_at,ended_at,process_pid,"
+            "process_start_ticks,process_group_id) VALUES(?,1,?,'cancelled','broker',?,?,?, ?,9001,?)",
+            (CHAT, msg, OLD, OLD, OLD, pid, pid),
+        ).lastrowid
+        event(con, len(ids) + 1, "run.interrupted", {}, OLD, msg=msg, run=run)
+        ids.append(run)
+    con.commit()
+    path = con.execute("PRAGMA database_list").fetchone()[2]
+    monkeypatch.setattr(conversation_reaper, "TERMINAL_LINK_BATCH", 2)
+    probes = []
+
+    def identity(pid):
+        probes.append(pid)
+        if pid == 4244:
+            raise ProcessLookupError
+        return process_identity.Process(9001, 1, pid, False, "synthetic", 0)
+
+    reaper = ConversationReaper(
+        path,
+        store=ReaperStore(path, clock=lambda: NOW),
+        identity_reader=identity,
+        group_absent=lambda _: True,
+        signal_group=lambda *_: pytest.fail("terminal reconciliation sent a signal"),
+    )
+    assert reaper.reconcile_terminal_links() == 0
+    assert probes == [4242, 4243]
+    assert reaper.reconcile_terminal_links() == 1
+    assert probes == [4242, 4243, 4244]
+    assert [
+        tuple(row)
+        for row in con.execute(
+            "SELECT run_id,process_pid FROM conversation_runs ORDER BY run_id"
+        )
+    ] == [(ids[0], 4242), (ids[1], 4243), (ids[2], None)]
+
+
+def test_upload_fence_recovery_waits_for_active_sweep(database, tmp_path):
+    con = database
+    root = tmp_path / "shared" / "chat-uploads" / CHAT
+    root.mkdir(parents=True)
+    con.execute(
+        "INSERT INTO conversation_upload_sweeps(conversation_id) VALUES(?)", (CHAT,)
+    )
+    con.commit()
+    path = con.execute("PRAGMA database_list").fetchone()[2]
+    started = threading.Event()
+    finished = threading.Event()
+    results = []
+
+    def recover():
+        with closing(db_driver.connect(path)) as other:
+            started.set()
+            results.append(conversation_uploads.sweep(other, tmp_path, now=NOW))
+        finished.set()
+
+    with conversation_uploads._LOCK:
+        thread = threading.Thread(target=recover)
+        thread.start()
+        assert started.wait(2)
+        assert not finished.wait(0.05)
+        assert (
+            con.execute(
+                "SELECT conversation_id FROM conversation_upload_sweeps"
+            ).fetchone()[0]
+            == CHAT
+        )
+        # The in-flight sweep owns and releases its fence under the lock.
+        conversation_uploads._release_sweep(con, CHAT)
+    thread.join(timeout=3)
+    assert finished.is_set()
+    assert results == [{"due": 0, "removed": 0, "deferred": 0, "errors": 0}]
+    assert (
+        con.execute("SELECT conversation_id FROM conversation_upload_sweeps").fetchall()
+        == []
+    )
+
+
+def test_boundary_retry_losing_lease_does_not_change_adopted_run(database):
+    con = database
+    con.execute(
+        "UPDATE conversations SET session_bound_at=? WHERE conversation_id=?",
+        (FRESH, CHAT),
+    )
+    msg = message(con, "fresh adopted prompt", NOW.isoformat(), state="queued")
+    queue(con, msg)
+    con.commit()
+    clock = [NOW]
+    path = con.execute("PRAGMA database_list").fetchone()[2]
+    broker = BrokerStore(path, clock=lambda: clock[0])
+    run = broker.claim_next("old-broker")
+    clock[0] += timedelta(seconds=2)
+    con.execute(
+        "UPDATE conversation_runs SET lease_owner='new-broker' WHERE run_id=?",
+        (run.run_id,),
+    )
+    con.commit()
+    assert broker.retry_retention_boundary(run.run_id, "old-broker", 1)
+    assert tuple(
+        con.execute(
+            "SELECT state,lease_owner,harness_session_before FROM conversation_runs"
+        ).fetchone()
+    ) == ("leased", "new-broker", "old-native")
+    assert retention.retired_sessions(con).fetchall() == []
+    assert broker.retry_retention_boundary(run.run_id, "new-broker", 1)
     assert (
         con.execute("SELECT harness_session_ref FROM conversations").fetchone()[0]
         is None
