@@ -445,10 +445,16 @@ must accept normal upstream startup/recovery behavior even for inspection.
 [remote control startup flag](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server-transport/src/transport/remote_control/mod.rs#L90-L99).
 
 Apply additionally requires the existing analytics capture for the exact
-rollout path, current parser version, original run and owner, a capture clock
-at or after final rollout mtime, and the durable run usage aggregate. This is
-only a telemetry fence; it grants no ownership. The parser keys Codex usage by
-rollout pathname and derives cumulative totals from the last token count.
+rollout path, reviewed parser version, original run and owner, a capture clock
+at or after final rollout mtime, and the durable run usage aggregate. Parser
+versions 1 and 2 have identical cumulative usage semantics. The v2 title
+provenance change in PR #1936 (included in #1944) preserves v1 usage and may
+leave expired captures at version 1. Both are accepted. Unknown versions,
+missing or malformed usage, stale or future clocks, incorrect attribution and
+inconsistent run aggregates refuse apply. An explicit `no_usage` capture has
+null counters and a validated zero contribution to the aggregate. The parser
+keys Codex usage by rollout pathname and derives cumulative totals from the
+last token count. This telemetry fence supplies no ownership evidence.
 After rechecking the ledger, file and native RPC identity, apply checks the
 checkpointed graph again while its sole private app-server is open. An absent
 or zero-byte WAL and stable database identity and timestamps are mandatory

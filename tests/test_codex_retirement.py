@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -35,7 +37,14 @@ day = datetime.datetime.now(datetime.UTC).strftime('%Y/%m/%d')
 path = root / 'sessions' / day / ('rollout-' + day.replace('/', '-') + 'T00-00-00-' + ref + '.jsonl')
 path.parent.mkdir(parents=True, exist_ok=True)
 meta = dict(id=ref, session_id=ref, source='exec', originator='codex_exec', cli_version='0.178.0', cwd=os.getcwd(), timestamp=birth)
-path.write_text(json.dumps({'type':'session_meta','payload':meta})+'\\n'+'synthetic conversation\\n')
+events = [
+    {'type':'session_meta','timestamp':birth,'payload':meta},
+    {'type':'response_item','timestamp':birth,'payload':{'type':'message','role':'user','content':'synthetic prompt'}},
+    {'type':'turn_context','timestamp':birth,'payload':{'model':'synthetic-model'}},
+    {'type':'event_msg','timestamp':birth,'payload':{'type':'token_count','info':{'total_token_usage':{'input_tokens':100,'cached_input_tokens':30,'output_tokens':20,'reasoning_output_tokens':5}}}},
+    {'type':'event_msg','timestamp':birth,'payload':{'type':'token_count','info':{'total_token_usage':{'input_tokens':150,'cached_input_tokens':40,'output_tokens':35,'reasoning_output_tokens':8}}}},
+]
+path.write_text(''.join(json.dumps(event)+'\\n' for event in events))
 con = sqlite3.connect(root / 'state_5.sqlite')
 con.executescript("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT, created_at_ms INTEGER); CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT PRIMARY KEY); CREATE TABLE backfill_state(id INTEGER PRIMARY KEY, status TEXT); INSERT INTO backfill_state VALUES(1,'complete');")
 con.execute('INSERT INTO threads VALUES(?,?,?)', (ref, str(path), round(datetime.datetime.fromisoformat(birth).timestamp()*1000)))
@@ -122,8 +131,9 @@ def candidate(tmp_path, monkeypatch):
     root.mkdir()
     private = tmp_path / "instance"
     private.mkdir(mode=0o700)
-    cwd = tmp_path / "worktree"
-    cwd.mkdir()
+    repo = tmp_path / "repo"
+    cwd = repo / ".sc-worktrees" / "agent-1"
+    cwd.mkdir(parents=True)
     binary = Path(sys.executable).resolve()
     # The synthetic writer is executed directly by the private interpreter.
     # It holds a synthetic DB descriptor until the supervisor observes it.
@@ -194,6 +204,22 @@ def candidate(tmp_path, monkeypatch):
         native_launch, "observed_version", lambda *a, **k: retirement.VERSION
     )
     monkeypatch.setattr(retirement, "process_alive", lambda *a: False)
+    # Analytics resolves its database at import on the parent. Bind it to
+    # the synthetic ledger before importing and keep all parser paths private.
+    with monkeypatch.context() as isolated:
+        isolated.setattr(
+            instance_state,
+            "active_database_path",
+            lambda *a, **k: stores.state.database,
+        )
+        analytics = importlib.import_module("analytics")
+    from token_parsers import codex
+
+    monkeypatch.setattr(analytics, "DB_PATH", stores.state.database)
+    monkeypatch.setattr(analytics, "REPO_ROOT", repo)
+    monkeypatch.setattr(codex, "DATA_DIR", root / "sessions")
+    captured = (birth + timedelta(seconds=2)).isoformat()
+    monkeypatch.setattr(analytics, "_now_iso", lambda: captured)
     with closing(sqlite3.connect(stores.state.database)) as con:
         con.row_factory = sqlite3.Row
         apply_schema(con)
@@ -221,6 +247,8 @@ def candidate(tmp_path, monkeypatch):
             witness=witness,
             receipt=receipt,
             engine=tmp_path / "engine",
+            analytics=analytics,
+            parser=codex,
         )
 
 
@@ -335,8 +363,12 @@ def test_preexisting_reference_is_never_minted(candidate):
     assert not candidate.calls.exists()
 
 
-def test_supervisor_publishes_original_witness(tmp_path, monkeypatch):
-    """Use the production supervisor and native_launch with a synthetic writer."""
+@pytest.mark.parametrize(
+    "witness_mode",
+    ["success", "inventory-refused", "route-refused", "publication-refused"],
+)
+def test_supervisor_publishes_original_witness(tmp_path, monkeypatch, witness_mode):
+    """A refused best-effort witness cannot block the real job supervisor."""
     if sys.platform != "linux":
         pytest.skip("direct native process observation is Linux-only")
     import job
@@ -398,8 +430,30 @@ def test_supervisor_publishes_original_witness(tmp_path, monkeypatch):
         "worktree_state",
         lambda *a: {"unchanged": False, "head_commit": None, "uncommitted": False},
     )
+
+    def refuse(*a, **k):
+        raise native.StoreRefusal("synthetic_witness_refusal")
+
+    original_receipt_directory = retirement.receipt_directory
+    if witness_mode == "inventory-refused":
+        monkeypatch.setattr(retirement, "rollout_paths", refuse)
+    elif witness_mode == "route-refused":
+        monkeypatch.setattr(retirement, "process_storage", refuse)
+    elif witness_mode == "publication-refused":
+        monkeypatch.setattr(retirement, "receipt_directory", refuse)
     assert job.supervise_agent(jobdir, meta, lambda *a: None) == 0
     facts = json.loads((jobdir / job_agent.AGENT_FACTS_FILE).read_text())
+    assert facts["session_ref"] and facts["native_launch"]["created_at"]
+    assert facts["native_launch"]["mode"] == "shared"
+    if witness_mode != "success":
+        # Restore the real reader after injecting a publication-only refusal.
+        if witness_mode == "publication-refused":
+            monkeypatch.setattr(
+                retirement, "receipt_directory", original_receipt_directory
+            )
+        with pytest.raises(FileNotFoundError):
+            retirement.load_receipt(stores, owner)
+        return
     proof = retirement.load_receipt(stores, owner)
     assert proof["thread_id"] == facts["session_ref"]
     assert proof["birth"] == facts["native_launch"]["created_at"]
@@ -432,22 +486,36 @@ def test_engine_replacement_defers(candidate):
 
 
 def capture_usage(candidate):
-    captured = (candidate.birth + timedelta(seconds=2)).isoformat()
-    candidate.con.execute(
-        "INSERT INTO session_token_usage(harness,harness_session_ref,model,status,parser_version,captured_at,run_id,shell_id) VALUES('codex',?,'model','ok','1',?,1,1)",
-        (str(candidate.path), captured),
-    )
-    candidate.con.execute(
-        "UPDATE run_agents SET usage_json=? WHERE run_id=1",
-        (json.dumps({"swept_at": captured, "input_tokens": 7}),),
-    )
+    candidate.con.commit()
+    summary = candidate.analytics.sweep(only="codex", quiet=True)
+    assert summary["inserted"] == 1 and summary["attributed"] == 1, summary
+    row = candidate.con.execute(
+        "SELECT parser_version,run_id,shell_id,input_tokens,output_tokens,cache_read_tokens,reasoning_tokens "
+        "FROM session_token_usage WHERE harness_session_ref=?",
+        (str(candidate.path),),
+    ).fetchone()
+    assert tuple(row) == (candidate.parser.PARSER_VERSION, 1, 1, 110, 35, 40, 8)
+    return row
 
 
-def test_offline_native_apply_uses_exact_rpc(candidate):
+def test_offline_native_apply_uses_exact_rpc(candidate, monkeypatch):
     with pytest.raises(native.StoreRefusal, match="usage_capture_required"):
         inspect(candidate, apply=True)
     assert not candidate.calls.exists()
     capture_usage(candidate)
+
+    def spend():
+        return tuple(
+            candidate.con.execute(
+                "SELECT parser_version,run_id,shell_id,captured_at,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens "
+                "FROM session_token_usage WHERE harness_session_ref=?",
+                (str(candidate.path),),
+            ).fetchone()
+        ), candidate.con.execute(
+            "SELECT usage_json FROM run_agents WHERE run_id=1"
+        ).fetchone()[0]
+
+    original_spend = spend()
     unrelated = candidate.path.with_name(
         "rollout-2026-12-20T00-00-00-01933ac2-3c00-7000-8000-000000000003.jsonl"
     )
@@ -481,6 +549,19 @@ def test_offline_native_apply_uses_exact_rpc(candidate):
     with pytest.raises((native.StoreRefusal, FileNotFoundError)):
         inspect(candidate, apply=True)
     assert candidate.calls.read_text().splitlines().count("thread/delete") == 1
+    expired = candidate.birth + policy.MAX_AGE
+    monkeypatch.setattr(candidate.analytics, "_now_iso", lambda: expired.isoformat())
+    if hasattr(candidate.analytics, "retention"):
+        monkeypatch.setattr(candidate.analytics.retention, "utc_now", lambda: expired)
+    for full in (False, True):
+        summary = candidate.analytics.sweep(only="codex", quiet=True, full=full)
+        assert summary["inserted"] == summary["updated"] == 0, summary
+        assert spend() == original_spend
+    if hasattr(candidate.analytics, "retention"):
+        assert (
+            candidate.con.execute("SELECT title FROM session_token_usage").fetchone()[0]
+            is None
+        )
 
 
 @pytest.mark.parametrize(
@@ -540,3 +621,156 @@ def test_rpc_output_budget_refuses(candidate, monkeypatch):
     with pytest.raises(native.StoreRefusal, match="output_budget"):
         inspect(candidate)
     assert "thread/delete" not in candidate.calls.read_text()
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "unknown-version",
+        "malformed-version",
+        "stale-capture",
+        "malformed-capture",
+        "future-capture",
+        "wrong-run",
+        "wrong-owner",
+        "missing-row",
+        "missing-aggregate",
+        "malformed-aggregate",
+        "stale-aggregate",
+        "wrong-count",
+        "missing-count",
+        "negative-count",
+        "missing-row-counter",
+        "malformed-count",
+        "duplicate-row",
+    ],
+)
+def test_telemetry_refusals_before_rpc(candidate, mutation):
+    capture_usage(candidate)
+    con = candidate.con
+    if mutation == "wrong-run":
+        con.execute(
+            "INSERT INTO runs(run_id,owner_shell_id,registration_key,kind,label,argv,cwd,evidence_path) VALUES(2,1,'other','agent','x','[]','/synthetic','/synthetic/log')"
+        )
+        con.execute("UPDATE session_token_usage SET run_id=2")
+    elif mutation == "missing-row":
+        con.execute("DELETE FROM session_token_usage")
+    elif mutation == "duplicate-row":
+        con.execute(
+            "INSERT INTO session_token_usage(harness,harness_session_ref,model,status) SELECT harness,harness_session_ref,'other','ok' FROM session_token_usage"
+        )
+    elif mutation in (
+        "missing-aggregate",
+        "malformed-aggregate",
+        "stale-aggregate",
+        "wrong-count",
+        "missing-count",
+    ):
+        usage = json.loads(
+            con.execute("SELECT usage_json FROM run_agents WHERE run_id=1").fetchone()[
+                0
+            ]
+        )
+        if mutation == "missing-aggregate":
+            aggregate = None
+        elif mutation == "malformed-aggregate":
+            aggregate = "[]"
+        else:
+            if mutation == "stale-aggregate":
+                usage["swept_at"] = candidate.birth.isoformat()
+            elif mutation == "wrong-count":
+                usage["input_tokens"] += 1
+            else:
+                usage.pop("output_tokens")
+            aggregate = json.dumps(usage)
+        con.execute("UPDATE run_agents SET usage_json=? WHERE run_id=1", (aggregate,))
+    else:
+        field, value = {
+            "unknown-version": ("parser_version", "3"),
+            "malformed-version": ("parser_version", "2.0"),
+            "stale-capture": ("captured_at", candidate.birth.isoformat()),
+            "malformed-capture": ("captured_at", "bad-clock"),
+            "future-capture": (
+                "captured_at",
+                (candidate.birth + timedelta(days=31)).isoformat(),
+            ),
+            "wrong-owner": ("shell_id", 2),
+            "negative-count": ("input_tokens", -1),
+            "missing-row-counter": ("output_tokens", None),
+            "malformed-count": ("output_tokens", "invalid"),
+        }[mutation]
+        con.execute(f"UPDATE session_token_usage SET {field}=?", (value,))
+    with pytest.raises(native.StoreRefusal, match="usage_capture_required"):
+        inspect(candidate, apply=True)
+    assert not candidate.calls.exists()
+    assert candidate.path.exists()
+
+
+@pytest.mark.parametrize("version", ["1", "2"])
+def test_reviewed_receipt_versions(candidate, version):
+    capture_usage(candidate)
+    # Model a persisted receipt across the title-only parser upgrade/downgrade.
+    candidate.con.execute("UPDATE session_token_usage SET parser_version=?", (version,))
+    assert retirement.telemetry_ready(
+        candidate.con, 1, candidate.proof, now=candidate.birth + policy.MAX_AGE
+    )
+
+
+def test_native_candidate_cli_parser_and_pre_io_refusals(monkeypatch, capsys):
+    import job
+
+    parser = job.build_parser()
+    with pytest.raises(SystemExit) as missing:
+        parser.parse_args(["native-candidate", "1", "--apply"])
+    assert missing.value.code == 2
+    default = parser.parse_args(["native-candidate", "1", "--offline-quiescent"])
+    apply = parser.parse_args(
+        ["native-candidate", "1", "--offline-quiescent", "--apply"]
+    )
+    assert default.offline_quiescent and not default.apply and apply.apply
+    monkeypatch.setattr(
+        instance_state, "resolve", lambda **kw: pytest.fail("unexpected instance IO")
+    )
+    monkeypatch.delenv("SC_SANDBOX", raising=False)
+    with pytest.raises(SystemExit, match="positive run id"):
+        job.main(["native-candidate", "0", "--offline-quiescent"])
+    monkeypatch.setenv("SC_SANDBOX", "1")
+    with pytest.raises(SystemExit, match="main host checkout"):
+        job.main(["native-candidate", "1", "--offline-quiescent", "--apply"])
+    monkeypatch.delenv("SC_SANDBOX")
+    monkeypatch.setattr(
+        job.project_root, "project_root", lambda: job.ENGINE.parent / "synthetic-linked"
+    )
+    with pytest.raises(SystemExit, match="main host checkout"):
+        job.main(["native-candidate", "1", "--offline-quiescent"])
+    assert "--offline-quiescent" in capsys.readouterr().err
+
+
+def test_witness_refuses_nonregular_executable_without_probe(tmp_path, monkeypatch):
+    if sys.platform != "linux":
+        pytest.skip("direct native process observation is Linux-only")
+    executable = tmp_path / "codex"
+    os.mkfifo(executable, 0o700)
+    launch = SimpleNamespace(
+        harness="codex",
+        version=retirement.VERSION,
+        lease=None,
+        prior=None,
+        stores=object(),
+        env={"HOME": str(tmp_path), "PATH": str(tmp_path)},
+        cwd=tmp_path,
+    )
+    monkeypatch.setattr(
+        native_launch,
+        "observed_version",
+        lambda *a, **k: pytest.fail("unexpected probe"),
+    )
+    assert (
+        retirement.LaunchWitness.begin(
+            launch,
+            [str(executable), "exec"],
+            native.agent_owner_ref(1, 1, "synthetic"),
+            tmp_path,
+        )
+        is None
+    )

@@ -292,9 +292,17 @@ class LaunchWitness:
             ).resolve(strict=True)
             # A script/wrapper can launch a different executable. This narrow
             # lane recognizes only a direct native Linux binary.
-            with binary.open("rb") as handle:
-                require(handle.read(4) == b"\x7fELF", "native_binary_unverified")
             binary_identity = identity(binary)
+            with os.fdopen(
+                os.open(binary, native._file_flags(read=True)), "rb"
+            ) as handle:
+                info = os.fstat(handle.fileno())
+                require(
+                    stat.S_ISREG(info.st_mode)
+                    and list(native._identity(info)) == binary_identity[:2]
+                    and handle.read(4) == b"\x7fELF",
+                    "native_binary_unverified",
+                )
             require(
                 native_launch.observed_version(
                     "codex", str(binary), launch.env, launch.cwd, cancelled=cancelled
@@ -781,37 +789,96 @@ def inspect_rpc(rpc, proof, verify_storage, *, apply=False):
     return thread
 
 
-def telemetry_ready(con, run_id, proof):
-    """The existing analytics parser keys Codex usage by the exact rollout path."""
+# Codex parser v2 in #1936/#1944 adds title provenance and explicitly
+# preserves the v1 cumulative usage semantics. Unknown versions require review.
+_USAGE_VERSIONS = frozenset({"1", "2"})
+_USAGE_COLUMNS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
+)
+
+
+def telemetry_ready(con, run_id, proof, *, now=None):
+    """Require the actual compatible capture and its durable run aggregate."""
+    now = policy.utcnow() if now is None else now
     rows = con.execute(
-        "SELECT u.captured_at,u.parser_version,u.status,u.run_id,u.shell_id,r.owner_shell_id,a.usage_json "
-        "FROM session_token_usage u JOIN runs r ON r.run_id=? JOIN run_agents a ON a.run_id=r.run_id "
+        "SELECT u.captured_at,u.parser_version,u.status,u.run_id,u.shell_id,r.owner_shell_id,a.usage_json,"
+        + ",".join(f"u.{column}" for column in _USAGE_COLUMNS)
+        + " FROM session_token_usage u JOIN runs r ON r.run_id=? JOIN run_agents a ON a.run_id=r.run_id "
         "WHERE u.harness='codex' AND u.harness_session_ref=? LIMIT 2",
         (run_id, proof["path"]),
     ).fetchall()
     if len(rows) != 1:
         return False
-    captured, version, status, attributed, shell, owner, aggregate = rows[0]
+    captured, version, status, attributed, shell, owner, aggregate, *counts = rows[0]
     if (
         not captured
         or not aggregate
-        or version != "1"
+        or version not in _USAGE_VERSIONS
         or status not in ("ok", "no_usage")
         or attributed != run_id
         or shell != owner
+        or any(
+            value is not None and (type(value) is not int or value < 0)
+            for value in counts
+        )
     ):
+        return False
+    # Both reviewed parsers emit three required counters for an actual token
+    # event. An explicit no_usage capture has NULL counters, not missing rows.
+    if status == "ok":
+        if any(value is None for value in counts[:3]) or counts[3] is not None:
+            return False
+        if counts[4] is not None and counts[4] > counts[1]:
+            return False
+    elif any(value is not None for value in counts):
         return False
     try:
         clock = datetime.fromisoformat(captured)
-        swept = datetime.fromisoformat(json.loads(aggregate)["swept_at"])
+        usage = json.loads(aggregate)
+        swept = datetime.fromisoformat(usage["swept_at"])
         policy.cutoff(clock)
         policy.cutoff(swept)
         elapsed = clock - datetime(1970, 1, 1, tzinfo=UTC)
         captured_ns = (
             elapsed.days * 86400 + elapsed.seconds
         ) * 1_000_000_000 + elapsed.microseconds * 1000
-        return swept >= clock and captured_ns >= proof["file_identity"][3]
-    except (ValueError, KeyError, TypeError):
+        if not (clock <= swept <= now and captured_ns >= proof["file_identity"][3]):
+            return False
+        # Match the analytics collector's run-wide aggregate, which may also
+        # include other attributed usage. Attribution alone grants no ownership.
+        total = con.execute(
+            "SELECT "
+            + ",".join(f"SUM({column})" for column in _USAGE_COLUMNS)
+            + ",GROUP_CONCAT(DISTINCT model),MAX(captured_at) FROM session_token_usage WHERE run_id=?",
+            (run_id,),
+        ).fetchone()
+        totals = {
+            column: value or 0 for column, value in zip(_USAGE_COLUMNS, total[:5])
+        }
+        return (
+            all(
+                type(usage.get(column)) is int
+                and usage[column] >= 0
+                and usage[column] == totals[column]
+                for column in _USAGE_COLUMNS
+            )
+            and usage.get("models")
+            == sorted(model for model in (total[5] or "").split(",") if model)
+            and usage["swept_at"] == total[6]
+        )
+    except (
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        RecursionError,
+        OverflowError,
+        sqlite3.Error,
+    ):
         return False
 
 
@@ -880,7 +947,10 @@ def _inspect_candidate(con, stores, run_id, *, now, env, apply):
     check_native_checkpoints(proof)
     check_offline_graph(proof)
     if apply:
-        require(telemetry_ready(con, run_id, proof), "native_usage_capture_required")
+        require(
+            telemetry_ready(con, run_id, proof, now=now),
+            "native_usage_capture_required",
+        )
     binary = proof["binary"]
     root = proof["root"]
     import native_launch
@@ -937,7 +1007,8 @@ def _inspect_candidate(con, stores, run_id, *, now, env, apply):
             check_disk(proof)
             if apply:
                 require(
-                    telemetry_ready(con, run_id, proof), "native_usage_capture_required"
+                    telemetry_ready(con, run_id, proof, now=now),
+                    "native_usage_capture_required",
                 )
                 loaded = rpc.request("thread/loaded/list", {"limit": 1})
                 require(
@@ -1020,6 +1091,6 @@ def _inspect_candidate(con, stores, run_id, *, now, env, apply):
         "created_at": proof["birth"],
         "native_path": proof["path"],
         "deletion_authorized": apply,
-        "telemetry_ready": telemetry_ready(con, run_id, proof),
+        "telemetry_ready": telemetry_ready(con, run_id, proof, now=now),
         "coverage": "native_logical_only" if apply else "inspection_only",
     }
