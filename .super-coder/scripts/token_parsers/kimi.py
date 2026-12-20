@@ -93,6 +93,7 @@ def sweep(repo_root, since_epoch, log, cache=None) -> list[dict]:
                                 agg[dst] = agg.get(dst, 0) + usage[src]
         common = dict(harness=HARNESS, ref=str(sess_dir), parser_version=PARSER_VERSION,
                       provider="kimi", title=state.get("title"),
+                      title_at=_ts(state.get("createdAt")),
                       started_at=_ts(state.get("createdAt")),
                       ended_at=_ts(state.get("updatedAt")), cwd=cwd)
         if not per_model:

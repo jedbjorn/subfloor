@@ -11,7 +11,7 @@ import threading
 import time
 import urllib.request
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,7 +29,7 @@ CREATE TABLE shells(shell_id, shortname, flavor);
 CREATE TABLE shell_memory_archives(archive_id, session_id, shell_id);
 CREATE TABLE session_token_usage(usage_id, harness, harness_session_ref, provider, model, title,
     started_at, ended_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-    reasoning_tokens, status, captured_at, archive_id, shell_id);
+    reasoning_tokens, status, captured_at, archive_id, shell_id, parser_version);
 CREATE TABLE roadmap(feature_id, title, updated_at, roadmap_status);
 CREATE TABLE documents(document_id, feature_id, title, kind, frozen_date, frozen);
 CREATE TABLE conversation_runs(shell_id, started_at, ended_at, heartbeat_at);
@@ -106,7 +106,7 @@ def history(tmp_path, monkeypatch):
             con.execute("INSERT INTO shells VALUES (1,'DEV','dev')")
             con.execute("INSERT INTO shell_memory_archives VALUES (1,'001',1)")
             con.execute("INSERT INTO session_token_usage VALUES "
-                        "(1,'codex','shared-session','local',?, 'Work',?,?,?,3,4,5,NULL,'ok',?,1,1)",
+                        "(1,'codex','shared-session','local',?, 'Work',?,?,?,3,4,5,NULL,'ok',?,1,1,'2')",
                         (name + '-model', times[1], times[2], 10 * index, times[2]))
             con.execute("INSERT INTO roadmap VALUES (1,'Released',?,'shipped')", (times[1],))
             con.execute("INSERT INTO documents VALUES (1,1,'Feature','spec',?,1)", (times[1],))
@@ -361,6 +361,7 @@ def test_dashboard_project_switch_and_refresh(history, tmp_path):
     release = tmp_path / "release"
     shutil.copytree(ENGINE / "manager", release)
     shutil.copy2(ENGINE / "scripts/instance_state.py", release / "instance_state.py")
+    shutil.copy2(ENGINE / "scripts/analytics_retention.py", release / "analytics_retention.py")
     shutil.copy2(ENGINE / "api/auth_sessions.py", release / "auth_sessions.py")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -535,3 +536,96 @@ def test_stopped_and_live_wal_collection(history):
         assert h.manager.refresh()["ok"]
         rows = h.manager.read("sessions", {"project": ["alpha"]})["sessions"]
         assert rows[0]["input_tokens"] == 17
+
+
+def test_title_retention_across_stopped_missing_and_failed_projects(history):
+    h = history
+    old = (datetime.now(UTC) - timedelta(days=31)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert h.manager.refresh()["ok"]
+    # Older manager revisions may already have persisted titles, including
+    # for a project that is no longer discoverable.
+    with closing(sqlite3.connect(h.manager.database)) as con, con:
+        con.execute("UPDATE usage SET started_at=?, title='cached-beta-secret' WHERE project='beta'", (old,))
+        con.execute("INSERT INTO usage(project, usage_id, title, started_at, input_tokens) "
+                    "VALUES ('missing', 1, 'cached-missing-secret', ?, 7)", (old,))
+    cards = h.manager.read("sessions", {"days": ["183"]})["sessions"]
+    assert {r["title"] for r in cards} == {"Work", None}
+
+    # Read a stopped legacy database with stale content but preserve the
+    # established read-only source boundary, including the absence of WAL.
+    with closing(sqlite3.connect(h.dbs[0])) as con, con:
+        con.execute("UPDATE session_token_usage SET started_at=?, title='source-alpha-secret'", (old,))
+    with closing(sqlite3.connect(h.dbs[0])) as con:
+        con.execute("PRAGMA journal_mode=WAL")
+    source_bytes = h.dbs[0].read_bytes()
+    names = set(h.dbs[0].parent.iterdir())
+    h.dbs[1].rename(h.dbs[1].with_suffix(".offline"))
+    assert not h.manager.refresh()["ok"]
+    assert h.dbs[0].read_bytes() == source_bytes
+    assert set(h.dbs[0].parent.iterdir()) == names
+    with closing(sqlite3.connect(h.manager.database)) as con:
+        assert con.execute("SELECT project,title,input_tokens FROM usage ORDER BY project").fetchall() == [
+            ("alpha", None, 10), ("beta", None, 20), ("missing", None, 7)]
+    for sentinel in (b"source-alpha-secret", b"cached-beta-secret", b"cached-missing-secret"):
+        assert sentinel not in h.manager.database.read_bytes()
+
+    # Expiry also runs at startup and when discovery fails altogether.
+    with closing(sqlite3.connect(h.manager.database)) as con, con:
+        con.execute("UPDATE usage SET title='startup-secret'")
+    def unavailable():
+        raise OSError("inventory offline")
+    restarted = Analytics(h.cache, unavailable)
+    with closing(sqlite3.connect(restarted.database)) as con, con:
+        assert con.execute("SELECT COUNT(title) FROM usage").fetchone()[0] == 0
+        con.execute("UPDATE usage SET title='retry-secret'")
+    assert not restarted.refresh()["ok"]
+    with closing(sqlite3.connect(restarted.database)) as con:
+        assert con.execute("SELECT COUNT(title), SUM(input_tokens) FROM usage").fetchone() == (0, 37)
+
+
+def test_manager_ingest_retains_fresh_title_and_schedules_expiry(history):
+    h = history
+    assert h.manager.refresh()["ok"]
+    assert {r["title"] for r in h.manager.read("sessions")["sessions"]} == {"Work"}
+    assert 27 * 86400 < h.manager.seconds_until_title_expiry() <= 28 * 86400
+
+
+def test_legacy_manager_prompt_cache_requires_provenance(history):
+    h = history
+    assert h.manager.refresh()["ok"]
+    with closing(sqlite3.connect(h.manager.database)) as con, con:
+        con.execute("PRAGMA user_version=0")
+        con.execute("UPDATE usage SET title='unverified-cache-secret'")
+    with closing(sqlite3.connect(h.dbs[0])) as con, con:
+        con.execute("UPDATE session_token_usage SET parser_version='1', title='unverified-source-secret'")
+    restarted = Analytics(h.cache, lambda: h.repos, engine_repo=h.upstream)
+    assert {r["title"] for r in restarted.read("sessions")["sessions"]} == {None}
+    assert restarted.refresh()["ok"]
+    assert {r["project"]: r["title"] for r in restarted.read("sessions")["sessions"]} == {
+        "alpha": None, "beta": "Work"}
+    assert b"unverified-cache-secret" not in restarted.database.read_bytes()
+
+
+def test_manager_expiry_runs_before_next_collection(history):
+    h = history
+    assert h.manager.refresh()["ok"]
+    start = datetime.now(UTC) - timedelta(days=30) + timedelta(seconds=0.5)
+    with closing(sqlite3.connect(h.manager.database)) as con, con:
+        con.execute("UPDATE usage SET started_at=?, title='scheduled-secret' WHERE project='alpha'",
+                    (start.isoformat(),))
+    # The next collection is hours away. The retention scheduler should
+    # still wake at the title's own deadline.
+    h.manager.repositories = lambda: pytest.fail("unnecessary collection")
+    h.manager.start()
+    try:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with closing(sqlite3.connect(h.manager.database)) as con:
+                if con.execute("SELECT title FROM usage WHERE project='alpha'").fetchone()[0] is None:
+                    break
+            time.sleep(0.05)
+        else:
+            pytest.fail("scheduled title expiry did not run")
+        assert h.manager.seconds_until_due() > 5 * 3600
+    finally:
+        h.manager.close()

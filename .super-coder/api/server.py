@@ -135,6 +135,7 @@ import engine_update  # is an engine update available — the drawer badge
 import browser_gate  # noqa: E402  (the sign-in gate: default deny, Feature #94)
 import cli_credential  # noqa: E402  (the engine CLI credential for sc verbs)
 import analytics  # noqa: E402  (token & session analytics sweep — doc #11)
+import analytics_retention
 import token_parsers  # noqa: E402  (harness roster + per-parser data dirs)
 from quota_probes import dispatch as quota_dispatch  # noqa: E402  (account quota probes — doc #49)
 import vm as vm_mod  # noqa: E402  (Windows Test VM — config + live checks)
@@ -1521,7 +1522,7 @@ def get_analytics_sessions(con, q) -> dict:
     cards = rows(con.execute(
         f"SELECT u.harness, u.harness_session_ref, "
         f"MIN({_ANALYTICS_TS}) AS started_at, MAX(u.ended_at) AS ended_at, "
-        "MAX(u.title) AS title, GROUP_CONCAT(DISTINCT u.model) AS models, "
+        f"MAX({analytics_retention.title_projection('u', engine=True)}) AS title, GROUP_CONCAT(DISTINCT u.model) AS models, "
         "GROUP_CONCAT(DISTINCT u.provider) AS providers, "
         "SUM(u.input_tokens) AS input_tokens, SUM(u.output_tokens) AS output_tokens, "
         "SUM(u.cache_read_tokens) AS cache_read_tokens, "
@@ -7123,6 +7124,7 @@ def _run_server(port: int) -> int:
     if not DB_PATH.exists():
         sys.exit(f"server: no DB at {DB_PATH} — run `./sc rebuild` first.")
     require_current_schema(DB_PATH)
+    analytics.expire_history(DB_PATH)
     # Provision API keys at startup: every shell needs an api_key to reach this
     # server's token-scoped routes, but shells created before migration 0027 (or
     # on a fork that never ran the one-off backfill) come up NULL-keyed and would

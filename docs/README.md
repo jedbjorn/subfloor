@@ -1758,6 +1758,45 @@ token rollups.
 The same reads are served as JSON at `/api/analytics/*` (session window +
 cursor, token totals and series, filters) for anything outside the GUI.
 
+**Conversation title retention.** Session titles in analytics are conversation
+content. They expire at the rolling 30-day UTC boundary measured from session
+creation, even for an active session with recent activity or file modification
+times. Claude and Codex additionally validate the originating prompt's creation
+timestamp. Kimi, Vibe and OpenCode expose native titles without an independent
+title creation time, so their session creation time is the conservative bound.
+Missing, invalid or future creation times suppress titles. Long-running sessions
+can lose a recently changed title early because the session creation bound is
+deliberately conservative. Native titles copied into newly created sessions
+without their original timestamps cannot be dated independently.
+
+The collector clears expired titles in `session_token_usage` while keeping the
+usage rows, token totals, attribution and lifecycle metadata. On upgrade,
+unverified legacy Claude and Codex titles are cleared and recent source sessions
+are revalidated on the next sweep. Older usage watermarks remain valid for this
+title-only parser change. Claude's persisted parse cache retains offsets and token
+aggregates without prompt text. A cached replay can recover a still-fresh title
+from the ledger. Manager applies the same checks to source reads and expires its
+own cache on startup, refresh and at title deadlines, including projects that
+are stopped, missing or fail collection.
+
+Engine startup and every sweep perform database-only expiry independently of
+native history availability. The scheduled history-retention worker should also
+call `analytics.expire_history(database, repo_root=checkout)` from
+`.super-coder/scripts/analytics.py` for every instance's resolved database,
+including stopped instances. This idempotent function returns the count of
+titles cleared and performs no native history walk. Schedule it at the
+retention deadline independently of sweeps. Session reads also enforce the
+cutoff without running a sweep or writing to the database.
+
+Manager reads source databases read-only. Source cleanup for stopped instances
+therefore belongs to the engine retention worker. SQLite content removal uses
+secure deletion for affected records and requests a non-waiting WAL truncation
+after cleanup. Existing WAL snapshots held by readers,
+previously freed pages and historical backups require the corresponding
+database and backup maintenance. Native history cleanup should capture spend
+before removing a session and retain usage records or cumulative totals in any
+surviving session source to allow subsequent sweeps to account for its spend.
+
 **Provider Quota** is the tab's other sub-view, and answers the opposite
 question: not what was spent, but how much is left. One card per provider
 (Claude, Codex, Kimi) shows that provider's most recent reading per window —

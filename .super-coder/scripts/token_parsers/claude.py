@@ -50,7 +50,9 @@ from pathlib import Path
 from . import in_repo, norm_iso, row
 
 HARNESS = "claude"
-PARSER_VERSION = "2"  # 2: recursive walk — subagent transcripts fold into parent
+PARSER_VERSION = "3"  # 3: validate title provenance, same usage counts as 2
+TITLE_ONLY_PREVIOUS_VERSION = "2"
+CACHE_VERSION = "3-title-free"  # preserve usage offsets without persisting prompts
 DATA_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
 TITLE_CAP = 500  # storage cap; the UI truncates at 100 for collapsed cards
 
@@ -85,7 +87,7 @@ USAGE_KEYS = ("input_tokens", "output_tokens",
 
 
 def _blank_state() -> dict:
-    return {"per_model": {}, "title": None, "cwd": None,
+    return {"per_model": {}, "title": None, "title_at": None, "title_seen": False, "cwd": None,
             "ts_first": None, "ts_last": None, "bad": 0}
 
 
@@ -130,8 +132,12 @@ def _parse_into(path: Path, state: dict, offset: int, log) -> "int | None":
             if ts:
                 state["ts_first"] = state["ts_first"] or ts
                 state["ts_last"] = ts
-            if state["title"] is None and rec.get("type") == "user":
-                state["title"] = _title_from(rec)
+            if not state.get("title_seen", bool(state["title"])) and rec.get("type") == "user":
+                title = _title_from(rec)
+                if title is not None:
+                    state["title"] = title
+                    state["title_at"] = norm_iso(ts)
+                    state["title_seen"] = True
             msg = rec.get("message") or {}
             usage = msg.get("usage") if isinstance(msg, dict) else None
             mid = msg.get("id") if isinstance(msg, dict) else None
@@ -186,9 +192,10 @@ def _file_state(path: Path, fstate: dict, log) -> "dict | None":
 
 
 def sweep(repo_root, since_epoch, log, cache=None) -> list[dict]:
-    if not DATA_DIR.is_dir():
-        return []
     cache = cache if isinstance(cache, dict) else {}
+    if not DATA_DIR.is_dir():
+        cache["files"] = {}
+        return []
     fstate = cache.get("files") if isinstance(cache.get("files"), dict) else {}
     prefix = _encode(str(repo_root))
     rows: list[dict] = []
@@ -223,12 +230,15 @@ def sweep(repo_root, since_epoch, log, cache=None) -> list[dict]:
             if not in_repo(state["cwd"], repo_root):
                 continue
             agg = sessions.setdefault(_session_ref(proj, path), {
-                "per_model": {}, "title": None, "cwd": state["cwd"],
+                "per_model": {}, "title": None, "title_at": None,
+                "title_cached": False, "cwd": state["cwd"],
                 "started_at": None, "ended_at": None, "partial": False})
             for model, by_id in fresh.items():
                 agg["per_model"].setdefault(model, {}).update(by_id)
             if path.parent == proj and agg["title"] is None:
                 agg["title"] = state["title"]
+                agg["title_at"] = state.get("title_at")
+                agg["title_cached"] = bool(state.get("title_seen")) and state["title"] is None
             agg["started_at"] = min(
                 (t for t in (agg["started_at"], norm_iso(state["ts_first"])) if t),
                 default=None)
@@ -238,11 +248,12 @@ def sweep(repo_root, since_epoch, log, cache=None) -> list[dict]:
             agg["partial"] = agg["partial"] or state["bad"] > 0
         for ref, agg in sessions.items():
             common = dict(harness=HARNESS, parser_version=PARSER_VERSION,
-                          provider="anthropic", title=agg["title"],
+                          provider="anthropic", title=agg["title"], title_at=agg["title_at"],
                           started_at=agg["started_at"],
                           ended_at=agg["ended_at"], cwd=agg["cwd"])
             if not agg["per_model"]:
-                rows.append(row(ref=ref, model=None, status="no_usage", **common))
+                rows.append(row(ref=ref, model=None, status="no_usage",
+                                title_cached=agg["title_cached"], **common))
                 continue
             status = "partial" if agg["partial"] else "ok"
             for model, by_id in agg["per_model"].items():
@@ -252,6 +263,7 @@ def sweep(repo_root, since_epoch, log, cache=None) -> list[dict]:
                     ref=ref, model=model, status=status,
                     input_tokens=total(0), output_tokens=total(1),
                     cache_read_tokens=total(2), cache_write_tokens=total(3),
+                    title_cached=agg["title_cached"],
                     **common))
     cache["files"] = {k: v for k, v in fstate.items() if k in alive}
     return rows

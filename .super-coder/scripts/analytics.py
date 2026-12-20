@@ -51,6 +51,7 @@ import db_driver  # noqa: E402
 import instance_state  # noqa: E402
 
 import token_parsers  # noqa: E402
+import analytics_retention as retention
 
 DB_PATH = instance_state.active_database_path(ENGINE)
 
@@ -125,16 +126,101 @@ def _save_cache(con, harness: str, parser_version: str, cache: dict) -> None:
         pass  # pre-0073 DB or unserializable state — never block the sweep
 
 
-def _since_fn(con, harness: str, parser_version: str):
+def _strip_claude_cache_titles(cache, repo_root, at):
+    """Keep offsets and token aggregates. The ledger owns all display text."""
+    from token_parsers import claude
+
+    files = cache.get("files")
+    if set(cache) != {"files"} or not isinstance(files, dict):
+        return False
+    prefix = claude._encode(str(repo_root))
+    for path, entry in list(files.items()):
+        state = entry.get("state") if isinstance(entry, dict) else None
+        if not isinstance(state, dict):
+            return False
+        if not state.get("title"):
+            continue
+        top_level = Path(path).parent.name.startswith(prefix)
+        owned = top_level and token_parsers.in_repo(state.get("cwd"), repo_root)
+        if owned and "title_at" not in state and retention.fresh(state.get("ts_first"), at):
+            # Legacy recent titles have no prompt timestamp. Reparse this
+            # file on the next aggregation rather than trust its cached text.
+            del files[path]
+            continue
+        state["title"] = None
+        state["title_seen"] = True
+        if not owned:
+            state["title_at"] = None
+    return True
+
+
+def _expire_cache(con, repo_root, at):
+    from token_parsers import claude
+
+    if not con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='analytics_parse_cache'"
+    ).fetchone():
+        return False
+    changed = False
+    # The new cache format contains only non-content metadata. Avoid loading
+    # its potentially large usage maps on every scheduled expiry.
+    for entry in con.execute(
+        "SELECT harness, parser_version, payload FROM analytics_parse_cache "
+        "WHERE NOT (harness='claude' AND parser_version=?)",
+        (claude.CACHE_VERSION,)).fetchall():
+        harness, version, payload = entry
+        if harness not in token_parsers.HARNESSES:
+            continue
+        changed = True
+        try:
+            cache = json.loads(payload)
+        except (ValueError, TypeError):
+            cache = None
+        if (harness != "claude" or version != claude.TITLE_ONLY_PREVIOUS_VERSION
+                or not isinstance(cache, dict) or not _strip_claude_cache_titles(cache, repo_root, at)):
+            con.execute("DELETE FROM analytics_parse_cache WHERE harness=?", (harness,))
+        else:
+            clean = json.dumps(cache, separators=(",", ":"))
+            con.execute("UPDATE analytics_parse_cache SET parser_version=?, payload=? WHERE harness=?",
+                        (claude.CACHE_VERSION, clean, harness))
+    return changed
+
+
+def expire_history(database=None, *, repo_root=None, at=None) -> int:
+    """Scheduled cleanup seam. Opens only the analytics database.
+
+    Safe to call for a stopped instance and without any installed harnesses.
+    No native history scan or token re-aggregation is required.
+    """
+    at = at or retention.utc_now()
+    con = db_driver.connect(database if database is not None else DB_PATH)
+    try:
+        with db_driver.write_transaction(con, "analytics history expiry"):
+            expired = retention.expire_titles(con, "session_token_usage", at, engine=True)
+            cache_changed = _expire_cache(con, repo_root or REPO_ROOT, at)
+        if expired or cache_changed:
+            retention.checkpoint_content(con)
+        return expired
+    finally:
+        con.close()
+
+
+def _since_fn(con, harness: str, parser_version: str, title_only_previous=None):
     """ref → last captured_at epoch, for one harness's incremental skip.
     Scoped to rows written by the CURRENT parser version: a version bump
     makes every ref look never-captured, forcing the full re-parse that
     lets count-affecting parser fixes reach already-swept sessions."""
     seen: dict[str, float] = {}
+    # A title-only parser upgrade needs to revisit recent sessions for
+    # provenance, but older token counts and their watermarks remain valid.
+    at = retention.utc_now()
     for r in con.execute(
             "SELECT harness_session_ref, MAX(captured_at) c FROM session_token_usage "
-            "WHERE harness=? AND parser_version=? GROUP BY harness_session_ref",
-            (harness, parser_version)):
+            "WHERE harness=? AND (parser_version=? OR (parser_version=? AND "
+            "COALESCE(julianday(started_at) > julianday(?) AND julianday(started_at) <= julianday(?), 0)=0)) "
+            "GROUP BY harness_session_ref",
+            (harness, parser_version, title_only_previous,
+             retention.cutoff(at).isoformat(), at.isoformat())):
         e = _iso_epoch(r["c"])
         if e is not None:
             seen[r["harness_session_ref"]] = e
@@ -144,7 +230,18 @@ def _since_fn(con, harness: str, parser_version: str):
 def _upsert(con, r: dict, captured_at: str) -> str:
     """UPDATE-then-INSERT on the (harness, ref, model) natural key, NULL-model
     safe. Returns 'update' or 'insert'."""
-    vals = {**r, "captured_at": captured_at}
+    # Native pruning can leave a tail of a long-running session. Preserve
+    # its original creation bound across later parses and across models.
+    prior, prior_title = con.execute(
+        "SELECT MIN(started_at), MAX(title) FROM session_token_usage WHERE harness=? AND harness_session_ref=?",
+        (r["harness"], r["harness_session_ref"])).fetchone()
+    start = retention.timestamp(r.get("started_at"))
+    previous = retention.timestamp(prior)
+    if previous is not None and (start is None or previous < start):
+        r["started_at"] = token_parsers.norm_iso(prior)
+    title = prior_title if r.get("title_cached") else r.get("title")
+    vals = {**r, "captured_at": captured_at,
+            "title": retention.retained_title({**r, "title": title}, retention.utc_now())}
     cur = con.execute(
         f"UPDATE session_token_usage SET {', '.join(c + '=?' for c in UPSERT_COLS)} "
         "WHERE harness=? AND harness_session_ref=? AND model IS ?",
@@ -312,21 +409,29 @@ def sweep(only: "str | None" = None, quiet: bool = False,
         if not quiet:
             print(f"  ! {msg}")
 
+    # Independent of the selected parser, its watermark, and any source
+    # failure. Persist expiry even when the subsequent sweep fails.
+    expire_history()
     con = db_driver.connect(DB_PATH)
     try:
+        con.execute("PRAGMA secure_delete=ON")
         captured_at = _now_iso()
         counts = {"insert": 0, "update": 0}
         batch: list[dict] = []
         for mod in _load_parsers(only, log):
             since = (lambda ref: None) if full \
-                else _since_fn(con, mod.HARNESS, mod.PARSER_VERSION)
-            cache = {} if full else _load_cache(con, mod.HARNESS, mod.PARSER_VERSION)
+                else _since_fn(con, mod.HARNESS, mod.PARSER_VERSION,
+                               getattr(mod, "TITLE_ONLY_PREVIOUS_VERSION", None))
+            cache_version = getattr(mod, "CACHE_VERSION", mod.PARSER_VERSION)
+            cache = {} if full else _load_cache(con, mod.HARNESS, cache_version)
             try:
                 rows = mod.sweep(REPO_ROOT, since, log, cache=cache)
             except Exception as e:  # plugin stance: loud, never fatal to the sweep
                 log(f"analytics: {mod.HARNESS} parser failed: {e!r}")
                 continue
-            _save_cache(con, mod.HARNESS, mod.PARSER_VERSION, cache)
+            if mod.HARNESS == "claude" and not _strip_claude_cache_titles(cache, REPO_ROOT, retention.utc_now()):
+                cache = {"files": {}}
+            _save_cache(con, mod.HARNESS, cache_version, cache)
             for r in rows:
                 counts[_upsert(con, r, captured_at)] += 1
                 batch.append(r)
