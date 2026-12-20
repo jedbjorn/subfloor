@@ -118,6 +118,9 @@ def test_launch_plan_matches_boot(mode, flavor, expected, tmp_path, monkeypatch,
         monkeypatch.delenv("RENDER_ONLY", raising=False)
     scratch_dir = tmp_path / "scratch"
     scratch_dir.mkdir(mode=0o700)
+    # This test checks launch environment delivery; storage classification is
+    # covered by test_agent_scratch, independent of the actual pytest temp root.
+    monkeypatch.setattr(run.agent_scratch, "disk_backed", lambda path: path == scratch_dir.resolve())
     monkeypatch.setenv("TMPDIR", str(scratch_dir))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(run.global_pointer, "reconcile", lambda: None)
@@ -145,7 +148,7 @@ def test_launch_plan_matches_boot(mode, flavor, expected, tmp_path, monkeypatch,
                               conversation_owned=mode == "browser")
     assert plan.env.get("SC_SEAT") == expected
     if not render_only:
-        assert [plan.env[key] for key in ("TMPDIR", "TMP", "TEMP")] == [str(scratch_dir)] * 3
+        assert [plan.env[key] for key in ("TMPDIR", "TMP", "TEMP")] == [str(scratch_dir.resolve())] * 3
     assert ("## SEAT" in plan.boot_content) == (expected is not None)
     assert (tmp_path / "AGENTS.md").read_text() == plan.boot_content
     if expected is not None:

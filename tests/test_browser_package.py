@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -24,6 +25,12 @@ def package(tmp_path, monkeypatch):
         pytest.skip("browser package is not installed in this test seat")
     shutil.copytree(source, tmp_path / "package", symlinks=True)
     monkeypatch.setattr(browser, "private", lambda: tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    # Package lifecycle tests exercise child processes; use only fixture scratch
+    # even when pytest itself runs from a tmpfs root.
+    monkeypatch.setattr(browser.agent_scratch, "disk_backed", lambda path: path == scratch.resolve())
+    monkeypatch.setenv("TMPDIR", str(scratch))
     return tmp_path / "package"
 
 
@@ -138,7 +145,6 @@ def test_real_locked_server_discovery_through_gate_without_browser(
 ):
     import select
     import socket
-    import subprocess
     import threading
 
     import browser_proxy
@@ -211,14 +217,14 @@ def test_real_locked_server_discovery_through_gate_without_browser(
         child.stderr.close()
 
 
-def test_managed_lifecycle_two_processes_and_cleanup(package, tmp_path, monkeypatch):
-    import ports
-
-    repo = tmp_path / "fixture-repo"
-    engine = repo / ".super-coder"
+@pytest.fixture
+def minimal_browser_engine(tmp_path):
+    engine = tmp_path / "fixture-repo" / ".super-coder"
     scripts = engine / "scripts"
     scripts.mkdir(parents=True)
     for name in (
+        "agent_scratch.py",
+        "process_identity.py",
         "browser.py",
         "browser_proxy.py",
         "browser_launch_guard.py",
@@ -227,6 +233,28 @@ def test_managed_lifecycle_two_processes_and_cleanup(package, tmp_path, monkeypa
         "cli_entry.py",
     ):
         shutil.copyfile(ROOT / ".super-coder/scripts" / name, scripts / name)
+    return engine
+
+
+def test_isolated_proxy_import(minimal_browser_engine):
+    scripts = minimal_browser_engine / "scripts"
+    # Isolated Python with no inherited PYTHONPATH or installed site packages.
+    command = [sys.executable, "-I", "-S", "-c", (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "import browser_proxy, agent_scratch, process_identity; "
+        "from pathlib import Path; "
+        "assert all(Path(module.__file__).parent == Path(sys.argv[1]) "
+        "for module in (browser_proxy, agent_scratch, process_identity))"
+    ), str(scripts)]
+    result = subprocess.run(command, cwd=scripts, env={}, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_managed_lifecycle_two_processes_and_cleanup(package, minimal_browser_engine, tmp_path, monkeypatch):
+    import ports
+
+    engine = minimal_browser_engine
+    repo = engine.parent
     shutil.copytree(
         ROOT / ".super-coder/browser",
         engine / "browser",
@@ -256,6 +284,11 @@ def test_managed_lifecycle_two_processes_and_cleanup(package, tmp_path, monkeypa
     ports.update({"browser": config})
     monkeypatch.delenv("SC_API_TOKEN", raising=False)
     monkeypatch.delenv("SC_SANDBOX", raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     monkeypatch.setattr(browser.guard, "check", lambda config: None)
     try:
         up = browser.operate("up")

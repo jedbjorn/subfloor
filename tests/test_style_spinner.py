@@ -259,6 +259,10 @@ class BootPhaseLabelTest(unittest.TestCase):
         with ExitStack() as stack:
             fixture = Path(stack.enter_context(tempfile.TemporaryDirectory()))
             env.update(HOME=str(fixture), TMPDIR=str(fixture))
+            # Keep the boot test's private override valid on tmpfs test seats.
+            # Only the synthetic directory is classified as disk-backed.
+            stack.enter_context(mock.patch.object(
+                run.agent_scratch, "disk_backed", side_effect=lambda path: path == fixture.resolve()))
             stack.enter_context(mock.patch.dict(run.os.environ, env, clear=True))
             stack.enter_context(mock.patch.object(run, "REPO_ROOT", fixture))
             stack.enter_context(mock.patch.object(run.callable_floor, "require_callable_floor"))

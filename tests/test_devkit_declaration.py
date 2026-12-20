@@ -1122,6 +1122,8 @@ class DispatcherHelpTest(unittest.TestCase):
         shutil.copy2(RUNNER.with_name("instance_state.py"), scripts / "instance_state.py")
         shutil.copy2(RUNNER.with_name("project_root.py"), scripts / "project_root.py")
         shutil.copy2(RUNNER.with_name("devkit_receipts.py"), scripts / "devkit_receipts.py")
+        shutil.copy2(RUNNER.with_name("agent_scratch.py"), scripts / "agent_scratch.py")
+        shutil.copy2(RUNNER.with_name("process_identity.py"), scripts / "process_identity.py")
         (self.root / ".subfloor").mkdir()
         capture = self.root / ".subfloor" / "capture"
         capture.write_text("#!/bin/sh\nprintf '<%s>\\n' \"$@\"\n")

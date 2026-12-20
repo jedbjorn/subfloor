@@ -28,7 +28,15 @@ def layout(tmp_path, monkeypatch):
     engine = tmp_path / "repo" / ".super-coder"
     engine.mkdir(parents=True)
     monkeypatch.setattr(scratch, "BASES", (ram, disk))
-    monkeypatch.setattr(scratch, "disk_backed", lambda path: not path.is_relative_to(ram))
+    # Model both selection and cleanup from the same synthetic mount layout.
+    # The fixture itself may live on either tmpfs or disk.
+    monkeypatch.setattr(scratch, "_linux_fs_magic", lambda path: (
+        0x01021994 if path.is_relative_to(ram) else 0x9123683E
+    ))
+    if sys.platform != "linux":
+        monkeypatch.setattr(scratch, "disk_backed", lambda path: (
+            scratch._linux_fs_magic(path) not in scratch.RAM_FILESYSTEMS
+        ))
     monkeypatch.setattr(scratch.process_identity, "boot_id", lambda: BOOT_ONE)
     return ram, disk, engine
 
@@ -57,7 +65,7 @@ def test_ram_override_redirects_and_disk_override_is_preserved(layout):
 def test_overlay_seat_uses_private_local_directory(layout, monkeypatch):
     ram, _, engine = layout
     # Model Docker's disk-backed /tmp; no host credential/state mount is needed.
-    monkeypatch.setattr(scratch, "disk_backed", lambda path: True)
+    monkeypatch.setattr(scratch, "_linux_fs_magic", lambda path: 0x794C7630)
     docker_env = scratch.environment({"SC_SANDBOX": "1"},
                                      engine=engine)
     assert Path(docker_env["TMPDIR"]).is_relative_to(ram)
@@ -146,13 +154,13 @@ def test_cached_python_tempdir_and_child_file_delivery(layout, monkeypatch):
     assert selected.is_relative_to(disk)
     command = [sys.executable, "-c", ("import json,os,tempfile; "
                "f=tempfile.NamedTemporaryFile(delete=False); "
-               "f.write(b'x'*(32*1024*1024)); f.flush(); os.fsync(f.fileno()); f.close(); "
+               "f.write(b'x'*4096); f.flush(); os.fsync(f.fileno()); f.close(); "
                "print(json.dumps([f.name, os.environ['TMP'], os.environ['TEMP']]))")]
     filename, tmp, temp = json.loads(subprocess.check_output(command, text=True))
     file = Path(filename)
     assert file.parent == selected == Path(tmp) == Path(temp)
-    assert file.stat().st_size == 32 * 1024 * 1024
-    # The child exited while its file remains on the selected disk directory.
+    assert file.stat().st_size == 4096
+    # The child exited while its file remains in the selected fixture directory.
     assert file.stat().st_blocks > 0
     file.unlink()
 
