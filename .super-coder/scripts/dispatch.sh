@@ -1565,11 +1565,12 @@ case "$cmd" in
                      sc_persist ;;
   # ── session-surviving local jobs: detached supervised one-shots whose
   # completion posts a result row to the starting shell's inbox ──
-  job)               if [ "${1:-}" = native-candidate ] && ! sc_help_form "$@"; then
+  job)               sc_project_env
+                     if [ "${1:-}" = native-candidate ] && ! sc_help_form "$@"; then
                        sc_refuse_linked "job native-candidate" "the shared native history candidate"
                        sc_refuse_sandbox "job native-candidate"
                      fi
-                     sc_project_env; exec "$PY" "$S/job.py" "$@" ;;
+                     exec "$PY" "$S/job.py" "$@" ;;
   # Advisory viewport screenshots for fork apps (CI + local capture + init).
   # It captures the CALLER checkout's app and writes that checkout's gallery.
   visual-qa)         sc_project_env; exec "$PY" "$S/visual_qa.py" "$@" ;;
@@ -2250,6 +2251,8 @@ Subfloor — forkable shell substrate — full command reference (./sc help for 
                              under your brief; completion wakes you. result <id> reads its final message,
                              continue <id> resumes its session, clean <id> removes a kept worktree
                              (./sc job --help lists every option and limit)
+  ./sc job native-candidate <id> --offline-quiescent [--apply]
+                           inspect a proven expired Codex root on the stopped host; apply requests native deletion
   ./sc job watch pr --pr <n> [--repository <owner/name>] · watch timer --after <s>
                            one bounded watch that wakes you once; it grants no merge authority
   ./sc job attach <id> (--pr <n> [--repository <owner/name>] | --work-unit <n>)

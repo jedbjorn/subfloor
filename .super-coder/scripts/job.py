@@ -1500,7 +1500,7 @@ def cmd_attach(args) -> int:
 
 # ── arg parsing ───────────────────────────────────────────────────────────────
 
-PUBLIC_VERBS = ("start", "agent", "continue", "result", "clean", "watch",
+PUBLIC_VERBS = ("start", "agent", "continue", "native-candidate", "result", "clean", "watch",
                 "list", "status", "tail", "wait", "kill", "attach")
 
 HELP_EPILOG = """\
@@ -1524,6 +1524,9 @@ forms:
       a subagent's final message (at most 256 KiB) and its recorded facts
   sc job continue <id> (--brief-file P | --brief "T") [--label L] [--timeout S]
       a new run that resumes the same harness session in the same worktree
+  sc job native-candidate <id> --offline-quiescent [--apply]
+      inspect an expired proven Codex root from the stopped host instance;
+      --apply requests native logical deletion after all offline fences pass
   sc job clean <id> [--discard]
       remove a kept subagent worktree; --discard removes one that holds
       uncommitted changes or commits on no remote branch
