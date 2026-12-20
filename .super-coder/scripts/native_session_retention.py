@@ -959,22 +959,152 @@ def _positive_binding(row, now) -> bool:
         return False
 
 
+# Start at the native reference and use the covering lookup indexes. The
+# UNION deduplicates a chat whose exact ref occurs in several ledger sources.
+_CHAT_REFERENCES = (
+    "WITH matching(conversation_id) AS ("
+    "SELECT conversation_id FROM conversations WHERE harness=? AND harness_session_ref=? "
+    "UNION SELECT DISTINCT conversation_id FROM conversation_retired_sessions WHERE session_ref=? "
+    "UNION SELECT DISTINCT conversation_id FROM conversation_runs WHERE harness_session_before=? "
+    "UNION SELECT DISTINCT conversation_id FROM conversation_runs WHERE harness_session_after=?) "
+    "SELECT c.conversation_id,c.harness_session_ref,"
+    + policy.quiescent_sql("c.conversation_id")
+    + " AS quiet "
+    "FROM matching m JOIN conversations c ON c.conversation_id=m.conversation_id WHERE c.harness=? LIMIT 2"
+)
+
+
 def _unverified_chat_reference(engine, owner, ref) -> bool:
-    # The usual joins cannot name an identity if a restored/corrupt engine
-    # has dangling children. Inspect raw references as well, including the
-    # owner ID independently of the session ID and harness.
+    # Each arm is a separate indexed probe. A missing parent makes even an
+    # otherwise unrelated harness unverified, so do not filter by harness.
     return (
         engine.execute(
-            "SELECT 1 FROM conversation_runs r LEFT JOIN conversations c USING(conversation_id) "
-            "WHERE c.conversation_id IS NULL AND (r.conversation_id=? OR r.harness_session_before=? OR r.harness_session_after=?) "
-            "UNION ALL SELECT 1 FROM conversation_retired_sessions t LEFT JOIN conversations c USING(conversation_id) "
-            "WHERE c.conversation_id IS NULL AND (t.conversation_id=? OR t.session_ref=?) "
-            "UNION ALL SELECT 1 FROM active_shell_chats a LEFT JOIN conversations c ON c.conversation_id=a.chat_id "
-            "WHERE c.conversation_id IS NULL AND a.chat_id=? LIMIT 1",
+            "SELECT 1 FROM conversation_runs r WHERE r.conversation_id=? AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.conversation_id=r.conversation_id) "
+            "UNION ALL SELECT 1 FROM conversation_runs r WHERE r.harness_session_before=? AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.conversation_id=r.conversation_id) "
+            "UNION ALL SELECT 1 FROM conversation_runs r WHERE r.harness_session_after=? AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.conversation_id=r.conversation_id) "
+            "UNION ALL SELECT 1 FROM conversation_retired_sessions t WHERE t.conversation_id=? AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.conversation_id=t.conversation_id) "
+            "UNION ALL SELECT 1 FROM conversation_retired_sessions t WHERE t.session_ref=? AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.conversation_id=t.conversation_id) "
+            "UNION ALL SELECT 1 FROM active_shell_chats a WHERE a.chat_id=? AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.conversation_id=a.chat_id) LIMIT 1",
             (owner, ref, ref, owner, ref, owner),
         ).fetchone()
         is not None
     )
+
+
+# SQLite supplies runs.created_at at whole-second UTC precision. Require a
+# separation beyond that precision from both allocation and native birth.
+_REISSUE_MARGIN_SECONDS = 1.0
+
+
+def _registration_timestamp(value, now):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?",
+        value,
+    ):
+        return None
+    try:
+        created = datetime.fromisoformat(value)
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)  # SQLite datetime('now').
+        stamp = created.timestamp()
+        return stamp if math.isfinite(stamp) and stamp <= now.timestamp() else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+# Read only the identity and linkage facts of the replacement. Its command
+# may explicitly name the old ref/store even when its kind or session differs.
+_REPLACEMENT_FIELDS = (
+    "r.run_id,r.kind,r.created_at,a.run_id AS agent_id,a.harness,a.session_ref,a.continues_run_id,"
+    "(CASE WHEN json_valid(r.argv) THEN json_type(r.argv)<>'array' OR json_array_length(r.argv)=0 OR "
+    "EXISTS (SELECT 1 FROM json_each(r.argv) arg WHERE arg.type<>'text' "
+    "OR instr(arg.value,?)>0 OR instr(arg.value,?)>0) ELSE 1 END OR "
+    "substr(r.cwd,1,1)<>'/' OR instr(r.cwd,?)>0 OR instr(r.cwd,?)>0 OR "
+    "instr(COALESCE(a.worktree,''),?)>0 OR instr(COALESCE(a.worktree,''),?)>0 OR "
+    "(r.turn_run_id IS NOT NULL AND NOT EXISTS ("
+    "SELECT 1 FROM conversation_runs cr JOIN conversations c USING(conversation_id) "
+    "WHERE cr.run_id=r.turn_run_id AND cr.harness_session_before IS NOT ? "
+    "AND cr.harness_session_after IS NOT ? AND c.harness_session_ref IS NOT ? "
+    "AND NOT EXISTS (SELECT 1 FROM conversation_retired_sessions t "
+    "WHERE t.conversation_id=c.conversation_id AND t.session_ref=?)))) AS connected"
+)
+
+_AGENT_FAMILY = "WITH RECURSIVE family(id) AS (SELECT ? UNION SELECT a.run_id FROM run_agents a JOIN family f ON a.continues_run_id=f.id) "
+
+
+def _distinct_replacement(engine, row, root_id, now) -> bool:
+    """Prove a reissued ID belongs to an unrelated later job/agent family.
+
+    This is only used after the old native ref has been checked across the
+    engine ledgers and the private store has passed its ownership/lease fence.
+    Never mutate the replacement or retire its pointer.
+    """
+    ref, store_id = row["session_ref"], row["store_id"]
+    args = (ref, store_id, ref, store_id, ref, store_id, ref, ref, ref, ref)
+    replacement = engine.execute(
+        "SELECT "
+        + _REPLACEMENT_FIELDS
+        + " FROM runs r LEFT JOIN run_agents a USING(run_id) WHERE r.run_id=?",
+        (*args, root_id),
+    ).fetchone()
+    if replacement is None:
+        # A genuinely absent root must not have dangling agent facts/children.
+        return (
+            engine.execute(
+                "SELECT 1 FROM run_agents WHERE run_id=? OR continues_run_id=? LIMIT 1",
+                (root_id, root_id),
+            ).fetchone()
+            is None
+        )
+    born = _registration_timestamp(replacement["created_at"], now)
+    old = max(row["allocated_at"], row["created_at"])
+    if (
+        born is None
+        or born <= old + _REISSUE_MARGIN_SECONDS
+        or replacement["connected"] != 0
+    ):
+        return False
+    if replacement["kind"] == "job" and replacement["agent_id"] is None:
+        return (
+            engine.execute(
+                "SELECT 1 FROM run_agents WHERE continues_run_id=? LIMIT 1", (root_id,)
+            ).fetchone()
+            is None
+        )
+    replacement_ref = replacement["session_ref"]
+    if (
+        replacement["kind"] != "agent"
+        or replacement["agent_id"] is None
+        or replacement["continues_run_id"] is not None
+        or replacement["harness"] not in VERSIONS
+        or not isinstance(replacement_ref, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{1,512}", replacement_ref)
+        or replacement_ref == ref
+    ):
+        return False
+    # The later root has its own exact reference. Its descendants must have
+    # the same distinct identity; a pending, dangling or contradictory child
+    # is uncertainty, even when the replacement root looks unrelated.
+    for child in engine.execute(
+        _AGENT_FAMILY
+        + "SELECT "
+        + _REPLACEMENT_FIELDS
+        + " FROM family f LEFT JOIN runs r ON r.run_id=f.id LEFT JOIN run_agents a ON a.run_id=f.id WHERE f.id<>?",
+        (root_id, *args, root_id),
+    ):
+        child_born = _registration_timestamp(child["created_at"], now)
+        if (
+            child["kind"] != "agent"
+            or child["agent_id"] is None
+            or child["harness"] != replacement["harness"]
+            or child["session_ref"] != replacement_ref
+            or child["connected"] != 0
+            or child_born is None
+            or child_born <= old + _REISSUE_MARGIN_SECONDS
+            or child_born < born - _REISSUE_MARGIN_SECONDS
+        ):
+            return False
+    return True
 
 
 class NativeStores:
@@ -1419,14 +1549,7 @@ class NativeStores:
         # A conflicting reference is ambiguous even if its owner is currently
         # idle: it may be a separate store with a colliding native identifier.
         chats = engine.execute(
-            "SELECT c.conversation_id,c.harness_session_ref,"
-            + policy.quiescent_sql("c.conversation_id")
-            + " AS quiet "
-            "FROM conversations c WHERE c.harness=? AND (c.harness_session_ref=? OR EXISTS ("
-            "SELECT 1 FROM conversation_retired_sessions t WHERE t.conversation_id=c.conversation_id AND t.session_ref=?) OR EXISTS ("
-            "SELECT 1 FROM conversation_runs r WHERE r.conversation_id=c.conversation_id AND "
-            "(r.harness_session_before=? OR r.harness_session_after=?))) LIMIT 2",
-            (harness, ref, ref, ref, ref),
+            _CHAT_REFERENCES, (harness, ref, ref, ref, ref, harness)
         ).fetchall()
         if chats and (
             surface != "conversation" or len(chats) != 1 or chats[0][0] != owner
@@ -1447,41 +1570,37 @@ class NativeStores:
                     return "invalid_agent_owner"
             except ValueError:
                 return "invalid_agent_owner"
-            chain = "WITH RECURSIVE family(id) AS (SELECT ? UNION SELECT a.run_id FROM run_agents a JOIN family f ON a.continues_run_id=f.id) "
+            chain = _AGENT_FAMILY
             root = engine.execute(
                 "SELECT a.harness,a.session_ref,a.continues_run_id,r.kind,r.created_at "
                 "FROM run_agents a LEFT JOIN runs r USING(run_id) WHERE a.run_id=?",
                 (root_id,),
             ).fetchone()
-            if root is None:
-                if agents:
-                    return "conflicting_agent_reference"
-                if (
-                    engine.execute(
-                        "SELECT 1 FROM runs WHERE run_id=?", (root_id,)
-                    ).fetchone()
-                    or engine.execute(
-                        "SELECT 1 FROM run_agents WHERE continues_run_id=? LIMIT 1",
-                        (root_id,),
-                    ).fetchone()
-                ):
-                    return "missing_agent_provenance"
-                if _unverified_chat_reference(engine, None, ref):
-                    return "unverified_conversation_reference"
-                return (
-                    "orphan_ready"
-                    if _positive_binding(row, now)
+            matching_root = (
+                root is not None
+                and root[3] == "agent"
+                and root[0] == harness
+                and root[2] is None
+                and (root[1] == ref or (recovered and root[1] is None))
+            )
+            if orphaned or not matching_root:
+                # A rolled back AUTOINCREMENT may reissue the owner ID. A
+                # later positively distinct job/agent family is equivalent
+                # to absence for this old bound store, never for its new data.
+                reason = (
+                    "reused_agent_owner"
+                    if orphaned and root is not None
                     else "missing_agent_provenance"
                 )
-            if orphaned:
-                return "reused_agent_owner"
-            if (
-                root[3] != "agent"
-                or root[0] != harness
-                or root[2] is not None
-                or (root[1] != ref and not (recovered and root[1] is None))
-            ):
-                return "missing_agent_provenance"
+                if agents:
+                    return "conflicting_agent_reference" if root is None else reason
+                if not _positive_binding(row, now):
+                    return reason
+                if _unverified_chat_reference(engine, None, ref):
+                    return "unverified_conversation_reference"
+                if _distinct_replacement(engine, row, root_id, now):
+                    return "orphan_ready"
+                return reason
             if engine.execute(
                 "SELECT COALESCE(julianday(?)>julianday(?, 'unixepoch'),1)",
                 (root[4], row["allocated_at"]),

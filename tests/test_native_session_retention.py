@@ -9,8 +9,8 @@ import sqlite3
 import sys
 import threading
 import time
-from contextlib import closing, contextmanager
-from datetime import timedelta
+from contextlib import ExitStack, closing, contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(
@@ -23,8 +23,8 @@ import instance_state
 import native_session_retention as native
 import pytest
 import runs
-from test_conversation_retention import CHAT, FRESH, NOW, message, seed
-from test_conversation_schema import apply_schema
+from test_conversation_retention import CHAT, FRESH, NOW, message, seed, terminal_run
+from test_conversation_schema import MIGRATIONS, apply_schema
 
 BIRTH = policy.cutoff(NOW)
 VERSIONS = {
@@ -1678,3 +1678,479 @@ def test_reused_owner_with_same_native_reference_and_new_birth_is_protected(
         reason = "reused_agent_owner"
     assert stores.sweep(engine, now=NOW)[reason] == 1
     assert path.exists()
+
+
+def register_synthetic_run(
+    store, key, *, kind="job", ref=None, parent=None, argv=None, cwd=None
+):
+    payload = {
+        "kind": kind,
+        "registration_key": key,
+        "argv": argv or ["printf", "synthetic work"],
+    }
+    if kind == "agent":
+        payload.update(
+            commit="a" * 40,
+            agent={
+                "harness": "codex",
+                "requested_model": "synthetic-model",
+                "brief_bytes": 20,
+                "continues_run_id": parent,
+            },
+        )
+    else:
+        payload.update(cwd=str(cwd or store.worktrees.parent), inbox_only=True)
+    result = store.register(1, payload)
+    if ref is not None:
+        store.facts(result["run_id"], 1, {"session_ref": ref})
+    return result["run_id"]
+
+
+@pytest.fixture
+def reissued_agent(floor, tmp_path, monkeypatch):
+    engine, stores = floor
+    source = runs.RunStore(engine, tmp_path / "source" / ".super-coder")
+    # The fixture has no processes. Registration must not probe the host.
+    monkeypatch.setattr(source, "_agents_without_a_process", lambda: frozenset())
+    assert register_synthetic_run(source, "before-rollback") == 1
+    with closing(db_driver.connect(tmp_path / "rolled-back.db")) as restored:
+        engine.backup(restored)
+        birth = datetime.now(UTC).replace(microsecond=0) - timedelta(days=31)
+        ref = "old-private-native-session"
+        old_id = register_synthetic_run(source, "original", kind="agent", ref=ref)
+        assert old_id == 2
+        # Model the historical registry clock; replacement registration below
+        # uses the real SQLite default timestamp and the rewound sequence.
+        engine.execute(
+            "UPDATE runs SET created_at=? WHERE run_id=?", (birth.isoformat(), old_id)
+        )
+        engine.commit()
+        store_id, path = allocate(
+            stores, "codex", ref, surface="agent", owner=str(old_id), birth=birth
+        )
+        replacement = runs.RunStore(restored, tmp_path / "restored" / ".super-coder")
+        monkeypatch.setattr(
+            replacement, "_agents_without_a_process", lambda: frozenset()
+        )
+        assert (
+            restored.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name='runs'"
+            ).fetchone()[0]
+            == 1
+        )
+        yield restored, replacement, stores, store_id, path, birth, ref
+
+
+def run_identity_rows(engine):
+    return {
+        table: [
+            tuple(row)
+            for row in engine.execute(f"SELECT * FROM {table} ORDER BY run_id")
+        ]
+        for table in ("runs", "run_agents")
+    }
+
+
+@pytest.mark.parametrize("kind", ["job", "agent"])
+def test_reissued_agent_id_expires_only_old_bound_store(
+    reissued_agent, kind, monkeypatch
+):
+    restored, replacement, stores, store_id, path, birth, _ = reissued_agent
+    new_ref = "replacement-native-session" if kind == "agent" else None
+    assert register_synthetic_run(replacement, "reissued", kind=kind, ref=new_ref) == 2
+    new_birth = datetime.fromisoformat(
+        restored.execute("SELECT created_at FROM runs WHERE run_id=2").fetchone()[0]
+    ).replace(tzinfo=UTC)
+    assert new_birth > birth + timedelta(seconds=1)
+    # A running unrelated job/agent remains untouched; the actual native
+    # store of the replacement agent is separate and stays resumable.
+    replacement_path = None
+    with ExitStack() as stack:
+        if kind == "agent":
+            new_store, replacement_path = allocate(
+                stores, "codex", new_ref, surface="agent", owner="2", birth=new_birth
+            )
+            stack.enter_context(
+                stores.lease(
+                    new_store,
+                    harness="codex",
+                    version=VERSIONS["codex"],
+                    surface="agent",
+                    owner_ref="2",
+                    session_ref=new_ref,
+                    now=new_birth,
+                )
+            )
+        else:
+            replacement_path = replacement.worktrees.parent / "unrelated-job-output"
+            replacement_path.parent.mkdir(parents=True, exist_ok=True)
+            replacement_path.write_text("replacement data")
+        restored.execute("UPDATE runs SET state='running' WHERE run_id=2")
+        restored.commit()
+        before = run_identity_rows(restored)
+        for i in range(10):
+            (stores.root / store_id / f"content-{i}").touch()
+        monkeypatch.setattr(native, "_MAX_ENTRIES", 5)
+        later = datetime.now(UTC) + timedelta(seconds=1)
+        assert stores.sweep(restored, now=later, dry_run=True)["ready"] == 1
+        assert stores.sweep(restored, now=later)["progress"] == 1
+        with stores._index(read_only=True) as index:
+            assert tuple(
+                index.execute(
+                    "SELECT status,orphaned FROM stores WHERE store_id=?", (store_id,)
+                ).fetchone()
+            ) == ("retiring", 1)
+        for _ in range(10):
+            later += timedelta(seconds=policy.SWEEP_SECONDS)
+            result = stores.sweep(restored, now=later)
+            if result.get("removed"):
+                break
+            assert result.get("progress") == 1
+        assert result.get("removed") == 1 and not path.exists()
+        assert replacement_path.exists()
+        assert run_identity_rows(restored) == before
+        assert list((stores.root / store_id).iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "control",
+    [
+        "same-ref",
+        "pending-ref",
+        "too-close",
+        "malformed-date",
+        "future-date",
+        "argv-old-ref",
+        "argv-store-id",
+        "malformed-argv",
+        "escaped-argv",
+        "cwd-store-id",
+        "job-child",
+        "dangling-turn",
+        "linked-turn",
+    ],
+)
+def test_reissued_agent_id_ambiguous_replacement_is_protected(reissued_agent, control):
+    restored, replacement, stores, store_id, path, birth, ref = reissued_agent
+    kind = "agent" if control in {"same-ref", "pending-ref"} else "job"
+    new_ref = ref if control == "same-ref" else None
+    argv = (
+        ["printf", ref]
+        if control == "argv-old-ref"
+        else ["printf", store_id]
+        if control == "argv-store-id"
+        else None
+    )
+    if control in {"malformed-argv", "escaped-argv"}:
+        # A restored ledger may contain identity data not produced by the
+        # current registration API. Seed it directly without disabling triggers.
+        value = (
+            '{"command":"synthetic"}'
+            if control == "malformed-argv"
+            else ('["printf","\\u006f' + ref[1:] + '"]')
+        )
+        restored.execute(
+            "INSERT INTO runs(run_id,owner_shell_id,registration_key,kind,label,argv,cwd,evidence_path) "
+            "VALUES(2,1,'reissued','job','synthetic',?,'/synthetic','/synthetic/log')",
+            (value,),
+        )
+    else:
+        assert (
+            register_synthetic_run(
+                replacement,
+                "reissued",
+                kind=kind,
+                ref=new_ref,
+                argv=argv,
+                cwd=stores.root / store_id if control == "cwd-store-id" else None,
+            )
+            == 2
+        )
+    if control in {"too-close", "malformed-date", "future-date"}:
+        date = {
+            "too-close": (birth + timedelta(seconds=1)).isoformat(),
+            "malformed-date": "2026-02-30 12:00:00",
+            "future-date": (datetime.now(UTC) + timedelta(days=200)).isoformat(),
+        }[control]
+        restored.execute("UPDATE runs SET created_at=? WHERE run_id=2", (date,))
+    elif control == "job-child":
+        insert_agent(restored, 3, ref="unrelated", parent=2, birth=datetime.now(UTC))
+    elif control == "dangling-turn":
+        restored.execute("PRAGMA foreign_keys=OFF")
+        restored.execute("UPDATE runs SET turn_run_id=999999 WHERE run_id=2")
+    elif control == "linked-turn":
+        # A reference in a linked turn is evidence even on another harness.
+        chat = "cv_" + "3" * 32
+        insert_browser_owner(restored, chat, ref)
+        msg = restored.execute(
+            "INSERT INTO conversation_messages(conversation_id,sender_kind,sender_ref,message_kind,body,idempotency_key,request_hash,state,created_at,completed_at) "
+            "VALUES(?,'user','1','prompt','synthetic linked turn','linked','hash','completed',?,?)",
+            (chat, FRESH, FRESH),
+        ).lastrowid
+        turn = restored.execute(
+            "INSERT INTO conversation_runs(conversation_id,shell_id,trigger_message_id,state,lease_owner,lease_expires_at,started_at,ended_at,harness_session_after) "
+            "VALUES(?,2,?,'failed','synthetic',?,?,?,?)",
+            (chat, msg, FRESH, FRESH, FRESH, ref),
+        ).lastrowid
+        restored.execute("UPDATE runs SET turn_run_id=? WHERE run_id=2", (turn,))
+    restored.commit()
+    before = run_identity_rows(restored)
+    later = datetime.now(UTC) + timedelta(seconds=2)
+    result = stores.sweep(restored, now=later)
+    assert result["deferred"] == 1 and result.get("removed", 0) == 0
+    assert path.exists() and run_identity_rows(restored) == before
+
+
+@pytest.mark.parametrize(
+    "child_ref",
+    ["replacement-native-session", None, "old-private-native-session", "other-session"],
+)
+def test_reissued_agent_family_requires_verified_distinct_continuations(
+    reissued_agent, child_ref
+):
+    restored, replacement, stores, _, path, _, _ = reissued_agent
+    assert (
+        register_synthetic_run(
+            replacement, "replacement", kind="agent", ref="replacement-native-session"
+        )
+        == 2
+    )
+    restored.execute(
+        "UPDATE runs SET state='done',finished_at=datetime('now') WHERE run_id=2"
+    )
+    restored.commit()
+    assert (
+        register_synthetic_run(
+            replacement, "continuation", kind="agent", ref=child_ref, parent=2
+        )
+        == 3
+    )
+    before = run_identity_rows(restored)
+    result = stores.sweep(restored, now=datetime.now(UTC) + timedelta(seconds=2))
+    if child_ref == "replacement-native-session":
+        assert result["removed"] == 1 and not path.exists()
+    else:
+        assert result["deferred"] == 1 and path.exists()
+    assert run_identity_rows(restored) == before
+
+
+def test_reissued_agent_partial_deletion_rechecks_replacement_identity(
+    reissued_agent, monkeypatch
+):
+    restored, replacement, stores, store_id, _, _, ref = reissued_agent
+    assert (
+        register_synthetic_run(replacement, "reissued", kind="agent", ref="different")
+        == 2
+    )
+    for i in range(10):
+        (stores.root / store_id / f"content-{i}").touch()
+    monkeypatch.setattr(native, "_MAX_ENTRIES", 5)
+    now = datetime.now(UTC) + timedelta(seconds=2)
+    assert stores.sweep(restored, now=now)["progress"] == 1
+    remaining = list((stores.root / store_id).iterdir())
+    assert remaining
+    # A subsequent restored ledger reports the old ref on the reissued ID.
+    restored.execute("UPDATE run_agents SET session_ref=? WHERE run_id=2", (ref,))
+    restored.commit()
+    before = run_identity_rows(restored)
+    assert (
+        stores.sweep(restored, now=now + timedelta(seconds=policy.SWEEP_SECONDS))[
+            "reused_agent_owner"
+        ]
+        == 1
+    )
+    assert list((stores.root / store_id).iterdir()) == remaining
+    assert run_identity_rows(restored) == before
+
+
+@pytest.mark.parametrize("reference_source", ["before", "after", "retired"])
+def test_reissued_agent_with_dangling_chat_reference_is_protected(
+    reissued_agent, reference_source
+):
+    restored, replacement, stores, _, path, _, ref = reissued_agent
+    assert register_synthetic_run(replacement, "reissued") == 2
+    if reference_source == "retired":
+        restored.execute(
+            "INSERT INTO conversation_retired_sessions VALUES(?,?,?)",
+            (CHAT, ref, FRESH),
+        )
+    else:
+        turn = terminal_run(restored, message(restored, "dangling turn", FRESH))
+        restored.execute(
+            f"UPDATE conversation_runs SET harness_session_{reference_source}=? WHERE run_id=?",
+            (ref, turn),
+        )
+    restored.commit()
+    restored.execute("PRAGMA foreign_keys=OFF")
+    restored.execute("DELETE FROM conversations WHERE conversation_id=?", (CHAT,))
+    restored.commit()
+    assert (
+        stores.sweep(restored, now=datetime.now(UTC) + timedelta(seconds=2))[
+            "unverified_conversation_reference"
+        ]
+        == 1
+    )
+    assert path.exists()
+
+
+def test_reissued_agent_with_dangling_replacement_continuation_is_protected(
+    reissued_agent,
+):
+    restored, replacement, stores, _, path, _, _ = reissued_agent
+    assert (
+        register_synthetic_run(
+            replacement, "replacement", kind="agent", ref="different"
+        )
+        == 2
+    )
+    restored.execute(
+        "UPDATE runs SET state='done',finished_at=datetime('now') WHERE run_id=2"
+    )
+    restored.commit()
+    assert (
+        register_synthetic_run(
+            replacement, "child", kind="agent", ref="different", parent=2
+        )
+        == 3
+    )
+    restored.execute("PRAGMA foreign_keys=OFF")
+    restored.execute("DELETE FROM runs WHERE run_id=3")
+    restored.commit()
+    assert (
+        stores.sweep(restored, now=datetime.now(UTC) + timedelta(seconds=2))[
+            "missing_agent_provenance"
+        ]
+        == 1
+    )
+    assert path.exists()
+
+
+def test_reference_index_migration_preserves_populated_ledger(tmp_path):
+    with closing(db_driver.connect(tmp_path / "pre-0307.db")) as engine:
+        apply_schema(engine, through="0304_conversation_retention.sql")
+        seed(engine)
+        terminal_run(engine, message(engine, "synthetic turn", FRESH))
+        insert_agent(engine, 1, ref="old-agent")
+        engine.execute(
+            "INSERT INTO conversation_retired_sessions VALUES(?,?,?)",
+            (CHAT, "retired-ref", BIRTH.isoformat()),
+        )
+        engine.commit()
+        before = list(engine.iterdump())
+        migration = (
+            MIGRATIONS / "0307_native_retention_reference_indexes.sql"
+        ).read_text()
+        for _ in range(2):
+            engine.executescript(migration)
+            after = list(engine.iterdump())
+            added = [line for line in after if line not in before]
+            assert len(added) == 6 and all(
+                line.startswith("CREATE INDEX idx_native_retention_") for line in added
+            )
+            assert [line for line in after if line not in added] == before
+            assert engine.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_ref_lookup_vm_cost_does_not_scale_with_unrelated_turns(floor):
+    engine, stores = floor
+    agent, _ = allocate(stores, "codex", "orphan-scale", surface="agent", owner="101")
+    browser, _ = allocate(
+        stores, "codex", "old-native", surface="conversation", owner=CHAT
+    )
+    msg = message(engine, "synthetic unrelated turn", BIRTH.isoformat())
+    engine.commit()
+    with stores._index(read_only=True) as con:
+        rows = [
+            con.execute("SELECT * FROM stores WHERE store_id=?", (store,)).fetchone()
+            for store in (agent, browser)
+        ]
+
+    def steps(row, expected):
+        count = 0
+
+        def tick():
+            nonlocal count
+            count += 1
+            return 0
+
+        engine.set_progress_handler(tick, 1)
+        try:
+            assert stores._fence(engine, row, now=NOW, dry_run=True) == expected
+        finally:
+            engine.set_progress_handler(None, 0)
+        return count
+
+    baseline = [steps(rows[0], "orphan_ready"), steps(rows[1], None)]
+    plan = [
+        r[3]
+        for r in engine.execute(
+            "EXPLAIN QUERY PLAN " + native._CHAT_REFERENCES,
+            (
+                "codex",
+                "orphan-scale",
+                "orphan-scale",
+                "orphan-scale",
+                "orphan-scale",
+                "codex",
+            ),
+        )
+    ]
+    for index in (
+        "idx_native_retention_chat_ref",
+        "idx_native_retention_run_before",
+        "idx_native_retention_run_after",
+        "idx_native_retention_retired_ref",
+        "idx_native_retention_chat_busy",
+    ):
+        assert any("SEARCH" in item and index in item for item in plan), plan
+    agent_plan = engine.execute(
+        "EXPLAIN QUERY PLAN SELECT run_id FROM run_agents WHERE harness=? AND session_ref=? LIMIT 2",
+        ("codex", "orphan-scale"),
+    ).fetchall()
+    assert any(
+        "SEARCH" in r[3] and "idx_native_retention_agent_ref" in r[3]
+        for r in agent_plan
+    )
+    count = 0
+    for target in (50_000, 250_000):
+        engine.executemany(
+            "INSERT INTO conversation_runs(conversation_id,shell_id,trigger_message_id,attempt,harness_session_before,harness_session_after,state,lease_owner,lease_expires_at,started_at,ended_at) VALUES(?,1,?,?, 'other-before','other-after','failed','synthetic',?,?,?)",
+            (
+                (
+                    CHAT,
+                    msg,
+                    i + 1,
+                    BIRTH.isoformat(),
+                    BIRTH.isoformat(),
+                    BIRTH.isoformat(),
+                )
+                for i in range(count, target)
+            ),
+        )
+        engine.commit()
+        count = target
+        measured = [steps(rows[0], "orphan_ready"), steps(rows[1], None)]
+        print(
+            f"unrelated turns={count}: agent/browser VM instructions {baseline} -> {measured}"
+        )
+        assert all(
+            actual <= original + 100
+            for actual, original in zip(measured, baseline, strict=True)
+        )
+    engine.execute("ANALYZE")
+    analyzed = [steps(rows[0], "orphan_ready"), steps(rows[1], None)]
+    print(f"after ANALYZE: agent/browser VM instructions {analyzed}")
+    assert all(
+        actual <= original + 100
+        for actual, original in zip(analyzed, baseline, strict=True)
+    )
+    # A real reference near the end of the populated ledger must still fence.
+    engine.execute(
+        "UPDATE conversation_runs SET harness_session_after='orphan-scale' WHERE trigger_message_id=? AND attempt=?",
+        (msg, count),
+    )
+    engine.commit()
+    assert (
+        stores._fence(engine, rows[0], now=NOW, dry_run=True)
+        == "conflicting_conversation_reference"
+    )
