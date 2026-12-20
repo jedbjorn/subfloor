@@ -799,6 +799,7 @@ def test_v1_ownership_index_upgrades_without_refreshing_birth(floor):
     engine, stores = floor
     _, path = allocate(stores, "vibe", "named")
     with closing(sqlite3.connect(stores.index)) as con:
+        con.execute("DROP INDEX stores_owner")
         con.execute("DROP INDEX stores_owner_due")
         con.execute("DROP INDEX stores_instance")
         con.execute("ALTER TABLE stores DROP COLUMN orphaned")
@@ -1521,6 +1522,7 @@ def test_v2_upgrade_preserves_tombstones_and_dry_run(floor):
     engine, stores = floor
     _, path = allocate(stores, "codex", "named")
     with closing(sqlite3.connect(stores.index)) as con:
+        con.execute("DROP INDEX stores_owner")
         con.execute("DROP INDEX stores_owner_due")
         con.execute("DROP INDEX stores_instance")
         con.execute("ALTER TABLE stores DROP COLUMN orphaned")
@@ -1767,8 +1769,9 @@ def test_reissued_agent_id_expires_only_old_bound_store(
     replacement_path = None
     with ExitStack() as stack:
         if kind == "agent":
+            new_owner = native.agent_owner_ref(2, 1, "reissued")
             new_store, replacement_path = allocate(
-                stores, "codex", new_ref, surface="agent", owner="2", birth=new_birth
+                stores, "codex", new_ref, surface="agent", owner=new_owner, birth=new_birth
             )
             stack.enter_context(
                 stores.lease(
@@ -1776,7 +1779,7 @@ def test_reissued_agent_id_expires_only_old_bound_store(
                     harness="codex",
                     version=VERSIONS["codex"],
                     surface="agent",
-                    owner_ref="2",
+                    owner_ref=new_owner,
                     session_ref=new_ref,
                     now=new_birth,
                 )

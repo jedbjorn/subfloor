@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -60,12 +61,20 @@ _RETRY_SECONDS = 3600
 _MAX_RETRY_SECONDS = 86400
 _INDEX_LOCK_SECONDS = 1.0
 _INDEX_LOCK_RETRY_SECONDS = 0.02
-_INDEX_VERSION = 3
+_INDEX_VERSION = 4
 _LEDGER_QUERY_SECONDS = 0.25
 
 
 class StoreRefusal(ValueError):
     """A content-free reason why ownership, identity or liveness is ambiguous."""
+
+
+def agent_owner_ref(run_id: int, owner_shell_id: int, registration_key: str) -> str:
+    """The registered root identity, independent of a reused integer run ID."""
+    if not isinstance(registration_key, str) or not registration_key:
+        raise StoreRefusal("invalid_agent_owner")
+    identity = hashlib.sha256(f"{owner_shell_id}:{registration_key}".encode()).hexdigest()
+    return f"{run_id}:{identity}"
 
 
 @dataclass(frozen=True)
@@ -409,6 +418,9 @@ def _timestamp(value, *, milliseconds=False) -> float:
             stamp = parsed.timestamp()
         if not math.isfinite(stamp):
             raise ValueError
+        # Millisecond clocks can be finite yet outside the representable UTC
+        # range. Refuse them before receipt serialization or retention logic.
+        datetime.fromtimestamp(stamp, UTC)
         return stamp
     except (ValueError, TypeError, OverflowError, OSError):
         raise StoreRefusal("invalid_creation_evidence") from None
@@ -625,7 +637,8 @@ CREATE INDEX IF NOT EXISTS stores_reference ON stores(harness,session_ref);
 CREATE INDEX IF NOT EXISTS stores_instance ON stores(instance_id);
 CREATE INDEX IF NOT EXISTS stores_owner_due ON stores(instance_id,(deferral IS NOT NULL),retry_at,created_at)
     WHERE status<>'removed';
-PRAGMA user_version=3;
+CREATE INDEX IF NOT EXISTS stores_owner ON stores(surface,owner_ref);
+PRAGMA user_version=4;
 """
 
 
@@ -800,7 +813,7 @@ def _initialize_index(root: int, name: str, empty: os.stat_result | None) -> Non
 def _index_version(con) -> int:
     """Recognize the shipped schema versions before any upgrade/write."""
     version = con.execute("PRAGMA user_version").fetchone()[0]
-    if version not in {1, 2, _INDEX_VERSION}:
+    if version not in {1, 2, 3, _INDEX_VERSION}:
         raise StoreRefusal("unknown_index_version")
 
     def normalized(sql):
@@ -821,9 +834,14 @@ def _index_version(con) -> int:
         if definition.startswith("CREATETABLEstores(")
     )
     common = definitions - {table}
-    old_indexes = {
+    v3_indexes = {
         definition
         for definition in common
+        if not definition.startswith("CREATEINDEXstores_ownerON")
+    }
+    old_indexes = {
+        definition
+        for definition in v3_indexes
         if not definition.startswith(
             ("CREATEINDEXstores_instance", "CREATEINDEXstores_owner_due")
         )
@@ -841,6 +859,8 @@ def _index_version(con) -> int:
         expected = [old_indexes | {v1}]
     elif version == 2:
         expected = [old_indexes | {v2}, old_indexes | {migrated_v2}]
+    elif version == 3:
+        expected = [v3_indexes | {table}, v3_indexes | {migrated_v3}]
     else:
         expected = [definitions, common | {migrated_v3}]
     actual = {
@@ -894,15 +914,17 @@ def _upgrade_index(con, version: int) -> None:
             con.execute(
                 "ALTER TABLE stores ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0"
             )
-        con.execute(
-            "ALTER TABLE stores ADD COLUMN deferral_attempts INTEGER NOT NULL DEFAULT 0"
-        )
-        con.execute("ALTER TABLE stores ADD COLUMN orphaned INTEGER NOT NULL DEFAULT 0")
-        con.execute("CREATE INDEX stores_instance ON stores(instance_id)")
-        con.execute(
-            "CREATE INDEX stores_owner_due ON stores(instance_id,(deferral IS NOT NULL),retry_at,created_at) WHERE status<>'removed'"
-        )
-        con.execute("PRAGMA user_version=3")
+        if version < 3:
+            con.execute(
+                "ALTER TABLE stores ADD COLUMN deferral_attempts INTEGER NOT NULL DEFAULT 0"
+            )
+            con.execute("ALTER TABLE stores ADD COLUMN orphaned INTEGER NOT NULL DEFAULT 0")
+            con.execute("CREATE INDEX stores_instance ON stores(instance_id)")
+            con.execute(
+                "CREATE INDEX stores_owner_due ON stores(instance_id,(deferral IS NOT NULL),retry_at,created_at) WHERE status<>'removed'"
+            )
+        con.execute("CREATE INDEX stores_owner ON stores(surface,owner_ref)")
+        con.execute("PRAGMA user_version=4")
 
 
 _DUE_LANE = "SELECT * FROM stores INDEXED BY stores_owner_due WHERE status<>'removed' AND instance_id=? AND (deferral IS NOT NULL)=? AND retry_at<=? AND created_at<=? ORDER BY retry_at,created_at LIMIT ?"
@@ -1225,7 +1247,7 @@ class NativeStores:
             if (
                 surface == "agent"
                 and con.execute(
-                    "SELECT 1 FROM stores WHERE surface='agent' AND owner_ref=? LIMIT 1",
+                    "SELECT 1 FROM stores INDEXED BY stores_owner WHERE surface='agent' AND owner_ref=? LIMIT 1",
                     (owner_ref,),
                 ).fetchone()
             ):
@@ -1278,15 +1300,15 @@ class NativeStores:
     ) -> Binding | None:
         """Find the original owner's allocation, including retirement tombstones."""
         try:
-            with self._index(create=initialize, read_only=not initialize) as con:
+            with self._index(create=initialize) as con:
                 # Conversation owners may create a fresh family after a previous
-                # one retired. An agent's original run ID owns one family only.
+                # one retired. An agent root registration owns one family only.
                 query = (
                     "SELECT * FROM stores WHERE harness=? AND surface=? AND owner_ref=?"
                 )
                 args = (harness, surface, owner_ref)
                 if surface == "agent":
-                    query = "SELECT * FROM stores WHERE surface=? AND owner_ref=?"
+                    query = "SELECT * FROM stores INDEXED BY stores_owner WHERE surface=? AND owner_ref=?"
                     args = (surface, owner_ref)
                 elif surface == "conversation":
                     query += " AND (session_ref=? OR (session_ref IS NULL AND status='owned'))"
@@ -1314,6 +1336,17 @@ class NativeStores:
         except FileNotFoundError:
             pass
         return None
+
+    def reference_bound(self, harness: str, session_ref: str) -> bool:
+        """An exact reference in any allocation or retirement tombstone."""
+        try:
+            with self._index(read_only=True) as con:
+                return con.execute(
+                    "SELECT 1 FROM stores INDEXED BY stores_reference WHERE harness=? AND session_ref=? LIMIT 1",
+                    (harness, session_ref),
+                ).fetchone() is not None
+        except FileNotFoundError:
+            return False
 
     def bind_observed(
         self, lease: Lease, session_ref: str | None, *, now=None
@@ -1565,14 +1598,19 @@ class NativeStores:
             # Include registered continuations whose session_ref has not yet
             # been reported, and every descendant of the original run.
             try:
-                root_id = int(owner)
-                if not 0 < root_id <= 2**63 - 1 or str(root_id) != owner:
+                numeric_owner, separator, identity = owner.partition(":")
+                root_id = int(numeric_owner)
+                if (
+                    not 0 < root_id <= 2**63 - 1
+                    or str(root_id) != numeric_owner
+                    or (separator and not re.fullmatch(r"[0-9a-f]{64}", identity))
+                ):
                     return "invalid_agent_owner"
             except ValueError:
                 return "invalid_agent_owner"
             chain = _AGENT_FAMILY
             root = engine.execute(
-                "SELECT a.harness,a.session_ref,a.continues_run_id,r.kind,r.created_at "
+                "SELECT a.harness,a.session_ref,a.continues_run_id,r.kind,r.created_at,r.owner_shell_id,r.registration_key "
                 "FROM run_agents a LEFT JOIN runs r USING(run_id) WHERE a.run_id=?",
                 (root_id,),
             ).fetchone()
@@ -1581,6 +1619,10 @@ class NativeStores:
                 and root[3] == "agent"
                 and root[0] == harness
                 and root[2] is None
+                and (
+                    not separator
+                    or (root[6] and agent_owner_ref(root_id, root[5], root[6]) == owner)
+                )
                 and (root[1] == ref or (recovered and root[1] is None))
             )
             if orphaned or not matching_root:
@@ -1906,13 +1948,16 @@ def legacy_deferrals(
                 counts[
                     f"{harness if harness in VERSIONS else 'unknown'}_conversation_missing_provenance"
                 ] += 1
-        for run, harness, ref in engine.execute(
-            "SELECT a.run_id,a.harness,a.session_ref FROM run_agents a JOIN runs r USING(run_id) "
+        for run, harness, ref, shell, key in engine.execute(
+            "SELECT a.run_id,a.harness,a.session_ref,r.owner_shell_id,r.registration_key FROM run_agents a JOIN runs r USING(run_id) "
             "WHERE a.session_ref IS NOT NULL AND a.continues_run_id IS NULL AND "
             "julianday(COALESCE(r.started_at,r.created_at))<=julianday(?)",
             (boundary,),
         ):
-            if not _registered(index, harness, ref, "agent", str(run)):
+            if not (
+                _registered(index, harness, ref, "agent", str(run))
+                or (key and _registered(index, harness, ref, "agent", agent_owner_ref(run, shell, key)))
+            ):
                 counts[
                     f"{harness if harness in VERSIONS else 'unknown'}_agent_missing_provenance"
                 ] += 1

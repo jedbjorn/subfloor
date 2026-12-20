@@ -531,6 +531,8 @@ class RunStore:
 
     def native_origin(self, run_id: int, owner: int | None) -> dict:
         """The immutable root of a continuation, through the authenticated API."""
+        from native_session_retention import agent_owner_ref
+
         if self.get(run_id, owner)["kind"] != "agent":
             raise ValueError("native origin requires an agent run")
         row = self.con.execute(
@@ -539,7 +541,7 @@ class RunStore:
                    JOIN lineage l ON a.run_id=l.id WHERE a.continues_run_id IS NOT NULL
                )
                SELECT a.run_id,a.harness,a.session_ref,a.native_launch_json,
-                   COALESCE(r.started_at,r.created_at) AS started_at
+                   COALESCE(r.started_at,r.created_at) AS started_at,r.owner_shell_id,r.registration_key
                FROM run_agents a JOIN lineage l ON a.run_id=l.id JOIN runs r USING(run_id)
                WHERE a.continues_run_id IS NULL AND (? IS NULL OR r.owner_shell_id=?)""",
             (run_id, owner, owner),
@@ -547,6 +549,9 @@ class RunStore:
         if row is None:
             raise ValueError("native origin is unavailable")
         origin = dict(row)
+        origin["ownership_ref"] = agent_owner_ref(
+            origin["run_id"], origin.pop("owner_shell_id"), origin.pop("registration_key")
+        )
         raw = origin.pop("native_launch_json")
         receipt = json.loads(raw) if raw else None
         # A legacy root may gain evidence in a continuation. Consult the

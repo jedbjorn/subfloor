@@ -19,6 +19,7 @@ prepare_launch(*, stores: NativeStores | None, harness: str,
                version: str | None, surface: str, owner_ref: str,
                cwd: Path, env: Mapping[str, str], started_at: datetime,
                session_ref: str | None = None, prior: dict | None = None,
+               ownership_ref: str | None = None,
                route: StorageRoute | None = None, now=None)
 # Context manager yielding NativeLaunch.
 # StorageRoute = Callable[[Path, Mapping[str, str]], dict[str, str]]
@@ -33,6 +34,8 @@ vibe_session_route(path: Path, env: Mapping[str, str], *,
 ```
 
 Call `observed_version` against the effective launch environment and executable.
+The job supervisor applies `agent_scratch.environment` before both the version
+probe and the actual launch.
 It accepts a startup cancellation predicate, bounds combined stdout/stderr to
 4 KiB and stops the probe's process group on cancellation, overflow or timeout.
 An unavailable or unrecognized build leaves the launch in its existing
@@ -91,10 +94,13 @@ verify_binding(lease: Lease, binding: Binding, harness: str) -> Binding
 
 `Binding` contains `store_id`, `version`, `session_ref`, `native_path` (relative
 within the store), `created_at` (UTC epoch seconds), and `status`. A retired
-binding remains a fence. Agent allocations are exclusive to the original run ID.
+binding remains a fence. Agent allocations are exclusive to the original root
+registration identity, including when a restored ledger reissues its run ID.
 Conversation owners can allocate a new family after an earlier family retires.
 For a verified fresh route, `initialize=True` uses the parent's atomic index
-publication and interrupted-first-use recovery. Ordinary lookup is read-only.
+publication and interrupted-first-use recovery. Lookup upgrades a recognized
+older ownership index to version 4, then uses the indexed surface and owner
+lookup, including tombstones.
 
 ## Real job launch coverage
 
@@ -103,7 +109,16 @@ lease through native process cleanup, and records the returned receipt as an
 immutable `native_launch` fact. Migration 0306 retains that metadata with the
 run, independently of local result/evidence pruning. The shell uses the
 owner-authenticated `GET /_sc/runs/{id}/native-origin` endpoint to recover the
-original run and receipt on continuation. Existing registration also checks the
+original run, receipt and `ownership_ref` on continuation. The latter is the
+root ID plus a digest of its shell ID and immutable registration key, generated
+by `agent_owner_ref(run_id: int, owner_shell_id: int, registration_key: str) -> str`.
+Pass the numeric root ID as `owner_ref` and this identity as `ownership_ref`.
+The receipt continues to identify the numeric root, while the independent index
+uses the registration identity. A fresh registration cannot inherit an old
+numeric allocation. A legacy resume can reopen a numeric allocation only when
+its immutable receipt names that exact store, subject to all normal fences.
+An uncertain legacy allocation or conflicting native reference refuses a resume.
+Existing registration also checks the
 oldest lineage clock. Native birth evidence can shorten the admission window.
 No shell code connects to the engine DB.
 
@@ -112,6 +127,8 @@ The `native_launch` receipt has `mode`, `owner_ref`, `harness`, `version`,
 The `shared` mode carries no disposal authority and no store ID. `native_path`
 and native `created_at` are null when an exact artifact/birth was unavailable.
 A shared reference predating a new root launch is stale and refuses continuation.
+Malformed observed metadata preserves results and terminal delivery while
+refusing an unverified continuation.
 For verified shared artifacts, the helper checks the original ref and birth
 before continuation, including a bounded archive lookup for Codex. An effective
 shared location change refuses a tracked continuation. Pre-upgrade refs without

@@ -68,7 +68,9 @@ def native_artifact(name, argv, instructions):
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
-        if "MALFORMED" in instructions:
+        if instructions.get("MALFORMED") == "clock" and name == "kimi":
+            path.write_text(json.dumps({"id": ref, "createdAt": -1e300}) + "\n")
+        elif "MALFORMED" in instructions:
             path.write_text("[" * 2000 + "0" + "]" * 2000 + "\n")
         else:
             path.write_text(json.dumps(meta) + "\n")

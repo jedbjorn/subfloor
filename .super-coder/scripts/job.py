@@ -385,7 +385,8 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
         write_meta(jobdir, meta)
         notify(meta)
 
-    origin = {'run_id': run_id, 'started_at': meta['started_at'], 'native_launch': None}
+    origin = {'run_id': run_id, 'started_at': meta['started_at'], 'native_launch': None,
+              'ownership_ref': plan.get('ownership_ref')}
     if continues:
         try:
             origin = _api('GET', f"/_sc/runs/{run_id}/native-origin")
@@ -445,6 +446,7 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
                     harness=plan['harness'],
                     version=version,
                     surface='agent', owner_ref=str(origin['run_id']), cwd=worktree, env=env,
+                    ownership_ref=origin['ownership_ref'],
                     started_at=started_at, session_ref=plan.get('session_ref') if continues else None,
                     prior=origin['native_launch']))
                 meta['native_coverage'] = {'mode': 'owned' if launch.lease else 'shared',
@@ -951,6 +953,7 @@ def _launch_agent(args, *, harness, model, effort, base_commit, branch, label,
                   continues=None, resume_session=None) -> int:
     """Register, then detach the supervisor that creates the worktree and runs the harness."""
     import job_agent as agent
+    from native_session_retention import agent_owner_ref
 
     if not (SC_API_TOKEN and SC_API_BASE):
         die('authenticated shell API is required; nothing was registered or started')
@@ -991,7 +994,9 @@ def _launch_agent(args, *, harness, model, effort, base_commit, branch, label,
         # The supervisor is another process: the positions of the engine's
         # tokens travel with the command, so it never searches argv for them.
         'agent': {**agent.spawn_plan(command), 'base_commit': facts['base_commit'],
-                  'branch': facts['branch'], 'continues_run_id': continues},
+                  'branch': facts['branch'], 'continues_run_id': continues,
+                  'ownership_ref': agent_owner_ref(registered['run_id'], registered['owner_shell_id'],
+                                                   registered['registration_key'])},
     })
     _detach_supervisor(jobdir)
     end = time.monotonic() + AGENT_START_WAIT

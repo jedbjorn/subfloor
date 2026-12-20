@@ -449,6 +449,7 @@ def prepare_launch(
     started_at: datetime,
     session_ref: str | None = None,
     prior: dict | None = None,
+    ownership_ref: str | None = None,
     route: StorageRoute | None = None,
     now=None,
 ):
@@ -465,6 +466,12 @@ def prepare_launch(
         raise native.StoreRefusal("invalid_launch_owner")
     if surface == "agent" and not re.fullmatch(r"[1-9][0-9]*", owner_ref):
         raise native.StoreRefusal("invalid_agent_owner")
+    if ownership_ref is not None and (
+        surface != "agent"
+        or not re.fullmatch(re.escape(owner_ref) + r":[0-9a-f]{64}", ownership_ref)
+    ):
+        raise native.StoreRefusal("invalid_agent_owner")
+    index_owner = ownership_ref or owner_ref
     policy.cutoff(started_at)
     now = policy.utcnow() if now is None else now
     if session_ref is not None and started_at <= policy.cutoff(now):
@@ -494,7 +501,7 @@ def prepare_launch(
             binding = stores.binding(
                 harness,
                 surface,
-                owner_ref,
+                index_owner,
                 session_ref=session_ref,
                 # The parent can atomically recover an interrupted first
                 # index publication before an explicitly routed fresh launch.
@@ -514,6 +521,25 @@ def prepare_launch(
             if session_ref is not None or tracked or route is not None:
                 raise native.StoreRefusal("ownership_index_unavailable") from exc
             reason = "ownership_index_unavailable"
+    if stores is not None and ownership_ref is not None and session_ref is not None and binding is None:
+        # Numeric-only allocations predate registration identity. A receipt
+        # naming that exact store is the only positive legacy ownership proof.
+        try:
+            legacy = stores.binding(harness, surface, owner_ref, session_ref=session_ref)
+        except (OSError, sqlite3.Error, native.StoreRefusal) as exc:
+            raise native.StoreRefusal("legacy_owner_unverified") from exc
+        if legacy is not None:
+            if tracked and prior.get("store_id") == legacy.store_id:
+                binding = legacy
+                index_owner = owner_ref
+            elif legacy.session_ref in (None, session_ref) or prior is None:
+                raise native.StoreRefusal("legacy_owner_unverified")
+        if binding is None:
+            try:
+                if stores.reference_bound(harness, session_ref):
+                    raise native.StoreRefusal("session_identity_mismatch")
+            except (OSError, sqlite3.Error) as exc:
+                raise native.StoreRefusal("ownership_index_unavailable") from exc
     if binding is not None or tracked:
         if binding is None or stores is None:
             raise native.StoreRefusal("tracked_store_unavailable")
@@ -534,7 +560,7 @@ def prepare_launch(
         and stores is not None
         and version in native.VERSIONS.get(harness, ())
     ):
-        store_id = stores.allocate(harness, version, surface, owner_ref, now=now)
+        store_id = stores.allocate(harness, version, surface, index_owner, now=now)
     else:
         if route is not None and session_ref is None:
             reason = (
@@ -569,7 +595,7 @@ def prepare_launch(
         harness=harness,
         version=version,
         surface=surface,
-        owner_ref=owner_ref,
+        owner_ref=index_owner,
         session_ref=session_ref,
         now=now,
     ) as lease:

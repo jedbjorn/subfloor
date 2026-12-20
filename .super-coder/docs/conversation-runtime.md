@@ -868,7 +868,7 @@ removal. A recovered birth still inside the retention window is indexed at
 its original expiry. An exact recovered reference can be leased while fresh,
 using its original store and owner identity. Empty recovered stores and
 retired stores refuse further launch leases.
-The ownership index upgrades locally from schema 1 or 2 to schema 3 on its
+The ownership index upgrades locally from schema 1, 2 or 3 to schema 4 on its
 next writable open. Existing rows and tombstones remain intact. Read-only dry
 runs can inspect any of those schemas. First-use initialization
 is serialized by a lock on the private store directory. The schema and its
@@ -887,6 +887,11 @@ released before ordinary lease bodies so nested binding can proceed.
 Index-lock acquisition retries for at most one second. A busy index defers
 the native pass without waiting indefinitely for another allocator, and an
 absent database alongside existing stores is reported as missing provenance.
+Schema 4 adds the surface and owner index used by launch lookup and allocation,
+including historical tombstones. New agent allocations use root registration
+identity alongside the run ID. Numeric owner records are preserved; their
+legacy receipt and reference fences still apply. The engine retention fence
+checks the stable registration identity whenever a store has one.
 Mixed-instance allocation checks use two covering index range probes,
 including historical tombstones. Foreign rows are reported without occupying
 the local deletion batch or receiving retry mutations.

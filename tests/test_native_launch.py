@@ -85,17 +85,20 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
         self.assertEqual(first["agent"]["native_launch"], second["agent"]["native_launch"])
 
     def test_malformed_shared_metadata_preserves_result_and_refuses_resume(self):
-        first = self.finished(self.launch("MALFORMED:1\nRESULT:valid result", harness="claude"))
-        self.assertEqual(first["state"], "done")
-        self.assertEqual(self.store.result(first["run_id"], 1)["text"], "valid result")
-        self.assertIn("valid result", self.wake(first))
-        receipt = first["agent"]["native_launch"]
-        self.assertEqual(receipt["reason"], "shared_evidence_unavailable")
-        self.assertIsNone(receipt["created_at"])
-        refused = self.cli("continue", str(first["run_id"]), "--brief", "RESULT:no")
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("shared_session_unverified", refused.stderr)
-        self.assertEqual(len(self.starts()), 1)
+        for harness, malformed in (("claude", "1"), ("kimi", "clock")):
+            with self.subTest(harness=harness):
+                before = len(self.starts())
+                first = self.finished(self.launch(f"MALFORMED:{malformed}\nRESULT:valid result", harness=harness))
+                self.assertEqual(first["state"], "done")
+                self.assertEqual(self.store.result(first["run_id"], 1)["text"], "valid result")
+                self.assertIn("Result: 12 bytes", self.wake(first))
+                receipt = first["agent"]["native_launch"]
+                self.assertEqual(receipt["reason"], "shared_evidence_unavailable")
+                self.assertIsNone(receipt["created_at"])
+                refused = self.cli("continue", str(first["run_id"]), "--brief", "RESULT:no")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("shared_session_unverified", refused.stderr)
+                self.assertEqual(len(self.starts()), before + 1)
 
     def test_fresh_agent_cannot_pass_resume_argument(self):
         with mock.patch.object(job, "_api") as api, self.assertRaises(SystemExit) as refused:
@@ -104,6 +107,78 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
                               resume_session="old-session")
         self.assertIn("authenticated continuation", str(refused.exception))
         api.assert_not_called()
+
+    def test_reissued_agent_id_does_not_inherit_removed_store(self):
+        run_id = self.newest_id() + 1
+        owner = str(run_id)
+        old_identity = native.agent_owner_ref(run_id, 1, "old-registration")
+        birth = datetime.now(UTC) - timedelta(days=31)
+        receipts = []
+        for index_owner, ref in ((owner, "legacy-ref"), (old_identity, "old-ref")):
+            store_id = self.native.allocate("claude", "2.1.383", "agent", index_owner, now=birth)
+            with self.native.lease(store_id, harness="claude", version="2.1.383",
+                                   surface="agent", owner_ref=index_owner, now=birth) as lease:
+                path = lease.path / "projects" / "synthetic" / f"{ref}.jsonl"
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps({"sessionId": ref, "timestamp": birth.isoformat(),
+                                            "version": "2.1.383"}) + "\n")
+                self.native.bind(lease, ref, path, created_at=birth, now=birth)
+            receipts.append((index_owner, store_id, ref))
+        self.assertEqual(self.native.sweep(self.con, now=datetime.now(UTC)), {"due": 2, "removed": 2})
+        # Exercise the v3 -> v4 index upgrade on real persisted tombstones.
+        with closing(sqlite3.connect(self.native.index)) as index:
+            index.execute("DROP INDEX stores_owner")
+            index.execute("PRAGMA user_version=3")
+            index.commit()
+        first = self.finished(self.launch("RESULT:new registration", harness="claude"))
+        self.assertEqual(first["run_id"], run_id)
+        self.assertEqual(first["state"], "done")
+        origin = self.store.native_origin(run_id, 1)
+        self.assertNotEqual(origin["ownership_ref"], old_identity)
+        second = self.finished(self.continue_run(first, "RESULT:new continuation"))
+        self.assertEqual(second["agent"]["native_launch"], first["agent"]["native_launch"])
+        for index_owner, store_id, ref in receipts:
+            binding = self.native.binding("claude", "agent", index_owner)
+            self.assertEqual((binding.store_id, binding.status), (store_id, "removed"))
+            for identity, reason in ((old_identity, "session_retired"),
+                                     (origin["ownership_ref"], "legacy_owner_unverified")):
+                with self.assertRaisesRegex(native.StoreRefusal, reason), native_launch.prepare_launch(
+                    stores=self.native, harness="claude", version="2.1.383", surface="agent",
+                    owner_ref=owner, ownership_ref=identity, cwd=self.root, env=self.env,
+                    started_at=birth, session_ref=ref, now=birth + timedelta(days=1),
+                ):
+                    self.fail("an old or uncertain resume was admitted")
+        self.assertTrue(self.config.is_file() and self.unrelated.is_file())
+        with self.native._index() as index:
+            index.executemany(
+                "INSERT INTO stores(store_id,instance_id,harness,version,surface,owner_ref,allocated_at,created_at,device,inode,status) "
+                "VALUES(?,?,'claude','2.1.383','agent',?,?,?,0,0,'removed')",
+                ((f"{n:032x}", self.native.state.instance_id, f"history-{n}", birth.timestamp(), birth.timestamp())
+                 for n in range(50000)),
+            )
+            index.commit()
+            plan = index.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM stores INDEXED BY stores_owner WHERE surface=? AND owner_ref=? LIMIT 2",
+                ("agent", old_identity),
+            ).fetchall()
+            self.assertTrue(any("SEARCH" in row[3] and "stores_owner" in row[3] for row in plan))
+            steps = 0
+
+            def tick():
+                nonlocal steps
+                steps += 1
+                return 0
+
+            index.set_progress_handler(tick, 1)
+            try:
+                index.execute(
+                    "SELECT * FROM stores INDEXED BY stores_owner WHERE surface=? AND owner_ref=? LIMIT 2",
+                    ("agent", old_identity),
+                ).fetchall()
+            finally:
+                index.set_progress_handler(None, 0)
+            self.assertLess(steps, 100)
+        self.assertEqual(self.native.binding("claude", "agent", old_identity).status, "removed")
 
     def test_supported_job_harnesses_capture_shared_evidence_and_keep_original_owner(
         self,
@@ -194,7 +269,7 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
         ):
             try:
                 root = launch("SLEEP:2\nRESULT:first")
-                binding = self.native.binding("codex", "agent", str(root["run_id"]))
+                binding = self.native.binding("codex", "agent", self.store.native_origin(root["run_id"], 1)["ownership_ref"])
                 self.assertIsNotNone(binding)
                 self.assertEqual(
                     self.native.sweep(
@@ -233,7 +308,7 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
                 self.assertTrue(self.config.exists())
                 self.assertTrue(self.unrelated.exists())
                 self.assertEqual(
-                    self.native.binding("codex", "agent", str(root["run_id"])).status,
+                    self.native.binding("codex", "agent", self.store.native_origin(root["run_id"], 1)["ownership_ref"]).status,
                     "removed",
                 )
                 with self.assertRaises(SystemExit) as refused:
