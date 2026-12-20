@@ -486,8 +486,9 @@ class RetentionService(threading.Thread):
                             native = NativeStores.for_worker(self.repo_root, self.db_path)
                             counts = native.sweep(con, now=utcnow(), limit=4) if native else {}
                             if time.monotonic() >= next_native_audit:
-                                counts.update(legacy_deferrals(con, native, now=utcnow()))
-                                next_native_audit = time.monotonic() + 86400
+                                audit = legacy_deferrals(con, native, now=utcnow())
+                                counts.update(audit)
+                                next_native_audit = time.monotonic() + (SWEEP_SECONDS if audit.get("index_lock_busy") else 86400)
                             if any(counts.values()):
                                 print(f"native-retention: {counts}", flush=True)
                         except Exception as exc:  # noqa: BLE001 - independent maintenance owner

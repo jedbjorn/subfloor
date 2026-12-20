@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import sys
 import threading
+import time
 from contextlib import closing, contextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -798,6 +799,10 @@ def test_v1_ownership_index_upgrades_without_refreshing_birth(floor):
     engine, stores = floor
     _, path = allocate(stores, "vibe", "named")
     with closing(sqlite3.connect(stores.index)) as con:
+        con.execute("DROP INDEX stores_owner_due")
+        con.execute("DROP INDEX stores_instance")
+        con.execute("ALTER TABLE stores DROP COLUMN orphaned")
+        con.execute("ALTER TABLE stores DROP COLUMN deferral_attempts")
         con.execute("ALTER TABLE stores DROP COLUMN recovered")
         con.execute("PRAGMA user_version=1")
         con.commit()
@@ -806,7 +811,9 @@ def test_v1_ownership_index_upgrades_without_refreshing_birth(floor):
         assert con.execute("PRAGMA user_version").fetchone()[0] == 1
     assert stores.sweep(engine, now=NOW)["removed"] == 1
     with stores._index(read_only=True) as index:
-        assert index.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert (
+            index.execute("PRAGMA user_version").fetchone()[0] == native._INDEX_VERSION
+        )
         assert (
             index.execute("SELECT created_at FROM stores").fetchone()[0]
             == BIRTH.timestamp()
@@ -939,7 +946,7 @@ def test_legacy_empty_index_is_recovered_only_in_pristine_namespace(floor):
     assert placeholder.stat().st_ino == empty.st_ino
     assert placeholder.stat().st_size == 0
     with stores._index(read_only=True) as con:
-        assert con.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert con.execute("PRAGMA user_version").fetchone()[0] == native._INDEX_VERSION
         assert con.execute("SELECT COUNT(*) FROM stores").fetchone()[0] == 0
     _, path = allocate(stores, "codex", "retry")
     assert path.exists()
@@ -1089,7 +1096,7 @@ def test_interrupted_publication_never_replaces_an_index(
     inode = existing.stat().st_ino
     before = existing.read_bytes()
     with closing(sqlite3.connect(existing.as_uri() + "?mode=ro", uri=True)) as con:
-        assert con.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert con.execute("PRAGMA user_version").fetchone()[0] == native._INDEX_VERSION
         assert con.execute("SELECT COUNT(*) FROM stores").fetchone()[0] == 0
     _, path = allocate(stores, "vibe", "retry")
     assert existing.stat().st_ino == inode
@@ -1124,7 +1131,7 @@ def test_concurrent_first_allocations_share_one_index(floor, monkeypatch):
     first_open = threading.Event()
     release_open = threading.Event()
     contenders = threading.Event()
-    attempted = 0
+    attempted: set[int] = set()
     attempted_lock = threading.Lock()
     original_open = native._sqlite_at
     original_flock = native.fcntl.flock
@@ -1138,11 +1145,10 @@ def test_concurrent_first_allocations_share_one_index(floor, monkeypatch):
             yield con
 
     def observe_lock(fd, op):
-        nonlocal attempted
-        if op == native.fcntl.LOCK_EX:
+        if op == native.fcntl.LOCK_EX | native.fcntl.LOCK_NB:
             with attempted_lock:
-                attempted += 1
-                if attempted == len(VERSIONS) + 1:
+                attempted.add(threading.get_ident())
+                if len(attempted) == len(VERSIONS) + 1:
                     contenders.set()
         return original_flock(fd, op)
 
@@ -1182,10 +1188,10 @@ def test_concurrent_first_allocations_share_one_index(floor, monkeypatch):
             release_open.set()
         ids = [future.result(timeout=5) for future in [first, *rest]]
         version, count = reader.result(timeout=5)
-        assert version == 2 and 1 <= count <= len(VERSIONS)
+        assert version == native._INDEX_VERSION and 1 <= count <= len(VERSIONS)
     assert len(set(ids)) == len(VERSIONS)
     with stores._index(read_only=True) as con:
-        assert con.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert con.execute("PRAGMA user_version").fetchone()[0] == native._INDEX_VERSION
         assert {row[0] for row in con.execute("SELECT store_id FROM stores")} == set(
             ids
         )
@@ -1233,3 +1239,442 @@ def test_legacy_placeholder_that_changes_during_relocation_is_preserved(
         stores.allocate("codex", VERSIONS["codex"], "terminal", "launch", now=BIRTH)
     assert stores.index.stat().st_ino == inode
     assert stores.index.read_bytes() == unexpected
+
+
+def insert_browser_owner(engine, owner, ref, *, birth=BIRTH, shell=2):
+    engine.execute(
+        "INSERT OR IGNORE INTO shells(shell_id,user_id,display_name,shortname,flavor,system_prompt) VALUES(?,1,'Synthetic',?,'dev','prompt')",
+        (shell, f"s{shell}"),
+    )
+    engine.execute(
+        "INSERT INTO conversations(conversation_id,shell_id,owner_user_id,harness,worktree,creation_idempotency_key,creation_request_hash,created_at,harness_session_ref) VALUES(?,?,1,'claude','/synthetic',?,?,?,?)",
+        (owner, shell, owner, owner, birth.isoformat(), ref),
+    )
+    engine.commit()
+
+
+@pytest.mark.parametrize("surface", ["conversation", "agent"])
+def test_rollback_pre_owner_store_expires_and_rechecks_after_partial_deletion(
+    floor, tmp_path, monkeypatch, surface
+):
+    engine, stores = floor
+    ref = "rollback-native"
+    owner = "cv_" + "2" * 32 if surface == "conversation" else "101"
+    harness = "claude" if surface == "conversation" else "codex"
+    with closing(db_driver.connect(tmp_path / "pre-owner.db")) as restored:
+        engine.backup(restored)  # Actual earlier synthetic engine image.
+        if surface == "conversation":
+            insert_browser_owner(engine, owner, ref)
+        else:
+            insert_agent(engine, int(owner), ref=ref)
+        store, path = allocate(stores, harness, ref, surface=surface, owner=owner)
+        for i in range(10):
+            (stores.root / store / f"content-{i}").touch()
+        monkeypatch.setattr(native, "_MAX_ENTRIES", 5)
+        later = NOW + timedelta(days=90)
+        assert stores.sweep(restored, now=later, dry_run=True)["ready"] == 1
+        assert stores.sweep(restored, now=later)["progress"] == 1
+        with stores._index(read_only=True) as index:
+            assert tuple(
+                index.execute("SELECT status,orphaned FROM stores").fetchone()
+            ) == ("retiring", 1)
+        # Even with identical reference and original age, a reappearing owner
+        # after orphan retirement is ambiguous. Retain the remaining files.
+        remaining = list((stores.root / store).iterdir())
+        if surface == "conversation":
+            insert_browser_owner(restored, owner, ref)
+        else:
+            insert_agent(restored, int(owner), ref=ref)
+        retry = later + timedelta(seconds=policy.SWEEP_SECONDS)
+        reason = (
+            "reused_conversation_owner"
+            if surface == "conversation"
+            else "reused_agent_owner"
+        )
+        assert stores.sweep(restored, now=retry)[reason] == 1
+        assert all(p.exists() for p in remaining)
+        # Restore the original earlier image again (without deleting fixture
+        # rows manually) and allow all remaining verified batches to finish.
+    with closing(db_driver.connect(tmp_path / "pre-owner-again.db")) as restored_again:
+        apply_schema(restored_again)
+        seed(restored_again)
+        retry += timedelta(hours=1)
+        for _ in range(10):
+            outcome = stores.sweep(restored_again, now=retry)
+            if outcome.get("removed"):
+                break
+            assert outcome.get("progress") == 1
+            retry += timedelta(seconds=policy.SWEEP_SECONDS)
+        assert outcome.get("removed") == 1 and not path.exists()
+        assert list((stores.root / store).iterdir()) == []
+        with stores._index(read_only=True) as index:
+            assert tuple(
+                index.execute("SELECT status,orphaned FROM stores").fetchone()
+            ) == ("removed", 1)
+
+
+@pytest.mark.parametrize("surface", ["conversation", "agent"])
+@pytest.mark.parametrize(
+    "control", ["lease", "collision", "reused", "dangling", "unverified"]
+)
+def test_rollback_orphan_negative_controls(floor, tmp_path, surface, control):
+    engine, stores = floor
+    owner = "cv_" + "2" * 32 if surface == "conversation" else "101"
+    harness = "claude" if surface == "conversation" else "codex"
+    ref = "rollback-native"
+    store, path = allocate(stores, harness, ref, surface=surface, owner=owner)
+    if control == "lease":
+        with stores.lease(
+            store,
+            harness=harness,
+            version=VERSIONS[harness],
+            surface=surface,
+            owner_ref=owner,
+            session_ref=ref,
+            now=BIRTH,
+        ):
+            assert stores.sweep(engine, now=NOW)["live_lease"] == 1
+    else:
+        if control == "collision":
+            if surface == "conversation":
+                insert_browser_owner(engine, "cv_" + "3" * 32, ref)
+                reason = "conflicting_conversation_reference"
+            else:
+                insert_agent(engine, 102, ref=ref, state="running")
+                reason = "conflicting_agent_reference"
+        elif control == "reused":
+            if surface == "conversation":
+                insert_browser_owner(engine, owner, "new-reference", birth=NOW)
+                reason = "missing_conversation_provenance"
+            else:
+                # A rolled back AUTOINCREMENT ID may be used for a job rather
+                # than an agent, even when no run_agents row exists.
+                engine.execute(
+                    "INSERT INTO runs(run_id,owner_shell_id,registration_key,kind,label,argv,cwd,state,evidence_path) VALUES(101,1,'reused','job','synthetic','[]','/synthetic','running','/synthetic/evidence')"
+                )
+                engine.commit()
+                reason = "missing_agent_provenance"
+        elif control == "dangling":
+            if surface == "conversation":
+                insert_browser_owner(engine, owner, ref)
+                engine.execute(
+                    "INSERT INTO active_shell_chats(shell_id,chat_id,process_pid,process_start_ticks) VALUES(2,?,999999,12)",
+                    (owner,),
+                )
+                engine.commit()
+                engine.execute("PRAGMA foreign_keys=OFF")
+                engine.execute(
+                    "DELETE FROM conversations WHERE conversation_id=?", (owner,)
+                )
+                engine.commit()
+                reason = "unverified_conversation_reference"
+            else:
+                engine.execute("PRAGMA foreign_keys=OFF")
+                insert_agent(engine, 102, ref=None, parent=101, state="registered")
+                reason = "missing_agent_provenance"
+        else:
+            with stores._index() as index:
+                index.execute("UPDATE stores SET launched=0 WHERE store_id=?", (store,))
+                index.commit()
+            reason = (
+                "missing_conversation_provenance"
+                if surface == "conversation"
+                else "missing_agent_provenance"
+            )
+        assert stores.sweep(engine, now=NOW)[reason] == 1
+    assert path.exists()
+
+
+def test_missing_index_with_store_directories_is_reported(floor):
+    engine, stores = floor
+    assert stores.sweep(engine, now=NOW) == {}
+    store, path = allocate(stores, "codex", "named")
+    # Model a lost index by moving the synthetic DB outside its namespace.
+    stores.index.rename(stores.state.root / "saved-ownership.sqlite")
+    assert stores.sweep(engine, now=NOW)["missing_index_with_stores"] == 1
+    assert (
+        native.legacy_deferrals(engine, stores, now=NOW)["missing_index_with_stores"]
+        == 1
+    )
+    with pytest.raises(native.StoreRefusal, match="missing_index_with_stores"):
+        stores.allocate("codex", VERSIONS["codex"], "terminal", "launch", now=BIRTH)
+    assert path.exists() and (stores.root / store).is_dir()
+
+
+def test_permanent_deferrals_back_off_and_leave_slots_for_fresh_work(floor):
+    engine, stores = floor
+    for i in range(8):
+        allocate(stores, "codex", f"permanent-{i}")
+    with stores._index() as index:
+        index.execute(
+            "UPDATE stores SET version='unknown',deferral='unknown_version',deferral_attempts=1,retry_at=?",
+            ((NOW - timedelta(hours=2)).timestamp(),),
+        )
+        index.commit()
+    _, fresh = allocate(stores, "codex", "fresh-due")
+    counts = stores.sweep(engine, now=NOW, limit=4)
+    assert counts == {"due": 4, "removed": 1, "unknown_version": 3, "deferred": 3}
+    assert not fresh.exists()
+    with stores._index(read_only=True) as index:
+        retried = index.execute(
+            "SELECT retry_at,deferral_attempts FROM stores WHERE deferral_attempts=2"
+        ).fetchall()
+        assert len(retried) == 3
+        assert all(
+            tuple(row) == ((NOW + timedelta(hours=2)).timestamp(), 2) for row in retried
+        )
+    assert native._retry_delay(
+        "unknown_version", {"deferral": "unknown_version", "deferral_attempts": 6}
+    ) == (6, native._MAX_RETRY_SECONDS)
+
+
+def test_instance_range_probes_and_due_lanes_are_indexed_at_scale(floor):
+    engine, stores = floor
+    _, path = allocate(stores, "codex", "named")
+    with stores._index() as index:
+        query = "SELECT 1 FROM stores INDEXED BY stores_instance WHERE instance_id<? LIMIT 1"
+        assert any(
+            "SEARCH" in row[3] and "COVERING INDEX stores_instance" in row[3]
+            for row in index.execute(
+                "EXPLAIN QUERY PLAN " + query, (stores.state.instance_id,)
+            )
+        )
+        lane = index.execute(
+            "EXPLAIN QUERY PLAN " + native._DUE_LANE,
+            (stores.state.instance_id, 0, NOW.timestamp(), BIRTH.timestamp(), 4),
+        ).fetchall()
+        assert any("SEARCH" in row[3] and "stores_owner_due" in row[3] for row in lane)
+        assert not any("TEMP B-TREE" in row[3] for row in lane)
+
+        def steps():
+            count = 0
+
+            def tick():
+                nonlocal count
+                count += 1
+                return 0
+
+            index.set_progress_handler(tick, 1)
+            try:
+                assert not native._foreign_instance(
+                    index, stores.state.instance_id, native._INDEX_VERSION
+                )
+            finally:
+                index.set_progress_handler(None, 0)
+            return count
+
+        base = steps()
+        index.executemany(
+            "INSERT INTO stores(store_id,instance_id,harness,version,surface,owner_ref,allocated_at,created_at,device,inode,status) VALUES(?,?,'codex','0.155.1','terminal','historical',?,?,0,0,'removed')",
+            (
+                (
+                    f"{i:032x}",
+                    stores.state.instance_id,
+                    BIRTH.timestamp(),
+                    BIRTH.timestamp(),
+                )
+                for i in range(50000)
+            ),
+        )
+        index.commit()
+        assert steps() <= base + 20
+        # More foreign due rows than the per-cycle limit cannot starve this
+        # instance, and are preserved even when their retry is overdue.
+        index.executemany(
+            "INSERT INTO stores(store_id,instance_id,harness,version,surface,owner_ref,allocated_at,created_at,device,inode) VALUES(?,?,'codex','0.155.1','terminal','foreign',?,?,0,0)",
+            (
+                (
+                    f"{100000 + i:032x}",
+                    "foreign" if i % 2 else "z-foreign",
+                    BIRTH.timestamp(),
+                    BIRTH.timestamp(),
+                )
+                for i in range(8)
+            ),
+        )
+        index.commit()
+        assert native._foreign_instance(
+            index, stores.state.instance_id, native._INDEX_VERSION
+        )
+    with pytest.raises(native.StoreRefusal, match="foreign_index"):
+        stores.allocate("codex", VERSIONS["codex"], "terminal", "launch", now=BIRTH)
+    counts = stores.sweep(engine, now=NOW, limit=4)
+    assert counts["removed"] == 1 and counts["unowned_store"] == 1
+    assert not path.exists()
+    with stores._index(read_only=True) as index:
+        assert (
+            index.execute(
+                "SELECT COUNT(*) FROM stores WHERE instance_id<>? AND retry_at=0 AND deferral IS NULL",
+                (stores.state.instance_id,),
+            ).fetchone()[0]
+            == 8
+        )
+        assert (
+            index.execute(
+                "SELECT COUNT(*) FROM stores WHERE status='removed'"
+            ).fetchone()[0]
+            == 50001
+        )
+
+
+def test_v2_upgrade_preserves_tombstones_and_dry_run(floor):
+    engine, stores = floor
+    _, path = allocate(stores, "codex", "named")
+    with closing(sqlite3.connect(stores.index)) as con:
+        con.execute("DROP INDEX stores_owner_due")
+        con.execute("DROP INDEX stores_instance")
+        con.execute("ALTER TABLE stores DROP COLUMN orphaned")
+        con.execute("ALTER TABLE stores DROP COLUMN deferral_attempts")
+        con.execute("PRAGMA user_version=2")
+        con.commit()
+        before = con.execute(
+            "SELECT store_id,created_at,retry_at,status FROM stores"
+        ).fetchone()
+    assert stores.sweep(engine, now=NOW, dry_run=True)["ready"] == 1
+    with closing(sqlite3.connect(stores.index)) as con:
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert stores.sweep(engine, now=NOW)["removed"] == 1
+    with stores._index(read_only=True) as index:
+        assert (
+            index.execute("PRAGMA user_version").fetchone()[0] == native._INDEX_VERSION
+        )
+        assert tuple(
+            index.execute(
+                "SELECT store_id,created_at,retry_at,status FROM stores"
+            ).fetchone()
+        ) == (*before[:3], "removed")
+    assert not path.exists()
+
+
+def test_index_lock_contention_is_bounded_and_retryable(floor, monkeypatch):
+    engine, stores = floor
+    _, path = allocate(stores, "codex", "named")
+    monkeypatch.setattr(native, "_INDEX_LOCK_SECONDS", 0.05)
+    with native._directory(stores.root) as holder:
+        native.fcntl.flock(holder, native.fcntl.LOCK_EX)
+        started = time.monotonic()
+        assert stores.sweep(engine, now=NOW)["index_lock_busy"] == 1
+        assert time.monotonic() - started < 1
+        assert native.legacy_deferrals(engine, stores, now=NOW)["index_lock_busy"] == 1
+        assert path.exists()
+    assert stores.sweep(engine, now=NOW)["removed"] == 1
+
+
+def test_engine_expiry_continues_while_native_index_lock_is_held(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    config = repo / ".super-coder" / "instance.json"
+    config.parent.mkdir(parents=True)
+    state_home = tmp_path / "state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+    state = instance_state.resolve(instance_config=config, state_home=state_home)
+    with closing(db_driver.connect(state.database)) as con:
+        apply_schema(con)
+        seed(con)
+    stores = native.NativeStores.for_worker(repo, state.database)
+    assert stores is not None
+    _, path = allocate(stores, "vibe", "named")
+    monkeypatch.setattr(policy, "utcnow", lambda: NOW)
+    monkeypatch.setattr(policy, "SWEEP_SECONDS", 0.02)
+    monkeypatch.setattr(native, "_INDEX_LOCK_SECONDS", 0.05)
+    attempted = threading.Event()
+    original = native._index_lock
+
+    def observed_lock(root):
+        attempted.set()
+        return original(root)
+
+    monkeypatch.setattr(native, "_index_lock", observed_lock)
+    worker = policy.RetentionService(state.database, repo)
+    with native._directory(stores.root) as holder:
+        native.fcntl.flock(holder, native.fcntl.LOCK_EX)
+        worker.start()
+        try:
+            assert attempted.wait(3)
+            with closing(db_driver.connect(state.database)) as con:
+                mid = message(con, "newly due engine message", BIRTH.isoformat())
+                con.commit()
+            for _ in range(150):
+                with closing(db_driver.connect(state.database)) as con:
+                    expired = con.execute(
+                        "SELECT content_expired_at FROM conversation_messages WHERE message_id=?",
+                        (mid,),
+                    ).fetchone()[0]
+                if expired:
+                    break
+                threading.Event().wait(0.02)
+            assert expired and path.exists()
+        finally:
+            worker.stop()
+            native.fcntl.flock(holder, native.fcntl.LOCK_UN)
+            worker.join(timeout=3)
+    assert not worker.is_alive()
+
+
+def test_ledger_budget_starts_after_writer_contention(floor, monkeypatch):
+    engine, stores = floor
+    _, path = allocate(stores, "codex", "named")
+    db_path = engine.execute("PRAGMA database_list").fetchone()[2]
+    attempting = threading.Event()
+    original_transaction = db_driver.write_transaction
+    original_fence = stores._fence
+
+    @contextmanager
+    def observed_transaction(con, operation, **kwargs):
+        if operation == "native.retention":
+            attempting.set()
+        with original_transaction(con, operation, **kwargs) as result:
+            yield result
+
+    def costly_fence(con, row, **kwargs):
+        # Enough VM instructions to distinguish an already exhausted query
+        # budget from a fresh one, but comfortably inside the fresh budget.
+        assert (
+            con.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500) SELECT SUM(i) FROM n"
+            ).fetchone()[0]
+            == 125250
+        )
+        return original_fence(con, row, **kwargs)
+
+    monkeypatch.setattr(native, "_LEDGER_QUERY_SECONDS", 0.1)
+    monkeypatch.setattr(db_driver, "write_transaction", observed_transaction)
+    monkeypatch.setattr(stores, "_fence", costly_fence)
+
+    def run_sweep():
+        with closing(db_driver.connect(db_path)) as con:
+            return stores.sweep(con, now=NOW)
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        closing(db_driver.connect(db_path)) as writer,
+    ):
+        writer.execute("BEGIN IMMEDIATE")
+        future = pool.submit(run_sweep)
+        try:
+            assert attempting.wait(3)
+            threading.Event().wait(0.2)
+        finally:
+            writer.rollback()
+        assert future.result(timeout=3)["removed"] == 1
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("surface", ["conversation", "agent"])
+def test_reused_owner_with_same_native_reference_and_new_birth_is_protected(
+    floor, surface
+):
+    engine, stores = floor
+    ref = "reused-reference"
+    owner = "cv_" + "2" * 32 if surface == "conversation" else "101"
+    harness = "claude" if surface == "conversation" else "codex"
+    _, path = allocate(stores, harness, ref, surface=surface, owner=owner)
+    if surface == "conversation":
+        insert_browser_owner(engine, owner, ref, birth=NOW)
+        reason = "reused_conversation_owner"
+    else:
+        insert_agent(engine, int(owner), ref=ref, birth=NOW)
+        reason = "reused_agent_owner"
+    assert stores.sweep(engine, now=NOW)[reason] == 1
+    assert path.exists()
