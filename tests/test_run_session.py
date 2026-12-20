@@ -12,7 +12,7 @@ import tempfile
 import threading
 import unittest
 import venv
-from contextlib import contextmanager, nullcontext, redirect_stderr
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -22,6 +22,133 @@ sys.path.insert(0, str(SCRIPTS))
 
 import db_driver  # noqa: E402
 import run  # noqa: E402
+
+
+def _run_vibe_terminal_fixture(root: Path) -> None:
+    """Use main's real launch/exec path with a private synthetic boot ledger."""
+    shell = {"shell_id": 1, "display_name": "Synthetic", "shortname": "DEV1",
+             "flavor": "dev", "api_key": "synthetic-shell-key"}
+    con = mock.Mock()
+    con.execute.return_value.fetchone.return_value = shell
+    analytics = SimpleNamespace(sweep=lambda **_: {"inserted": 0, "updated": 0})
+    with ExitStack() as stack:
+        stack.enter_context(mock.patch.dict(sys.modules, {"analytics": analytics}))
+        for owner, name, value in (
+            (run, "REPO_ROOT", root),
+            (run.install, "is_source_repo", mock.Mock(return_value=True)),
+            (run.subprocess, "run", mock.Mock(return_value=SimpleNamespace(returncode=0))),
+            (run.callable_floor, "require_callable_floor", mock.Mock()),
+            (run.global_pointer, "reconcile", mock.Mock()),
+            (run, "open_db", mock.Mock(return_value=con)),
+            (run.seed_skills, "sync_engine_skills", mock.Mock(return_value=[])),
+            (run, "authenticate", mock.Mock(return_value={"user_id": 1})),
+            (run, "flavor_defaults", mock.Mock(return_value={"dev": {
+                "default_harness": "vibe", "models": {}, "efforts": {}}})),
+            (run, "list_shells", mock.Mock(return_value=[shell])),
+            (run, "pick_shell", mock.Mock(return_value=shell)),
+            (run, "browser_conversation_active", mock.Mock(return_value=False)),
+            (run, "confirm_live", mock.Mock(return_value=True)),
+            (run, "ensure_harness_path", mock.Mock()),
+            (run.harness_cli, "native_login_notice", mock.Mock(return_value=None)),
+            (run, "open_session", mock.Mock(return_value=("synthetic", 1))),
+            (run.ports_mod, "resolve", mock.Mock(return_value={})),
+            (run, "shell_work_dir", mock.Mock(return_value=root)),
+            (run, "main_checkout_note", mock.Mock(return_value=None)),
+            (run, "declared_work_repo_note", mock.Mock(return_value=None)),
+            (run, "compose_boot", mock.Mock(return_value="Synthetic boot\n")),
+            (run, "collect_dev_tools", mock.Mock(return_value=[])),
+            (run.run_seat, "launch_seats", mock.Mock(return_value=["tui"])),
+            (run, "render_harness_skills", mock.Mock(return_value={
+                "written": [], "deleted": [], "skipped": [], "dirs": []})),
+            (run, "resolve_opencode_plugins", mock.Mock()),
+            (run, "set_terminal_tab_title", mock.Mock()),
+            (run.agent_scratch, "environment", mock.Mock(return_value={})),
+            (run, "_shell_path", mock.Mock(side_effect=lambda _, inherited: inherited)),
+        ):
+            stack.enter_context(mock.patch.object(owner, name, value))
+        sys.argv = ["run.py", "DEV1", "--harness", "vibe"]
+        run.main()
+
+
+class VibeTerminalCoverageTest(unittest.TestCase):
+    def test_shared_terminal_exec_preserves_native_settings_and_usage(self):
+        cases = ((False, True, False), (True, True, False), (True, False, False),
+                 (False, True, True))
+        for sandbox, enabled, alternate in cases:
+            with self.subTest(sandbox=sandbox, enabled=enabled, alternate=alternate), \
+                    tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                home = root / "home"
+                vibe_home = home / ".vibe"
+                vibe_home.mkdir(parents=True)
+                sentinel = vibe_home / ".env"
+                sentinel.write_text("SYNTHETIC_KEY=sentinel\n")
+                config = vibe_home / "config.toml"
+                config.write_text('[session_logging]\nsession_prefix = "custom"\n')
+                stub = root / "vibe"
+                stub.write_text(f"#!{sys.executable}\n" + '''
+import json, os, signal, sys
+from pathlib import Path
+home = Path(os.environ["VIBE_HOME"])
+assert (home / ".env").read_text() == "SYNTHETIC_KEY=sentinel\\n"
+assert os.environ["MISTRAL_API_KEY"] == "synthetic-api-key"
+assert os.environ["VIBE_ACTIVE_MODEL"] == "synthetic-model"
+assert os.environ["VIBE_SESSION_LOGGING__SESSION_PREFIX"] == "custom"
+assert os.environ["SC_SEAT"] == "tui"
+assert sys.argv[1:] == (["--trust", "--agent", "auto-approve"] if os.environ.get("SC_SANDBOX") else ["--trust"])
+(home / "vibehistory").write_text("synthetic prompt\\n")
+if os.environ["VIBE_SESSION_LOGGING__ENABLED"] == "true":
+    path = Path(os.environ["VIBE_SESSION_LOGGING__SAVE_DIR"]) / "custom_20261220_000000_ref" / "meta.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({
+        "session_id": "synthetic-ref", "start_time": "2026-12-20T00:00:00Z",
+        "environment": {"working_directory": str(Path.cwd())},
+        "stats": {"session_prompt_tokens": 12, "session_completion_tokens": 3},
+        "config": {"active_model": "synthetic-model"},
+    }))
+if os.environ.get("STUB_ABRUPT_EXIT"):
+    os.kill(os.getpid(), signal.SIGKILL)
+sys.exit(23)
+''')
+                stub.chmod(0o700)
+                default_dir = vibe_home / "logs/session"
+                save_dir = root / "custom-sessions" if alternate else default_dir
+                env = {
+                    "HOME": str(home), "VIBE_HOME": str(vibe_home),
+                    "PATH": f"{root}{os.pathsep}{os.defpath}", "SC_NO_AUTOPRUNE": "1",
+                    "VIBE_SESSION_LOGGING__SAVE_DIR": str(save_dir),
+                    "VIBE_SESSION_LOGGING__SESSION_PREFIX": "custom",
+                    "VIBE_SESSION_LOGGING__ENABLED": str(enabled).lower(),
+                    "MISTRAL_API_KEY": "synthetic-api-key", "VIBE_ACTIVE_MODEL": "synthetic-model",
+                    "PYTHONPATH": str(Path(__file__).parent), "PYTHONDONTWRITEBYTECODE": "1",
+                }
+                if sandbox:
+                    env["SC_SANDBOX"] = "1"
+                if alternate:
+                    env["STUB_ABRUPT_EXIT"] = "1"
+                result = subprocess.run(
+                    [sys.executable, "-c", (
+                        "from test_run_session import _run_vibe_terminal_fixture; "
+                        "from pathlib import Path; _run_vibe_terminal_fixture(Path.cwd())"
+                    )],
+                    cwd=root, env=env, capture_output=True, text=True, timeout=15, check=False,
+                )
+                self.assertEqual(result.returncode, -9 if alternate else 23, result.stderr)
+                self.assertIn(
+                    "Vibe native history uses shared storage; automatic 30-day native expiry unavailable",
+                    result.stderr,
+                )
+                self.assertNotIn("synthetic-api-key", result.stderr)
+                self.assertEqual(sentinel.read_text(), "SYNTHETIC_KEY=sentinel\n")
+                self.assertEqual(config.read_text(), '[session_logging]\nsession_prefix = "custom"\n')
+                self.assertEqual((vibe_home / "vibehistory").read_text(), "synthetic prompt\n")
+                from token_parsers import vibe
+                self.assertEqual(save_dir.exists(), enabled)
+                with mock.patch.object(vibe, "DATA_DIR", default_dir):
+                    rows = vibe.sweep(root, lambda _: None, lambda _: None)
+                self.assertEqual(len(rows), int(enabled and not alternate))
+                if rows:
+                    self.assertEqual((rows[0]["input_tokens"], rows[0]["output_tokens"]), (12, 3))
 
 
 SCHEMA = """

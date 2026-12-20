@@ -37,7 +37,7 @@ SHARED_REASONS = {
     "codex": "config_auth_rollouts_and_indexes_coupled",
     "kimi": "config_auth_and_session_home_coupled",
     "opencode": "database_contains_auth_and_session_state",
-    "vibe": "session_route_requires_owner_and_telemetry_integration",
+    "vibe": "native_history_and_credentials_not_separable",
 }
 
 
@@ -193,6 +193,8 @@ def _shared_locations(harness: str, env: Mapping[str, str], cwd: Path):
     return root, (
         str(_absolute(save_dir, home, cwd)) if save_dir else "logs/session",
         "logs/vibe.log",
+        "vibehistory",
+        "plans",
     )
 
 
@@ -764,8 +766,10 @@ def vibe_session_route(
 ) -> dict[str, str]:
     """Vibe 2.22 session logging location override, for a verified Vibe owner.
 
-    The caller must establish the effective logging settings and telemetry
-    handoff before opting in. The terminal owner is outside the job scope.
+    This projects only the session logging table. The caller must establish
+    all other native content paths, credential exclusion, effective settings,
+    writer lifetime and telemetry before opting in. No production terminal
+    owner has that capability for 2.22.0.
     """
     # This version's session_logging is a replace-merge table. Carry the
     # owner's effective non-path settings through the environment layer too.

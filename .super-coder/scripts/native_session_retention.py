@@ -53,7 +53,11 @@ _INDEX_EMPTY = re.compile(r"\.ownership-empty-[0-9a-f]{32}\.sqlite")
 _SQLITE_SIDECARS = ("-journal", "-wal", "-shm")
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _MAX_ENTRIES = 4096
-_LAYOUT_PROOF_BUILDS = {"claude": {"2.1.383"}, "codex": {"0.178.0"}}
+_LAYOUT_PROOF_BUILDS = {
+    "claude": {"2.1.383"},
+    "codex": {"0.178.0"},
+    "vibe": {"2.22.0"},
+}
 _HEADER_BYTES = 1024 * 1024
 _PLATFORM = sys.platform
 _MAX_DEPTH = 32
@@ -354,6 +358,7 @@ def _native_layout(harness: str, ref: str, rel: Path) -> None:
         valid = (
             len(parts) == 4
             and parts[:2] == ("logs", "session")
+            and parts[2] != ".last_session"
             and parts[-1] == "meta.json"
         )
     else:  # OpenCode private XDG_DATA_HOME, one family in its own database.
@@ -520,7 +525,9 @@ def _metadata(
                                 return meta.get("id", parts[-2]), _timestamp(
                                     meta.get("createdAt"), milliseconds=True
                                 )
-                            return meta.get("session_id", parts[-2]), _timestamp(
+                            # The Vibe directory contains only a shortened ID.
+                            # A missing full ID is never evidence of ownership.
+                            return meta.get("session_id"), _timestamp(
                                 meta.get("start_time")
                             )
             except (ValueError, UnicodeError, RecursionError):
@@ -552,6 +559,7 @@ def _primary_candidate(harness: str, parts: tuple[str, ...]) -> bool:
         return (
             len(parts) == 4
             and parts[:2] == ("logs", "session")
+            and parts[2] != ".last_session"
             and parts[-1] == "meta.json"
         )
     return parts == ("opencode", "opencode.db")
@@ -563,18 +571,31 @@ def _recovery_artifact(lease: Lease, harness: str, *, ref=None, version=None):
     No cwd inference or unbounded list of entries. A successful search for an
     empty failed launch also proves there are no files to recover.
     """
+    # Vibe can switch to another session within one TUI invocation. The
+    # single-family index cannot authorize a subset of a multi-root store.
+    if harness == "vibe":
+        ref = None
     found = None
     has_files = False
+    vibe_roots = 0
     mount = _mount(lease.fd)
 
     def visit(fd, prefix):
-        nonlocal found, has_files
+        nonlocal found, has_files, vibe_roots
         if len(prefix) > _MAX_DEPTH:
             raise StoreRefusal("store_too_large")
         with os.scandir(fd) as entries:
             for entry in entries:
                 parts = (*prefix, entry.name)
                 if entry.is_dir(follow_symlinks=False):
+                    if (
+                        harness == "vibe"
+                        and prefix == ("logs", "session")
+                        and entry.name != ".last_session"
+                    ):
+                        vibe_roots += 1
+                        if vibe_roots > 1:
+                            raise StoreRefusal("ambiguous_unbound_family")
                     child = os.open(entry.name, _DIR, dir_fd=fd)
                     try:
                         if _mount(child) != mount:
@@ -1429,7 +1450,10 @@ class NativeStores:
             raise StoreRefusal("missing_native_reference")
         ref, birth = _metadata(lease, path, harness, binding.version)
         relative = _native_path(lease, harness, ref, path)
-        if ref != binding.session_ref or birth != binding.created_at:
+        if (
+            ref != binding.session_ref or birth != binding.created_at
+            or (harness == "vibe" and relative != binding.native_path)
+        ):
             raise StoreRefusal("session_identity_mismatch")
         if harness == "opencode":
             _opencode_family(lease, ref)
@@ -1565,9 +1589,11 @@ class NativeStores:
             ):
                 raise StoreRefusal("invalid_creation_evidence")
             relative = _native_path(lease, row["harness"], session_ref, native_path)
-            if row["version"] in _LAYOUT_PROOF_BUILDS.get(row["harness"], ()) or (
-                row["harness"] == "vibe" and Path(relative).parts[-2] != session_ref
-            ):
+            if row["harness"] == "vibe":
+                _walk(lease.fd, _mount(lease.fd), [_MAX_ENTRIES], 0, remove=False)
+                if _recovery_artifact(lease, "vibe") != native_path:
+                    raise StoreRefusal("session_identity_mismatch")
+            if row["version"] in _LAYOUT_PROOF_BUILDS.get(row["harness"], ()):
                 actual_ref, birth = _metadata(
                     lease, native_path, row["harness"], row["version"]
                 )
@@ -1829,7 +1855,17 @@ class NativeStores:
             # validate each remaining entry again before unlinking it.
             mount = _mount(lease.fd)
             if row["status"] == "owned":
-                _walk(lease.fd, mount, [_MAX_ENTRIES], 0, remove=False)
+                if row["harness"] == "vibe" and row["session_ref"]:
+                    self.verify_binding(
+                        lease,
+                        Binding(
+                            row["store_id"], row["version"], row["session_ref"],
+                            row["native_path"], row["created_at"], row["status"],
+                        ),
+                        "vibe",
+                    )
+                else:
+                    _walk(lease.fd, mount, [_MAX_ENTRIES], 0, remove=False)
             if not row["session_ref"] and not dict(row).get("recovered", 0):
                 row = self._recover(index, row, lease, now=now, dry_run=dry_run)
             try:
