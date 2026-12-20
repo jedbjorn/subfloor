@@ -1701,7 +1701,17 @@ def register_synthetic_run(
             },
         )
     else:
-        payload.update(cwd=str(cwd or store.worktrees.parent), inbox_only=True)
+        payload.update(cwd=str(cwd or store.worktrees.parent))
+        if kind == "devkit":
+            payload.update(argv=argv or ["./sc", "test"], foreground=True)
+        elif kind == "probe":
+            payload.update(
+                argv=argv or ["sc", "job", "watch", "timer", "--after", "60"],
+                inbox_only=True,
+                timeout_seconds=60,
+            )
+        else:
+            payload.update(inbox_only=True)
     result = store.register(1, payload)
     if ref is not None:
         store.facts(result["run_id"], 1, {"session_ref": ref})
@@ -1709,15 +1719,17 @@ def register_synthetic_run(
 
 
 @pytest.fixture
-def reissued_agent(floor, tmp_path, monkeypatch):
+def reissued_agent(floor, tmp_path, monkeypatch, request):
     engine, stores = floor
     source = runs.RunStore(engine, tmp_path / "source" / ".super-coder")
     # The fixture has no processes. Registration must not probe the host.
-    monkeypatch.setattr(source, "_agents_without_a_process", lambda: frozenset())
+    monkeypatch.setattr(source, "_runs_without_a_process", lambda kind: frozenset())
     assert register_synthetic_run(source, "before-rollback") == 1
     with closing(db_driver.connect(tmp_path / "rolled-back.db")) as restored:
         engine.backup(restored)
-        birth = datetime.now(UTC).replace(microsecond=0) - timedelta(days=31)
+        birth = datetime.now(UTC).replace(microsecond=0) - timedelta(
+            days=getattr(request, "param", 31)
+        )
         ref = "old-private-native-session"
         old_id = register_synthetic_run(source, "original", kind="agent", ref=ref)
         assert old_id == 2
@@ -1732,7 +1744,7 @@ def reissued_agent(floor, tmp_path, monkeypatch):
         )
         replacement = runs.RunStore(restored, tmp_path / "restored" / ".super-coder")
         monkeypatch.setattr(
-            replacement, "_agents_without_a_process", lambda: frozenset()
+            replacement, "_runs_without_a_process", lambda kind: frozenset()
         )
         assert (
             restored.execute(
@@ -1753,18 +1765,24 @@ def run_identity_rows(engine):
     }
 
 
-@pytest.mark.parametrize("kind", ["job", "agent"])
+@pytest.mark.parametrize("kind", ["job", "agent", "devkit", "probe"])
+@pytest.mark.parametrize("reissued_agent", [32, 61], indirect=True)
 def test_reissued_agent_id_expires_only_old_bound_store(
     reissued_agent, kind, monkeypatch
 ):
     restored, replacement, stores, store_id, path, birth, _ = reissued_agent
     new_ref = "replacement-native-session" if kind == "agent" else None
     assert register_synthetic_run(replacement, "reissued", kind=kind, ref=new_ref) == 2
+    assert tuple(
+        restored.execute(
+            "SELECT kind,foreground,inbox_only FROM runs WHERE run_id=2"
+        ).fetchone()
+    ) == (kind, int(kind == "devkit"), int(kind in {"job", "probe"}))
     new_birth = datetime.fromisoformat(
         restored.execute("SELECT created_at FROM runs WHERE run_id=2").fetchone()[0]
     ).replace(tzinfo=UTC)
     assert new_birth > birth + timedelta(seconds=1)
-    # A running unrelated job/agent remains untouched; the actual native
+    # A running unrelated replacement remains untouched; the actual native
     # store of the replacement agent is separate and stays resumable.
     replacement_path = None
     with ExitStack() as stack:
@@ -1788,6 +1806,7 @@ def test_reissued_agent_id_expires_only_old_bound_store(
             replacement_path = replacement.worktrees.parent / "unrelated-job-output"
             replacement_path.parent.mkdir(parents=True, exist_ok=True)
             replacement_path.write_text("replacement data")
+        replacement_contents = replacement_path.read_bytes()
         restored.execute("UPDATE runs SET state='running' WHERE run_id=2")
         restored.commit()
         before = run_identity_rows(restored)
@@ -1810,32 +1829,41 @@ def test_reissued_agent_id_expires_only_old_bound_store(
                 break
             assert result.get("progress") == 1
         assert result.get("removed") == 1 and not path.exists()
-        assert replacement_path.exists()
+        assert replacement_path.read_bytes() == replacement_contents
         assert run_identity_rows(restored) == before
         assert list((stores.root / store_id).iterdir()) == []
 
 
 @pytest.mark.parametrize(
-    "control",
+    ("kind", "control"),
     [
-        "same-ref",
-        "pending-ref",
-        "too-close",
-        "malformed-date",
-        "future-date",
-        "argv-old-ref",
-        "argv-store-id",
-        "malformed-argv",
-        "escaped-argv",
-        "cwd-store-id",
-        "job-child",
-        "dangling-turn",
-        "linked-turn",
+        ("agent", "same-ref"),
+        ("agent", "pending-ref"),
+        *(
+            (kind, control)
+            for kind in ("job", "devkit", "probe")
+            for control in (
+                "too-close",
+                "malformed-date",
+                "future-date",
+                "argv-old-ref",
+                "argv-store-id",
+                "malformed-argv",
+                "escaped-argv",
+                "cwd-store-id",
+                "job-child",
+                "agent-facts",
+                "dangling-turn",
+                "linked-turn",
+                "old-lease",
+            )
+        ),
     ],
 )
-def test_reissued_agent_id_ambiguous_replacement_is_protected(reissued_agent, control):
+def test_reissued_agent_id_ambiguous_replacement_is_protected(
+    reissued_agent, kind, control
+):
     restored, replacement, stores, store_id, path, birth, ref = reissued_agent
-    kind = "agent" if control in {"same-ref", "pending-ref"} else "job"
     new_ref = ref if control == "same-ref" else None
     argv = (
         ["printf", ref]
@@ -1854,8 +1882,8 @@ def test_reissued_agent_id_ambiguous_replacement_is_protected(reissued_agent, co
         )
         restored.execute(
             "INSERT INTO runs(run_id,owner_shell_id,registration_key,kind,label,argv,cwd,evidence_path) "
-            "VALUES(2,1,'reissued','job','synthetic',?,'/synthetic','/synthetic/log')",
-            (value,),
+            "VALUES(2,1,'reissued',?,'synthetic',?,'/synthetic','/synthetic/log')",
+            (kind, value),
         )
     else:
         assert (
@@ -1878,6 +1906,12 @@ def test_reissued_agent_id_ambiguous_replacement_is_protected(reissued_agent, co
         restored.execute("UPDATE runs SET created_at=? WHERE run_id=2", (date,))
     elif control == "job-child":
         insert_agent(restored, 3, ref="unrelated", parent=2, birth=datetime.now(UTC))
+    elif control == "agent-facts":
+        restored.execute(
+            "INSERT INTO run_agents(run_id,harness,requested_model,worktree,base_commit,session_ref) "
+            "VALUES(2,'codex','synthetic','/synthetic',?,'different')",
+            ("a" * 40,),
+        )
     elif control == "dangling-turn":
         restored.execute("PRAGMA foreign_keys=OFF")
         restored.execute("UPDATE runs SET turn_run_id=999999 WHERE run_id=2")
@@ -1899,8 +1933,47 @@ def test_reissued_agent_id_ambiguous_replacement_is_protected(reissued_agent, co
     restored.commit()
     before = run_identity_rows(restored)
     later = datetime.now(UTC) + timedelta(seconds=2)
-    result = stores.sweep(restored, now=later)
+    with ExitStack() as stack:
+        if control == "old-lease":
+            stack.enter_context(
+                stores.lease(
+                    store_id,
+                    harness="codex",
+                    version=VERSIONS["codex"],
+                    surface="agent",
+                    owner_ref="2",
+                    session_ref=ref,
+                    now=birth,
+                )
+            )
+        result = stores.sweep(restored, now=later)
     assert result["deferred"] == 1 and result.get("removed", 0) == 0
+    if control == "old-lease":
+        assert result["live_lease"] == 1
+    assert path.exists() and run_identity_rows(restored) == before
+
+
+@pytest.mark.parametrize("kind", ["native", "unknown"])
+def test_reissued_agent_id_unsupported_replacement_is_protected(reissued_agent, kind):
+    restored, _, stores, _, path, _, _ = reissued_agent
+    # Native is a legacy ledger kind. An unknown value models a malformed
+    # restored ledger, which cannot be registered through the current API.
+    if kind == "unknown":
+        restored.execute("PRAGMA ignore_check_constraints=ON")
+    restored.execute(
+        "INSERT INTO runs(run_id,owner_shell_id,registration_key,kind,label,argv,cwd,evidence_path) "
+        "VALUES(2,1,'reissued',?,'synthetic','[\"printf\"]','/synthetic','/synthetic/log')",
+        (kind,),
+    )
+    restored.commit()
+    restored.execute("PRAGMA ignore_check_constraints=OFF")
+    before = run_identity_rows(restored)
+    assert (
+        stores.sweep(restored, now=datetime.now(UTC) + timedelta(seconds=2))[
+            "missing_agent_provenance"
+        ]
+        == 1
+    )
     assert path.exists() and run_identity_rows(restored) == before
 
 

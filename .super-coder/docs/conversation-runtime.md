@@ -904,9 +904,10 @@ engine writer transaction still checks current, historical, retired and
 dangling native references and live/lingering owner links. An agent run ID can
 be reissued after rollback. Its old explicitly bound store may expire if the
 replacement has a verified registration timestamp more than one second after
-both the old allocation and native birth, and is a distinct job without agent
-facts or children, or an agent with a distinct native reference and verified
-later continuations of that same reference. The fence rejects explicit links
+both the old allocation and native birth, and is a distinct job, devkit or
+probe run without agent facts or children, or an agent with a distinct native
+reference and verified later continuations of that same reference. Legacy
+native and unknown run kinds defer removal. The fence rejects explicit links
 to the old store or reference in commands, paths or linked chat turns.
 An unrelated replacement can remain active under its own identity and lease;
 the orphan cleanup changes only the old store. Same-reference reuse, pending
