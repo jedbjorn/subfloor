@@ -13,7 +13,8 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
 from typing import Any
 
@@ -339,6 +340,29 @@ class _SessionSnapshot:
         ).fetchone() is not None
 
 
+@dataclass
+class _RunEvidence:
+    end_turn_step: bool = False
+    completed: bool = False
+    cancelled: bool = False
+    compaction_outcome: str | None = None
+    usage: dict[str, int | float] = dataclass_field(default_factory=dict)
+    last_usage_time: int | None = None
+    events: list[NormalizedEvent] = dataclass_field(default_factory=list)
+    event_error: Exception | None = None
+    usage_error: Exception | None = None
+
+    def output_events(self) -> list[NormalizedEvent]:
+        if self.event_error is not None:
+            raise self.event_error
+        return self.events
+
+    def total_usage(self) -> dict[str, int | float]:
+        if self.usage_error is not None:
+            raise self.usage_error
+        return self.usage
+
+
 class KimiAdapter(ConversationAdapter):
     harness = "kimi"
     # Gate passed live on Kimi Code 2.5.3 (spec #275 AC9a): ``/compact`` over
@@ -565,7 +589,14 @@ class KimiAdapter(ConversationAdapter):
                     stream.seek(start_offset)
                     if preceding != b"\n":
                         # The preceding record began before the boundary.
-                        stream.readline()
+                        # Discard its suffix in bounded chunks even if it is
+                        # a large tool result or only partially written.
+                        while True:
+                            suffix = stream.readline(65536)
+                            if suffix.endswith(b"\n"):
+                                break
+                            if len(suffix) < 65536:
+                                return
                 while True:
                     offset = stream.tell()
                     line = stream.readline()
@@ -577,20 +608,16 @@ class KimiAdapter(ConversationAdapter):
                         raw = json.loads(line)
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         continue
+                    del line
                     if isinstance(raw, dict):
                         yield offset, raw
+                    del raw
         except OSError as exc:
             raise AdapterError(
                 "HARNESS_SESSION_INSPECTION_FAILED",
                 f"cannot read Kimi main wire: {wire}",
                 retryable=True,
             ) from exc
-
-    @classmethod
-    def _wire_records(
-        cls, wire: Path, *, start_offset: int = 0,
-    ) -> list[tuple[int, Mapping[str, Any]]]:
-        return list(cls._iter_wire_records(wire, start_offset=start_offset))
 
     @staticmethod
     def _prompt_text(raw: Mapping[str, Any]) -> str | None:
@@ -686,10 +713,13 @@ class KimiAdapter(ConversationAdapter):
                 if size == last_size:
                     continue
                 last_size = size
-                records = self._run_slice(turn)
+                # Revalidate the exact run when its wire changes. A cached
+                # prefix could hide truncation or a rewrite before an append.
+                # The streaming slice stops at the next run boundary.
+                evidence = self._read_run_evidence(turn)
             except (AdapterError, OSError):
                 continue
-            if not self._completion_proven(records):
+            if not evidence.completed:
                 continue
             # Give final stdout metadata already in flight (especially the
             # resume hint) a bounded window to reach the validator.
@@ -1045,14 +1075,12 @@ class KimiAdapter(ConversationAdapter):
         process = getattr(client, "process", None)
         while True:
             try:
-                records = self._wire_records(wire, start_offset=start_offset)
+                begins: list[tuple[Any, int]] = []
+                for offset, raw in self._iter_wire_records(wire, start_offset=start_offset):
+                    if len(begins) < 2 and raw.get("type") == COMPACT_BEGIN:
+                        begins.append((raw.get("time"), offset))
             except AdapterError:
-                records = []
-            begins = [
-                (raw.get("time"), offset)
-                for offset, raw in records
-                if raw.get("type") == COMPACT_BEGIN
-            ]
+                begins = []
             if len(begins) > 1:
                 raise AdapterError(
                     "HARNESS_SESSION_DISCOVERY_FAILED",
@@ -1292,7 +1320,7 @@ class KimiAdapter(ConversationAdapter):
                 )
         turn.metadata.update(restored)
 
-    def _run_slice(self, turn: NativeTurn) -> list[Mapping[str, Any]]:
+    def _run_slice(self, turn: NativeTurn) -> Iterator[Mapping[str, Any]]:
         prompt_time, prompt_offset = self._run_coordinates(turn)
         wire_value = turn.metadata.get("wire_path")
         if not isinstance(wire_value, str):
@@ -1300,62 +1328,53 @@ class KimiAdapter(ConversationAdapter):
                 "HARNESS_SESSION_INSPECTION_FAILED",
                 "Kimi turn has no persisted main-wire path",
             )
-        records = self._wire_records(
-            Path(wire_value),
-            start_offset=prompt_offset,
-        )
-        if not records:
-            raise AdapterError(
-                "HARNESS_SESSION_INSPECTION_FAILED",
-                "Kimi run prompt is missing from the main wire",
-            )
         compaction = bool(turn.metadata.get("compaction"))
         marker = COMPACT_BEGIN if compaction else "turn.prompt"
-        first_offset, first = records[0]
-        if (
-            first_offset != prompt_offset
-            or first.get("type") != marker
-            or first.get("time") != prompt_time
-        ):
-            raise AdapterError(
-                "HARNESS_SESSION_INSPECTION_FAILED",
-                "Kimi run boundary does not identify its prompt marker",
-            )
-        run: list[Mapping[str, Any]] = []
-        for _offset, raw in records:
-            native_type = raw.get("type")
-            if run and (
-                native_type == "turn.prompt"
-                or (compaction and native_type == COMPACT_BEGIN)
+        with closing(self._iter_wire_records(
+            Path(wire_value), start_offset=prompt_offset,
+        )) as records:
+            boundary = next(records, None)
+            if boundary is None:
+                raise AdapterError(
+                    "HARNESS_SESSION_INSPECTION_FAILED",
+                    "Kimi run prompt is missing from the main wire",
+                )
+            first_offset, first = boundary
+            if (
+                first_offset != prompt_offset
+                or first.get("type") != marker
+                or first.get("time") != prompt_time
             ):
-                break
-            run.append(raw)
-            if compaction and native_type in (COMPACT_COMPLETE, COMPACT_CANCEL):
-                break
-        return run
+                raise AdapterError(
+                    "HARNESS_SESSION_INSPECTION_FAILED",
+                    "Kimi run boundary does not identify its prompt marker",
+                )
+            yield first
+            del boundary, first
+            for _offset, raw in records:
+                native_type = raw.get("type")
+                if native_type == "turn.prompt" or (compaction and native_type == COMPACT_BEGIN):
+                    break
+                yield raw
+                if compaction and native_type in (COMPACT_COMPLETE, COMPACT_CANCEL):
+                    break
 
     def turn_prompt(self, turn: NativeTurn) -> str | None:
         """The prompt text the main wire recorded for this exact turn."""
-        return self._prompt_text(self._run_slice(turn)[0])
+        with closing(self._run_slice(turn)) as records:
+            return self._prompt_text(next(records))
 
     @staticmethod
-    def _usage(records: list[Mapping[str, Any]]) -> dict[str, int | float]:
+    def _usage(raw: Mapping[str, Any], *, turn_only: bool = True) -> dict[str, int | float]:
         totals: dict[str, int | float] = {}
-        for raw in records:
-            if (
-                raw.get("type") != "usage.record"
-                or raw.get("usageScope") != "turn"
-            ):
-                continue
-            usage = raw.get("usage")
-            if not isinstance(usage, dict):
-                continue
+        if raw.get("type") != "usage.record" or (turn_only and raw.get("usageScope") != "turn"):
+            return totals
+        usage = raw.get("usage")
+        if isinstance(usage, dict):
             for native, normalized in USAGE_KEYS.items():
                 value = usage.get(native)
-                if isinstance(value, (int, float)) and not isinstance(
-                    value, bool
-                ):
-                    totals[normalized] = totals.get(normalized, 0) + value
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    totals[normalized] = value
         return totals
 
     @staticmethod
@@ -1408,7 +1427,7 @@ class KimiAdapter(ConversationAdapter):
         read after the run ends, so ``created_at`` is ingest time:
         ``requested_at`` carries the record's own ``time`` (epoch ms).
         """
-        tokens = cls._usage([raw])
+        tokens = cls._usage(raw)
         if not tokens:
             return None
         usage = raw.get("usage")
@@ -1460,51 +1479,9 @@ class KimiAdapter(ConversationAdapter):
             ),
         )
 
-    @classmethod
-    def _wire_events(
-        cls,
-        records: list[Mapping[str, Any]],
-        windows: Mapping[str, int],
-        session_ref: str,
-    ) -> list[NormalizedEvent]:
-        """The meter readings and compactions of one turn, in wire order.
-
-        Session-scoped usage records (a compaction's own request among them)
-        are not requests of the chat and give no reading.
-        """
-        events: list[NormalizedEvent] = []
-        source: Any = None
-        for raw in records:
-            native_type = raw.get("type")
-            if native_type == COMPACT_BEGIN:
-                source = raw.get("source")
-            elif native_type == COMPACT_APPLY:
-                events.append(cls._compaction_marker(raw, source, session_ref))
-            elif (
-                native_type == "usage.record"
-                and raw.get("usageScope") == "turn"
-            ):
-                reading = cls._request_reading(raw, windows)
-                if reading is not None:
-                    events.append(reading)
-        return events
-
     @staticmethod
-    def _compaction_outcome(
-        records: list[Mapping[str, Any]],
-    ) -> str | None:
-        """``completed``, ``cancelled``, or None while it is still running."""
-        for raw in records:
-            if raw.get("type") == COMPACT_COMPLETE:
-                return "completed"
-            if raw.get("type") == COMPACT_CANCEL:
-                return "cancelled"
-        return None
-
-    @classmethod
     def _compaction_cost(
-        cls,
-        records: list[Mapping[str, Any]],
+        evidence: _RunEvidence,
         session_ref: str,
     ) -> NormalizedEvent | None:
         """The tokens the compaction's own request spent (any usage scope:
@@ -1513,65 +1490,94 @@ class KimiAdapter(ConversationAdapter):
         ``usage_ref`` names the record, so the store keeps one copy when a
         recovered run replays a cost its live stream already recorded.
         """
-        totals: dict[str, int | float] = {}
-        last_time: int | None = None
-        for raw in records:
-            if raw.get("type") != "usage.record":
-                continue
-            usage = raw.get("usage")
-            if not isinstance(usage, dict):
-                continue
-            for native, normalized in USAGE_KEYS.items():
-                value = usage.get(native)
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    totals[normalized] = totals.get(normalized, 0) + value
-            last_time = cls._request_time(raw)
+        totals = evidence.total_usage()
         if not totals:
             return None
         event = usage_event(totals, "usage.record", scope="compaction")
-        if last_time is None:
+        if evidence.last_usage_time is None:
             return event
         return NormalizedEvent(
             event.type,
-            {**event.payload, "usage_ref": f"{session_ref}@{last_time}"},
+            {**event.payload, "usage_ref": f"{session_ref}@{evidence.last_usage_time}"},
             event.native_type,
         )
 
     @classmethod
-    def _completion_proven(
-        cls,
-        records: list[Mapping[str, Any]],
-    ) -> bool:
-        """Return whether Kimi durably ended the exact run.
+    def _observe_terminal(cls, evidence: _RunEvidence, raw: Mapping[str, Any]) -> None:
+        """Track durable completion of the exact run in constant space.
 
         Kimi writes turn-scoped usage after every model step.  A tool-calling
         step therefore has usage even though the next model step is already
         starting.  Only the final ``end_turn`` step plus its usage proves that
         a persistent child may be cleaned up safely.
         """
-        latest_step: str | None = None
-        completed = False
-        for raw in records:
-            if raw.get("type") == "usage.record":
-                if raw.get("usageScope") == "turn" and cls._usage([raw]):
-                    completed = latest_step == "end_turn"
-                continue
-            if raw.get("type") != "context.append_loop_event":
-                continue
+        native_type = raw.get("type")
+        if native_type == "usage.record":
+            if cls._usage(raw):
+                evidence.completed = evidence.end_turn_step
+        elif native_type == "turn.cancel":
+            evidence.cancelled = True
+        elif native_type == COMPACT_COMPLETE and evidence.compaction_outcome is None:
+            evidence.compaction_outcome = "completed"
+        elif native_type == COMPACT_CANCEL and evidence.compaction_outcome is None:
+            evidence.compaction_outcome = "cancelled"
+        elif native_type == "context.append_loop_event":
             event = raw.get("event")
             if not isinstance(event, dict):
-                continue
+                return
             event_type = event.get("type")
             if event_type == "step.begin":
-                latest_step = None
-                completed = False
+                evidence.end_turn_step = False
+                evidence.completed = False
             elif event_type == "step.end":
-                finish_reason = event.get("finishReason")
-                latest_step = (
-                    finish_reason if isinstance(finish_reason, str) else None
-                )
-                completed = False
-        return completed
+                evidence.end_turn_step = event.get("finishReason") == "end_turn"
+                evidence.completed = False
+
+    def _read_run_evidence(
+        self, turn: NativeTurn, *, windows: Mapping[str, int] | None = None,
+    ) -> _RunEvidence:
+        """Read the exact run once, holding only terminal facts and output events.
+
+        A caller requesting output receives meter readings and compactions in
+        wire order, after the read succeeds. Polling and reconciliation need
+        only terminal facts. Raw payloads (including tool output and summaries)
+        are released record by record.
+        """
+        evidence = _RunEvidence()
+        compaction = bool(turn.metadata.get("compaction"))
+        source: Any = None
+        with closing(self._run_slice(turn)) as records:
+            for raw in records:
+                self._observe_terminal(evidence, raw)
+                if windows is None:
+                    continue
+                native_type = raw.get("type")
+                if native_type == "usage.record" and evidence.usage_error is None:
+                    try:
+                        for key, value in self._usage(raw, turn_only=not compaction).items():
+                            evidence.usage[key] = evidence.usage.get(key, 0) + value
+                        if compaction and isinstance(raw.get("usage"), dict):
+                            evidence.last_usage_time = self._request_time(raw)
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        evidence.usage_error = exc.with_traceback(None)
+                # Defer malformed output errors until the caller consumes
+                # events or totals. A cancelled compaction never emits its
+                # costs, and the ACP client must be closed before emission.
+                if evidence.event_error is not None:
+                    continue
+                try:
+                    if native_type == COMPACT_BEGIN:
+                        source = raw.get("source")
+                    elif native_type == COMPACT_APPLY:
+                        evidence.events.append(self._compaction_marker(raw, source, turn.session_ref))
+                    elif native_type == "usage.record":
+                        reading = self._request_reading(raw, windows)
+                        if reading is not None:
+                            evidence.events.append(reading)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    evidence.event_error = exc.with_traceback(None)
+                    evidence.events.clear()
+        return evidence
 
     @staticmethod
     def _stderr(process: Any) -> str:
@@ -1605,15 +1611,15 @@ class KimiAdapter(ConversationAdapter):
             COMPACT_BEGIN,
         )
         deadline = time.monotonic() + self.compaction_timeout
-        records: list[Mapping[str, Any]] = []
+        evidence = _RunEvidence()
         outcome: str | None = None
         exited = False
         while True:
             try:
-                records = self._run_slice(turn)
+                evidence = self._read_run_evidence(turn, windows={})
             except AdapterError:
-                records = []
-            outcome = self._compaction_outcome(records)
+                evidence = _RunEvidence()
+            outcome = evidence.compaction_outcome
             if outcome is not None:
                 break
             poll = getattr(process, "poll", None)
@@ -1647,8 +1653,8 @@ class KimiAdapter(ConversationAdapter):
             yield event
             return
         if outcome == "completed":
-            yield from self._wire_events(records, {}, turn.session_ref)
-            cost = self._compaction_cost(records, turn.session_ref)
+            yield from evidence.output_events()
+            cost = self._compaction_cost(evidence, turn.session_ref)
             if cost is not None:
                 yield cost
             event = NormalizedEvent(
@@ -1743,10 +1749,10 @@ class KimiAdapter(ConversationAdapter):
         returncode = process.wait()
         turn.metadata["returncode"] = returncode
         try:
-            records = self._run_slice(turn)
+            evidence = self._read_run_evidence(turn, windows=self._model_windows(turn))
         except AdapterError:
-            records = []
-        cancelled = any(raw.get("type") == "turn.cancel" for raw in records)
+            evidence = _RunEvidence()
+        cancelled = evidence.cancelled
         acknowledged_sigint = (
             bool(turn.metadata.get("interrupt_acknowledged"))
             and returncode in {-signal.SIGINT, 128 + signal.SIGINT}
@@ -1755,10 +1761,7 @@ class KimiAdapter(ConversationAdapter):
         # the run made and each compaction Kimi applied, in wire order, on
         # every ending. They are facts of the session whether or not the
         # turn completed.
-        if records:
-            yield from self._wire_events(
-                records, self._model_windows(turn), turn.session_ref
-            )
+        yield from evidence.output_events()
         if cancelled or acknowledged_sigint:
             event = NormalizedEvent(
                 "run.interrupted",
@@ -1771,7 +1774,7 @@ class KimiAdapter(ConversationAdapter):
             yield event
             return
         if native_completed.is_set() or returncode == 0:
-            usage = self._usage(records)
+            usage = evidence.total_usage()
             if usage:
                 # The whole-turn total, as before, now labelled: it is not
                 # the size of the context, so it carries none.
@@ -1825,14 +1828,13 @@ class KimiAdapter(ConversationAdapter):
                 "Kimi session belongs to a different worktree",
             )
         wire = self._wire_path(session_dir)
-        records = self._wire_records(wire)
         model: str | None = None
         effort: str | None = None
         last_prompt: str | None = None
         last_prompt_time: int | None = None
         last_prompt_offset: int | None = None
-        latest_slice: list[Mapping[str, Any]] = []
-        for offset, raw in records:
+        evidence = _RunEvidence()
+        for offset, raw in self._iter_wire_records(wire):
             native_type = raw.get("type")
             if native_type in {"config.update", "llm.request"}:
                 if isinstance(raw.get("modelAlias"), str):
@@ -1854,12 +1856,10 @@ class KimiAdapter(ConversationAdapter):
                 last_prompt = prompt_text
                 last_prompt_time = prompt_time
                 last_prompt_offset = offset
-                latest_slice = [raw]
-            elif latest_slice:
-                latest_slice.append(raw)
-        terminal = any(
-            raw.get("type") == "turn.cancel" for raw in latest_slice
-        ) or self._completion_proven(latest_slice)
+                evidence = _RunEvidence()
+            elif last_prompt_offset is not None:
+                self._observe_terminal(evidence, raw)
+        terminal = evidence.cancelled or evidence.completed
         return SessionInspection(
             session_ref,
             True,
@@ -1909,7 +1909,7 @@ class KimiAdapter(ConversationAdapter):
             )
         try:
             self._restore_recovered_run_metadata(turn, context)
-            records = self._run_slice(turn)
+            evidence = self._read_run_evidence(turn)
         except AdapterError:
             return ReconcileResult(
                 "unknown",
@@ -1917,7 +1917,7 @@ class KimiAdapter(ConversationAdapter):
                 "Kimi exact run slice is unavailable",
             )
         if turn.metadata.get("compaction"):
-            ended = self._compaction_outcome(records)
+            ended = evidence.compaction_outcome
             if ended == "completed":
                 return ReconcileResult(
                     "succeeded",
@@ -1935,14 +1935,14 @@ class KimiAdapter(ConversationAdapter):
                 False,
                 "Kimi main wire has no end for this compaction",
             )
-        if any(raw.get("type") == "turn.cancel" for raw in records):
+        if evidence.cancelled:
             return ReconcileResult(
                 "cancelled",
                 True,
                 "Kimi exact run slice contains turn.cancel",
                 "native",
             )
-        if self._completion_proven(records):
+        if evidence.completed:
             return ReconcileResult(
                 "succeeded",
                 True,
@@ -1971,17 +1971,17 @@ class KimiAdapter(ConversationAdapter):
             return []
         try:
             self._restore_recovered_run_metadata(turn, context)
-            records = self._run_slice(turn)
+            evidence = self._read_run_evidence(turn, windows={})
         except AdapterError:
             return []
-        if self._compaction_outcome(records) != "completed":
+        if evidence.compaction_outcome != "completed":
             return []
         events = [
             event
-            for event in self._wire_events(records, {}, turn.session_ref)
+            for event in evidence.output_events()
             if event.type == "context.compacted"
         ]
-        cost = self._compaction_cost(records, turn.session_ref)
+        cost = self._compaction_cost(evidence, turn.session_ref)
         if cost is not None:
             events.append(cost)
         return events

@@ -4420,6 +4420,133 @@ class ConversationAdapterTest(unittest.TestCase):
 
         self.assertEqual(adapter.turn_prompt(turn), "## wake_message #7 current")
 
+    def test_kimi_large_wire_bounded_inspect_prompt_completion_and_recovery(self) -> None:
+        adapter, runner = self.build("kimi")
+        runner.queue(prompt_time=7000)
+        turn = adapter.start(self.context, "current")
+        wire = Path(turn.metadata["wire_path"])
+        padding = json.dumps({"type": "config.update", "padding": "x" * 1024}).encode() + b"\n"
+
+        def append(stream, *records):
+            for record in records:
+                stream.write(json.dumps(record).encode() + b"\n")
+
+        with wire.open("ab") as stream:
+            for _ in range(16000):
+                stream.write(padding)
+            append(stream, kimi_step_event("step.end", finish_reason="end_turn"), {
+                "type": "usage.record", "usageScope": "turn", "usage": {"output": 7},
+            })
+            later_offset = stream.tell()
+            append(stream, {"type": "turn.prompt", "time": 7001,
+                            "input": [{"type": "text", "text": "later"}]},
+                   {"type": "config.update", "modelAlias": "later-model"},
+                   {"type": "turn.cancel"},
+                   {"type": "usage.record", "usageScope": "turn", "usage": {"output": 99}})
+            for _ in range(16000):
+                stream.write(padding)
+            stream.write(b'{"type":"turn.prompt","time":7002')
+
+        def bounded(operation):
+            tracemalloc.start()
+            try:
+                result = operation()
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak, 1024 * 1024)
+            return result
+
+        self.assertEqual(bounded(lambda: adapter.turn_prompt(turn)), "current")
+        inspection = bounded(lambda: adapter.inspect(turn.session_ref, self.context))
+        self.assertEqual(inspection.state, "idle")
+        self.assertEqual(inspection.metadata["last_prompt"], "later")
+        self.assertEqual(inspection.metadata["last_prompt_offset"], later_offset)
+        self.assertEqual(inspection.metadata["model"], "later-model")
+        # Completion is proven by the first turn's own step and usage. The
+        # later cancel and usage must not affect its watcher or recovery.
+        completed = threading.Event()
+        bounded(lambda: adapter._watch_native_completion(
+            turn, turn.opaque, completed, threading.Event(),
+        ))
+        self.assertTrue(completed.is_set())
+        self.assertTrue(turn.opaque.waited)
+        recovered = NativeTurn("kimi", turn.session_ref, turn.run_ref, self.root,
+                               metadata={"recovered": True})
+        self.assertEqual(bounded(lambda: adapter.reconcile(recovered, self.context)).outcome,
+                         "succeeded")
+        later = NativeTurn("kimi", turn.session_ref, f"kimi-7001-{later_offset}", self.root,
+                           metadata={"recovered": True})
+        self.assertEqual(bounded(lambda: adapter.reconcile(later, self.context)).outcome,
+                         "cancelled")
+        turn.opaque.returncode = 0
+        events = bounded(lambda: list(adapter.stream(turn)))
+        self.assertEqual(events[-1].type, "run.completed")
+        self.assertEqual([event.payload["tokens"]["output_tokens"] for event in events if event.type == "usage"],
+                         [7, 7])
+        with wire.open("r+b") as stream:
+            stream.truncate(3)
+        with self.assertRaisesRegex(AdapterError, "prompt is missing"):
+            adapter.turn_prompt(turn)
+        self.assertEqual(adapter.reconcile(recovered, self.context).outcome, "unknown")
+
+    def test_kimi_large_compaction_slice_and_overlapping_begin(self) -> None:
+        adapter, runner = self.build("kimi")
+        turn = adapter.start(self.context, "first")
+        wire = Path(turn.metadata["wire_path"])
+        padding = json.dumps({"type": "config.update", "padding": "x" * 1024}).encode() + b"\n"
+        with wire.open("ab") as stream:
+            incomplete_offset = stream.tell()
+            stream.write(b'{"type":"full_compaction.begin","time":10,"source":"manual"}\n')
+            completed_offset = stream.tell()
+            stream.write(b'{"type":"full_compaction.begin","time":11,"source":"manual"}\n')
+            for _ in range(16000):
+                stream.write(padding)
+            stream.write(json.dumps({
+                "type": "context.apply_compaction", "time": 12,
+                "tokensBefore": 1234, "tokensAfter": 123, "summary": "x" * (2 * 1024 * 1024),
+            }).encode() + b"\n")
+            stream.write(b'{"type":"usage.record","time":13,"usageScope":"session","usage":{"output":5}}\n')
+            stream.write(b'{"type":"full_compaction.complete","time":14}\n')
+            stream.write(b'{"type":"usage.record","time":15,"usageScope":"session","usage":{"output":99}}\n')
+        incomplete = NativeTurn("kimi", turn.session_ref, f"kimi-10-{incomplete_offset}", self.root,
+                                metadata={"recovered": True, "compaction": True})
+        completed = NativeTurn("kimi", turn.session_ref, f"kimi-11-{completed_offset}", self.root,
+                               metadata={"recovered": True, "compaction": True})
+        self.assertEqual(adapter.reconcile(incomplete, self.context).outcome, "unknown")
+        self.assertEqual(adapter.recovered_events(incomplete, self.context), [])
+        tracemalloc.start()
+        try:
+            self.assertEqual(adapter.reconcile(completed, self.context).outcome, "succeeded")
+            events = adapter.recovered_events(completed, self.context)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        # The parser needs memory for the individual 2 MiB summary record.
+        self.assertLess(peak, 10 * 1024 * 1024)
+        self.assertEqual([event.type for event in events], ["context.compacted", "usage"])
+        self.assertEqual(events[1].payload["tokens"]["output_tokens"], 5)
+        self.assertEqual(events[1].payload["usage_ref"], f"{turn.session_ref}@13")
+        self.assertNotIn("summary", events[0].payload)
+
+    def test_kimi_cancelled_compaction_ignores_malformed_output(self) -> None:
+        adapter, runner = self.build("kimi")
+        first = adapter.start(self.context, "first")
+        wire = Path(first.metadata["wire_path"])
+        offset = wire.stat().st_size
+        with wire.open("ab") as stream:
+            stream.write(b'{"type":"full_compaction.begin","time":10,"source":[]}\n')
+            stream.write(b'{"type":"context.apply_compaction","time":11}\n')
+            stream.write(b'{"type":"full_compaction.cancel","time":12}\n')
+        turn = NativeTurn("kimi", first.session_ref, f"kimi-10-{offset}", self.root,
+                          metadata={"recovered": True, "compaction": True}, opaque=first.opaque)
+        adapter._restore_recovered_run_metadata(turn, self.context)
+        events = list(adapter.stream(turn))
+        self.assertEqual(events[-1].type, "run.failed")
+        self.assertTrue(turn.opaque.waited)
+        self.assertTrue(turn.opaque.terminated)
+        self.assertEqual(adapter.recovered_events(turn, self.context), [])
+
     def test_kimi_inspect_and_reconcile_use_only_main_exact_run_slice(
         self,
     ) -> None:
