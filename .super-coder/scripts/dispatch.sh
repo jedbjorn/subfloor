@@ -309,6 +309,9 @@ sc_host_server_up() {
   # is carried across the same way; an unset one is left to its default.
   if ! systemd-run --user --quiet --collect --unit "$HOST_SERVER_UNIT" \
       ${XDG_STATE_HOME:+"--setenv=XDG_STATE_HOME=$XDG_STATE_HOME"} \
+      ${TMPDIR:+"--setenv=TMPDIR=$TMPDIR"} ${TMP:+"--setenv=TMP=$TMP"} ${TEMP:+"--setenv=TEMP=$TEMP"} \
+      ${SC_MANAGED_SCRATCH:+"--setenv=SC_MANAGED_SCRATCH=$SC_MANAGED_SCRATCH"} \
+      ${PYTEST_DEBUG_TEMPROOT:+"--setenv=PYTEST_DEBUG_TEMPROOT=$PYTEST_DEBUG_TEMPROOT"} \
       ${SC_CHAT_COMPACT_WINDOW_CLAUDE:+"--setenv=SC_CHAT_COMPACT_WINDOW_CLAUDE=$SC_CHAT_COMPACT_WINDOW_CLAUDE"} \
       ${SC_CHAT_COMPACT_WINDOW_CODEX:+"--setenv=SC_CHAT_COMPACT_WINDOW_CODEX=$SC_CHAT_COMPACT_WINDOW_CODEX"} \
       ${SC_CHAT_COLD_RETURN_TOKENS:+"--setenv=SC_CHAT_COLD_RETURN_TOKENS=$SC_CHAT_COLD_RETURN_TOKENS"} \
@@ -1894,6 +1897,7 @@ case "$cmd" in
         SC_GITHUB_AUTH_ARGS \
         -e HOME="$HOME" -e SC_BIND=0.0.0.0 -e SC_PYTHON=python3 -e PYTHONUNBUFFERED=1 \
         -e SC_SANDBOX=1 -e SC_DEV_PORT="$dp" \
+        -e TMPDIR -e TMP -e TEMP -e SC_MANAGED_SCRATCH -e PYTEST_DEBUG_TEMPROOT \
         $mistral_env $disabled_harnesses_env $chat_settings_env $pg_env \
         -w "$here" \
         -v "$here:$here" \

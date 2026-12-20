@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -256,7 +257,21 @@ class BootPhaseLabelTest(unittest.TestCase):
         adapter = {"launch": ["claude"], "emit": [], "env": {}}
 
         with ExitStack() as stack:
+            fixture = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            env.update(HOME=str(fixture), TMPDIR=str(fixture))
+            # Keep the boot test's private override valid on tmpfs test seats.
+            # Only the synthetic directory is classified as disk-backed.
+            stack.enter_context(mock.patch.object(
+                run.agent_scratch, "disk_backed", side_effect=lambda path: path == fixture.resolve()))
             stack.enter_context(mock.patch.dict(run.os.environ, env, clear=True))
+            stack.enter_context(mock.patch.object(run, "REPO_ROOT", fixture))
+            stack.enter_context(mock.patch.object(run.callable_floor, "require_callable_floor"))
+            stack.enter_context(mock.patch.object(run.global_pointer, "reconcile"))
+            stack.enter_context(mock.patch.object(run, "main_checkout_note", return_value="fixture"))
+            stack.enter_context(mock.patch.object(run, "declared_work_repo_note", return_value=None))
+            stack.enter_context(mock.patch.object(run.harness_cli, "native_login_notice", return_value=None))
+            stack.enter_context(mock.patch.object(run.run_seat, "conversion_status", return_value=None))
+            stack.enter_context(mock.patch.object(run.run_seat, "launch_seats", return_value=None))
             stack.enter_context(mock.patch.dict(sys.modules, {"analytics": analytics}))
             stack.enter_context(mock.patch.object(
                 run.sys, "argv", ["run.py", "--first", "--harness", "claude"]))
@@ -313,7 +328,10 @@ class BootPhaseLabelTest(unittest.TestCase):
 
         expected_seat = None if admin else "tui"
         self.assertEqual(expected_seat, compose_boot.call_args.kwargs["seat"])
-        self.assertEqual(expected_seat, execute.call_args.args[2].get("SC_SEAT"))
+        child_env = execute.call_args.args[2]
+        self.assertEqual(expected_seat, child_env.get("SC_SEAT"))
+        self.assertEqual([child_env[key] for key in ("TMPDIR", "TMP", "TEMP")],
+                         [str(fixture.resolve())] * 3)
 
         return (
             labels,

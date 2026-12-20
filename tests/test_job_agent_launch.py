@@ -48,6 +48,9 @@ class LaunchTest(DelegationCase, unittest.TestCase):
         self.assertEqual(start["cwd"], str(worktree))
         self.assertEqual(start["env"]["SC_JOB_AGENT_RUN"], str(rid))
         self.assertIsNone(start["env"]["SC_SEAT"])
+        self.assertTrue(start["env"]["TMPDIR"])
+        self.assertEqual(start["env"]["TMPDIR"], start["env"]["TMP"])
+        self.assertEqual(start["env"]["TMPDIR"], start["env"]["TEMP"])
         self.assertTrue(start["env"]["SC_API_TOKEN"])
         self.assertIn("tracked.txt", start["worktree_listing"])
         # The brief arrived on standard input and is in the evidence directory,

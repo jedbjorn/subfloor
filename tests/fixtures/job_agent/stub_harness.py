@@ -47,7 +47,8 @@ def main() -> int:
         "pid": os.getpid(), "pgid": os.getpgid(0),
         "worktree_listing": sorted(p.name for p in Path.cwd().iterdir()),
         "env": {key: os.environ.get(key) for key in (
-            "SC_JOB_AGENT_RUN", "SC_SEAT", "SC_API_TOKEN", "KIMI_MODEL_THINKING_EFFORT")},
+            "SC_JOB_AGENT_RUN", "SC_SEAT", "SC_API_TOKEN", "KIMI_MODEL_THINKING_EFFORT",
+            "TMPDIR", "TMP", "TEMP")},
     }
     if "SPAWN" in instructions:
         record["spawned"] = subprocess.Popen(["sleep", "300"]).pid
