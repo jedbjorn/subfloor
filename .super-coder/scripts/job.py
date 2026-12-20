@@ -57,6 +57,7 @@ AGENT_START_WAIT = 60       # how long `agent` waits for its harness to start
 DEVKIT_WAIT = 5             # include supervisor startup in the GUI hook wait
 DEVKIT_PENDING = 75         # EX_TEMPFAIL, identified by the pending message
 START_WAIT = 30             # how long `start` and `watch` wait for the supervisor
+TAIL_BYTES = 64 * 1024      # same byte window as the runs API tail endpoint
 SETTLED_PR_STATES = frozenset({"green", "red", "merged", "closed"})
 REPOSITORY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_.][A-Za-z0-9_.-]*")
 
@@ -1297,11 +1298,16 @@ def cmd_tail(args) -> int:
         print('\n'.join(result['text'].splitlines()[-args.n:]))
         return 0
     log = job_dir(args.id) / "log"
-    if not log.exists():
+    try:
+        with log.open("rb") as handle:
+            end = handle.seek(0, os.SEEK_END)
+            size = min(end, TAIL_BYTES)
+            handle.seek(end - size)
+            text = handle.read(size).decode(errors="replace")
+    except FileNotFoundError:
         die(f"no log for job '{args.id}'")
     local_notice()
-    lines = log.read_bytes().decode(errors="replace").splitlines()
-    for line in lines[-args.n:]:
+    for line in text.splitlines()[-args.n:]:
         print(line)
     return 0
 
@@ -1525,7 +1531,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("id")
     sp.set_defaults(fn=cmd_status)
 
-    sp = sub.add_parser("tail", help="last N log lines")
+    sp = sub.add_parser("tail", help="last N log lines within the final 64 KiB of log data")
     sp.add_argument("id")
     sp.add_argument("-n", type=int, default=50)
     sp.set_defaults(fn=cmd_tail)

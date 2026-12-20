@@ -9,6 +9,12 @@ Use `sc job status <id>` for the authoritative outcome and delivery receipt,
 `sc job tail <id>` for bounded log output, and `sc job kill <id>` to request
 cancellation. `wait --for N` remains an optional bounded foreground wait.
 
+`sc job tail <id> -n N` shows up to the last N lines from the final 64 KiB of
+log data (including when reading local evidence offline or from a legacy job).
+Long lines or older lines outside that window are clipped. The first displayed
+line may be partial, and incomplete or invalid UTF-8 is decoded with replacement
+characters. A log still being written may end with a partial line.
+
 The command survives its launching harness. A service stop, reboot, or container
 loss can interrupt computation; no interrupted command is automatically rerun.
 The engine retains identity, evidence and notification intent. On startup and
