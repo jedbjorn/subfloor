@@ -32,7 +32,8 @@ Variables fall into five audiences, one per tab:
 
 An unset variable always means "use the default" — the engine never infers a
 value from a neighbouring one. An invalid value is refused or warned about at
-the point of use, never silently substituted; each row below says which.
+the point of use, except for the explicit temporary-directory fallback policy
+below.
 
 ## Operator knobs
 
@@ -154,6 +155,7 @@ of them is unsupported and several will simply break the run.
 | `SC_PLATFORM_KERNEL` · `SC_RESTART_FAILED` | Shell-local variables inside `dispatch.sh`, not exported configuration. |
 | `SC_UPDATE_TARGET_REF` | The ref an in-flight `./sc update` is materializing, read by the compatibility check. |
 | `SC_OPENCODE_ENFORCED_MODEL` | JSON route the OpenCode plugin enforces; set only for an interactive host Admin boot and popped otherwise. |
+| `SC_MANAGED_SCRATCH` | Marks an engine-selected temporary directory so nested launches can reselect scratch for their own instance. |
 | `SC_BROWSER_GUARD_CONFIG` · `SC_BROWSER_READY_FD` | Launch-guard config path and readiness file descriptor for the managed browser. |
 | `SC_ADOPT_PASSWORD` | Transient credential passed to the guest during `./sc vm adopt`. |
 | `SC_MEM_CRED_DIR` | Override for the runtime memory-credential directory. |
@@ -170,6 +172,8 @@ The engine also honours a small set of standard names.
 
 | Variable | Effect |
 |---|---|
+| `TMPDIR` · `TMP` · `TEMP` | Private disk-backed temporary directory for launched tools. See [Agent scratch](#agent-scratch). |
+| `PYTEST_DEBUG_TEMPROOT` | An optional pytest temporary base, validated using the same private-directory policy. |
 | `NO_COLOR` | Same as `SC_NO_COLOR` — disables ANSI styling. |
 | `GH_TOKEN` | Accepted wherever `SC_GH_TOKEN` is, for push and PR creation. |
 | `MISTRAL_API_KEY` | Forwarded into the sandbox when set on the host, for Vibe's key-based path. |
@@ -180,3 +184,69 @@ The engine also honours a small set of standard names.
 Evidence: `style.py:24` · `server.py:2287` · `dispatch.sh:1412,1424` ·
 `run.py:166-172,1818-1850,2290` · `verify.py:40,139` ·
 `global_pointer.py:187`.
+
+
+### Agent scratch
+
+On Linux, `/tmp` may be a RAM-backed tmpfs. Even after a writer exits, temporary
+files left there (for example pytest's retained directories or Wine scratch)
+consume memory until they are unlinked. Subfloor assigns `TMPDIR`, `TMP`, and
+`TEMP` to one owner-only, instance-specific directory on disk. It prefers
+`/var/tmp/sc-<uid>-<instance hash>/<boot hash>` and can use disk-backed `/tmp`
+when needed. Linux checks the actual mounted filesystem via `statfs` and
+rejects tmpfs, ramfs and hugetlbfs. macOS uses the ordinary disk-backed system
+locations (including `/private/var/tmp`); its standard private `TMPDIR` is also
+valid. Inside Docker the selection runs in the container's filesystem namespace
+and normally uses its writable layer. No additional host mount is required.
+
+Set `TMPDIR` (or `TMP`, then `TEMP` in precedence order) to an existing absolute,
+writable owner-only disk directory to override the default. The other two
+variables are set to the selected value for consistent tool behavior. A shared,
+relative, unwritable, missing or RAM-backed value falls through to the managed
+directory. An explicit valid `PYTEST_DEBUG_TEMPROOT` is honored; an unsafe value
+is redirected to the selected scratch. Subfloor never cleans operator-selected
+directories. The host review launch carries these variables across systemd or
+launchd; Docker evaluates any forwarded values within the container. A path must
+be accessible there to be used. The policy also applies at CLI, browser turn,
+OpenCode server/shell, detached job, agent and dev-kit launch boundaries. Python's
+cached temp directory in the review process is reset when the server starts.
+
+The short managed path leaves room for tools' Unix socket filenames. The same
+instance normally uses one scratch directory throughout a kernel boot, including
+after a review-process crash or restart. Pytest retains its usual bounded set of
+recent directories within that base. Ownership markers and generation receipts
+are published atomically from private staging files after their contents have
+been flushed. If a marker is missing, empty, or otherwise untrustworthy and its
+associated directory contains data, Subfloor preserves the directory and selects
+a fresh verified location. Each disk base has eight deterministic instance
+locations of the same path length, including the original location. Concurrent
+launches encountering the same damaged location converge on the first usable
+location. An interrupted publication cannot turn unknown files into owned scratch.
+
+On each managed scratch selection, the engine locks known instance directories
+and reclaims only private, receipt-verified generations from earlier kernel boots,
+including those in recovery locations. It skips unrecognized paths, symlinks used
+as generation directories, mounted paths, and filesystems whose locality cannot
+be established on Linux. Symlinks inside a verified old tree are unlinked without
+traversing their targets. The receipt lives beside the generation so interrupted
+deletion can resume later. Inaccessible or read-only subtrees retain their receipt
+for later cleanup. Subfloor preserves their permissions and ownership. All
+current-boot generations are preserved even if a writer dies or its receipt is
+lost. Background tools and resumed work may still need those paths. Scratch that
+must survive a host reboot belongs in the project's deliberate persistent storage
+instead.
+
+This limits managed boot generations and moves retained temporary data off RAM.
+There is no byte quota or mid-boot age-based deletion of arbitrary tool files.
+On a long-lived host, tools that retain unbounded scratch can still exhaust disk;
+the operating system's own temporary-directory policy also applies. Creation
+failures try the bounded recovery locations and the other disk-backed base. If all
+locations are occupied by unverified data or are unusable, Subfloor reports a
+launch error and an operator can specify a private disk-backed `TMPDIR`. Writes that exhaust a disk fail according to the child tool's
+own behavior (some temp libraries may try their own fallback paths). Configure
+a private directory on a larger disk if needed. Tools that hardcode `/tmp`, set
+an explicit `--basetemp` or clear their inherited environment can bypass this
+policy; custom macOS RAM-disk mounts and an overlay backed by RAM are outside
+normal filesystem detection. No memory ceiling or cache-dropping behavior is
+changed. The next launch with updated engine code selects the new scratch;
+already-running processes retain their earlier environment.

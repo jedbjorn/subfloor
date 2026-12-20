@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NoReturn
 
+import agent_scratch
 import process_identity
 import project_root
 from runs import (
@@ -302,6 +303,7 @@ def supervise(jobdir: Path, notify=send_completion) -> int:
     if meta.get('kind') == 'devkit':
         child_environment['SC_DEVKIT_RUN_ID'] = str(meta['run_id'])
     try:
+        child_environment.update(agent_scratch.environment(child_environment, engine=ENGINE))
         child = subprocess.Popen(
             meta["cmd"], cwd=meta.get("cwd") or None,
             env=child_environment,
@@ -433,6 +435,7 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
             try:
                 argv, brief = agent.materialize_argv(meta['cmd'], jobdir, plan)
                 env = agent.child_environment(run_id, plan=plan)
+                env.update(agent_scratch.environment(env, engine=ENGINE))
                 check_startup()
                 version = native_launch.observed_version(
                     plan['harness'], argv[0], env, worktree, cancelled=startup_cancelled)
@@ -588,8 +591,10 @@ def probe_attempt(jobdir: Path, meta: dict, deadline: float) -> tuple[int, str, 
     cannot hold the supervisor beyond its deadline.
     """
     try:
+        child_environment = project_root.scrubbed()
+        child_environment.update(agent_scratch.environment(child_environment, engine=ENGINE))
         child = subprocess.Popen(
-            meta['cmd'], cwd=meta['cwd'], env=project_root.scrubbed(),
+            meta['cmd'], cwd=meta['cwd'], env=child_environment,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, start_new_session=True)
     except OSError as exc:

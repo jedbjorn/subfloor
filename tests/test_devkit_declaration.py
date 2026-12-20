@@ -456,7 +456,8 @@ class RunnerTest(unittest.TestCase):
             "import json, os, sys\n"
             "print(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd(), "
             "'root': os.environ['SC_DEVKIT_ROOT'], 'seat': os.environ['SC_DEVKIT_SEAT'], "
-            "'hook': os.environ['SC_DEVKIT_HOOK']}))\n"
+            "'hook': os.environ['SC_DEVKIT_HOOK'], "
+            "'temps': [os.environ[k] for k in ('TMPDIR', 'TMP', 'TEMP')]}))\n"
         )
         tool.chmod(0o755)
         self.write(
@@ -474,6 +475,8 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(payload["root"], str(self.root.resolve()))
         self.assertEqual(payload["seat"], "host")
         self.assertEqual(payload["hook"], "test")
+        self.assertTrue(payload["temps"][0])
+        self.assertEqual(payload["temps"], [payload["temps"][0]] * 3)
         self.assertFalse((self.root / "escaped").exists())
         self.assertIn(f"dev-kit executable: {tool.resolve()}", done.stderr)
 
@@ -1119,6 +1122,8 @@ class DispatcherHelpTest(unittest.TestCase):
         shutil.copy2(RUNNER.with_name("instance_state.py"), scripts / "instance_state.py")
         shutil.copy2(RUNNER.with_name("project_root.py"), scripts / "project_root.py")
         shutil.copy2(RUNNER.with_name("devkit_receipts.py"), scripts / "devkit_receipts.py")
+        shutil.copy2(RUNNER.with_name("agent_scratch.py"), scripts / "agent_scratch.py")
+        shutil.copy2(RUNNER.with_name("process_identity.py"), scripts / "process_identity.py")
         (self.root / ".subfloor").mkdir()
         capture = self.root / ".subfloor" / "capture"
         capture.write_text("#!/bin/sh\nprintf '<%s>\\n' \"$@\"\n")

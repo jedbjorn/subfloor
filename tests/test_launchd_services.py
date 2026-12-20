@@ -27,6 +27,15 @@ def job(tmp_path, monkeypatch):
     return launchd.Job("review")
 
 
+def test_review_plist_carries_scratch_overrides(job, tmp_path, monkeypatch):
+    value = str(tmp_path / "scratch with spaces")
+    for key in ("TMPDIR", "TMP", "TEMP", "SC_MANAGED_SCRATCH", "PYTEST_DEBUG_TEMPROOT"):
+        monkeypatch.setenv(key, value)
+    env = job.plist(sys.executable, 8888, persist=False)["EnvironmentVariables"]
+    assert all(env[key] == value for key in ("TMPDIR", "TMP", "TEMP", "SC_MANAGED_SCRATCH",
+                                             "PYTEST_DEBUG_TEMPROOT"))
+
+
 def test_no_login_does_not_create_runtime_files(job, monkeypatch):
     monkeypatch.setattr(
         launchd, "command", lambda *argv: subprocess.CompletedProcess(argv, 113)

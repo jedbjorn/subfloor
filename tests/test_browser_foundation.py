@@ -286,6 +286,8 @@ def test_open_only_existing_armed_profile(config, tmp_path, monkeypatch):
     monkeypatch.setattr(browser.subprocess, "Popen", spawn)
     assert browser.open_profile()["launch_requested"] is True
     assert spawn.call_args.args[0] == guard.command(config, [])
+    env = spawn.call_args.kwargs["env"]
+    assert env["TMPDIR"] == env["TMP"] == env["TEMP"]
     spawn.reset_mock()
     config["armed"] = False
     with pytest.raises(ValueError, match="disarmed"):
