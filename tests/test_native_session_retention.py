@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -11,7 +12,9 @@ from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".super-coder" / "scripts"))
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[1] / ".super-coder" / "scripts")
+)
 
 import conversation_retention as policy
 import db_driver
@@ -439,3 +442,460 @@ def test_worker_uses_validated_instance_and_removes_due_store(tmp_path, monkeypa
         worker.stop()
         worker.join(timeout=3)
         assert not worker.is_alive()
+
+
+def write_birth(home, harness, ref, birth, version):
+    path = native_artifact(home, harness, ref)
+    if harness == "codex":
+        path.write_text(
+            json.dumps(
+                {
+                    "type": "session_meta",
+                    "timestamp": birth.isoformat(),
+                    "payload": {
+                        "id": ref,
+                        "timestamp": birth.isoformat(),
+                        "cli_version": version,
+                    },
+                }
+            )
+            + "\n"
+        )
+    elif harness == "claude":
+        path.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "sessionId": ref,
+                    "timestamp": birth.isoformat(),
+                    "version": version,
+                }
+            )
+            + "\n"
+        )
+    elif harness == "kimi":
+        path.write_text(json.dumps({"createdAt": int(birth.timestamp() * 1000)}))
+    elif harness == "vibe":
+        path.write_text(json.dumps({"start_time": birth.isoformat()}))
+    else:
+        with closing(sqlite3.connect(path)) as con:
+            con.execute("ALTER TABLE session ADD COLUMN time_created INTEGER")
+            con.execute(
+                "UPDATE session SET time_created=?", (int(birth.timestamp() * 1000),)
+            )
+            con.commit()
+    return path
+
+
+@pytest.mark.parametrize("harness", VERSIONS)
+def test_crash_before_bind_recovers_exact_birth_after_last_lease(floor, harness):
+    engine, stores = floor
+    ref = "session-recovered"
+    version = VERSIONS[harness]
+    store = stores.allocate(harness, version, "terminal", "launch", now=BIRTH)
+    with stores.lease(
+        store,
+        harness=harness,
+        version=version,
+        surface="terminal",
+        owner_ref="launch",
+        now=BIRTH,
+    ) as lease:
+        path = write_birth(lease.path, harness, ref, BIRTH, version)
+        inherited = os.dup(lease.fd)
+    later = NOW + timedelta(days=30)
+    try:
+        assert stores.sweep(engine, now=later, dry_run=True)["live_lease"] == 1
+    finally:
+        os.close(inherited)
+    assert stores.sweep(engine, now=later, dry_run=True)["ready"] == 1
+    assert path.exists()
+    with stores._index(read_only=True) as index:
+        assert index.execute("SELECT session_ref FROM stores").fetchone()[0] is None
+    assert stores.sweep(engine, now=later)["removed"] == 1
+    assert not path.exists()
+    with stores._index(read_only=True) as index:
+        row = index.execute(
+            "SELECT session_ref,created_at,status,recovered FROM stores"
+        ).fetchone()
+        assert tuple(row) == (ref, BIRTH.timestamp(), "removed", 1)
+
+
+def test_failed_launch_empty_store_and_unknown_nonempty_store(floor):
+    engine, stores = floor
+    empty = stores.allocate("codex", VERSIONS["codex"], "terminal", "empty", now=BIRTH)
+    with stores.lease(
+        empty,
+        harness="codex",
+        version=VERSIONS["codex"],
+        surface="terminal",
+        owner_ref="empty",
+        now=BIRTH,
+    ):
+        pass
+    unknown = stores.allocate(
+        "codex", VERSIONS["codex"], "terminal", "unknown", now=BIRTH
+    )
+    with stores.lease(
+        unknown,
+        harness="codex",
+        version=VERSIONS["codex"],
+        surface="terminal",
+        owner_ref="unknown",
+        now=BIRTH,
+    ) as lease:
+        path = lease.path / "unrecognized.jsonl"
+        path.write_text("unknown data")
+    counts = stores.sweep(engine, now=NOW)
+    assert counts["removed"] == 1 and counts["missing_native_reference"] == 1
+    assert path.exists()
+
+
+def test_recovery_checks_native_birth_not_allocation_and_ref_conflict(floor):
+    engine, stores = floor
+    ref = "old-native"  # Existing browser reference from seed.
+    store = stores.allocate("codex", VERSIONS["codex"], "terminal", "launch", now=BIRTH)
+    birth = BIRTH + timedelta(hours=1)
+    with stores.lease(
+        store,
+        harness="codex",
+        version=VERSIONS["codex"],
+        surface="terminal",
+        owner_ref="launch",
+        now=birth,
+    ) as lease:
+        path = write_birth(lease.path, "codex", ref, birth, VERSIONS["codex"])
+    assert stores.sweep(engine, now=NOW)["fresh_recovered"] == 1
+    assert (
+        stores.sweep(engine, now=NOW + timedelta(hours=1))[
+            "conflicting_conversation_reference"
+        ]
+        == 1
+    )
+    assert path.exists()
+    with stores._index(read_only=True) as index:
+        assert (
+            index.execute("SELECT created_at FROM stores").fetchone()[0]
+            == birth.timestamp()
+        )
+
+
+@pytest.mark.parametrize("surface", ["conversation", "agent"])
+def test_unbound_browser_and_agent_require_quiescent_owner(floor, surface):
+    engine, stores = floor
+    if surface == "conversation":
+        owner = CHAT
+        ref = "old-native"
+        engine.execute(
+            "UPDATE active_shell_chats SET process_pid=999999,process_start_ticks=12 WHERE chat_id=?",
+            (CHAT,),
+        )
+    else:
+        owner = "1"
+        ref = "unbound-agent"
+        insert_agent(engine, 1, ref=None, state="registered")
+    engine.commit()
+    version = VERSIONS["codex"]
+    store = stores.allocate("codex", version, surface, owner, now=BIRTH)
+    with stores.lease(
+        store,
+        harness="codex",
+        version=version,
+        surface=surface,
+        owner_ref=owner,
+        now=BIRTH,
+    ) as lease:
+        path = write_birth(lease.path, "codex", ref, BIRTH, version)
+    reason = "live_conversation_run" if surface == "conversation" else "live_agent_run"
+    assert stores.sweep(engine, now=NOW)[reason] == 1
+    if surface == "conversation":
+        engine.execute(
+            "UPDATE active_shell_chats SET process_pid=NULL,process_start_ticks=NULL WHERE chat_id=?",
+            (CHAT,),
+        )
+    else:
+        engine.execute("UPDATE runs SET state='done' WHERE run_id=1")
+    engine.commit()
+    assert stores.sweep(engine, now=NOW + timedelta(hours=1))["removed"] == 1
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "harness,version", [("codex", "0.178.0"), ("claude", "2.1.383")]
+)
+def test_new_build_requires_primary_layout_and_supports_rounded_native_birth(
+    floor, harness, version
+):
+    engine, stores = floor
+    precise = BIRTH + timedelta(milliseconds=700)
+    store = stores.allocate(harness, version, "terminal", "launch", now=precise)
+    with stores.lease(
+        store,
+        harness=harness,
+        version=version,
+        surface="terminal",
+        owner_ref="launch",
+        now=precise,
+    ) as lease:
+        path = native_artifact(lease.path, harness, "named")
+        with pytest.raises(native.StoreRefusal, match="unverified_native_birth"):
+            stores.bind(lease, "named", path, created_at=BIRTH, now=precise)
+        path = write_birth(lease.path, harness, "named", BIRTH, version)
+        stores.bind(lease, "named", path, created_at=precise, now=precise)
+    with stores._index(read_only=True) as index:
+        assert (
+            index.execute("SELECT created_at FROM stores").fetchone()[0]
+            == BIRTH.timestamp()
+        )
+    # The original index schedule uses the rounded observed native clock.
+    assert stores.sweep(engine, now=NOW)["removed"] == 1
+
+
+def test_large_tree_makes_bounded_progress_and_preserves_unsafe_siblings(
+    floor, tmp_path
+):
+    engine, stores = floor
+    store, primary = allocate(stores, "vibe", "large")
+    directory = stores.root / store / "many"
+    directory.mkdir()
+    for i in range(4097):
+        (directory / str(i)).touch()
+    foreign = tmp_path / "foreign"
+    foreign.write_text("keep")
+    link = directory / "unsafe"
+    link.symlink_to(foreign)
+    assert stores.sweep(engine, now=NOW)["link_or_special_entry"] == 1
+    assert primary.exists() and foreign.read_text() == "keep"
+    link.unlink()
+    later = NOW + timedelta(hours=1)
+    assert stores.sweep(engine, now=later)["progress"] == 1
+    with stores._index(read_only=True) as index:
+        assert index.execute("SELECT status FROM stores").fetchone()[0] == "retiring"
+    assert (
+        stores.sweep(engine, now=later + timedelta(seconds=policy.SWEEP_SECONDS))[
+            "removed"
+        ]
+        == 1
+    )
+    assert foreign.read_text() == "keep"
+
+
+def test_large_opencode_family_and_disconnected_cycle(floor):
+    engine, stores = floor
+    ref = "family"
+    store = stores.allocate(
+        "opencode", VERSIONS["opencode"], "terminal", "launch", now=BIRTH
+    )
+    with stores.lease(
+        store,
+        harness="opencode",
+        version=VERSIONS["opencode"],
+        surface="terminal",
+        owner_ref="launch",
+        now=BIRTH,
+    ) as lease:
+        path = native_artifact(lease.path, "opencode", ref)
+        with closing(sqlite3.connect(path)) as con:
+            con.executemany(
+                "INSERT INTO session VALUES(?,?)", ((f"s{i}", ref) for i in range(4097))
+            )
+            con.commit()
+        stores.bind(lease, ref, path, created_at=BIRTH, now=BIRTH)
+    with closing(sqlite3.connect(path)) as con:
+        con.executemany(
+            "INSERT INTO session VALUES(?,?)",
+            [("cycle-a", "cycle-b"), ("cycle-b", "cycle-a")],
+        )
+        con.commit()
+    assert stores.sweep(engine, now=NOW)["conflicting_opencode_family"] == 1
+    with closing(sqlite3.connect(path)) as con:
+        con.execute("DELETE FROM session WHERE id LIKE 'cycle-%'")
+        con.commit()
+    assert stores.sweep(engine, now=NOW + timedelta(hours=1))["removed"] == 1
+
+
+def test_darwin_descriptor_paths_and_regular_file_fallback(floor, monkeypatch):
+    engine, stores = floor
+    monkeypatch.setattr(native, "_PLATFORM", "darwin")
+    monkeypatch.setattr(
+        native, "_darwin_mount", lambda fd: (os.fstat(fd).st_dev, b"synthetic-mount")
+    )
+
+    def descriptor(fd, command, argument):
+        assert (
+            command == getattr(native.fcntl, "F_GETPATH", 50) and len(argument) == 1024
+        )
+        return os.fsencode(os.readlink(f"/proc/self/fd/{fd}")) + b"\0"
+
+    monkeypatch.setattr(native.fcntl, "fcntl", descriptor)
+    _, path = allocate(stores, "opencode", "darwin-family")
+    assert native._file_flags() & os.O_NOFOLLOW
+    assert not native._file_flags() & getattr(os, "O_PATH", 0)
+    assert stores.sweep(engine, now=NOW, dry_run=True)["ready"] == 1
+    assert stores.sweep(engine, now=NOW)["removed"] == 1
+    assert not path.exists()
+
+
+def test_darwin_mount_identity_uses_fsid_and_mountpoint(monkeypatch):
+    class FakeStatFS:
+        def __call__(self, fd, pointer):
+            info = pointer._obj
+            info.fsid[:] = (17, 23)
+            info.mountpoint = b"/synthetic/mount"
+            return 0
+
+    class Library:
+        fstatfs = FakeStatFS()
+
+    monkeypatch.setattr(native.ctypes, "CDLL", lambda *_args, **_kw: Library())
+    assert native._darwin_mount(11) == ((17, 23), b"/synthetic/mount")
+
+
+def test_ambiguous_unbound_root_cannot_be_adopted(floor):
+    engine, stores = floor
+    version = VERSIONS["codex"]
+    store = stores.allocate("codex", version, "terminal", "launch", now=BIRTH)
+    with stores.lease(
+        store,
+        harness="codex",
+        version=version,
+        surface="terminal",
+        owner_ref="launch",
+        now=BIRTH,
+    ) as lease:
+        one = write_birth(lease.path, "codex", "one", BIRTH, version)
+        two = write_birth(lease.path, "codex", "two", BIRTH, version)
+    assert stores.sweep(engine, now=NOW)["ambiguous_unbound_family"] == 1
+    assert one.exists() and two.exists()
+
+
+def test_v1_ownership_index_upgrades_without_refreshing_birth(floor):
+    engine, stores = floor
+    _, path = allocate(stores, "vibe", "named")
+    with closing(sqlite3.connect(stores.index)) as con:
+        con.execute("ALTER TABLE stores DROP COLUMN recovered")
+        con.execute("PRAGMA user_version=1")
+        con.commit()
+    assert stores.sweep(engine, now=NOW, dry_run=True)["ready"] == 1
+    with closing(sqlite3.connect(stores.index)) as con:
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert stores.sweep(engine, now=NOW)["removed"] == 1
+    with stores._index(read_only=True) as index:
+        assert index.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert (
+            index.execute("SELECT created_at FROM stores").fetchone()[0]
+            == BIRTH.timestamp()
+        )
+    assert not path.exists()
+
+
+def test_darwin_rejects_replaced_descriptor_path_and_foreign_mount(
+    floor, tmp_path, monkeypatch
+):
+    engine, stores = floor
+    store, path = allocate(stores, "vibe", "named")
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setattr(native, "_PLATFORM", "darwin")
+    monkeypatch.setattr(
+        native, "_darwin_mount", lambda fd: (os.fstat(fd).st_dev, b"synthetic-mount")
+    )
+    monkeypatch.setattr(native.fcntl, "fcntl", lambda *_: os.fsencode(other) + b"\0")
+    assert stores.sweep(engine, now=NOW)["index_unavailable"] == 1
+    assert path.exists()
+    monkeypatch.setattr(
+        native.fcntl,
+        "fcntl",
+        lambda fd, *_: os.fsencode(os.readlink(f"/proc/self/fd/{fd}")) + b"\0",
+    )
+    inode = path.stat().st_ino
+    monkeypatch.setattr(
+        native,
+        "_darwin_mount",
+        lambda fd: (
+            os.fstat(fd).st_dev,
+            b"other" if os.fstat(fd).st_ino == inode else b"synthetic-mount",
+        ),
+    )
+    assert stores.sweep(engine, now=NOW)["changed_entry_or_mount"] == 1
+    assert path.exists() and list(other.iterdir()) == []
+    assert (stores.root / store).is_dir()
+
+
+def test_partial_large_store_rechecks_conflicting_reference(floor, monkeypatch):
+    engine, stores = floor
+    store, _ = allocate(stores, "codex", "large")
+    directory = stores.root / store
+    for number in range(10):
+        (directory / f"file-{number}").touch()
+    monkeypatch.setattr(native, "_MAX_ENTRIES", 5)
+    assert stores.sweep(engine, now=NOW)["progress"] == 1
+    remaining = set(directory.iterdir())
+    assert remaining
+    insert_agent(engine, 1, ref="large")
+    assert (
+        stores.sweep(engine, now=NOW + timedelta(seconds=policy.SWEEP_SECONDS))[
+            "conflicting_agent_reference"
+        ]
+        == 1
+    )
+    assert set(directory.iterdir()) == remaining
+
+
+def test_recovered_old_browser_store_preserves_new_current_reference(floor):
+    engine, stores = floor
+    version = VERSIONS["codex"]
+    store = stores.allocate("codex", version, "conversation", CHAT, now=BIRTH)
+    with stores.lease(
+        store,
+        harness="codex",
+        version=version,
+        surface="conversation",
+        owner_ref=CHAT,
+        now=BIRTH,
+    ) as lease:
+        path = write_birth(
+            lease.path, "codex", "crashed-before-binding", BIRTH, version
+        )
+    engine.execute(
+        "UPDATE conversations SET harness_session_ref='newer-reference',session_bound_at=? WHERE conversation_id=?",
+        (FRESH, CHAT),
+    )
+    engine.commit()
+    assert stores.sweep(engine, now=NOW)["removed"] == 1
+    assert not path.exists()
+    assert (
+        engine.execute(
+            "SELECT harness_session_ref FROM conversations WHERE conversation_id=?",
+            (CHAT,),
+        ).fetchone()[0]
+        == "newer-reference"
+    )
+
+
+def test_fresh_recovered_session_keeps_exact_resume_available(floor):
+    engine, stores = floor
+    version = VERSIONS["codex"]
+    birth = BIRTH + timedelta(hours=1)
+    store = stores.allocate("codex", version, "terminal", "launch", now=BIRTH)
+    with stores.lease(
+        store,
+        harness="codex",
+        version=version,
+        surface="terminal",
+        owner_ref="launch",
+        now=birth,
+    ) as lease:
+        path = write_birth(lease.path, "codex", "fresh-recovered", birth, version)
+    assert stores.sweep(engine, now=NOW)["fresh_recovered"] == 1
+    with stores.lease(
+        store,
+        harness="codex",
+        version=version,
+        surface="terminal",
+        owner_ref="launch",
+        session_ref="fresh-recovered",
+        now=NOW,
+    ):
+        assert path.exists()
+    assert stores.sweep(engine, now=NOW + timedelta(hours=1))["removed"] == 1

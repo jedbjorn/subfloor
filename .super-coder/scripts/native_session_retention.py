@@ -13,11 +13,15 @@ runtime runbook for the provenance contract and legacy deferrals.
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
+import json
+import math
 import os
 import re
 import sqlite3
 import stat
+import sys
 import time
 import uuid
 from collections import Counter
@@ -33,8 +37,8 @@ import instance_state
 # Exact builds checked by the shipped harness adapters. Unknown builds must
 # establish their storage and launch contract before a store is disposable.
 VERSIONS = {
-    "claude": frozenset({"2.1.322", "2.1.352"}),
-    "codex": frozenset({"0.155.1"}),
+    "claude": frozenset({"2.1.322", "2.1.352", "2.1.383"}),
+    "codex": frozenset({"0.155.1", "0.178.0"}),
     "kimi": frozenset({"0.33.0", "2.5.3"}),
     "vibe": frozenset({"2.22.0"}),
     "opencode": frozenset({"1.18.9"}),
@@ -43,6 +47,9 @@ SURFACES = frozenset({"conversation", "agent", "terminal", "headless"})
 _STORE_ID = re.compile(r"[0-9a-f]{32}")
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _MAX_ENTRIES = 4096
+_LAYOUT_PROOF_BUILDS = {"claude": {"2.1.383"}, "codex": {"0.178.0"}}
+_HEADER_BYTES = 1024 * 1024
+_PLATFORM = sys.platform
 _MAX_DEPTH = 32
 _RETRY_SECONDS = 3600
 _LEDGER_QUERY_SECONDS = 0.25
@@ -63,13 +70,21 @@ class Lease:
 
 
 @contextmanager
-def _directory(path: Path):
+def _directory(path: Path, *, private_ancestors=False):
     """Open every component without following links, including ancestors."""
     if not path.is_absolute() or ".." in path.parts:
         raise StoreRefusal("unsafe_path")
     fd = os.open("/", _DIR)
     try:
         for part in path.parts[1:]:
+            if private_ancestors:
+                # F_GETPATH must name a hierarchy another OS user cannot
+                # rename between validation and SQLite's pathname open.
+                info = os.fstat(fd)
+                if info.st_uid not in {0, os.geteuid()} or (
+                    info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+                ):
+                    raise StoreRefusal("unsafe_directory_ancestor")
             child = os.open(part, _DIR, dir_fd=fd)
             os.close(fd)
             fd = child
@@ -89,14 +104,127 @@ def _identity(info: os.stat_result) -> tuple[int, int]:
     return info.st_dev, info.st_ino
 
 
-def _mount(fd: int) -> str:
-    # st_dev alone misses bind mounts of the same filesystem. Linux exposes
-    # the actual mount of an opened descriptor. Fail closed elsewhere.
-    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as stream:
-        for line in stream:
-            if line.startswith("mnt_id:"):
-                return line.split()[1]
+# Darwin's 64-bit struct statfs from sys/mount.h (Apple Silicon ABI).
+class _DarwinStatFS(ctypes.Structure):
+    _fields_ = [
+        ("bsize", ctypes.c_uint32),
+        ("iosize", ctypes.c_int32),
+        *[
+            (name, ctypes.c_uint64)
+            for name in ("blocks", "bfree", "bavail", "files", "ffree")
+        ],
+        ("fsid", ctypes.c_int32 * 2),
+        ("owner", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("subtype", ctypes.c_uint32),
+        ("fstype", ctypes.c_char * 16),
+        ("mountpoint", ctypes.c_char * 1024),
+        ("source", ctypes.c_char * 1024),
+        ("reserved", ctypes.c_uint32 * 8),
+    ]
+
+
+def _darwin_mount(fd: int):
+    libc = ctypes.CDLL(None, use_errno=True)
+    fstatfs = getattr(libc, "fstatfs$INODE64", None) or libc.fstatfs
+    fstatfs.argtypes = [ctypes.c_int, ctypes.POINTER(_DarwinStatFS)]
+    fstatfs.restype = ctypes.c_int
+    info = _DarwinStatFS()
+    if fstatfs(fd, ctypes.byref(info)) != 0 or not info.mountpoint:
+        raise StoreRefusal("mount_identity_unavailable")
+    return tuple(info.fsid), bytes(info.mountpoint)
+
+
+def _mount(fd: int):
+    if _PLATFORM == "darwin":
+        return _darwin_mount(fd)
+    if _PLATFORM == "linux":
+        # st_dev alone misses bind mounts of the same filesystem.
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as stream:
+            for line in stream:
+                if line.startswith("mnt_id:"):
+                    return line.split()[1]
     raise StoreRefusal("mount_identity_unavailable")
+
+
+def _file_flags(*, read=False):
+    # O_PATH on Linux avoids opening content. Darwin's nonblocking no-follow
+    # open plus fstat prevents following links or blocking on a replaced FIFO.
+    if not read and _PLATFORM == "linux" and hasattr(os, "O_PATH"):
+        return os.O_PATH | os.O_NOFOLLOW
+    return os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+
+def _descriptor_path(fd: int) -> Path:
+    if _PLATFORM == "linux":
+        return Path(f"/proc/self/fd/{fd}")
+    if _PLATFORM == "darwin":
+        raw = fcntl.fcntl(fd, getattr(fcntl, "F_GETPATH", 50), bytes(1024))
+        path = Path(os.fsdecode(raw.split(b"\0", 1)[0]))
+        with _directory(path, private_ancestors=True) as checked:
+            if _identity(os.fstat(checked)) != _identity(os.fstat(fd)) or _mount(
+                checked
+            ) != _mount(fd):
+                raise StoreRefusal("changed_directory_path")
+        return path
+    raise StoreRefusal("mount_identity_unavailable")
+
+
+@contextmanager
+def _sqlite_at(parent: int, name: str, *, read_only: bool):
+    # Darwin SQLite needs a real pathname for journal/WAL siblings. The
+    # containing directory is private and held by the allocation/store lease.
+    # Validate all existing siblings by descriptor and recheck after connect,
+    # before allowing queries or writes through this connection.
+    mount = _mount(parent)
+
+    def checked_files():
+        identities = {}
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            filename = name + suffix
+            try:
+                prior = os.stat(filename, dir_fd=parent, follow_symlinks=False)
+                if (
+                    not stat.S_ISREG(prior.st_mode)
+                    or prior.st_nlink != 1
+                    or prior.st_uid != os.geteuid()
+                ):
+                    raise StoreRefusal("unsafe_sqlite_artifact")
+                fd = os.open(filename, _file_flags(), dir_fd=parent)
+            except FileNotFoundError:
+                if not suffix:
+                    raise
+                continue
+            try:
+                info = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                    or info.st_uid != os.geteuid()
+                    or _mount(fd) != mount
+                    or _identity(prior) != _identity(info)
+                ):
+                    raise StoreRefusal("unsafe_sqlite_artifact")
+                identities[filename] = _identity(info)
+            finally:
+                os.close(fd)
+        return identities
+
+    before = checked_files()
+    directory = _descriptor_path(parent)
+    uri = (directory / name).as_uri() + ("?mode=ro" if read_only else "?mode=rw")
+    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as con:
+        if (
+            _descriptor_path(parent) != directory
+            or checked_files()[name] != before[name]
+        ):
+            raise StoreRefusal("changed_sqlite_path")
+        yield con
+
+
+class _BatchComplete(Exception):
+    """The deletion batch made progress and must yield."""
 
 
 def _walk(fd: int, mount: str, budget: list[int], depth: int, *, remove: bool) -> None:
@@ -104,9 +232,10 @@ def _walk(fd: int, mount: str, budget: list[int], depth: int, *, remove: bool) -
         raise StoreRefusal("store_too_large")
     with os.scandir(fd) as entries:
         for entry in entries:
-            budget[0] -= 1
-            if budget[0] < 0:
-                raise StoreRefusal("store_too_large")
+            if remove:
+                budget[0] -= 1
+                if budget[0] < 0:
+                    raise _BatchComplete
             info = entry.stat(follow_symlinks=False)
             if info.st_uid != os.geteuid():
                 raise StoreRefusal("foreign_entry")
@@ -130,7 +259,7 @@ def _walk(fd: int, mount: str, budget: list[int], depth: int, *, remove: bool) -
             elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                 # O_PATH checks identity and mount without reading transcript
                 # bytes or hanging on an unexpected special file.
-                child = os.open(entry.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=fd)
+                child = os.open(entry.name, _file_flags(), dir_fd=fd)
                 try:
                     actual = os.fstat(child)
                     if (
@@ -165,7 +294,12 @@ def _native_path(lease: Lease, harness: str, ref: str, path: Path) -> str:
     except ValueError:
         raise StoreRefusal("native_path_outside_store") from None
     parts = rel.parts
-    if not parts or ".." in parts or not re.fullmatch(r"[A-Za-z0-9_-]+", ref):
+    if (
+        not parts
+        or ".." in parts
+        or not isinstance(ref, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]+", ref)
+    ):
         raise StoreRefusal("invalid_native_path")
     if harness == "claude":
         valid = (
@@ -201,7 +335,7 @@ def _native_path(lease: Lease, harness: str, ref: str, path: Path) -> str:
             parent = child
             if _mount(parent) != mount:
                 raise StoreRefusal("unsafe_native_artifact")
-        fd = os.open(parts[-1], os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+        fd = os.open(parts[-1], _file_flags(), dir_fd=parent)
         try:
             info = os.fstat(fd)
             if (
@@ -218,39 +352,185 @@ def _native_path(lease: Lease, harness: str, ref: str, path: Path) -> str:
     return str(rel)
 
 
+def _timestamp(value, *, milliseconds=False) -> float:
+    try:
+        if (
+            milliseconds
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+        ):
+            stamp = float(value) / 1000
+        else:
+            parsed = datetime.fromisoformat(value)
+            policy.cutoff(parsed)  # Reject timezone-less native clocks.
+            stamp = parsed.timestamp()
+        if not math.isfinite(stamp):
+            raise ValueError
+        return stamp
+    except (ValueError, TypeError, OverflowError, OSError):
+        raise StoreRefusal("invalid_creation_evidence") from None
+
+
+def _metadata(
+    lease: Lease, path: Path, harness: str, version: str
+) -> tuple[str, float]:
+    """Read only bounded primary birth metadata in the already minted store."""
+    parts = path.relative_to(lease.path).parts
+    parent = os.dup(lease.fd)
+    mount = _mount(lease.fd)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, _DIR, dir_fd=parent)
+            os.close(parent)
+            parent = child
+            if _mount(parent) != mount:
+                raise StoreRefusal("unsafe_native_artifact")
+        if harness == "opencode":
+            with _sqlite_at(parent, parts[-1], read_only=True) as con:
+                roots = con.execute(
+                    "SELECT id,time_created FROM session WHERE parent_id IS NULL LIMIT 2"
+                ).fetchall()
+            if len(roots) != 1:
+                raise StoreRefusal("conflicting_opencode_family")
+            ref, stamp = roots[0]
+            return ref, _timestamp(stamp, milliseconds=True)
+        fd = os.open(parts[-1], _file_flags(read=True), dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != os.geteuid()
+                or _mount(stream.fileno()) != mount
+            ):
+                raise StoreRefusal("unsafe_native_artifact")
+            try:
+                if harness in {"codex", "claude"}:
+                    remaining = _HEADER_BYTES
+                    for _ in range(32 if harness == "claude" else 1):
+                        line = stream.readline(remaining + 1)
+                        remaining -= len(line)
+                        if not line or remaining < 0:
+                            break
+                        raw = json.loads(line)
+                        if not isinstance(raw, dict):
+                            break
+                        if harness == "codex" and raw.get("type") == "session_meta":
+                            payload = raw.get("payload")
+                            if (
+                                not isinstance(payload, dict)
+                                or payload.get("cli_version", version) != version
+                            ):
+                                break
+                            return payload.get("id"), _timestamp(
+                                payload.get("timestamp") or raw.get("timestamp")
+                            )
+                        if (
+                            harness == "claude"
+                            and raw.get("sessionId")
+                            and raw.get("timestamp")
+                        ):
+                            if raw.get("version", version) != version:
+                                break
+                            return raw["sessionId"], _timestamp(raw["timestamp"])
+                else:
+                    raw = stream.read(_HEADER_BYTES + 1)
+                    if len(raw) <= _HEADER_BYTES:
+                        meta = json.loads(raw)
+                        if isinstance(meta, dict):
+                            if harness == "kimi":
+                                return parts[-2], _timestamp(
+                                    meta.get("createdAt"), milliseconds=True
+                                )
+                            return parts[-2], _timestamp(meta.get("start_time"))
+            except (ValueError, UnicodeError):
+                pass
+        raise StoreRefusal("unverified_native_birth")
+    finally:
+        os.close(parent)
+
+
+def _primary_candidate(harness: str, parts: tuple[str, ...]) -> bool:
+    if harness == "codex":
+        return (
+            parts[0] in {"sessions", "archived_sessions"}
+            and parts[-1].startswith("rollout-")
+            and parts[-1].endswith(".jsonl")
+        )
+    if harness == "claude":
+        return (
+            len(parts) == 3 and parts[0] == "projects" and parts[-1].endswith(".jsonl")
+        )
+    if harness == "kimi":
+        return (
+            len(parts) == 4
+            and parts[0] == "sessions"
+            and parts[1].startswith("wd_")
+            and parts[-1] == "state.json"
+        )
+    if harness == "vibe":
+        return (
+            len(parts) == 4
+            and parts[:2] == ("logs", "session")
+            and parts[-1] == "meta.json"
+        )
+    return parts == ("opencode", "opencode.db")
+
+
+def _recovery_artifact(lease: Lease, harness: str):
+    """Find a unique primary in a preflight-validated private directory.
+
+    No cwd inference or unbounded list of entries. A successful search for an
+    empty failed launch also proves there are no files to recover.
+    """
+    found = None
+    has_files = False
+    mount = _mount(lease.fd)
+
+    def visit(fd, prefix):
+        nonlocal found, has_files
+        if len(prefix) > _MAX_DEPTH:
+            raise StoreRefusal("store_too_large")
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                parts = (*prefix, entry.name)
+                if entry.is_dir(follow_symlinks=False):
+                    child = os.open(entry.name, _DIR, dir_fd=fd)
+                    try:
+                        if _mount(child) != mount:
+                            raise StoreRefusal("changed_entry_or_mount")
+                        visit(child, parts)
+                    finally:
+                        os.close(child)
+                else:
+                    has_files = True
+                    if _primary_candidate(harness, parts):
+                        if found is not None:
+                            raise StoreRefusal("ambiguous_unbound_family")
+                        found = lease.path.joinpath(*parts)
+
+    visit(lease.fd, ())
+    if found is None and has_files:
+        raise StoreRefusal("missing_native_reference")
+    return found
+
+
 def _opencode_family(lease: Lease, ref: str) -> None:
     """Check the private native DB contains exactly the bound session family."""
     parent = os.open("opencode", _DIR, dir_fd=lease.fd)
     try:
-        # A read-only native DB connection can see committed WAL frames. No
-        # direct row deletion, checkpoint or shared-store database mutation.
-        path = Path(f"/proc/self/fd/{parent}/opencode.db")
-        with closing(
-            sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
-        ) as con:
-            rows = con.execute(
-                "SELECT id,parent_id FROM session LIMIT ?", (_MAX_ENTRIES + 1,)
-            ).fetchall()
-        if len(rows) > _MAX_ENTRIES:
-            raise StoreRefusal("store_too_large")
-        children = {}
-        roots = []
-        for session, ancestor in rows:
-            if ancestor is None:
-                roots.append(session)
-            else:
-                children.setdefault(ancestor, []).append(session)
-        if roots != [ref]:
-            raise StoreRefusal("conflicting_opencode_family")
-        pending = [ref]
-        visited = set()
-        while pending:
-            current = pending.pop()
-            if current in visited:
-                raise StoreRefusal("conflicting_opencode_family")
-            visited.add(current)
-            pending.extend(children.get(current, ()))
-        if len(visited) != len(rows):
+        # Count ancestry in SQLite (temporary B-trees on disk), not Python.
+        # UNION terminates even if a damaged family has a cycle.
+        with _sqlite_at(parent, "opencode.db", read_only=True) as con:
+            con.execute("PRAGMA temp_store=FILE")
+            roots, total, reachable = con.execute(
+                "WITH RECURSIVE family(id) AS (SELECT id FROM session WHERE id=? AND parent_id IS NULL "
+                "UNION SELECT s.id FROM session s JOIN family f ON s.parent_id=f.id) "
+                "SELECT (SELECT COUNT(*) FROM session WHERE parent_id IS NULL), "
+                "(SELECT COUNT(*) FROM session), (SELECT COUNT(*) FROM family)",
+                (ref,),
+            ).fetchone()
+        if roots != 1 or not reachable or total != reachable:
             raise StoreRefusal("conflicting_opencode_family")
     finally:
         os.close(parent)
@@ -271,6 +551,7 @@ CREATE TABLE IF NOT EXISTS stores (
     device INTEGER NOT NULL,
     inode INTEGER NOT NULL,
     launched INTEGER NOT NULL DEFAULT 0,
+    recovered INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'owned' CHECK(status IN ('owned','retiring','removed')),
     retry_at REAL NOT NULL DEFAULT 0,
     deferral TEXT
@@ -279,7 +560,7 @@ CREATE INDEX IF NOT EXISTS stores_due ON stores(retry_at,created_at)
     WHERE status<>'removed';
 CREATE INDEX IF NOT EXISTS stores_age ON stores(created_at) WHERE status<>'removed';
 CREATE INDEX IF NOT EXISTS stores_reference ON stores(harness,session_ref);
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 """
 
 
@@ -361,18 +642,22 @@ class NativeStores:
                         or info.st_mode & 0o077
                     ):
                         raise StoreRefusal("unsafe_index")
-                with closing(
-                    sqlite3.connect(
-                        Path(f"/proc/self/fd/{root}/{self.index.name}").as_uri()
-                        + ("?mode=ro" if read_only else "?mode=rw"),
-                        uri=True,
-                        timeout=1,
-                    )
-                ) as con:
+                with _sqlite_at(root, self.index.name, read_only=read_only) as con:
                     con.row_factory = sqlite3.Row
                     if created_index:
                         con.executescript(_SCHEMA)
-                    if con.execute("PRAGMA user_version").fetchone()[0] != 1:
+                    version = con.execute("PRAGMA user_version").fetchone()[0]
+                    if version == 1 and not read_only:
+                        with db_driver.write_transaction(
+                            con, "native.index.upgrade", max_wait_seconds=1
+                        ):
+                            if con.execute("PRAGMA user_version").fetchone()[0] == 1:
+                                con.execute(
+                                    "ALTER TABLE stores ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0"
+                                )
+                                con.execute("PRAGMA user_version=2")
+                        version = 2
+                    if version not in ({1, 2} if read_only else {2}):
                         raise StoreRefusal("unknown_index_version")
                     yield con
 
@@ -459,11 +744,19 @@ class NativeStores:
         boundary = policy.cutoff(now).timestamp()
         with self._index() as con:
             row = self._row(con, store_id)
-            if row["status"] != "owned" or row["created_at"] <= boundary:
+            if (
+                row["status"] != "owned"
+                or (row["recovered"] and row["session_ref"] is None)
+                or row["created_at"] <= boundary
+            ):
                 raise StoreRefusal("session_retired")
             with self._locked(row) as lease:
                 row = self._row(con, store_id)
-                if row["status"] != "owned" or row["created_at"] <= boundary:
+                if (
+                    row["status"] != "owned"
+                    or (row["recovered"] and row["session_ref"] is None)
+                    or row["created_at"] <= boundary
+                ):
                     raise StoreRefusal("session_retired")
                 if (
                     row["harness"],
@@ -505,15 +798,36 @@ class NativeStores:
             row = self._row(con, lease.store_id)
             if _identity(os.fstat(lease.fd)) != (row["device"], row["inode"]):
                 raise StoreRefusal("changed_store_identity")
-            if not row["allocated_at"] <= created_at.timestamp() <= now.timestamp():
+            if (
+                not math.floor(row["allocated_at"])
+                <= created_at.timestamp()
+                <= math.ceil(now.timestamp())
+            ):
                 raise StoreRefusal("invalid_creation_evidence")
             relative = _native_path(lease, row["harness"], session_ref, native_path)
+            if row["version"] in _LAYOUT_PROOF_BUILDS.get(row["harness"], ()):
+                actual_ref, birth = _metadata(
+                    lease, native_path, row["harness"], row["version"]
+                )
+                if (
+                    actual_ref != session_ref
+                    or abs(birth - created_at.timestamp()) >= 1
+                ):
+                    raise StoreRefusal("unverified_native_layout")
+                # Preserve native precision, never a later caller approximation.
+                created_at = datetime.fromtimestamp(birth, created_at.tzinfo)
+                if (
+                    not math.floor(row["allocated_at"])
+                    <= birth
+                    <= math.ceil(now.timestamp())
+                ):
+                    raise StoreRefusal("invalid_creation_evidence")
             if row["harness"] == "opencode":
                 _walk(lease.fd, _mount(lease.fd), [_MAX_ENTRIES], 0, remove=False)
                 _opencode_family(lease, session_ref)
             changed = con.execute(
                 "UPDATE stores SET session_ref=?,native_path=?,created_at=?,retry_at=? "
-                "WHERE store_id=? AND status='owned' AND launched=1 AND "
+                "WHERE store_id=? AND status='owned' AND launched=1 AND recovered=0 AND "
                 "(session_ref IS NULL OR (session_ref=? AND native_path=? AND created_at=?))",
                 (
                     session_ref,
@@ -535,7 +849,8 @@ class NativeStores:
         harness, ref, owner, surface = (
             row[k] for k in ("harness", "session_ref", "owner_ref", "surface")
         )
-        if not ref or not row["native_path"]:
+        recovered = dict(row).get("recovered", 0)
+        if (not ref or not row["native_path"]) and not recovered:
             return "missing_native_reference"
         # A conflicting reference is ambiguous even if its owner is currently
         # idle: it may be a separate store with a colliding native identifier.
@@ -571,7 +886,12 @@ class NativeStores:
                 "SELECT harness,session_ref,continues_run_id FROM run_agents WHERE run_id=?",
                 (root_id,),
             ).fetchone()
-            if root is None or tuple(root) != (harness, ref, None):
+            if (
+                root is None
+                or root[0] != harness
+                or root[2] is not None
+                or (root[1] != ref and not (recovered and root[1] is None))
+            ):
                 return "missing_agent_provenance"
             if engine.execute(
                 chain
@@ -581,7 +901,7 @@ class NativeStores:
                 return "conflicting_agent_reference"
             if engine.execute(
                 chain
-                + "SELECT 1 FROM run_agents a JOIN family f ON a.run_id=f.id WHERE a.session_ref IS NOT NULL AND (a.harness<>? OR a.session_ref<>?) LIMIT 1",
+                + "SELECT 1 FROM run_agents a JOIN family f ON a.run_id=f.id WHERE a.session_ref IS NOT NULL AND (a.harness<>? OR a.session_ref IS NOT ?) LIMIT 1",
                 (root_id, harness, ref),
             ).fetchone():
                 return "changed_agent_reference"
@@ -592,6 +912,21 @@ class NativeStores:
             ).fetchone():
                 return "live_agent_run"
         if surface == "conversation":
+            if not chats and recovered:
+                # No reference was reported before the initial launch died.
+                # The minted owner must still exist and be quiescent. A
+                # different current pointer stays untouched.
+                chat = engine.execute(
+                    "SELECT conversation_id,harness_session_ref,"
+                    + policy.quiescent_sql("c.conversation_id")
+                    + " FROM conversations c WHERE conversation_id=? AND harness=?",
+                    (owner, harness),
+                ).fetchone()
+                if chat is None:
+                    return "missing_conversation_provenance"
+                if not chat[2]:
+                    return "live_conversation_run"
+                return None
             if not chats:
                 return "missing_conversation_provenance"
             if not chats[0][2]:
@@ -601,30 +936,76 @@ class NativeStores:
                     engine, owner, ref, now=now
                 ):
                     return "lost_retirement_fence"
-            elif not engine.execute(
-                "SELECT 1 FROM conversation_retired_sessions WHERE conversation_id=? AND session_ref=?",
-                (owner, ref),
-            ).fetchone():
+            elif (
+                not recovered
+                and not engine.execute(
+                    "SELECT 1 FROM conversation_retired_sessions WHERE conversation_id=? AND session_ref=?",
+                    (owner, ref),
+                ).fetchone()
+            ):
                 return "missing_retired_reference"
         return None
+
+    def _recover(self, index, row, lease, *, now, dry_run):
+        path = _recovery_artifact(lease, row["harness"])
+        ref = relative = None
+        birth = row["allocated_at"]
+        if path is not None:
+            if not row["launched"]:
+                raise StoreRefusal("unleased_native_artifact")
+            ref, birth = _metadata(lease, path, row["harness"], row["version"])
+            relative = _native_path(lease, row["harness"], ref, path)
+            if (
+                not math.floor(row["allocated_at"])
+                <= birth
+                <= math.ceil(now.timestamp())
+            ):
+                raise StoreRefusal("invalid_creation_evidence")
+            if row["harness"] == "opencode":
+                _opencode_family(lease, ref)
+        if not dry_run:
+            index.execute(
+                "UPDATE stores SET recovered=1,session_ref=?,native_path=?,created_at=?,retry_at=? "
+                "WHERE store_id=? AND recovered=0 AND session_ref IS NULL",
+                (
+                    ref,
+                    relative,
+                    birth,
+                    birth + policy.MAX_AGE.total_seconds(),
+                    row["store_id"],
+                ),
+            )
+            index.commit()
+        return dict(row) | {
+            "recovered": 1,
+            "session_ref": ref,
+            "native_path": relative,
+            "created_at": birth,
+        }
 
     def _process(self, engine, index, row, *, now, dry_run: bool) -> str:
         row = self._row(index, row["store_id"])
         if row["status"] == "removed":
             return "removed"
-        if index.execute(
-            "SELECT 1 FROM stores WHERE harness=? AND session_ref=? AND store_id<>? LIMIT 1",
-            (row["harness"], row["session_ref"], row["store_id"]),
-        ).fetchone():
-            return "conflicting_store_reference"
         with self._locked(row) as lease:
             row = self._row(index, row["store_id"])
             if row["status"] == "removed":
                 return "removed"
-            # Validate the whole bounded tree before retiring anything. The
-            # lock protects it from every launch using this provenance contract.
+            # Stream the whole tree once before retirement, with bounded
+            # depth/memory and no engine write transaction. Subsequent batches
+            # validate each remaining entry again before unlinking it.
             mount = _mount(lease.fd)
-            _walk(lease.fd, mount, [_MAX_ENTRIES], 0, remove=False)
+            if row["status"] == "owned":
+                _walk(lease.fd, mount, [_MAX_ENTRIES], 0, remove=False)
+            if not row["session_ref"] and not dict(row).get("recovered", 0):
+                row = self._recover(index, row, lease, now=now, dry_run=dry_run)
+            if row["created_at"] > policy.cutoff(now).timestamp():
+                return "fresh_recovered"
+            if index.execute(
+                "SELECT 1 FROM stores WHERE harness=? AND session_ref=? AND store_id<>? LIMIT 1",
+                (row["harness"], row["session_ref"], row["store_id"]),
+            ).fetchone():
+                return "conflicting_store_reference"
             if (
                 row["harness"] == "opencode"
                 and row["status"] == "owned"
@@ -661,7 +1042,16 @@ class NativeStores:
             index.commit()
             # A crash during removal leaves a durable tombstone and the same
             # locked directory identity; retry removes only remaining entries.
-            _walk(lease.fd, mount, [_MAX_ENTRIES], 0, remove=True)
+            try:
+                _walk(lease.fd, mount, [_MAX_ENTRIES], 0, remove=True)
+            except _BatchComplete:
+                os.fsync(lease.fd)
+                index.execute(
+                    "UPDATE stores SET retry_at=?,deferral=NULL WHERE store_id=?",
+                    (now.timestamp() + policy.SWEEP_SECONDS, row["store_id"]),
+                )
+                index.commit()
+                return "progress"
             os.fsync(lease.fd)
             index.execute(
                 "UPDATE stores SET status='removed',deferral=NULL WHERE store_id=?",
@@ -708,7 +1098,12 @@ class NativeStores:
                     except (OSError, sqlite3.Error):
                         result = "store_io_or_database_busy"
                     counts[result] += 1
-                    if result not in {"ready", "removed"}:
+                    if result not in {
+                        "ready",
+                        "removed",
+                        "progress",
+                        "fresh_recovered",
+                    }:
                         counts["deferred"] += 1
                         if not dry_run:
                             index.execute(

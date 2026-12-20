@@ -844,23 +844,55 @@ contract before the worker can dispose of any store.
   over-age stores refuse new leases, even if an old reference still exists.
 - Once the native session reports its identity, call `bind()` under that
   lease with the observed primary native artifact path and native content
-  creation timestamp. Creation can be bound once. Neither activity nor a
-  filesystem timestamp can refresh it. The recognized paths are Claude's
+  creation timestamp. Whole-second rounding at allocation and observation is
+  accepted, with the original native timestamp retained. Creation can be
+  bound once. Neither activity nor a filesystem timestamp can refresh it.
+  The recognized paths are Claude's
   `projects/<project>/<id>.jsonl`, Codex's rollout under `sessions` or
   `archived_sessions`, Kimi's `sessions/wd_*/<id>/state.json`, Vibe's
   `logs/session/<id>/meta.json`, and OpenCode's `opencode/opencode.db` in a
   dedicated data home. Paths outside the leased inode and unknown layouts or
-  builds cannot establish disposal authority.
+  builds cannot establish disposal authority. Claude 2.1.383 and Codex
+  0.178.0 additionally require the matching native ID and creation timestamp
+  in the primary JSONL metadata at bind time. This verifies the actual store
+  layout independently of browser adapter protocol compatibility.
+
+A crash before `bind()` can be recovered after the exclusive lease is free.
+Recovery is limited to the exact previously minted directory. A single
+primary artifact must identify the session and its creation time from native
+metadata. The worker checks the same engine reference and owner liveness
+fences before removal, even when the owner never reported a reference. An
+empty failed launch can retire from its allocation clock. Missing or invalid
+birth metadata, multiple possible primaries, and conflicting owners defer
+removal. A recovered birth still inside the retention window is indexed at
+its original expiry. An exact recovered reference can be leased while fresh,
+using its original store and owner identity. Empty recovered stores and
+retired stores refuse further launch leases.
+The ownership index upgrades locally from schema 1 to 2 on its next writable
+open. Read-only dry runs can inspect either schema.
 
 The pass checks the engine's exact current and retired chat references, live
 and lingering process links, and agent run and continuation ledgers. A
 conflicting reference, unproven exit, held lease, replaced store inode, link,
 mount boundary, unknown build or missing receipt defers removal. Deletion
-walks the leased directory by descriptor without reading transcript bytes.
-The worker checks up to four indexed due stores per minute, with a bounded
-tree check of 4,096 entries and depth 32 per store. Oversized trees require an
-expanded, reviewed cleanup implementation. Deferrals retry hourly. A crash
-after retirement leaves the same store tombstone for retry. The small empty
+walks the leased directory by descriptor. Recovery reads only bounded birth
+metadata and never emits native content. Linux checks mount IDs through
+descriptor metadata. Darwin uses `fstatfs` filesystem and mount identities,
+nonblocking no-follow file opens, and `F_GETPATH` with checked directory and
+SQLite artifact identities. SQLite connections use the checked private
+directory under the cooperating launch lease. The Darwin implementation is
+covered by synthetic platform mocks on Linux and still requires an Apple
+Silicon validation of the ABI, filesystem mount and WAL/locking behavior.
+
+The worker checks up to four indexed due stores per minute. Before retirement
+it streams the tree with bounded memory and a depth limit of 32, outside the
+engine writer transaction. Removal advances in batches of at most 4,096
+entries with descriptor identity and mount checks on every entry. Large
+OpenCode families are counted through a read-only recursive SQLite query
+with disk-backed temporary storage, including disconnected-cycle detection.
+Progress retries on the next sweep. Other deferrals retry hourly. A crash
+after retirement leaves the same store tombstone for retry, and further
+batches recheck engine liveness and conflicting references. The small empty
 retired directory and identity record remain to fence subsequent access.
 
 `NativeStores.sweep(con, dry_run=True, now=...)` reports the total due and
