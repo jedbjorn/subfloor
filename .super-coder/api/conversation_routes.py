@@ -26,7 +26,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 ENGINE = Path(__file__).resolve().parents[1]
 REPO_ROOT = ENGINE.parent
@@ -73,6 +73,7 @@ _TRANSCRIPT_PATH = re.compile(
     r"^/api/conversations/(cv_[0-9a-f]{32})/transcript$"
 )
 _SOURCE_PATH = re.compile(r"^/api/conversations/(cv_[0-9a-f]{32})/source$")
+_FILE_PATH = re.compile(r"^/api/conversations/(cv_[0-9a-f]{32})/file$")
 _UPLOADS_PATH = re.compile(
     r"^/api/conversations/(cv_[0-9a-f]{32})/uploads$"
 )
@@ -603,16 +604,11 @@ def _conversation_projection(row) -> dict:
         native_option_id = binding.get("native_option_id")
     # The compact button's state needs columns only the single-chat read
     # carries; a list row has none and its chats show no button.
-    columns = row.keys()
     detail = (
         {"compaction": _compaction_controls(row)}
-        if "pending_compaction_message_id" in columns
+        if "pending_compaction_message_id" in row.keys()
         else {}
     )
-    # The chat's own root: the transcript resolves a shell's relative file
-    # links (`shared/report.html`) against it, never against the page URL.
-    if "worktree" in columns:
-        detail["worktree"] = row["worktree"]
     return {
         "conversation_id": row["conversation_id"],
         "shell": {
@@ -680,16 +676,58 @@ def _require_conversation(con, conversation_id: str, owner_user_id: int):
     return row
 
 
+def _relative_parts(query) -> list[str]:
+    """The `relative` query value as safe worktree-relative components.
+
+    A shell's chat link written relative to its worktree (`shared/a.html`,
+    `./src/app.py`). Exactly one value; no absolute path, `..`, `.` or empty
+    component, backslash or NUL, so the joined path stays lexically inside
+    the worktree. The message names no path.
+    """
+    values = query.get("relative")
+    if values is None or len(values) != 1 or not values[0]:
+        raise ApiError(422, "SOURCE_PATH_INVALID", "relative must be provided once")
+    raw = values[0].removeprefix("./")
+    parts = raw.split("/")
+    if (len(raw) > 1024 or raw.startswith("/") or "\\" in raw or "\0" in raw
+            or any(part in ("", ".", "..") for part in parts)):
+        raise ApiError(422, "SOURCE_PATH_INVALID", "relative must be a path inside the worktree")
+    return parts
+
+
+def _relative_file_redirect(con, conversation_id: str, owner_user_id: int, query):
+    """A chat's relative link to a page, picture, video or PDF, resolved
+    against the conversation's OWN worktree when clicked — the browser never
+    learns the worktree until then — and answered with a same-origin redirect
+    to `/api/local-file/<absolute path>`. That route keeps every file gate
+    (the Subfloor directory, the type allowlist, regular files, no symlink
+    out, scripts blocked) and makes a page's relative assets resolve. A
+    `shared/<name>` link is marked so a miss there can name the project
+    handoff copy (`_project_shared_alternate` in server.py). The Location is
+    built here from the stored worktree, never from the request."""
+    conversation = _require_conversation(con, conversation_id, owner_user_id)
+    parts = _relative_parts(query)
+    target = str(Path(conversation["worktree"]).joinpath(*parts))
+    location = "/api/local-file" + quote(target)
+    if parts[0] == "shared" and len(parts) > 1:
+        location += "?shared=" + quote("/".join(parts[1:]), safe="")
+    return (302, [("Location", location), ("Cache-Control", "no-store")], b"")
+
+
 def _source_projection(con, conversation_id: str, owner_user_id: int, query) -> dict:
     conversation = _require_conversation(con, conversation_id, owner_user_id)
+    worktree = Path(conversation["worktree"]).resolve(strict=False)
     values = query.get("path")
-    if values is None or len(values) != 1 or not values[0]:
+    if values is None and query.get("relative") is not None:
+        # A relative citation from the transcript, resolved here against the
+        # chat's own worktree; the checks below apply unchanged.
+        requested = worktree.joinpath(*_relative_parts(query))
+    elif values is None or len(values) != 1 or not values[0]:
         raise ApiError(422, "SOURCE_PATH_INVALID", "path must be provided once")
-
-    requested = Path(values[0])
+    else:
+        requested = Path(values[0])
     if not requested.is_absolute():
         raise ApiError(422, "SOURCE_PATH_INVALID", "path must be absolute")
-    worktree = Path(conversation["worktree"]).resolve(strict=False)
     try:
         requested.resolve(strict=False).relative_to(worktree)
     except ValueError as exc:
@@ -1818,7 +1856,7 @@ def _list_conversations(con, operator: dict, query):
     rows = con.execute(
         "SELECT c.conversation_id,c.shell_id,c.owner_user_id,c.harness,"
         "c.provider,c.model,c.effort,c.route_contract_version,c.route_binding,"
-        "c.worktree,c.state,c.title,c.starred,"
+        "c.state,c.title,c.starred,"
         "c.conversation_scope,c.created_at,"
         "c.last_activity_at,c.closed_at,c.version,s.display_name,s.shortname,"
         "CASE WHEN c.state!='closed' THEN ("
@@ -3536,6 +3574,10 @@ def handle(method: str, path: str, headers_raw: str, raw_body: bytes) -> tuple:
                         cursor=_single_cursor(query, "transcript"),
                     ),
                 )
+            relative_file = _FILE_PATH.fullmatch(parsed.path)
+            if relative_file and method == "GET":
+                return _relative_file_redirect(
+                    con, relative_file.group(1), operator["user_id"], query)
             source = _SOURCE_PATH.fullmatch(parsed.path)
             if source and method == "GET":
                 return _json(

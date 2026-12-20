@@ -138,7 +138,8 @@ async function main() {
 
     for (const click of plan.clicks) {
       const point = await evaluate(cdp, sessionId,
-        `window.harness.pointAt(${JSON.stringify(click.bubble)}, ${JSON.stringify(click.text)})`);
+        `window.harness.pointAt(${JSON.stringify(click.bubble)}, ${JSON.stringify(click.text)}, `
+        + `${Number(click.nth || 0)})`);
       if (!point) { report.clicks.push({ ...click, error: "anchor not found" }); continue; }
       const opened = cdp.waitFor((event) => event.method === "Target.targetCreated"
         && event.params.targetInfo.type === "page"
@@ -185,11 +186,12 @@ async function main() {
         }
         await cdp.send("Target.closeTarget", { targetId: tab });
       }
-      entry.modal = await evaluate(cdp, sessionId, "window.harness.modalState()");
+      entry.modal = await evaluate(cdp, sessionId,
+        `window.harness.modalState(${click.expect === "modal"})`);
       await evaluate(cdp, sessionId, "window.harness.closeModals()");
       report.clicks.push(entry);
     }
-    report.sourceRequests = await evaluate(cdp, sessionId, "window.harness.sourceRequests");
+    report.signIn = await evaluate(cdp, sessionId, "window.harness.signIn");
     report.toasts = await evaluate(cdp, sessionId, "window.harness.toasts");
     report.errors = errors;
   } finally {

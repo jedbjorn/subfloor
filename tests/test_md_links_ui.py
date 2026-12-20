@@ -216,14 +216,16 @@ console.log(JSON.stringify([
     assert got[12] == "<p>![Shot](/repo/a b.png)</p>\n"
 
 
-TEAM_REVIEW = ("/api/local-file/wt/shared/Team%20Review/Team%20Review.html"
-               "?shared=Team%20Review%2FTeam%20Review.html")
+CV = "cv_" + "a" * 32
+FILE = f"/api/conversations/{CV}/file?relative="
+SOURCE = f"/api/conversations/{CV}/source?relative="
 
 
 def test_chat_path_hrefs_for_each_place_a_path_is_written():
-    """`chatPathHref(raw, worktree, kind)`: served pages and media go to the
-    file route, code and citations stay for the source viewer, relative paths
-    resolve against the chat's worktree, and everything ambiguous is null."""
+    """`chatPathHref(raw, conversationId, kind)`: absolute pages and media go
+    to the file route, code and citations to the source viewer; a relative
+    path goes to the conversation-scoped routes, which the SERVER resolves
+    against the chat it authorizes — the browser holds no worktree."""
     cases = [
         # absolute, in prose
         ("/repo/shared/report.html", "text", "/api/local-file/repo/shared/report.html"),
@@ -236,27 +238,25 @@ def test_chat_path_hrefs_for_each_place_a_path_is_written():
         ("/repo/app.py:42:7", "text", "/repo/app.py:42:7"),
         ("/repo/docs/guide.md", "text", "/repo/docs/guide.md"),
         ("/repo/report.html:12", "text", "/repo/report.html:12"),
-        # relative, against the worktree
-        # `shared/…` served files carry the marker the server's 404 reads.
-        ("shared/report.html", "text",
-         "/api/local-file/wt/shared/report.html?shared=report.html"),
-        ("./shared/report.html", "text",
-         "/api/local-file/wt/shared/report.html?shared=report.html"),
-        ("shared/report.html", "code",
-         "/api/local-file/wt/shared/report.html?shared=report.html"),
-        ("shared/a b.html", "link", "/api/local-file/wt/shared/a%20b.html?shared=a%20b.html"),
+        # a spaced directory in a whole-code citation
+        ("/repo/my dir/app.py:2:3", "code", "/repo/my%20dir/app.py:2:3"),
+        # relative: conversation-scoped, resolved by the server on click
+        ("shared/report.html", "text", FILE + "shared%2Freport.html"),
+        ("./shared/report.html", "text", FILE + "shared%2Freport.html"),
+        ("shared/report.html", "code", FILE + "shared%2Freport.html"),
+        ("shared/a b.html", "link", FILE + "shared%2Fa%20b.html"),
         ("shared/Team Review/Team Review.html", "text",
-         TEAM_REVIEW),
+         FILE + "shared%2FTeam%20Review%2FTeam%20Review.html"),
         ("shared/Team%20Review/Team%20Review.html", "text",
-         TEAM_REVIEW),
+         FILE + "shared%2FTeam%20Review%2FTeam%20Review.html"),
         ("./shared/Team Review/Team Review.html", "code",
-         TEAM_REVIEW),
-        ("out/Team%20Review.html", "text", "/api/local-file/wt/out/Team%20Review.html"),
-        ("./out/a b.html", "code", "/api/local-file/wt/out/a%20b.html"),
-        ("shared/notes.py", "link", "/wt/shared/notes.py"),
-        ("./src/app.py:3", "code", "/wt/src/app.py:3"),
-        ("docs/guide.md", "link", "/wt/docs/guide.md"),
-        ("report.html", "link", "/api/local-file/wt/report.html"),
+         FILE + "shared%2FTeam%20Review%2FTeam%20Review.html"),
+        ("out/Team%20Review.html", "text", FILE + "out%2FTeam%20Review.html"),
+        ("./out/a b.html", "code", FILE + "out%2Fa%20b.html"),
+        ("report.html", "link", FILE + "report.html"),
+        ("shared/notes.py", "link", SOURCE + "shared%2Fnotes.py"),
+        ("./src/app.py:3", "code", SOURCE + "src%2Fapp.py"),
+        ("docs/guide.md", "link", SOURCE + "docs%2Fguide.md"),
         # refused
         ("/usr/bin", "text", None),
         ("/2.png", "text", None),
@@ -277,27 +277,91 @@ def test_chat_path_hrefs_for_each_place_a_path_is_written():
         ("out/a b.html", "text", None),
         ("cp a.html shared/b.html", "code", None),
         ("shared/a b.py", "code", None),
+        ("/repo/my dir/app.py", "code", None),
+        ("/repo/my dir/app.py:2", "text", None),
+        ("/usr/bin/env python3 run.py:2", "code", None),
         ("/repo/app notes.py", "text", None),
         ("/repo/a.html --flag", "code", None),
         ("/repo/a.html /repo/b.html", "code", None),
         ("cat /repo/a.html | wc", "code", None),
         ("/repo/a\n.html", "text", None),
+        # the engine's own relative routes are not project files
+        ("signin.html", "link", None),
+        ("./index.html", "link", None),
+        ("app.js", "link", None),
+        ("vendor/marked.umd.js", "link", None),
+        ("./vendor/purify.min.js", "code", None),
+        ("api/local-file/x.html", "link", None),
+        ("_sc/mem/x.md", "link", None),
     ]
     raws = json.dumps([[raw, kind] for raw, kind, _ in cases])
     got = run_js(f"console.log(JSON.stringify({raws}.map(([raw, kind]) => "
-                 "chatPathHref(raw, '/wt', kind))));")
+                 f"chatPathHref(raw, {json.dumps(CV)}, kind)?.href ?? null)));")
     assert got == [want for _, _, want in cases]
-    # No worktree in the projection: relative paths are not guessed.
-    got = run_js("console.log(JSON.stringify([chatPathHref('shared/report.html', '', 'link'),"
-                 " chatPathHref('/repo/a.html', '', 'text')]));")
-    assert got == [None, "/api/local-file/repo/a.html"]
+    got = run_js(f"""console.log(JSON.stringify([
+  chatPathHref('./src/app.py:3:9', {json.dumps(CV)}, 'code').source,
+  chatPathHref('/repo/my dir/app.py:2:3', {json.dumps(CV)}, 'code').source,
+  chatPathHref('shared/r.html', {json.dumps(CV)}, 'text').source,
+  // No conversation: relative paths are not guessed; absolute still link.
+  chatPathHref('shared/report.html', '', 'link'),
+  chatPathHref('/repo/a.html', '', 'text').href,
+]));""")
+    assert got == [{"relative": "src/app.py", "line": 3, "column": 9},
+                   {"path": "/repo/my dir/app.py", "line": 2, "column": 3},
+                   None, None, "/api/local-file/repo/a.html"]
+
+
+def test_relative_engine_routes_keep_their_href_with_query_and_fragment():
+    hrefs = ["signin.html", "signin.html?next=/index.html", "./index.html#flags",
+             "vendor/marked.umd.js", "./vendor/purify.min.js?v=1", "api/flags",
+             "api/runs?x=1#y", "_sc/mem/flags", "style.css", "theme.js#t"]
+    got = run_js(f"""
+const out = {json.dumps(hrefs)}.map((href) => {{
+  const attrs = {{ href }};
+  const anchor = {{ getAttribute: (k) => attrs[k], setAttribute: (k, v) => {{ attrs[k] = v; }} }};
+  chatResolveRelativeLink(anchor, {json.dumps(CV)});
+  return attrs.href;
+}});
+console.log(JSON.stringify(out));""")
+    assert got == hrefs
+
+
+def test_the_client_engine_file_list_matches_the_server_static_routes():
+    import server
+
+    names = set(re.search(r"const CHAT_ENGINE_FILES = new Set\(\[(.*?)\]\);", APP, re.DOTALL)
+                .group(1).replace('"', "").replace("\n", "").replace(" ", "").split(","))
+    names.discard("")
+    assert names == {path.lstrip("/") for path in server._STATIC if path != "/"}
+
+
+def test_valid_titled_links_and_images_render_as_before():
+    """The spaced-destination extension must not swallow valid Markdown: a
+    titled image or link (local or external) renders as marked always did,
+    while a malformed spaced image stays text (no new eager fetch)."""
+    got = run_js(r"""
+console.log(JSON.stringify([
+  "![Screenshot](/repo/shared/shot.png 'Screenshot caption')",
+  "![Ext](https://example.com/a.png 'Caption')",
+  "![Dq](/repo/a.png \"Caption\")",
+  "[Link](/repo/a.html 'Title')",
+  "![Plain](/repo/shared/shot.png)",
+  "![Spaced](/repo/a b.png)",
+].map((s) => marked.parse(s))));
+""")
+    assert '<img src="/repo/shared/shot.png" alt="Screenshot" title="Screenshot caption">' in got[0]
+    assert '<img src="https://example.com/a.png" alt="Ext" title="Caption">' in got[1]
+    assert '<img src="/repo/a.png" alt="Dq" title="Caption">' in got[2]
+    assert '<a href="/repo/a.html" title="Title">Link</a>' in got[3]
+    assert '<img src="/repo/shared/shot.png" alt="Plain">' in got[4]
+    assert got[5] == "<p>![Spaced](/repo/a b.png)</p>\n"
 
 
 def test_bare_paths_stop_at_punctuation_and_prose():
     got = run_js(r"""
 const at = (text) => {
   const start = text.search(/(?:file:\/\/|\.?\/|\w+\/)/);
-  const found = chatBarePathAt(text, start, "/wt");
+  const found = chatBarePathAt(text, start, "cv_" + "a".repeat(32));
   return found && text.slice(start, start + found.length);
 };
 console.log(JSON.stringify([
@@ -308,6 +372,8 @@ console.log(JSON.stringify([
   "/repo/a b /repo/c.html", "and/or 24/7 x.html", "/repo/notes",
   "shared/Team Review/Team Review.html is ready", "./out/a b.html.",
   "docs/Team Review.html",
+  "/repo/shared/report.html),/repo/shared/shot.png",
+  "/repo/a.html,/repo/b.png", "/repo/a.html;./b/c.png",
 ].map(at)));
 """)
     # A download-style `shot (1).png` is one file; its `)` is balanced.
@@ -316,4 +382,5 @@ console.log(JSON.stringify([
                    "/repo/Team Review/Team Review.html",
                    "/repo/Team Review/Team Review.html",
                    None, None, None,
-                   "shared/Team Review/Team Review.html", "./out/a b.html", None]
+                   "shared/Team Review/Team Review.html", "./out/a b.html", None,
+                   "/repo/shared/report.html", "/repo/a.html", "/repo/a.html"]

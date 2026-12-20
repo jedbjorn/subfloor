@@ -1730,24 +1730,7 @@ class ConversationResourceTest(ConversationApiCase):
         first = self.create(title="API")
         second = self.create(title="API")
         self.assertEqual(first, second)
-        # The worktree is the chat's root, not a native identity: the
-        # transcript resolves relative file links against it (flag #903).
-        with closing(self.connect()) as con:
-            stored = con.execute(
-                "SELECT worktree FROM conversations WHERE conversation_id=?",
-                (first["conversation_id"],),
-            ).fetchone()[0]
-        self.assertEqual(first["worktree"], stored)
-        status, _, detail = self.request(
-            "GET", f"/api/conversations/{first['conversation_id']}")
-        self.assertEqual(status, 200, detail)
-        self.assertEqual(detail["worktree"], stored)
-        status, _, page = self.request("GET", "/api/conversations?limit=5")
-        self.assertEqual(status, 200, page)
-        self.assertEqual(
-            [item["worktree"] for item in page["items"]
-             if item["conversation_id"] == first["conversation_id"]],
-            [stored])
+        self.assertNotIn("worktree", first)
         self.assertNotIn("harness_session_ref", json.dumps(first))
         self.assertNotIn("mode", first)
         self.assertEqual(first["route"]["harness"], "codex")
@@ -1774,42 +1757,119 @@ class ConversationResourceTest(ConversationApiCase):
         self.assertEqual(count, 1)
         self.assertEqual(tuple(event), (1, "conversation.created"))
 
-    def test_worktree_is_projected_only_to_the_chat_owner(self) -> None:
-        """The worktree rides on the owner's own projections; another user's
-        chat — and so its worktree — is absent from the list and refused on
-        lookup, without native identity on any of them."""
-        own = self.create(key="own-worktree")
+    def test_no_projection_carries_the_worktree(self) -> None:
+        """The browser learns no host directory from create, detail or list:
+        relative links resolve on the server, per click (flag #903)."""
+        created = self.create(key="no-worktree")
+        worktree = str(self.root / ".sc-worktrees" / "dev")
+        status, _, detail = self.request(
+            "GET", f"/api/conversations/{created['conversation_id']}")
+        self.assertEqual(status, 200, detail)
+        status, _, page = self.request("GET", "/api/conversations?limit=100")
+        self.assertEqual(status, 200, page)
+        for body in (created, detail, page):
+            self.assertNotIn("worktree", json.dumps(body))
+            self.assertNotIn(worktree, json.dumps(body))
+
+    def test_relative_file_links_redirect_inside_the_owned_worktree(self) -> None:
+        """`/file?relative=` resolves a chat's relative page or media link
+        against that chat's stored worktree and redirects to the gated
+        `/api/local-file/` route; nothing else is ever a redirect target."""
+        conversation_id = self.create(key="relative-file")["conversation_id"]
+        worktree = self.root / ".sc-worktrees" / "dev"
+        path = f"/api/conversations/{conversation_id}/file?relative="
+        cases = {
+            "shared/Team Review/Team Review.html":
+                "/api/local-file" + quote(str(worktree / "shared/Team Review/Team Review.html"))
+                + "?shared=" + quote("Team Review/Team Review.html", safe=""),
+            "./shared/shot.png":
+                "/api/local-file" + quote(str(worktree / "shared/shot.png")) + "?shared=shot.png",
+            "out/chart.png": "/api/local-file" + quote(str(worktree / "out/chart.png")),
+            "report.html": "/api/local-file" + quote(str(worktree / "report.html")),
+        }
+        for relative, location in cases.items():
+            with self.subTest(relative=relative):
+                status, headers, body = conversation_routes.handle(
+                    "GET", path + quote(relative, safe=""), self.headers(), b"")
+                self.assertEqual(status, 302)
+                self.assertEqual(dict(headers)["Location"], location)
+                self.assertEqual(dict(headers)["Cache-Control"], "no-store")
+                self.assertEqual(body, b"")
+
+        for bad in ("", "/etc/passwd.html", "../x.html", "shared/../../x.html",
+                    "a//b.html", "./", ".", "a/./b.html", "a\\b.html", "a%00.html",
+                    "https://example.com/x.html"):
+            with self.subTest(bad=bad):
+                status, _, error = self.request("GET", path + quote(bad, safe="%"))
+                self.assertEqual(status, 422, error)
+                self.assertEqual(error["error"]["code"], "SOURCE_PATH_INVALID")
+                self.assertNotIn(str(self.root), json.dumps(error))
+        status, _, error = self.request("GET", path + "a.html&relative=b.html")
+        self.assertEqual(status, 422, error)
+        status, _, error = self.request(
+            "GET", f"/api/conversations/{conversation_id}/file")
+        self.assertEqual(status, 422, error)
+
+    def test_relative_lookups_are_owner_only_and_disclose_nothing(self) -> None:
         foreign_worktree = str(self.root / ".sc-worktrees" / "someone-else")
         with closing(self.connect()) as con:
             foreign_id = self.seed_conversation(
                 con, number=882, shell_id=2, owner_user_id=2, state="idle",
                 worktree=foreign_worktree)
-            con.execute(
-                "UPDATE conversations SET harness_session_ref=? "
-                "WHERE conversation_id=?",
-                ("native-foreign-ref", foreign_id),
-            )
             con.commit()
-        listed = []
-        for query in ("limit=100", "open=true&limit=100", "starred=false&limit=100",
-                      "shell_id=2&limit=100"):
-            status, _, page = self.request("GET", f"/api/conversations?{query}")
-            self.assertEqual(status, 200, page)
-            listed.append(page)
-            body = json.dumps(page)
-            self.assertNotIn(foreign_id, body)
-            self.assertNotIn(foreign_worktree, body)
-            self.assertNotIn("native-foreign-ref", body)
-        self.assertIn(own["conversation_id"],
-                      [item["conversation_id"] for item in listed[0]["items"]])
-        status, _, error = self.request("GET", f"/api/conversations/{foreign_id}")
-        self.assertEqual(status, 404, error)
-        self.assertEqual(error["error"]["code"], "CONVERSATION_NOT_FOUND")
-        self.assertNotIn(foreign_worktree, json.dumps(error))
-        status, _, error = self.request(
-            "GET", f"/api/conversations/{foreign_id}/source?path="
-            f"{quote(foreign_worktree + '/a.py', safe='')}")
-        self.assertEqual(status, 404, error)
+        missing_id = "cv_" + "e" * 32
+        bodies = []
+        for conversation_id in (foreign_id, missing_id):
+            for route in ("file?relative=shared/a.html", "source?relative=src/a.py"):
+                with self.subTest(conversation=conversation_id, route=route):
+                    status, headers, error = self.request(
+                        "GET", f"/api/conversations/{conversation_id}/{route}")
+                    self.assertEqual(status, 404, error)
+                    self.assertNotIn("Location", headers)
+                    self.assertEqual(error["error"]["code"], "CONVERSATION_NOT_FOUND")
+                    bodies.append(json.dumps(error))
+        self.assertEqual(len(set(bodies)), 1)  # a foreign chat reads as a missing one
+        self.assertNotIn(foreign_worktree, bodies[0])
+        status, _, page = self.request("GET", "/api/conversations?shell_id=2&limit=100")
+        self.assertEqual(status, 200, page)
+        self.assertNotIn(foreign_id, json.dumps(page))
+        own = self.create(key="own-relative")["conversation_id"]
+        for extra, code in (({"Cookie": ""}, 401),
+                            ({"Authorization": "Bearer shell-token"}, 403)):
+            with self.subTest(extra=extra):
+                status, headers, _ = conversation_routes.handle(
+                    "GET", f"/api/conversations/{own}/file?relative=shared/a.html",
+                    self.headers(extra=extra), b"")
+                self.assertEqual(status, code)
+                self.assertNotIn("Location", dict(headers))
+
+    def test_source_opens_a_relative_citation_inside_the_worktree(self) -> None:
+        conversation_id = self.create(key="relative-source")["conversation_id"]
+        worktree = self.root / ".sc-worktrees" / "dev"
+        source = worktree / "my dir" / "example.py"
+        source.parent.mkdir()
+        source.write_text("first\nsecond\n")
+        base = f"/api/conversations/{conversation_id}/source?relative="
+        for relative in ("my dir/example.py", "./my dir/example.py"):
+            with self.subTest(relative=relative):
+                status, _, payload = self.request("GET", base + quote(relative, safe=""))
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(payload["relative_path"], "my dir/example.py")
+                self.assertEqual(payload["content"], "first\nsecond\n")
+        outside = self.root / "outside.py"
+        outside.write_text("secret")
+        (worktree / "out-link.py").symlink_to(outside)
+        status, _, error = self.request("GET", base + "out-link.py")
+        self.assertEqual(status, 403, error)
+        self.assertNotIn("secret", json.dumps(error))
+        for bad in ("../outside.py", "/etc/hosts", ""):
+            status, _, error = self.request("GET", base + quote(bad, safe=""))
+            self.assertEqual(status, 422, error)
+        # The absolute contract is unchanged.
+        status, _, payload = self.request(
+            "GET", f"/api/conversations/{conversation_id}/source?path="
+            + quote(str(source), safe=""))
+        self.assertEqual(status, 200, payload)
 
     def test_source_reads_only_regular_utf8_files_inside_conversation_worktree(
         self,

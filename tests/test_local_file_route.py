@@ -9,7 +9,9 @@ Run:
 """
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 from unittest import mock
@@ -18,7 +20,7 @@ from urllib.parse import quote
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
 
-from test_ui_freshness import ServedAssetTestCase, server
+from test_ui_freshness import ENGINE, ServedAssetTestCase, server
 
 CANARY = "CANARY-NOT-A-SERVED-TYPE\n"
 
@@ -262,3 +264,98 @@ class ProjectSharedMissTest(ServedAssetTestCase):
                 self.assertEqual(headers["Content-Type"], "text/plain")
                 self.assertNotIn(b"project shared", body)
                 self.assertNotIn(b"CANARY", body)
+
+
+class RelativeFileDispatchTest(ServedAssetTestCase):
+    """`/api/conversations/{id}/file?relative=` over a real socket through
+    the production `dispatch_http` and session gate: the signed-in owner's
+    relative link is resolved against the stored worktree and redirected to
+    `/api/local-file/`, whose gates then decide; nobody else gets a
+    redirect, and no refusal names a path."""
+
+    OWN = "cv_" + "3" * 32
+    FOREIGN = "cv_" + "4" * 32
+
+    def setUp(self):
+        super().setUp()
+        base = Path(self.tmp.name)
+        self.root = base / "subfloor"
+        self.worktree = self.root / ".sc-worktrees" / "dev"
+        (self.worktree / "shared" / "Team Review").mkdir(parents=True)
+        (self.root / "shared").mkdir()
+        self.report = self.worktree / "shared" / "Team Review" / "Team Review.html"
+        self.report.write_text("WORKTREE REPORT")
+        (self.root / "shared" / "root only.html").write_text("PROJECT ONLY")
+        db = base / "shell.db"
+        con = sqlite3.connect(db)
+        con.executescript((ENGINE / "schema.sql").read_text())
+        for migration in sorted((ENGINE / "migrations").glob("*.sql")):
+            con.executescript(migration.read_text())
+        con.execute("INSERT INTO users (user_id,username,is_active) "
+                    "VALUES (1,'operator',1),(2,'other',1)")
+        con.execute(
+            "INSERT INTO shells (shell_id,display_name,shortname,flavor,system_prompt,"
+            "user_id,api_key) VALUES (1,'Dev','dev','dev','p',1,'shell-token'),"
+            "(2,'Other','other','dev','p',2,'other-token')")
+        for number, (conversation_id, shell_id, owner, worktree) in enumerate((
+                (self.OWN, 1, 1, self.worktree),
+                (self.FOREIGN, 2, 2, self.root / ".sc-worktrees" / "other"))):
+            con.execute(
+                "INSERT INTO conversations (conversation_id,shell_id,owner_user_id,"
+                "harness,effort,worktree,state,title,starred,creation_idempotency_key,"
+                "creation_request_hash,created_at,last_activity_at,closed_at) "
+                "VALUES (?,?,?,'codex','high',?,'closed','F',0,?,?,"
+                "'2026-12-20 10:00:00','2026-12-20 10:00:00','2026-12-20 10:00:00')",
+                (conversation_id, shell_id, owner, str(worktree), f"k{number}", f"h{number}"))
+        con.commit()
+        con.close()
+        for target, name, value in ((server, "REPO_ROOT", self.root),
+                                    (server.conversation_routes, "DB_PATH", db)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def file(self, conversation_id: str, relative: str) -> str:
+        return (f"/api/conversations/{conversation_id}/file?relative="
+                + quote(relative, safe=""))
+
+    def test_the_owner_is_redirected_to_the_gated_file_route(self):
+        status, headers, body = self.get(
+            self.file(self.OWN, "shared/Team Review/Team Review.html"))
+        self.assertEqual(status, 302)
+        self.assertEqual(body, b"")
+        location = headers["Location"]
+        self.assertEqual(location, "/api/local-file" + quote(str(self.report))
+                         + "?shared=" + quote("Team Review/Team Review.html", safe=""))
+        status, _, body = self.get(location)
+        self.assertEqual((status, body), (200, b"WORKTREE REPORT"))
+        # A project-only report misses in the worktree; the miss page names
+        # the project copy, which then opens.
+        status, headers, _ = self.get(self.file(self.OWN, "shared/root only.html"))
+        status, _, page = self.get(headers["Location"])
+        self.assertEqual(status, 404)
+        alternate = "/api/local-file" + quote(str(self.root / "shared" / "root only.html"))
+        self.assertIn(f'href="{alternate}"'.encode(), page)
+        self.assertEqual(self.get(alternate)[2], b"PROJECT ONLY")
+
+    def test_nobody_else_gets_a_redirect_and_no_refusal_names_a_path(self):
+        cases = {
+            "foreign chat": (self.file(self.FOREIGN, "shared/a.html"), {}),
+            "missing chat": (self.file("cv_" + "9" * 32, "shared/a.html"), {}),
+            "signed out": (self.file(self.OWN, "shared/a.html"), {"Cookie": ""}),
+            "bearer": (self.file(self.OWN, "shared/a.html"),
+                       {"Authorization": "Bearer shell-token"}),
+            "cross-site": (self.file(self.OWN, "shared/a.html"),
+                           {"Sec-Fetch-Site": "cross-site"}),
+            "traversal": (self.file(self.OWN, "../../shared/root only.html"), {}),
+            "absolute": (self.file(self.OWN, str(self.report)), {}),
+        }
+        for label, (path, headers) in cases.items():
+            with self.subTest(case=label):
+                status, response_headers, body = self.get(path, headers=headers)
+                self.assertGreaterEqual(status, 400)
+                self.assertNotIn("Location", response_headers)
+                self.assertNotIn(str(self.root).encode(), body)
+        _, _, foreign = self.get(self.file(self.FOREIGN, "shared/a.html"))
+        _, _, missing = self.get(self.file("cv_" + "9" * 32, "shared/a.html"))
+        self.assertEqual(json.loads(foreign), json.loads(missing))
