@@ -669,6 +669,24 @@ class RunStore:
                 f"cannot continue run {earlier_id}: no session reference was captured, "
                 "so there is no harness session to resume. Launch a fresh subagent."
             )
+        # A continuation is the same native session, even though its run has
+        # a new creation timestamp. The original launch clock governs legacy
+        # references until the native store's own provenance is available.
+        from conversation_retention import cutoff_stamp
+
+        expired = self.con.execute(
+            "WITH RECURSIVE lineage(id) AS (SELECT ? UNION SELECT a.continues_run_id "
+            "FROM run_agents a JOIN lineage l ON a.run_id=l.id "
+            "WHERE a.continues_run_id IS NOT NULL) "
+            "SELECT 1 FROM runs r JOIN lineage l ON r.run_id=l.id "
+            "WHERE COALESCE(julianday(COALESCE(r.started_at,r.created_at)),0)<=julianday(?) LIMIT 1",
+            (earlier_id, cutoff_stamp()),
+        ).fetchone()
+        if expired:
+            raise ValueError(
+                f"cannot continue run {earlier_id}: its native session reached the "
+                "30-day retention boundary. Launch a fresh subagent."
+            )
         discarded = self.con.execute(
             "SELECT run_id FROM run_agents WHERE worktree=? AND worktree_discarded_at IS NOT NULL "
             "ORDER BY run_id LIMIT 1", (facts["worktree"],),

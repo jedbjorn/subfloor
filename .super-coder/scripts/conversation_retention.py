@@ -8,6 +8,7 @@ policy/ownership interface.
 from __future__ import annotations
 
 import threading
+import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -381,7 +382,9 @@ class RetentionService(threading.Thread):
     def run(self) -> None:
         from conversation_broker import notify_commit
         from conversation_uploads import sweep
+        from native_session_retention import NativeStores, legacy_deferrals
 
+        next_native_audit = 0.0
         while not self.stopping.is_set():
             try:
                 totals = dict.fromkeys(_TARGETS, 0)
@@ -405,6 +408,19 @@ class RetentionService(threading.Thread):
                     uploads = sweep(
                         con, self.repo_root, now=utcnow(), stop=self.stopping
                     )
+                    # The native owner has its own indexed queue and may defer
+                    # shared stores. Keep failures isolated from engine expiry.
+                    if not self.stopping.is_set():
+                        try:
+                            native = NativeStores.for_worker(self.repo_root, self.db_path)
+                            counts = native.sweep(con, now=utcnow(), limit=4) if native else {}
+                            if time.monotonic() >= next_native_audit:
+                                counts.update(legacy_deferrals(con, native, now=utcnow()))
+                                next_native_audit = time.monotonic() + 86400
+                            if any(counts.values()):
+                                print(f"native-retention: {counts}", flush=True)
+                        except Exception as exc:  # noqa: BLE001 - independent maintenance owner
+                            print(f"native-retention: sweep failed ({type(exc).__name__})", flush=True)
                 if (
                     any(totals.values())
                     or uploads["removed"]

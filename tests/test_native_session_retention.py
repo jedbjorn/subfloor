@@ -1,0 +1,441 @@
+"""Synthetic native stores. No harness process, real home or provider access."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sqlite3
+import sys
+import threading
+from contextlib import closing
+from datetime import timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".super-coder" / "scripts"))
+
+import conversation_retention as policy
+import db_driver
+import instance_state
+import native_session_retention as native
+import pytest
+import runs
+from test_conversation_retention import CHAT, FRESH, NOW, message, seed
+from test_conversation_schema import apply_schema
+
+BIRTH = policy.cutoff(NOW)
+VERSIONS = {
+    "claude": "2.1.322",
+    "codex": "0.155.1",
+    "kimi": "0.33.0",
+    "vibe": "2.22.0",
+    "opencode": "1.18.9",
+}
+
+
+def stores_at(path, identity="synthetic-instance"):
+    path.mkdir(mode=0o700)
+    return native.NativeStores(instance_state.InstanceState(identity, path))
+
+
+@pytest.fixture
+def floor(tmp_path):
+    with closing(db_driver.connect(tmp_path / "engine.db")) as engine:
+        apply_schema(engine)
+        seed(engine)
+        yield engine, stores_at(tmp_path / "private-instance")
+
+
+def native_artifact(home: Path, harness: str, ref: str) -> Path:
+    relative = {
+        "claude": f"projects/-synthetic/{ref}.jsonl",
+        "codex": f"sessions/2026/11/20/rollout-2026-11-20T12-00-00-{ref}.jsonl",
+        "kimi": f"sessions/wd_synthetic/{ref}/state.json",
+        "vibe": f"logs/session/{ref}/meta.json",
+        "opencode": "opencode/opencode.db",
+    }[harness]
+    path = home / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if harness == "opencode":
+        with closing(sqlite3.connect(path)) as con:
+            con.executescript(
+                "CREATE TABLE session(id TEXT PRIMARY KEY,parent_id TEXT); CREATE TABLE message(id TEXT,content TEXT);"
+            )
+            con.execute("INSERT INTO session VALUES(?,NULL)", (ref,))
+            con.execute("INSERT INTO session VALUES('child',?)", (ref,))
+            con.execute(
+                "INSERT INTO message VALUES('child','synthetic transcript content')"
+            )
+            con.commit()
+    else:
+        path.write_text("synthetic transcript content")
+    return path
+
+
+def allocate(
+    stores, harness, ref, *, birth=BIRTH, surface="terminal", owner="launch-id"
+):
+    store_id = stores.allocate(harness, VERSIONS[harness], surface, owner, now=birth)
+    with stores.lease(
+        store_id,
+        harness=harness,
+        version=VERSIONS[harness],
+        surface=surface,
+        owner_ref=owner,
+        now=birth,
+    ) as lease:
+        path = native_artifact(lease.path, harness, ref)
+        stores.bind(lease, ref, path, created_at=birth, now=birth)
+    return store_id, path
+
+
+@pytest.mark.parametrize("harness", VERSIONS)
+def test_exact_owned_store_family_removed_at_inclusive_utc_boundary(
+    floor, tmp_path, harness
+):
+    engine, stores = floor
+    ref = "session-owned"
+    owned, path = allocate(stores, harness, ref)
+    family = stores.root / owned
+    # All family data shares the age of its earliest content, including nested
+    # subagents, archives, native indexes and DB WAL sidecars.
+    nested = family / "subagents" / "nested" / "conversation.jsonl"
+    nested.parent.mkdir(parents=True)
+    nested.write_text("nested transcript")
+    (family / "session-index.jsonl").write_text("index contains conversation title")
+    (family / "opencode.db-wal").write_text("sidecar")
+    shared = native_artifact(tmp_path / "shared-home", harness, ref)
+    foreign = stores_at(tmp_path / "other-instance", "other-instance")
+    _, foreign_path = allocate(foreign, harness, ref)
+    _, fresh = allocate(
+        stores, harness, "session-fresh", birth=BIRTH + timedelta(seconds=1)
+    )
+    os.utime(path, (NOW.timestamp(), NOW.timestamp()))
+    assert stores.sweep(engine, now=NOW, dry_run=True) == {
+        "total_due": 1,
+        "due": 1,
+        "ready": 1,
+    }
+    assert path.exists() and nested.exists()
+    assert stores.sweep(engine, now=NOW) == {"due": 1, "removed": 1}
+    assert list(family.iterdir()) == []
+    assert shared.exists() and foreign_path.exists() and fresh.exists()
+    assert stores.sweep(engine, now=NOW) == {}
+    with (
+        pytest.raises(native.StoreRefusal, match="session_retired"),
+        stores.lease(
+            owned,
+            harness=harness,
+            version=VERSIONS[harness],
+            surface="terminal",
+            owner_ref="launch-id",
+            session_ref=ref,
+            now=NOW,
+        ),
+    ):
+        pytest.fail("expired session could be resumed")
+
+
+def test_binding_uses_birth_not_allocation_or_mtime_and_cannot_refresh(floor):
+    engine, stores = floor
+    store = stores.allocate(
+        "claude",
+        VERSIONS["claude"],
+        "headless",
+        "launch",
+        now=BIRTH - timedelta(hours=1),
+    )
+    birth = BIRTH + timedelta(seconds=1)
+    with stores.lease(
+        store,
+        harness="claude",
+        version=VERSIONS["claude"],
+        surface="headless",
+        owner_ref="launch",
+        now=birth,
+    ) as lease:
+        path = native_artifact(lease.path, "claude", "named")
+        stores.bind(lease, "named", path, created_at=birth, now=birth)
+        with pytest.raises(native.StoreRefusal, match="session_identity_mismatch"):
+            stores.bind(
+                lease, "named", path, created_at=birth + timedelta(seconds=1), now=NOW
+            )
+    os.utime(path, (0, 0))
+    assert stores.sweep(engine, now=NOW) == {}
+    assert path.exists()
+    assert stores.sweep(engine, now=NOW + timedelta(seconds=1))["removed"] == 1
+
+
+def test_binding_refuses_external_path_override_and_unknown_version(floor, tmp_path):
+    _, stores = floor
+    with pytest.raises(native.StoreRefusal, match="unknown_version"):
+        stores.allocate("codex", "99.99.99", "agent", "1", now=BIRTH)
+    store = stores.allocate(
+        "claude", VERSIONS["claude"], "terminal", "launch", now=BIRTH
+    )
+    path = native_artifact(tmp_path / "overridden-home", "claude", "named")
+    with (
+        stores.lease(
+            store,
+            harness="claude",
+            version=VERSIONS["claude"],
+            surface="terminal",
+            owner_ref="launch",
+            now=BIRTH,
+        ) as lease,
+        pytest.raises(native.StoreRefusal, match="native_path_outside_store"),
+    ):
+        stores.bind(lease, "named", path, created_at=BIRTH, now=BIRTH)
+    assert path.exists()
+    with (
+        pytest.raises(native.StoreRefusal, match="unbound_launch_already_used"),
+        stores.lease(
+            store,
+            harness="claude",
+            version=VERSIONS["claude"],
+            surface="terminal",
+            owner_ref="launch",
+            now=BIRTH,
+        ),
+    ):
+        pytest.fail("unbound crash could start a second family")
+
+
+@pytest.mark.parametrize(
+    "alias", ["symlink", "hardlink", "renamed-store", "foreign-index"]
+)
+def test_ambiguous_path_never_deletes_unrelated_bytes(floor, tmp_path, alias):
+    engine, stores = floor
+    store, primary = allocate(stores, "codex", "owned")
+    family = stores.root / store
+    unrelated = tmp_path / "unrelated"
+    unrelated.write_text("unrelated content")
+    if alias == "symlink":
+        (family / "link").symlink_to(unrelated)
+    elif alias == "hardlink":
+        os.link(unrelated, family / "link")
+    elif alias == "renamed-store":
+        original = family.with_name("moved")
+        family.rename(original)
+        family.mkdir(mode=0o700)
+        primary = native_artifact(family, "codex", "owned")
+    else:
+        foreign = stores_at(tmp_path / "foreign", "other-instance")
+        foreign.root.mkdir(mode=0o700)
+        shutil.copy2(stores.index, foreign.index)
+        (foreign.root / store).symlink_to(family, target_is_directory=True)
+        stores = foreign
+    counts = stores.sweep(engine, now=NOW)
+    assert counts["deferred"] == 1 and counts.get("removed", 0) == 0
+    assert primary.exists() and unrelated.read_text() == "unrelated content"
+
+
+def test_unknown_stored_version_is_deferred(floor):
+    engine, stores = floor
+    store, path = allocate(stores, "kimi", "session_owned")
+    with stores._index() as index:
+        index.execute("UPDATE stores SET version='unknown' WHERE store_id=?", (store,))
+        index.commit()
+    assert stores.sweep(engine, now=NOW)["unknown_version"] == 1
+    assert path.exists()
+
+
+def test_inherited_lease_blocks_dry_run_and_removal_until_descendant_exits(floor):
+    engine, stores = floor
+    store, path = allocate(stores, "claude", "named")
+    with stores.lease(
+        store,
+        harness="claude",
+        version=VERSIONS["claude"],
+        surface="terminal",
+        owner_ref="launch-id",
+        session_ref="named",
+        now=BIRTH,
+    ) as lease:
+        inherited = os.dup(lease.fd)
+    try:
+        assert stores.sweep(engine, now=NOW, dry_run=True)["live_lease"] == 1
+        assert stores.sweep(engine, now=NOW)["live_lease"] == 1
+        assert path.exists()
+    finally:
+        os.close(inherited)
+    assert stores.sweep(engine, now=NOW) == {}  # Deferred retry is indexed.
+    assert stores.sweep(engine, now=NOW + timedelta(hours=1))["removed"] == 1
+
+
+def test_partial_removal_is_retryable_with_durable_retirement(floor, monkeypatch):
+    engine, stores = floor
+    store, path = allocate(stores, "vibe", "named")
+    keep = stores.root / store / "remaining.jsonl"
+    keep.write_text("remaining content")
+    actual = native._walk
+
+    def interrupted(fd, mount, budget, depth, *, remove):
+        if remove:
+            os.unlink("remaining.jsonl", dir_fd=fd)
+            raise OSError("synthetic interrupted removal")
+        actual(fd, mount, budget, depth, remove=remove)
+
+    monkeypatch.setattr(native, "_walk", interrupted)
+    assert stores.sweep(engine, now=NOW)["store_io_or_database_busy"] == 1
+    assert not keep.exists() and path.exists()
+    with stores._index(read_only=True) as index:
+        assert index.execute("SELECT status FROM stores").fetchone()[0] == "retiring"
+    # Even a clock rollback cannot reopen a retired store.
+    with (
+        pytest.raises(native.StoreRefusal, match="session_retired"),
+        stores.lease(
+            store,
+            harness="vibe",
+            version=VERSIONS["vibe"],
+            surface="terminal",
+            owner_ref="launch-id",
+            session_ref="named",
+            now=BIRTH,
+        ),
+    ):
+        pytest.fail("retired store reopened")
+    monkeypatch.setattr(native, "_walk", actual)
+    assert stores.sweep(engine, now=NOW + timedelta(hours=1))["removed"] == 1
+    assert not path.exists()
+
+
+def test_browser_retirement_honors_lingering_link_preserves_engine_messages(floor):
+    engine, stores = floor
+    _, path = allocate(
+        stores, "codex", "old-native", surface="conversation", owner=CHAT
+    )
+    msg = message(engine, "newer engine reply", FRESH)
+    engine.execute(
+        "UPDATE conversations SET session_bound_at=? WHERE conversation_id=?",
+        (FRESH, CHAT),
+    )
+    engine.execute(
+        "UPDATE active_shell_chats SET process_pid=999999,process_start_ticks=12 WHERE chat_id=?",
+        (CHAT,),
+    )
+    engine.commit()
+    assert stores.sweep(engine, now=NOW)["live_conversation_run"] == 1
+    assert path.exists()
+    engine.execute(
+        "UPDATE active_shell_chats SET process_pid=NULL,process_start_ticks=NULL WHERE chat_id=?",
+        (CHAT,),
+    )
+    engine.commit()
+    later = NOW + timedelta(hours=1)
+    assert stores.sweep(engine, now=later)["removed"] == 1
+    assert (
+        engine.execute(
+            "SELECT harness_session_ref FROM conversations WHERE conversation_id=?",
+            (CHAT,),
+        ).fetchone()[0]
+        is None
+    )
+    assert (
+        engine.execute(
+            "SELECT body FROM conversation_messages WHERE message_id=?", (msg,)
+        ).fetchone()[0]
+        == "newer engine reply"
+    )
+    assert [row[3] for row in policy.retired_sessions(engine)] == ["old-native"]
+    assert native.legacy_deferrals(engine, stores, now=later) == {}
+
+
+def insert_agent(engine, rid, *, ref, parent=None, state="done", birth=BIRTH):
+    engine.execute(
+        "INSERT INTO runs(run_id,owner_shell_id,registration_key,kind,label,argv,cwd,state,created_at,started_at,evidence_path) "
+        "VALUES(?,1,?,'agent','synthetic','[]','/same-cwd',?,?,?,'/synthetic/log')",
+        (rid, f"run-{rid}", state, birth.isoformat(), birth.isoformat()),
+    )
+    engine.execute(
+        "INSERT INTO run_agents(run_id,harness,requested_model,worktree,base_commit,session_ref,continues_run_id) "
+        "VALUES(?,'codex','model','/same-cwd',?,?,?)",
+        (rid, "a" * 40, ref, parent),
+    )
+    engine.commit()
+
+
+def test_agent_continuation_inflight_and_canonical_reference(
+    floor, tmp_path, monkeypatch
+):
+    engine, stores = floor
+    insert_agent(engine, 1, ref="owned")
+    insert_agent(engine, 2, ref=None, parent=1, state="registered", birth=NOW)
+    _, path = allocate(stores, "codex", "owned", surface="agent", owner="1")
+    assert stores.sweep(engine, now=NOW)["live_agent_run"] == 1
+    engine.execute("UPDATE runs SET state='done' WHERE run_id=2")
+    engine.execute("UPDATE run_agents SET session_ref='owned' WHERE run_id=2")
+    engine.commit()
+    # A new run timestamp never makes an old native session fresh again.
+    monkeypatch.setattr(policy, "utcnow", lambda: NOW)
+    store = runs.RunStore(engine, tmp_path / "engine")
+    with pytest.raises(ValueError, match="30-day retention"):
+        store._continued(
+            1,
+            {"continues_run_id": 2, "harness": "codex", "requested_model": "model"},
+            frozenset(),
+        )
+    assert stores.sweep(engine, now=NOW + timedelta(hours=1))["removed"] == 1
+    assert not path.exists()
+    assert (
+        engine.execute("SELECT session_ref FROM run_agents WHERE run_id=1").fetchone()[
+            0
+        ]
+        == "owned"
+    )
+
+
+def test_same_ref_in_other_ledger_owner_defers_and_cwd_is_not_ownership(
+    floor, tmp_path
+):
+    engine, stores = floor
+    insert_agent(engine, 1, ref="owned")
+    insert_agent(engine, 2, ref="owned")  # unrelated root, same cwd and ID
+    _, primary = allocate(stores, "codex", "owned", surface="agent", owner="1")
+    assert stores.sweep(engine, now=NOW)["conflicting_agent_reference"] == 1
+    policy.run_batch(engine, now=NOW)
+    shared = native_artifact(tmp_path / "shared-home", "codex", "old-native")
+    assert native.legacy_deferrals(engine, stores, now=NOW) == {
+        "codex_conversation_missing_provenance": 1,
+        "codex_agent_missing_provenance": 1,
+    }
+    assert primary.exists() and shared.exists()
+
+
+def test_opencode_private_database_with_another_root_is_deferred(floor):
+    engine, stores = floor
+    _, path = allocate(stores, "opencode", "owned")
+    with closing(sqlite3.connect(path)) as con:
+        con.execute("INSERT INTO session VALUES('another-root',NULL)")
+        con.commit()
+    assert stores.sweep(engine, now=NOW)["conflicting_opencode_family"] == 1
+    assert path.exists()
+
+
+def test_worker_uses_validated_instance_and_removes_due_store(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    config = repo / ".super-coder" / "instance.json"
+    config.parent.mkdir(parents=True)
+    state_home = tmp_path / "state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+    state = instance_state.resolve(instance_config=config, state_home=state_home)
+    with closing(db_driver.connect(state.database)) as con:
+        apply_schema(con)
+        seed(con)
+    stores = native.NativeStores.for_worker(repo, state.database)
+    assert stores is not None
+    assert native.NativeStores.for_worker(repo, tmp_path / "wrong.db") is None
+    _, path = allocate(stores, "vibe", "named")
+    monkeypatch.setattr(policy, "utcnow", lambda: NOW)
+    monkeypatch.setattr(policy, "SWEEP_SECONDS", 0.02)
+    worker = policy.RetentionService(state.database, repo)
+    worker.start()
+    try:
+        for _ in range(150):
+            if not path.exists():
+                break
+            threading.Event().wait(0.02)
+        assert not path.exists()
+    finally:
+        worker.stop()
+        worker.join(timeout=3)
+        assert not worker.is_alive()
