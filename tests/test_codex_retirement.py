@@ -6,6 +6,7 @@ import importlib
 import json
 import os
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -75,6 +76,15 @@ if wal_mode == 'wal-reset':
     con.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchall()
     con.execute("UPDATE backfill_state SET status='complete' WHERE id=1")
     con.commit()
+if wal_mode == 'aux-wal-reset':
+    queue = extra[names.index('queue_1.sqlite')]
+    for number in range(8):
+        queue.execute('UPDATE synthetic_thread_data SET body=? WHERE thread_id=?', (f'prior-{number}',ref))
+        queue.commit()
+    queue.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchall()
+    for body in ('changed','owned'):
+        queue.execute('UPDATE synthetic_thread_data SET body=? WHERE thread_id=?', (body,ref))
+        queue.commit()
 if wal_mode == 'checkpointed':
     # Synthetic setup only. Close after a clean checkpoint so the fake server
     # must create the initially empty WAL/SHM pairs itself.
@@ -138,6 +148,10 @@ for line in sys.stdin:
             if not (root / 'prior-wal').exists():
                 prior = wal.rename(root / 'prior-wal')
                 wal.write_bytes(prior.read_bytes())
+        if mode == 'aux-shm-active':
+            queue = databases['queue_1.sqlite']
+            queue.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchall()
+            (root / 'queue_1.sqlite-shm').unlink(missing_ok=True)
         if mode == 'graph-drift':
             db = databases.get('state_5.sqlite') or sqlite3.connect(root / 'state_5.sqlite')
             db.execute('INSERT OR IGNORE INTO thread_spawn_edges VALUES(?,?)', (proof['thread_id'],'hidden-child'))
@@ -168,6 +182,14 @@ for line in sys.stdin:
     else:
         print(json.dumps({'id':request['id'], 'result':result}), flush=True)
 if wal_mode:
+    if mode in ('aux-shm-after-exit', 'state-shm-after-exit', 'aux-shm-failed-exit'):
+        # Fake native shutdown only: fully checkpoint one synthetic DB and
+        # leave its WAL while the corresponding SHM goes away.
+        name = 'state_5.sqlite' if mode == 'state-shm-after-exit' else 'queue_1.sqlite'
+        busy, frames, copied = databases[name].execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone()
+        assert busy == 0 and frames == copied
+        (root / (name + '-shm')).unlink()
+        if mode == 'aux-shm-failed-exit': os._exit(1)
     os._exit(0)  # leave successful native changes in synthetic WALs
 """
 
@@ -972,9 +994,9 @@ def test_valid_sidecar_replacement_during_read_refuses(candidate, monkeypatch):
     original = retirement.native_db_snapshot
     calls = 0
 
-    def replace_after_snapshot(proof, name, budget, deadline):
+    def replace_after_snapshot(proof, name, budget, deadline, **kwargs):
         nonlocal calls
-        result = original(proof, name, budget, deadline)
+        result = original(proof, name, budget, deadline, **kwargs)
         if name == "state_5.sqlite":
             calls += 1
             if calls == 2:
@@ -997,4 +1019,204 @@ def test_active_sidecar_identity_replacement_refuses(candidate):
     with pytest.raises(native.StoreRefusal, match="native_checkpoint_changed"):
         inspect(candidate, apply=True)
     assert "thread/delete" not in candidate.calls.read_text()
+    assert candidate.path.exists()
+
+
+@pytest.mark.parametrize(
+    "candidate", ["wal", "checkpointed", "aux-wal-reset"], indirect=True
+)
+def test_checkpointed_auxiliary_wal_without_shm_inspect_then_apply(
+    candidate, monkeypatch
+):
+    capture_usage(candidate)
+    queue = candidate.root / "queue_1.sqlite"
+    wal = Path(str(queue) + "-wal")
+    shm = Path(str(queue) + "-shm")
+    candidate.env["FAKE_MODE"] = "aux-shm-after-exit"
+    # The real verifier must never use SQLite on the orphan auxiliary WAL.
+    # Only the synthetic native child may open/rebuild that database's index.
+    actual_connect = sqlite3.connect
+
+    def no_auxiliary_connection(database, *args, **kwargs):
+        assert "queue_1.sqlite" not in str(database)
+        return actual_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", no_auxiliary_connection)
+    before = inspect(candidate)
+    assert before["status"] == "offline_candidate"
+    assert wal.exists() and not shm.exists()
+    if candidate.env["FAKE_NATIVE_WAL"] == "checkpointed":
+        assert wal.stat().st_size == 0
+    else:
+        assert wal.stat().st_size > 32
+    if candidate.env["FAKE_NATIVE_WAL"] == "aux-wal-reset":
+        snapshot = retirement.native_db_snapshot(
+            candidate.proof,
+            queue.name,
+            [retirement.MAX_WAL_BYTES],
+            time.monotonic() + 5,
+        )
+        with wal.open("rb") as handle:
+            page_size = int.from_bytes(handle.read(12)[8:12], "big")
+        physical = (wal.stat().st_size - 32) // (24 + page_size)
+        assert 2 <= snapshot[2][0] < physical
+    before_queue = queue.read_bytes()
+    result = inspect(candidate, apply=True)
+    assert result["status"] == "native_logical_deleted"
+    assert wal.stat().st_size > 32 and not shm.exists()
+    assert queue.read_bytes() != before_queue  # fake native checkpoint of the deletion
+    assert candidate.calls.read_text().splitlines().count("thread/delete") == 1
+    assert not candidate.path.exists()
+    # Verify the retained, checkpointed main file through a private synthetic
+    # copy. No connection is opened on the auxiliary's original sidecars.
+    copy = candidate.root.parent / "checked-queue.sqlite"
+    copy.write_bytes(queue.read_bytes())
+    with closing(
+        actual_connect(copy.as_uri() + "?mode=ro&immutable=1", uri=True)
+    ) as reader:
+        assert reader.execute(
+            "SELECT thread_id FROM synthetic_thread_data"
+        ).fetchall() == [("foreign",)]
+
+
+@pytest.mark.parametrize("candidate", ["wal"], indirect=True)
+def test_uncheckpointed_auxiliary_orphan_refuses_before_native_start(candidate):
+    capture_usage(candidate)
+    shm = candidate.root / "queue_1.sqlite-shm"
+    shm.rename(candidate.root / "saved-queue-shm")
+    with pytest.raises(native.StoreRefusal, match="native_checkpoint_page_mismatch"):
+        inspect(candidate, apply=True)
+    assert not candidate.calls.exists()
+    assert candidate.path.exists()
+    assert not shm.exists()
+
+
+@pytest.mark.parametrize("candidate", ["wal"], indirect=True)
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "main-page",
+        "wal-checksum",
+        "truncated",
+        "header-only",
+        "salt-corruption",
+        "uncommitted-tail",
+        "hardlink",
+        "symlink",
+        "rollback-journal",
+    ],
+)
+def test_previously_checkpointed_auxiliary_orphan_refuses_changes(candidate, damage):
+    capture_usage(candidate)
+    candidate.env["FAKE_MODE"] = "aux-shm-after-exit"
+    assert inspect(candidate)["status"] == "offline_candidate"
+    queue = candidate.root / "queue_1.sqlite"
+    wal = Path(str(queue) + "-wal")
+    shm = Path(str(queue) + "-shm")
+    assert not shm.exists()
+    if damage == "main-page":
+        with wal.open("rb") as handle:
+            header = handle.read(32)
+            page_size = int.from_bytes(header[8:12], "big")
+            page = int.from_bytes(handle.read(4), "big")
+        with queue.open("r+b") as handle:
+            offset = (page - 1) * page_size + 100
+            handle.seek(offset)
+            data = handle.read(1)
+            handle.seek(offset)
+            handle.write(bytes([data[0] ^ 1]))
+    elif damage == "wal-checksum":
+        with wal.open("r+b") as handle:
+            handle.seek(56)
+            data = handle.read(1)
+            handle.seek(56)
+            handle.write(bytes([data[0] ^ 1]))
+    elif damage in ("truncated", "header-only"):
+        with wal.open("r+b") as handle:
+            handle.truncate(32 if damage == "header-only" else wal.stat().st_size - 1)
+    elif damage == "salt-corruption":
+        with wal.open("r+b") as handle:
+            header = handle.read(32)
+            page_size = int.from_bytes(header[8:12], "big")
+            handle.seek(-(24 + page_size) + 12, os.SEEK_END)
+            offset = handle.tell()
+            value = handle.read(1)
+            handle.seek(offset)
+            handle.write(bytes([value[0] ^ 1]))
+    elif damage == "uncommitted-tail":
+        # An aligned, checksummed final frame without a commit marker is still
+        # ambiguous in a lone WAL and must not be accepted as checkpointed.
+        with wal.open("r+b") as handle:
+            header = handle.read(32)
+            page_size = int.from_bytes(header[8:12], "big")
+            order = ">" if header[:4] == bytes.fromhex("377f0683") else "<"
+            handle.seek(-(24 + page_size), os.SEEK_END)
+            frame = handle.read(24)
+            data = handle.read(page_size)
+            prior = struct.unpack_from(">II", frame, 16)
+            first = frame[:4] + bytes(4)
+            checksum = retirement.wal_checksum(
+                data, order, retirement.wal_checksum(first, order, prior)
+            )
+            handle.write(first + frame[8:16] + struct.pack(">II", *checksum) + data)
+    elif damage == "hardlink":
+        os.link(wal, candidate.root / "alias-queue-wal")
+    elif damage == "symlink":
+        target = wal.rename(candidate.root / "saved-queue-wal")
+        wal.symlink_to(target)
+    else:
+        Path(str(queue) + "-journal").touch()
+    before = candidate.calls.read_bytes()
+    with pytest.raises(
+        native.StoreRefusal, match="native_checkpoint|unsafe_native_file"
+    ):
+        inspect(candidate, apply=True)
+    assert candidate.calls.read_bytes() == before
+    assert candidate.path.exists()
+    assert not shm.exists()
+
+
+@pytest.mark.parametrize("candidate", ["wal"], indirect=True)
+@pytest.mark.parametrize(
+    "mode,reason",
+    [
+        ("aux-shm-active", "native_checkpoint_unverified"),
+        ("state-shm-after-exit", "native_checkpoint_unverified"),
+        ("aux-shm-failed-exit", "native_server_exit_unverified"),
+    ],
+)
+def test_orphan_exception_requires_stopped_auxiliary_and_clean_exit(
+    candidate, mode, reason
+):
+    candidate.env["FAKE_MODE"] = mode
+    with pytest.raises(native.StoreRefusal, match=reason):
+        inspect(candidate)
+    assert "thread/delete" not in candidate.calls.read_text()
+    assert candidate.path.exists()
+
+
+@pytest.mark.parametrize("candidate", ["wal"], indirect=True)
+def test_auxiliary_orphan_contents_drift_during_validation(candidate, monkeypatch):
+    capture_usage(candidate)
+    candidate.env["FAKE_MODE"] = "aux-shm-after-exit"
+    assert inspect(candidate)["status"] == "offline_candidate"
+    validate = retirement.validate_checkpointed_wal
+    queue = candidate.root / "queue_1.sqlite"
+
+    def change_after_validation(*args, **kwargs):
+        result = validate(*args, **kwargs)
+        with queue.open("r+b") as handle:
+            handle.seek(-1, os.SEEK_END)
+            value = handle.read(1)
+            handle.seek(-1, os.SEEK_END)
+            handle.write(bytes([value[0] ^ 1]))
+        return result
+
+    monkeypatch.setattr(
+        retirement, "validate_checkpointed_wal", change_after_validation
+    )
+    before = candidate.calls.read_bytes()
+    with pytest.raises(native.StoreRefusal, match="native_checkpoint_changed"):
+        inspect(candidate, apply=True)
+    assert candidate.calls.read_bytes() == before
     assert candidate.path.exists()

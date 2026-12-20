@@ -626,6 +626,38 @@ def wal_checksum(data, order, prior=(0, 0)):
     return first, second
 
 
+def wal_header(wal, wal_size, page_size):
+    reason = "native_checkpoint_unverified"
+    header = wal.read(32)
+    require(len(header) == 32, reason)
+    magic, format_version, wal_page, _, _, _, check1, check2 = struct.unpack(
+        ">8I", header
+    )
+    require(
+        magic in (0x377F0682, 0x377F0683)
+        and format_version == _WAL_VERSION
+        and wal_page == page_size,
+        reason,
+    )
+    order = ">" if magic == 0x377F0683 else "<"
+    checksum = wal_checksum(header[:24], order)
+    require(checksum == (check1, check2), reason)
+    physical, remainder = divmod(wal_size - 32, 24 + page_size)
+    require(remainder == 0 and physical <= MAX_WAL_FRAMES, reason)
+    return header[16:24], order, checksum, physical
+
+
+def wal_frame(wal, frame, page_size, order, checksum):
+    page, commit_pages = struct.unpack_from(">II", frame)
+    data = wal.read(page_size)
+    require(page > 0 and len(data) == page_size, "native_checkpoint_unverified")
+    checksum = wal_checksum(data, order, wal_checksum(frame[:8], order, checksum))
+    require(
+        checksum == struct.unpack_from(">II", frame, 16), "native_checkpoint_unverified"
+    )
+    return page, commit_pages, checksum
+
+
 def validate_wal(wal, shm, wal_size, shm_size, page_size, deadline):
     """Verify the committed prefix and the index used by SQLite's reader.
 
@@ -659,27 +691,11 @@ def validate_wal(wal, shm, wal_size, shm_size, page_size, deadline):
     if wal_size == 0:
         require(frames == 0, reason)
         return (0,)
-    header = wal.read(32)
-    require(len(header) == 32, reason)
-    magic, format_version, wal_page, _, _, _, check1, check2 = struct.unpack(
-        ">8I", header
-    )
-    require(
-        magic in (0x377F0682, 0x377F0683)
-        and format_version == _WAL_VERSION
-        and wal_page == page_size,
-        reason,
-    )
-    order = ">" if magic == 0x377F0683 else "<"
-    checksum = wal_checksum(header[:24], order)
-    require(checksum == (check1, check2), reason)
-    physical, remainder = divmod(wal_size - 32, 24 + page_size)
-    require(remainder == 0 and frames <= physical <= MAX_WAL_FRAMES, reason)
+    salt, order, checksum, physical = wal_header(wal, wal_size, page_size)
+    require(frames <= physical, reason)
     if frames:
         require(
-            index_page != 0
-            and big_endian == (order == ">")
-            and raw[32:40] == header[16:24],
+            index_page != 0 and big_endian == (order == ">") and raw[32:40] == salt,
             reason,
         )
     frame_pages = []
@@ -689,16 +705,11 @@ def validate_wal(wal, shm, wal_size, shm_size, page_size, deadline):
         frame = wal.read(24)
         require(len(frame) == 24, reason)
         if index >= frames:
-            require(frame[8:16] != header[16:24], reason)
+            require(frame[8:16] != salt, reason)
             wal.seek(page_size, os.SEEK_CUR)
             continue
-        page, commit_pages = struct.unpack_from(">II", frame)
-        data = wal.read(page_size)
-        require(
-            page > 0 and frame[8:16] == header[16:24] and len(data) == page_size, reason
-        )
-        checksum = wal_checksum(data, order, wal_checksum(frame[:8], order, checksum))
-        require(checksum == struct.unpack_from(">II", frame, 16), reason)
+        require(frame[8:16] == salt, reason)
+        page, commit_pages, checksum = wal_frame(wal, frame, page_size, order, checksum)
         frame_pages.append(page)
     if frames:
         require(
@@ -730,11 +741,78 @@ def validate_wal(wal, shm, wal_size, shm_size, page_size, deadline):
         require(tuple(hashes) == struct.unpack_from("=8192H", data, 16384), reason)
         position += count
         block += 1
-    return (frames, pages, checksum, header[16:24])
+    return (frames, pages, checksum, salt)
 
 
-def native_db_snapshot(proof, name, budget, deadline):
-    """Observe pinned main DB and an existing, structurally valid WAL pair."""
+def validate_checkpointed_wal(
+    database, wal, database_size, wal_size, page_size, budget, deadline
+):
+    """Prove an auxiliary WAL without SHM contains no unapplied committed pages.
+
+    This is a raw comparison on stopped storage, not a SQLite transaction or
+    recovery operation. Require a complete current-epoch committed prefix and
+    match the latest frame for every recorded page to the existing main DB.
+    """
+    if wal_size == 0:
+        return (0,)
+    reason = "native_checkpoint_unverified"
+    salt, order, checksum, physical = wal_header(wal, wal_size, page_size)
+    latest = {}
+    stale_epoch = 0
+    stale_salt = None
+    epoch = int.from_bytes(salt[:4], "big")
+    commit_pages = 0
+    frames = 0
+    for _ in range(physical):
+        require(time.monotonic() < deadline, "native_checkpoint_budget")
+        frame = wal.read(24)
+        require(len(frame) == 24, reason)
+        frame_salt = frame[8:16]
+        if frame_salt != salt:
+            # SQLite increments salt-1 on each reset and overwrites from the
+            # beginning. A stale suffix must have earlier, nonincreasing epochs;
+            # salt-2 alone changing is not evidence of an older epoch.
+            distance = (epoch - int.from_bytes(frame_salt[:4], "big")) & 0xFFFFFFFF
+            require(
+                0 < distance < 0x80000000
+                and frame_salt[4:] != salt[4:]
+                and distance >= stale_epoch
+                and (distance != stale_epoch or frame_salt == stale_salt),
+                reason,
+            )
+            stale_epoch, stale_salt = distance, frame_salt
+            wal.seek(page_size, os.SEEK_CUR)
+            continue
+        require(stale_epoch == 0, reason)
+        offset = wal.tell()
+        page, commit_pages, checksum = wal_frame(wal, frame, page_size, order, checksum)
+        latest[page] = offset
+        frames += 1
+    # Without a WAL index, any incomplete transaction or page outside the
+    # final DB size is deliberately uncertain. Do not recover or truncate it.
+    require(
+        frames > 0
+        and commit_pages > 0
+        and database_size == commit_pages * page_size
+        and all(page <= commit_pages for page in latest),
+        reason,
+    )
+    budget[0] -= len(latest) * page_size * 2
+    require(budget[0] >= 0, "native_checkpoint_budget")
+    for page, offset in latest.items():
+        require(time.monotonic() < deadline, "native_checkpoint_budget")
+        database.seek((page - 1) * page_size)
+        wal.seek(offset)
+        main_data = database.read(page_size)
+        require(
+            len(main_data) == page_size and main_data == wal.read(page_size),
+            "native_checkpoint_page_mismatch",
+        )
+    return (frames, commit_pages, checksum, salt)
+
+
+def native_db_snapshot(proof, name, budget, deadline, *, server_started=False):
+    """Observe pinned main DB and a validated WAL state."""
     root = Path(proof["root"])
     with native._directory(root) as parent:
         require(
@@ -760,7 +838,19 @@ def native_db_snapshot(proof, name, budget, deadline):
             (list(database[:2]) if database is not None else None) == expected,
             "native_storage_changed",
         )
-        require((wal is None) == (shm is None), "native_checkpoint_unverified")
+        # Only stopped, known auxiliary databases may have a lone WAL. State
+        # graph reads always require a paired WAL and SHM or no sidecars.
+        lone_wal = wal is not None and shm is None
+        require(
+            (wal is None) == (shm is None)
+            or (
+                lone_wal
+                and not server_started
+                and name != "state_5.sqlite"
+                and name in (*CORE_DATABASES, *OPTIONAL_DATABASES)
+            ),
+            "native_checkpoint_unverified",
+        )
         if database is None:
             require(wal is None, "native_checkpoint_unverified")
             return None
@@ -784,24 +874,38 @@ def native_db_snapshot(proof, name, budget, deadline):
         commit = None
         if wal is not None:
             require(wal_mode, "native_checkpoint_unverified")
-            budget[0] -= wal[2] + shm[2]
+            budget[0] -= wal[2] + (shm[2] if shm is not None else 0)
             require(budget[0] >= 0, "native_checkpoint_budget")
-            with (
-                sqlite_reader(parent, name + "-wal", wal) as wal_file,
-                sqlite_reader(parent, name + "-shm", shm, shm=True) as shm_file,
-            ):
-                commit = validate_wal(
-                    wal_file, shm_file, wal[2], shm[2], page_size, deadline
-                )
+            with sqlite_reader(parent, name + "-wal", wal) as wal_file:
+                if lone_wal:
+                    with sqlite_reader(parent, name, database) as db_file:
+                        commit = validate_checkpointed_wal(
+                            db_file,
+                            wal_file,
+                            database[2],
+                            wal[2],
+                            page_size,
+                            budget,
+                            deadline,
+                        )
+                else:
+                    with sqlite_reader(
+                        parent, name + "-shm", shm, shm=True
+                    ) as shm_file:
+                        commit = validate_wal(
+                            wal_file, shm_file, wal[2], shm[2], page_size, deadline
+                        )
         require(stamps() == before, "native_checkpoint_changed")
         return (before, wal_mode, commit)
 
 
-def check_native_databases(proof, previous=None):
+def check_native_databases(proof, previous=None, *, server_started=False):
     budget = [MAX_WAL_BYTES]
     deadline = time.monotonic() + 5
     snapshots = {
-        name: native_db_snapshot(proof, name, budget, deadline)
+        name: native_db_snapshot(
+            proof, name, budget, deadline, server_started=server_started
+        )
         for name in proof["sqlite_identity"]
     }
     seen = set()
@@ -830,7 +934,11 @@ def check_offline_graph(proof, *, server_started=False, deleted=False):
 
     def snapshot():
         return native_db_snapshot(
-            proof, database.name, [MAX_WAL_BYTES], time.monotonic() + 5
+            proof,
+            database.name,
+            [MAX_WAL_BYTES],
+            time.monotonic() + 5,
+            server_started=server_started,
         )
 
     before = snapshot()
@@ -1233,7 +1341,7 @@ def _inspect_candidate(con, stores, run_id, *, now, env, apply):
                 "registration_identity_changed",
             )
             check_disk(proof)
-            snapshots = check_native_databases(proof, snapshots)
+            snapshots = check_native_databases(proof, snapshots, server_started=True)
             require(
                 check_offline_graph(proof, server_started=True)
                 == snapshots["state_5.sqlite"],
@@ -1258,7 +1366,9 @@ def _inspect_candidate(con, stores, run_id, *, now, env, apply):
                     "native_rpc_identity_changed",
                 )
                 verify_storage()
-                snapshots = check_native_databases(proof, snapshots)
+                snapshots = check_native_databases(
+                    proof, snapshots, server_started=True
+                )
                 graph = check_offline_graph(proof, server_started=True)
                 require(
                     graph == snapshots["state_5.sqlite"], "native_checkpoint_changed"
@@ -1276,7 +1386,9 @@ def _inspect_candidate(con, stores, run_id, *, now, env, apply):
                     == {},
                     "native_delete_response_unverified",
                 )
-                snapshots = check_native_databases(proof, snapshots)
+                snapshots = check_native_databases(
+                    proof, snapshots, server_started=True
+                )
                 require(
                     check_offline_graph(proof, server_started=True, deleted=True)
                     == snapshots["state_5.sqlite"],
@@ -1310,8 +1422,12 @@ def _inspect_candidate(con, stores, run_id, *, now, env, apply):
                 except ProcessLookupError:
                     pass
                 child.wait()
-    if attempted:
-        require(child.returncode == 0, "native_delete_outcome_indeterminate")
+    require(
+        child.returncode == 0,
+        "native_delete_outcome_indeterminate"
+        if attempted
+        else "native_server_exit_unverified",
+    )
     try:
         snapshots = check_native_databases(proof, snapshots)
         require(

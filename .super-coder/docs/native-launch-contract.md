@@ -400,8 +400,10 @@ attested lane.
 
 Before opening the app-server, the command verifies the witnessed native
 DB identities and the SQLite sidecars. It accepts a complete, stable WAL/SHM
-pair, including empty WALs, and refuses rollback journals, incomplete pairs,
-unsafe file aliases, malformed WAL frames or inconsistent WAL-index data. The
+pair, including empty WALs, and refuses rollback journals, unsafe file aliases,
+malformed WAL frames or inconsistent WAL-index data. The graph DB always
+requires a complete pair when sidecars exist. A SHM without its WAL refuses
+on every DB. While the app-server is running, a lone auxiliary WAL also refuses. The
 bounded check validates WAL header and committed-frame checksums, salts,
 commit boundary and the corresponding SHM page map/hash tables. Old-epoch
 trailing frames may remain after a WAL reset and are excluded from the
@@ -417,6 +419,23 @@ size and committed index view are reverified across the graph read. These
 checks follow the [SQLite WAL format](https://sqlite.org/fileformat2.html#walformat),
 [Unix WAL-index format](https://sqlite.org/walformat.html) and
 [read-only WAL constraints](https://sqlite.org/wal.html#read_only_databases).
+A stopped auxiliary DB can legitimately retain a WAL without its SHM after
+native shutdown. Before startup and after a clean server exit only, a lone WAL
+on a witnessed auxiliary DB is accepted if it is empty or its complete
+current-epoch committed prefix is structurally valid and every latest page
+image matches the main DB byte-for-byte, with the exact final database size.
+The checksum-validated prefix must end at a commit. Older-epoch trailing frames
+may remain after a reset, but they must have consistent earlier epoch salts in
+physical order. Current-epoch frames cannot follow that tail.
+Pages beyond the final database size, uncommitted frames, malformed or
+truncated WALs, page mismatches and identity drift refuse the proof. Page
+comparisons charge both reads against the existing validation budget. This
+proves equivalence of the committed view to the main database at the observed
+stamp; it does not prove a specific checkpoint was run. No SQLite connection
+is opened on a lone auxiliary WAL by the verifier. Native app-server startup
+may rebuild its own SHM. The original state graph and all active-server checks
+retain the paired-sidecar requirement.
+
 The query checks the exact `threads` path and millisecond birth, completed
 backfill, and absence of any inbound or outbound `thread_spawn_edges` for the root. It also checks the
 complete bounded plain-rollout inventory, including header IDs, session IDs,
@@ -480,8 +499,10 @@ The process must still have no loaded threads before apply. A private fsynced
 attempt marker prevents any retry by ID. The stable graph snapshot is rechecked
 immediately before the single `thread/delete` RPC, after its response, and
 after the server exits. Retained WAL frames are included in each query.
-The native server can create or remove a pair at its lifecycle boundaries;
-a pair present at successive observations must retain its file identities.
+The native server can create or remove sidecars at its lifecycle boundaries;
+files present at successive observations must retain their identities. An
+auxiliary SHM can disappear on a clean exit only under the page-equivalence
+proof above. A subsequent apply establishes that proof afresh before startup.
 SHM read marks and recovery bookkeeping may change through SQLite's read-only
 connection. Ambiguous committed views, file identity drift, noncanonical
 sidecar layouts and over-budget validation refuse the operation.
