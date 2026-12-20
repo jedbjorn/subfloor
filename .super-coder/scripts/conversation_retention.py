@@ -454,6 +454,13 @@ class RetentionService(threading.Thread):
         self.stopping.set()
 
     def run(self) -> None:
+        self.owned_history.start_copies(utcnow)
+        try:
+            self._run_sweeps()
+        finally:
+            self.owned_history.close()
+
+    def _run_sweeps(self) -> None:
         import db_driver
         from conversation_broker import notify_commit
         from conversation_uploads import sweep
@@ -508,7 +515,6 @@ class RetentionService(threading.Thread):
             if not owned_ticked or time.monotonic() - sweep_started >= SWEEP_SECONDS:
                 self.owned_history.tick(utcnow())
             self.owned_history.wait_for_next_sweep(SWEEP_SECONDS, utcnow)
-        self.owned_history.close()
 
 
 _SERVICE: RetentionService | None = None

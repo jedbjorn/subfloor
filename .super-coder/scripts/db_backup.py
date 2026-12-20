@@ -311,7 +311,7 @@ def require_restore_owner(path: Path, owner: Path, repo_root: Path) -> managed_h
 
 
 def backup_lock(directory: Path, *, blocking=True):
-    return managed_history.copy_lock(directory / ".sc-backup.lock", blocking=blocking)
+    return managed_history.copy_lock(directory / ".sc-backup.lock", blocking=blocking, foreground_priority=True)
 
 
 def prune_owned(directory: Path, prefix: str, owner: Path, keep: int) -> None:

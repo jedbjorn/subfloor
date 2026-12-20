@@ -18,7 +18,7 @@ from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from fcntl import LOCK_EX, LOCK_NB, flock
+from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 from pathlib import Path
 
 import agent_evidence_retention
@@ -29,15 +29,15 @@ MARKER = policy.EXPIRED_BODY
 CODE = policy.EXPIRED_CODE
 
 
-# Scheduled maintenance has a cooperative time budget. Foreground creation
+# Scheduled maintenance is cooperatively cancellable. Foreground creation
 # and restore retain their existing ability to finish large copies.
 _CANCELLED = ContextVar("copy_retention_cancelled", default=None)
 
 
 @contextmanager
-def maintenance_budget(stop, seconds):
-    deadline = time.monotonic() + seconds
-    token = _CANCELLED.set(lambda: stop.is_set() or time.monotonic() >= deadline)
+def maintenance_budget(stop, seconds=None):
+    deadline = None if seconds is None else time.monotonic() + seconds
+    token = _CANCELLED.set(lambda: stop.is_set() or (deadline is not None and time.monotonic() >= deadline))
     try:
         yield
     finally:
@@ -47,7 +47,7 @@ def maintenance_budget(stop, seconds):
 def check_budget():
     cancelled = _CANCELLED.get()
     if cancelled is not None and cancelled():
-        raise TimeoutError("copy maintenance budget exhausted")
+        raise TimeoutError("copy maintenance cancelled")
 
 
 def configure_maintenance(con):
@@ -68,9 +68,16 @@ def copy_bytes(source, output):
         output.write(chunk)
 
 
+MAX_SCHEDULED_STATEMENT_CHARS = 16 * 1024 * 1024
+
+
+class OversizedSnapshotStatement(ValueError):
+    pass
+
+
 def check_statement_size(size):
-    if _CANCELLED.get() is not None and size > 8 * 1024 * 1024:
-        raise ValueError("snapshot statement exceeds scheduled size limit")
+    if _CANCELLED.get() is not None and size > MAX_SCHEDULED_STATEMENT_CHARS:
+        raise OversizedSnapshotStatement("snapshot statement exceeds scheduled size limit")
 
 
 def snapshot_lines(handle):
@@ -81,7 +88,7 @@ def snapshot_lines(handle):
     # file in the background worker. Foreground recovery can still inspect it.
     while True:
         check_budget()
-        line = handle.readline(8 * 1024 * 1024 + 1)
+        line = handle.readline(MAX_SCHEDULED_STATEMENT_CHARS + 1)
         check_statement_size(len(line))
         if not line:
             return
@@ -380,7 +387,7 @@ def safe_file(path: Path):
 
 
 @contextmanager
-def copy_lock(path: Path, *, blocking=True, legacy_content_lock=False):
+def _copy_locked_file(path: Path, flags, *, legacy_content_lock=False):
     """Use one safe advisory lock for operations on a managed destination."""
     safe_directory(path.parent)
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -394,7 +401,7 @@ def copy_lock(path: Path, *, blocking=True, legacy_content_lock=False):
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_nlink != 1 or mode & 0o022 and not upgrade):
             raise ValueError("unsafe managed copy lock")
-        flock(fd, LOCK_EX | (0 if blocking else LOCK_NB))
+        flock(fd, flags)
         current = os.fstat(fd)
         named = path.lstat()
         mode = stat.S_IMODE(current.st_mode)
@@ -405,9 +412,62 @@ def copy_lock(path: Path, *, blocking=True, legacy_content_lock=False):
             raise ValueError("managed copy lock identity changed")
         if upgrade:
             os.fchmod(fd, 0o600)
-        yield
+        yield fd
     finally:
         os.close(fd)
+
+
+
+@contextmanager
+def copy_lock(path: Path, *, blocking=True, legacy_content_lock=False, foreground_priority=False):
+    """Serialize maintenance with foreground copy operations.
+
+    Foreground callers announce their intention on a shared lock before
+    waiting for the original destination lock. A background owner checks that
+    intent cooperatively and yields its staged work; it never abandons a live
+    publication or releases the destination lock mid-operation.
+    """
+    flags = LOCK_EX | (0 if blocking else LOCK_NB)
+    if not foreground_priority:
+        with _copy_locked_file(path, flags, legacy_content_lock=legacy_content_lock):
+            yield
+        return
+    intent = path.with_name(path.name + ".foreground")
+    if blocking:
+        with (_copy_locked_file(intent, LOCK_SH),
+              _copy_locked_file(path, flags, legacy_content_lock=legacy_content_lock)):
+            yield
+        return
+    with (_copy_locked_file(intent, LOCK_EX | LOCK_NB) as fd,
+          _copy_locked_file(path, flags, legacy_content_lock=legacy_content_lock)):
+        # Foreground callers must be able to acquire shared intent while
+        # waiting for the copy lock. Retain the safe descriptor to probe.
+        flock(fd, LOCK_UN)
+        previous = _CANCELLED.get()
+        next_probe = 0.0
+        foreground_waiting = False
+
+        def cancelled():
+            nonlocal next_probe, foreground_waiting
+            if foreground_waiting or previous is not None and previous():
+                return True
+            current = time.monotonic()
+            if current < next_probe:
+                return False
+            next_probe = current + 0.1
+            try:
+                flock(fd, LOCK_EX | LOCK_NB)
+            except BlockingIOError:
+                foreground_waiting = True
+                return True
+            flock(fd, LOCK_UN)
+            return False
+
+        token = _CANCELLED.set(cancelled)
+        try:
+            yield
+        finally:
+            _CANCELLED.reset(token)
 
 
 def fsync_dir(path):

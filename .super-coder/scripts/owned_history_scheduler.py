@@ -11,9 +11,10 @@ import os
 import re
 import sqlite3
 import subprocess
+import threading
 import time
 from collections import OrderedDict, deque
-from contextlib import ExitStack, closing, nullcontext
+from contextlib import closing, nullcontext
 from datetime import timedelta
 from pathlib import Path
 
@@ -30,7 +31,8 @@ import snapshot
 AGENT_SLICE_SECONDS = 2
 AGENT_PAGES_PER_SLICE = 8
 AGENT_BACKLOG_DELAY = 1
-COPY_SECONDS = 12
+COPY_BACKLOG_DELAY = 1
+COPY_IDLE_SECONDS = 60
 INVENTORY_STEPS = 32
 RECHECK = timedelta(minutes=1)
 CACHE_SIZE = 256
@@ -64,6 +66,71 @@ def _version(entry):
     return entry.device, entry.inode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+class CopyInventoryStream:
+    """One exact snapshot or independently restarting directory cursor."""
+
+    def __init__(self, path, local, *, sql_snapshot=False, backups=False):
+        self.path = path
+        self.local = local
+        self.sql_snapshot = sql_snapshot
+        self.backups = backups
+        self.scan = None
+        self.recheck_at = None
+
+    def close(self):
+        if self.scan is not None:
+            self.scan.close()
+            self.scan = None
+
+    def next(self, now):
+        if self.recheck_at is not None and now < self.recheck_at:
+            return None
+        if self.sql_snapshot:
+            self.recheck_at = now + RECHECK
+            return "snapshot", self.path, self.local
+        try:
+            if self.scan is None:
+                managed_history.safe_directory(self.path)
+                self.scan = os.scandir(self.path)
+            path = Path(next(self.scan).path)
+        except (FileNotFoundError, StopIteration):
+            self.close()
+            self.recheck_at = now + RECHECK
+            return None
+        except (OSError, ValueError):
+            self.close()
+            self.recheck_at = now + RECHECK
+            print("copy-retention: inaccessible inventory directory", flush=True)
+            return None
+        if path.name.startswith(".sc-retention-"):
+            return "stage" if self.backups else "snapshot-stage", path, self.local
+        if self.backups and path.name.endswith(".sc-owner"):
+            return "backup", path.with_name(path.name.removesuffix(".sc-owner")), self.local
+        if self.backups and path.parent == self.local and LEGACY_BACKUP.fullmatch(path.name):
+            return "backup", path, self.local
+        # Unknown directory entries consume a discovery slot too.
+        return "skip", path, self.local
+
+
+class KnownBackupStream:
+    """Revisit verified destinations without rescanning a large shared store."""
+
+    def __init__(self, entries):
+        self.entries = entries
+
+    def close(self):
+        pass
+
+    def next(self, now):
+        for _ in range(len(self.entries)):
+            path, (local, check_at) = self.entries.popitem(last=False)
+            if now >= check_at:
+                self.entries[path] = (local, now + RECHECK)
+                return "backup", path, local
+            self.entries[path] = (local, check_at)
+        return None
+
+
 class OwnedHistoryScheduler:
     def __init__(self, database: Path, repo_root: Path, stop):
         self.database = database.absolute()
@@ -77,11 +144,46 @@ class OwnedHistoryScheduler:
         self.agent_progress_dirty = False
         self.inventory = None
         self.checked = OrderedDict()
+        self.known_backups = OrderedDict()
+        self.copy_thread = None
+        self.copy_wakeup = threading.Event()
+
+    def _close_inventory(self):
+        if self.inventory is not None:
+            for stream in self.inventory:
+                stream.close()
+            self.inventory = None
+
+    def start_copies(self, now):
+        """A single detached-copy worker shares the API runtime lifetime."""
+        if self.copy_thread is None:
+            self.copy_thread = threading.Thread(target=self._copy_loop, args=(now,),
+                                                name="managed-copy-retention", daemon=True)
+            self.copy_thread.start()
 
     def close(self):
-        if self.inventory is not None:
-            self.inventory.close()
-            self.inventory = None
+        if self.copy_thread is not None:
+            self.stop.set()
+            self.copy_wakeup.set()
+            self.copy_thread.join()
+            self.copy_thread = None
+        self._close_inventory()
+
+    def _copy_loop(self, now):
+        try:
+            while not self.stop.is_set():
+                try:
+                    more = self._copies(now())
+                except Exception as exc:  # noqa: BLE001 - rebuild an invalid inventory next tick
+                    self._close_inventory()
+                    print(f"copy-retention: inventory deferred ({type(exc).__name__})", flush=True)
+                    more = False
+                if self.stop.is_set():
+                    break
+                self.copy_wakeup.wait(COPY_BACKLOG_DELAY if more else COPY_IDLE_SECONDS)
+                self.copy_wakeup.clear()
+        finally:
+            self._close_inventory()
 
     def _agent_progress(self):
         """The restart hint belongs to the existing maintenance namespace."""
@@ -244,44 +346,18 @@ class OwnedHistoryScheduler:
 
     def _inventory(self):
         snapshots, directories, local = self._paths()
-        # Each directory gets one slot per round. Open directory iterators
-        # bound memory even for shared stores with very many other owners.
-        streams = deque()
-        with ExitStack() as stack:
-            streams.append(iter(("snapshot", path, local) for path in snapshots))
-            snapshot_dirs = tuple(dict.fromkeys(path.parent for path in snapshots))
-            for directory in dict.fromkeys((*directories, *snapshot_dirs)):
-                try:
-                    managed_history.safe_directory(directory)
-                    scan = stack.enter_context(os.scandir(directory))
-                except FileNotFoundError:
-                    continue
-                except (OSError, ValueError):
-                    print("copy-retention: inaccessible inventory directory", flush=True)
-                    continue
-                streams.append(self._directory_entries(scan, local, directory in directories))
-            while streams and not self.stop.is_set():
-                stream = streams.popleft()
-                try:
-                    item = next(stream)
-                except StopIteration:
-                    continue
-                streams.append(stream)
-                yield item
-
-    @staticmethod
-    def _directory_entries(scan, local, backups):
-        for child in scan:
-            path = Path(child.path)
-            if path.name.startswith(".sc-retention-"):
-                yield "stage" if backups else "snapshot-stage", path, local
-            elif backups and path.name.endswith(".sc-owner"):
-                yield "backup", path.with_name(path.name.removesuffix(".sc-owner")), local
-            elif backups and path.parent == local and LEGACY_BACKUP.fullmatch(path.name):
-                yield "backup", path, local
-            else:
-                # Even unknown directory entries consume a discovery slot.
-                yield "skip", path, local
+        # Every reserved snapshot gets its own recurring slot. Each directory
+        # restarts independently, so a huge shared directory cannot pin a
+        # completed private backup or snapshot stream behind its tail.
+        streams = deque(CopyInventoryStream(path, local, sql_snapshot=True) for path in snapshots)
+        for path in tuple(self.known_backups):
+            if path.parent not in directories:
+                del self.known_backups[path]
+        streams.append(KnownBackupStream(self.known_backups))
+        snapshot_dirs = tuple(dict.fromkeys(path.parent for path in snapshots))
+        for directory in dict.fromkeys((*directories, *snapshot_dirs)):
+            streams.append(CopyInventoryStream(directory, local, backups=directory in directories))
+        return streams
 
     def _detached(self, path):
         info = managed_history.safe_file(path)
@@ -389,7 +465,14 @@ class OwnedHistoryScheduler:
                     return True
                 entry, compact = self._backup(path, local)
                 if entry is None:
+                    self.known_backups.pop(path, None)
                     return False
+                # A proved destination is revisited independently of the
+                # directory cursor, including when its first scrub is deferred.
+                self.known_backups[path] = (local, now + RECHECK)
+                self.known_backups.move_to_end(path)
+                if len(self.known_backups) > CACHE_SIZE:
+                    self.known_backups.popitem(last=False)
                 if not compact and not self._due(entry, now):
                     return False
                 deadlines = []
@@ -403,38 +486,46 @@ class OwnedHistoryScheduler:
     def _copies(self, now):
         if self.inventory is None:
             self.inventory = self._inventory()
-        with managed_history.maintenance_budget(self.stop, COPY_SECONDS):
+        idle = 0
+        # A detached candidate can finish even if it takes longer than one
+        # live-worker tick. Cancellation is cooperative on shutdown or when
+        # a foreground copy writer announces contention.
+        with managed_history.maintenance_budget(self.stop):
             for _ in range(INVENTORY_STEPS):
-                try:
-                    managed_history.check_budget()
-                except TimeoutError:
-                    return
-                try:
-                    kind, path, local = next(self.inventory)
-                except StopIteration:
-                    self.close()
-                    return
+                if self.stop.is_set():
+                    return False
+                stream = self.inventory.popleft()
+                self.inventory.append(stream)
+                item = stream.next(now)
+                if item is None:
+                    idle += 1
+                    if idle == len(self.inventory):
+                        return False
+                    continue
+                idle = 0
+                kind, path, local = item
                 if kind == "skip":
                     continue
                 try:
                     if self._maintain(kind, path, local, now):
-                        return
+                        return True
                 except (OSError, ValueError, KeyError) as exc:
-                    # Advance even on failed proof, contention or broken copies.
-                    # No path, exception details or content in worker logs.
-                    print(f"copy-retention: deferred ({type(exc).__name__})", flush=True)
-                    return
+                    if isinstance(exc, FileNotFoundError):
+                        self.known_backups.pop(path, None)
+                    if not self.stop.is_set():
+                        print(f"copy-retention: deferred ({type(exc).__name__})", flush=True)
+                    return True
                 except Exception as exc:  # noqa: BLE001 - malformed saved SQL/SQLite is independent
-                    print(f"copy-retention: failed ({type(exc).__name__})", flush=True)
-                    return
+                    if not self.stop.is_set():
+                        print(f"copy-retention: failed ({type(exc).__name__})", flush=True)
+                    return True
+        return True
 
     def tick(self, now):
-        for operation in (self._agents, self._analytics, self._copies):
+        for operation in (self._agents, self._analytics):
             if self.stop.is_set():
                 return
             try:
                 operation(now)
             except Exception as exc:  # noqa: BLE001 - each owner retries independently
-                if operation == self._copies:
-                    self.close()
                 print(f"owned-history-retention: {operation.__name__} deferred ({type(exc).__name__})", flush=True)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import sqlite3
 import stat
 import subprocess
@@ -13,7 +14,7 @@ import tracemalloc
 import unittest
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
-from fcntl import LOCK_EX, flock
+from fcntl import LOCK_EX, LOCK_SH, flock
 from pathlib import Path
 from unittest import mock
 
@@ -325,9 +326,22 @@ class ScheduledHistoryTest(unittest.TestCase):
         clock = [NOW]
         passes = [0]
         real_tick = worker.owned_history.tick
+        real_copies = worker.owned_history._copies
+        copy_ticks = queue.Queue()
+
+        def observed_copy(now):
+            try:
+                return real_copies(now)
+            finally:
+                copy_ticks.put(now)
 
         def tick(now):
             real_tick(now)
+            # The actual independent worker is deliberately scheduled with a
+            # short synthetic wait. Synchronize on completion, not a race
+            # between the test's accelerated clock and the background thread.
+            while copy_ticks.get(timeout=5) < now:
+                pass
             passes[0] += 1
             if passes[0] == 1:
                 self.assertEqual(self.con.execute("SELECT title FROM session_token_usage WHERE harness_session_ref='old'").fetchone()[0], None)
@@ -336,11 +350,14 @@ class ScheduledHistoryTest(unittest.TestCase):
                 expired(self.con, 34)
                 self.assertEqual(body(self.con, 35), "private synthetic result")
             if passes[0] == 12:
-                clock[0] += timedelta(seconds=3)
+                clock[0] += timedelta(minutes=1)
             if passes[0] == 30:
                 worker.stop()
 
         with mock.patch.object(worker.owned_history, "tick", side_effect=tick), \
+             mock.patch.object(worker.owned_history, "_copies", side_effect=observed_copy), \
+             mock.patch.object(owned_history_scheduler, "COPY_BACKLOG_DELAY", 0.01), \
+             mock.patch.object(owned_history_scheduler, "COPY_IDLE_SECONDS", 0.01), \
              mock.patch.object(conversation_retention, "utcnow", side_effect=lambda: clock[0]), \
              mock.patch.object(worker.stopping, "wait", return_value=False):
             worker.run()
@@ -538,9 +555,9 @@ class ScheduledHistoryTest(unittest.TestCase):
                 flock(original.fileno(), LOCK_EX)
                 self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o664)
                 inode = lock.stat().st_ino
-                with self.assertRaises(BlockingIOError):
-                    with artifact_policy.content_write_lock(repo_root=self.repo, blocking=False):
-                        self.fail("original lock must exclude the new owner")
+                with (self.assertRaises(BlockingIOError),
+                      artifact_policy.content_write_lock(repo_root=self.repo, blocking=False)):
+                    self.fail("original lock must exclude the new owner")
                 self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o664)
         finally:
             os.umask(old_umask)
@@ -559,28 +576,228 @@ class ScheduledHistoryTest(unittest.TestCase):
         unrelated = self.state.root / "unrelated.lock"
         unrelated.write_text("fixture")
         unrelated.chmod(0o664)
-        with self.assertRaises(ValueError):
-            with managed_history.copy_lock(unrelated, legacy_content_lock=True):
-                self.fail("unrelated lock must not be upgraded")
+        with (self.assertRaises(ValueError), managed_history.copy_lock(unrelated, legacy_content_lock=True)):
+            self.fail("unrelated lock must not be upgraded")
         lock.chmod(0o664)
-        with mock.patch.object(managed_history.os, "getuid", return_value=os.getuid() + 1):
-            with self.assertRaises(ValueError):
-                with artifact_policy.content_write_lock(repo_root=self.repo):
-                    self.fail("foreign owner must not be upgraded")
+        with (mock.patch.object(managed_history.os, "getuid", return_value=os.getuid() + 1),
+              self.assertRaises(ValueError), artifact_policy.content_write_lock(repo_root=self.repo)):
+            self.fail("foreign owner must not be upgraded")
         alias = self.state.root / "hardlink"
         os.link(lock, alias)
-        with self.assertRaises(ValueError):
-            with artifact_policy.content_write_lock(repo_root=self.repo):
-                self.fail("hardlinked lock must not be upgraded")
+        with (self.assertRaises(ValueError), artifact_policy.content_write_lock(repo_root=self.repo)):
+            self.fail("hardlinked lock must not be upgraded")
         self.assertEqual(stat.S_IMODE(alias.stat().st_mode), 0o664)
         alias.unlink()
         lock.unlink()
         lock.symlink_to(unrelated)
-        with self.assertRaises(OSError):
-            with artifact_policy.content_write_lock(repo_root=self.repo):
-                self.fail("symlinked lock must not be upgraded")
+        with (self.assertRaises(OSError), artifact_policy.content_write_lock(repo_root=self.repo)):
+            self.fail("symlinked lock must not be upgraded")
         self.assertEqual(stat.S_IMODE(unrelated.stat().st_mode), 0o664)
         self.assertEqual(unrelated.read_text(), "fixture")
+
+    def test_slow_copy_finishes_beyond_old_budget_while_live_work_continues(self):
+        run(self.con, self.engine, 1)
+        chat = "cv_" + "4" * 32
+        self.con.execute("INSERT INTO conversations(conversation_id,shell_id,owner_user_id,harness,worktree,"
+                         "creation_idempotency_key,creation_request_hash,created_at) VALUES(?,1,1,'codex',?,'create','hash',?)",
+                         (chat, str(self.repo), OLD))
+        message = self.con.execute("INSERT INTO conversation_messages(conversation_id,sender_kind,sender_ref,message_kind,"
+                                   "body,idempotency_key,request_hash,state,created_at,completed_at) "
+                                   "VALUES(?,'user','1','prompt','old chat','message','hash','completed',?,?)", (chat, OLD, OLD)).lastrowid
+        self.con.commit()
+        owned = self.shared / "slow.db"
+        self._backup(owned)
+        worker = conversation_retention.RetentionService(self.database, self.repo)
+        scheduler = worker.owned_history
+        started, release, completed, live_done = (threading.Event() for _ in range(4))
+        original_copy = managed_history.copy_bytes
+        original_maintain = scheduler._maintain
+        original_tick = scheduler.tick
+        original_sweeps = worker._run_sweeps
+        monotonic = time.monotonic
+        offset = [0.0]
+
+        def clock():
+            return monotonic() + (offset[0] if threading.current_thread() is scheduler.copy_thread else 0)
+
+        def slow_copy(source, output):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("synthetic copy release missing")
+            offset[0] = 13.0
+            original_copy(source, output)
+
+        def observe(kind, path, local, now):
+            try:
+                return original_maintain(kind, path, local, now)
+            finally:
+                if path == owned:
+                    completed.set()
+
+        def sweeps():
+            # Ensure the actual copy is paused before the ordinary worker
+            # enters its production sweep loop.
+            if started.wait(5):
+                original_sweeps()
+
+        def tick(now):
+            original_tick(now)
+            live_done.set()
+
+        with mock.patch.object(managed_history.time, "monotonic", side_effect=clock), \
+             mock.patch.object(managed_history, "copy_bytes", side_effect=slow_copy), \
+             mock.patch.object(scheduler, "_maintain", side_effect=observe), \
+             mock.patch.object(scheduler, "tick", side_effect=tick), \
+             mock.patch.object(worker, "_run_sweeps", side_effect=sweeps), \
+             mock.patch.object(conversation_retention, "utcnow", return_value=NOW):
+            worker.start()
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertTrue(live_done.wait(5))
+                expired(self.con, 1)
+                self.assertEqual(self.con.execute("SELECT body FROM conversation_messages WHERE message_id=?", (message,)).fetchone()[0], managed_history.MARKER)
+                with closing(sqlite3.connect(owned)) as saved:
+                    self.assertEqual(body(saved, 1), "private synthetic result")
+                release.set()
+                self.assertTrue(completed.wait(5))
+                with closing(sqlite3.connect(owned)) as saved:
+                    expired(saved, 1)
+            finally:
+                release.set()
+                worker.stop()
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+        self.assertIsNotNone(db_backup.registered_backup(owned, self.database))
+
+    def test_slow_copy_cancels_for_shutdown_and_foreground_then_retries(self):
+        run(self.con, self.engine, 1)
+        owned = self.shared / "cancelled.db"
+        self._backup(owned)
+        inode = owned.stat().st_ino
+        receipt = db_backup._receipt(owned).read_bytes()
+        original_copy = managed_history.copy_bytes
+        def attempt_cancel(foreground):
+            started, release, finished = threading.Event(), threading.Event(), threading.Event()
+            scheduler = owned_history_scheduler.OwnedHistoryScheduler(self.database, self.repo, threading.Event())
+            original_maintain = scheduler._maintain
+
+            def delayed(source, output):
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError("synthetic copy release missing")
+                # Let the throttled foreground-intent probe become due.
+                time.sleep(0.12)
+                original_copy(source, output)
+
+            def observe(kind, path, local, now):
+                try:
+                    return original_maintain(kind, path, local, now)
+                finally:
+                    if path == owned:
+                        finished.set()
+
+            with mock.patch.object(managed_history, "copy_bytes", side_effect=delayed), \
+                 mock.patch.object(scheduler, "_maintain", side_effect=observe):
+                scheduler.start_copies(lambda: NOW)
+                try:
+                    self.assertTrue(started.wait(5))
+                    if foreground:
+                        announced, acquired = threading.Event(), threading.Event()
+                        intent = self.shared / ".sc-backup.lock.foreground"
+
+                        def writer():
+                            # Announce intent before the actual blocking
+                            # foreground writer acquisition, as the API does.
+                            with managed_history._copy_locked_file(intent, LOCK_SH):
+                                announced.set()
+                                with db_backup.backup_lock(self.shared):
+                                    acquired.set()
+
+                        thread = threading.Thread(target=writer)
+                        thread.start()
+                        try:
+                            self.assertTrue(announced.wait(5))
+                            self.assertFalse(acquired.is_set())
+                            release.set()
+                            self.assertTrue(acquired.wait(5))
+                            self.assertTrue(finished.wait(5))
+                        finally:
+                            release.set()
+                            thread.join(5)
+                            self.assertFalse(thread.is_alive())
+                    else:
+                        scheduler.stop.set()
+                        release.set()
+                        self.assertTrue(finished.wait(5))
+                finally:
+                    release.set()
+                    scheduler.close()
+            self.assertEqual(owned.stat().st_ino, inode)
+            self.assertEqual(db_backup._receipt(owned).read_bytes(), receipt)
+            self.assertFalse(tuple(self.shared.glob(".sc-retention-*")))
+            with closing(sqlite3.connect(owned)) as saved:
+                self.assertEqual(body(saved, 1), "private synthetic result")
+        for foreground in (False, True):
+            attempt_cancel(foreground)
+        retry = owned_history_scheduler.OwnedHistoryScheduler(self.database, self.repo, threading.Event())
+        self.addCleanup(retry.close)
+        for _ in range(10):
+            retry._copies(NOW)
+        with closing(sqlite3.connect(owned)) as saved:
+            expired(saved, 1)
+
+    def test_large_shared_inventory_does_not_delay_snapshot_or_known_backup(self):
+        run(self.con, self.engine, 1, age=SOON)
+        owned = self.shared / "owned.db"
+        self._backup(owned)
+        self._snapshot(self.state.snapshot)
+        self.state.backups.mkdir(mode=0o700)
+        local = self.state.backups / "local.db"
+        self._backup(local)
+        # Many unrelated entries occupy the shared scan. A previously verified
+        # shared backup and separately managed snapshot/private backup must
+        # still be revisited independently of the directory's end.
+        for index in range(1500):
+            (self.shared / f"unrelated-{index}").touch()
+        scheduler = owned_history_scheduler.OwnedHistoryScheduler(self.database, self.repo, threading.Event())
+        self.addCleanup(scheduler.close)
+        # Prime the known shared receipt through the actual ownership check,
+        # regardless of the filesystem's directory iteration order.
+        scheduler._maintain("backup", owned, self.state.backups, NOW)
+        for _ in range(8):
+            scheduler._copies(NOW)
+        with closing(sqlite3.connect(owned)) as saved:
+            self.assertEqual(body(saved, 1), "private synthetic result")
+        later = NOW + timedelta(minutes=1)
+        for _ in range(12):
+            scheduler._copies(later)
+        for path in (owned, local):
+            with closing(sqlite3.connect(path)) as saved:
+                expired(saved, 1)
+        with closing(sqlite3.connect(":memory:")) as saved:
+            apply_schema(saved)
+            snapshot.load_generated_snapshot(saved, self.state.snapshot)
+            expired(saved, 1)
+        self.assertTrue(any(getattr(stream, "path", None) == self.shared and stream.scan is not None
+                            for stream in scheduler.inventory))
+
+    def test_valid_snapshot_statement_over_old_limit(self):
+        run(self.con, self.engine, 1, body="x" * (9 * 1024 * 1024))
+        self._snapshot(self.state.snapshot)
+        scheduler = owned_history_scheduler.OwnedHistoryScheduler(self.database, self.repo, threading.Event())
+        self.addCleanup(scheduler.close)
+        tracemalloc.start()
+        try:
+            scheduler._copies(NOW)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        with closing(sqlite3.connect(":memory:")) as saved:
+            apply_schema(saved)
+            snapshot.load_generated_snapshot(saved, self.state.snapshot)
+            expired(saved, 1)
+        print(f"9 MiB statement fixture traced peak={peak} bytes", flush=True)
+        self.assertLess(peak, 128 * 1024 * 1024)
 
     def test_copy_lock_contention_and_bounded_streaming(self):
         # 12 MiB of expired payload, kept on disk and streamed by the actual
@@ -592,9 +809,8 @@ class ScheduledHistoryTest(unittest.TestCase):
         scheduler = owned_history_scheduler.OwnedHistoryScheduler(self.database, self.repo, threading.Event())
         self.addCleanup(scheduler.close)
         before = self.state.snapshot.stat().st_ino
-        with artifact_policy.content_write_lock(repo_root=self.repo):
-            with self.assertRaises(BlockingIOError):
-                scheduler._maintain("snapshot", self.state.snapshot, self.state.backups, NOW)
+        with artifact_policy.content_write_lock(repo_root=self.repo), self.assertRaises(BlockingIOError):
+            scheduler._maintain("snapshot", self.state.snapshot, self.state.backups, NOW)
         self.assertEqual(before, self.state.snapshot.stat().st_ino)
         start = time.monotonic()
         tracemalloc.start()

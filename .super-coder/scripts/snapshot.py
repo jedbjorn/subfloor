@@ -628,11 +628,22 @@ _SPRINT_UPDATE = re.compile(rf"UPDATE sprints SET lifecycle='(?:armed|paused|com
 
 
 def _statements(handle):
+    # Group small line fragments so a multiline legacy statement cannot
+    # accumulate millions of individual Python strings. Each fragment is
+    # joined at most twice, preserving the normal single-row memory profile.
+    blocks = []
     pieces = []
     size = 0
     quoted = False
+
+    def append(piece):
+        pieces.append(piece)
+        if len(pieces) >= 256:
+            blocks.append("".join(pieces))
+            pieces.clear()
+
     for line in managed_history.snapshot_lines(handle):
-        if not quoted and not pieces and (not line.strip() or line.lstrip().startswith("--")):
+        if not quoted and not size and (not line.strip() or line.lstrip().startswith("--")):
             continue
         start = 0
         for match in re.finditer("[';]", line):
@@ -641,17 +652,18 @@ def _statements(handle):
             elif not quoted:
                 size += match.end() - start
                 managed_history.check_statement_size(size)
-                pieces.append(line[start:match.end()])
-                yield "".join(pieces).strip()
+                append(line[start:match.end()])
+                yield "".join((*blocks, *pieces)).strip()
+                blocks.clear()
                 pieces.clear()
                 size = 0
                 start = match.end()
         remainder = line[start:]
-        if quoted or pieces or remainder.strip():
+        if quoted or size or remainder.strip():
             size += len(remainder)
             managed_history.check_statement_size(size)
-            pieces.append(remainder)
-    if quoted or pieces:
+            append(remainder)
+    if quoted or size:
         raise ValueError("snapshot: incomplete statement")
 
 

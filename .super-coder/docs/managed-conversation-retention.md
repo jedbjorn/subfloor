@@ -67,12 +67,13 @@ on the old floor; a newer rebuild applies the current retention projection.
 ## Periodic integration interface
 
 The API starts `conversation_retention.RetentionService` after the listener
-binds, under the existing shared runtime maintenance lease. The same worker
-runs owned-history catch-up on startup and each recurring 60-second sweep,
-without waiting for a backup, snapshot, agent launch or analytics harvest.
-Shutdown signals the worker and joins it before releasing the runtime lease.
-All passes are serialized within that worker. Chat, attachment and native
-retention keep their existing ownership and dispatch paths.
+binds, under the existing shared runtime maintenance lease. Agent and analytics
+catch-up run on startup and each recurring 60-second sweep, without waiting
+for a backup, snapshot, agent launch or analytics harvest. One companion thread
+owned by the retention worker maintains detached copies independently, so a slow
+copy cannot block chat, attachment, agent, analytics or native retention. Shutdown
+signals and joins both threads before releasing the runtime lease. Detached copy
+operations are serialized in the companion.
 
 The agent scheduler seeks the `run_agents` primary key directly, preserving
 the per-run ownership and continuation fences. Ordinary job rows consume no
@@ -101,28 +102,41 @@ the worker retries. Such a failure can repeat backlog work after restart.
 Missing agent facts remain outside the provable ownership inventory. The
 all-ledger diagnostic API remains available for examining those cases.
 
-The same tick calls `analytics.expire_history`
-against the explicitly bound database and repository, without harvesting
+The server attempts the existing bounded analytics expiry before backfilling
+credentials. A failure logs a content-free warning and startup continues. Each
+recurring live tick calls `analytics.expire_history` against the explicitly
+bound database and repository, without harvesting
 native sessions. Both owners retry WAL truncation with zero reader wait.
 Old oversized Claude parse caches are disposable; the accounting ledger and
 session identity remain intact.
 
-Copy maintenance interleaves the approved backup directory streams and exact
-reserved generated snapshot paths. At most 32 directory entries and one
-maintenance attempt are processed per tick, with a cooperative 12-second
-budget and an 8 MiB per SQL statement/line limit for background parsing.
-SQLite progress handlers, file chunks and statement iteration observe the
-budget and the shutdown signal. The bound is cooperative: an uninterruptible
-filesystem call or a single SQLite/Python operation may overrun it. A large
-or malformed copy can exhaust this budget, then the cursor advances to other
-copies; the exhausted copy needs a later successful pass or existing offline
-owner maintenance. The number of ledger rows and inventoried copies determines
-the catch-up interval. Up to 256 agent rows are attempted per slice, separated
+Copy maintenance independently interleaves the approved backup directory
+streams and exact reserved generated snapshot paths. Each slice visits up to
+32 discovery slots and attempts one copy, then yields for one second while
+work remains or up to a minute while idle. Each directory restarts its scan
+independently after a minute. Exact snapshot paths get independent recurring
+slots, and a bounded cache of 256 verified backup destinations gets a separate
+round-robin retry slot. A large shared directory cannot delay rechecking a
+current snapshot, a completed private directory or an already verified backup
+until the shared directory ends. Uncategorized entries consume discovery
+slots but do not grant ownership. A single slow eligible copy is allowed to
+finish without a wall-time cutoff; other detached copies wait for that serial
+operation, while ordinary retention continues. Failures advance the inventory
+cursor and are retried on subsequent rounds.
+
+SQLite progress handlers, file chunks and statement iteration observe shutdown
+and foreground contention. Scheduled SQL parsing retains one bounded statement
+with a limit of 16,777,216 decoded characters per line and per complete SQL
+statement (16 MiB for ASCII). A valid statement or line above that limit is
+reported as `OversizedSnapshotStatement` and requires existing offline owner
+maintenance, which has no scheduled size cap. SQL execution/regex, filesystem
+calls and atomic publication can overrun cooperative cancellation. Shutdown
+joins the copy worker before releasing its authority, so an uninterruptible
+operation may delay shutdown. The number of ledger rows and inventoried copies
+determines catch-up time. Up to 256 agent rows are attempted per slice, separated
 by a one-second wait while a pass is unfinished. Growth above the sustainable
 attempt rate still requires additional time, and the fixed ceiling keeps retry
-order fair. A single directory entry consumes a discovery slot even if it is
-unrelated. Each directory gets
-one slot per round so a shared directory cannot monopolize discovery.
+order fair.
 
 A bounded in-memory cache of 256 verified inode/size/mtime/ctime identities
 uses deadlines calculated from the validated copy, never an arbitrary saved
@@ -132,13 +146,19 @@ the agent cursor resumes from its own durable checkpoint.
 
 Backup creation and count pruning share the destination directory's advisory
 `.sc-backup.lock` with maintenance. Snapshot maintenance uses the existing
-instance content-write lock shared by API and CLI serialization. Both worker
-locks are nonblocking; contention, damaged or unverifiable candidates advance
-the inventory cursor and are revisited on a subsequent round. Exclusive
-maintenance for update, migration, rollback, rebuild and removal continues to
-serialize with the runtime lease. Owner, path and copy identity are rechecked
-under the relevant lock before mutation. Diagnostics contain aggregate counts
-and exception classes only.
+instance content-write lock shared by API and CLI serialization. An original
+0664 or 0660 content lock may be tightened to 0600 only under its acquired,
+verified original inode lock. Other lock files retain strict ownership and mode
+checks. Foreground operations acquire shared intent on the adjacent `.foreground`
+lock before waiting for the original destination lock. Background operations
+admit no waiting foreground owner and probe intent during cancellation checks,
+yielding unpublished staging work to foreground callers. Both background locks
+are nonblocking. A foreground caller may still wait for an in-flight operation
+or atomic publication to finish. Exclusive maintenance for update, migration,
+rollback, rebuild and removal continues to serialize with the runtime lease.
+Owner, path and copy identity are rechecked under the relevant lock before
+mutation. Diagnostics contain aggregate counts and exception classes only.
+
 
 Python interfaces (from `scripts/`):
 
