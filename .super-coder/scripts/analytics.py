@@ -226,7 +226,7 @@ def expire_history(database=None, *, repo_root=None, at=None) -> int:
         with db_driver.write_transaction(con, "analytics history expiry"):
             expired = retention.expire_titles(con, "session_token_usage", at, engine=True)
             _expire_cache(con, repo_root or REPO_ROOT, at)
-        retention.checkpoint_content(con, database)
+        retention.checkpoint_content(con)
         return expired
     finally:
         con.close()

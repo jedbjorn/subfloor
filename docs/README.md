@@ -1798,7 +1798,10 @@ therefore belongs to the engine retention worker. SQLite content removal uses
 secure deletion for affected records and requests a non-waiting WAL truncation
 whenever the WAL remains nonempty after cleanup. This retries after a busy
 reader releases its snapshot, including on a later pass that clears zero
-titles or after a restart. An absent or empty WAL costs a file metadata check.
+titles or after a restart. Cleanup uses SQLite's connected main database path
+to locate the WAL, including when a database is opened through a filesystem
+alias. An absent or empty WAL costs a database metadata query and a file
+metadata check.
 Previously freed pages and historical backups require the corresponding
 database and backup maintenance. Native history cleanup should capture spend
 before removing a session and retain usage records or cumulative totals in any

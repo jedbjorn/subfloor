@@ -76,12 +76,18 @@ def expire_titles(con, table, at, *, engine=False):
     ).rowcount
 
 
-def checkpoint_content(con, database):
+def checkpoint_content(con):
     """Retry reclamation of a nonempty WAL, even when expiry changed no rows.
 
     The WAL itself is the retry signal, including across process restarts.
-    Clean databases cost one stat, and a busy reader gets no wait budget.
+    Follow SQLite's connected main filename so aliases share the same WAL.
+    Clean databases cost one metadata query and a stat, and a busy reader
+    gets no wait budget.
     """
+    database = next((filename for _, name, filename in con.execute("PRAGMA database_list")
+                     if name == "main"), None)
+    if not database:
+        return
     try:
         if Path(f"{database}-wal").stat().st_size == 0:
             return
@@ -90,7 +96,7 @@ def checkpoint_content(con, database):
     timeout = con.execute("PRAGMA busy_timeout").fetchone()[0]
     con.execute("PRAGMA busy_timeout=0")
     try:
-        con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        con.execute("PRAGMA main.wal_checkpoint(TRUNCATE)").fetchone()
     except sqlite3.OperationalError as exc:
         if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
             raise

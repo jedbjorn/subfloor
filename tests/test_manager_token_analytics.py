@@ -632,10 +632,18 @@ def test_manager_expiry_runs_before_next_collection(history):
 
 
 @pytest.mark.parametrize("retry", ["expiry", "manual", "scheduled", "startup"])
-def test_manager_retries_wal_after_reader_releases(tmp_path, retry):
+@pytest.mark.parametrize("alias", [False, True], ids=["direct", "symlink"])
+def test_manager_retries_wal_after_reader_releases(tmp_path, retry, alias):
+    if alias:
+        cache = tmp_path / "analytics"
+        cache.mkdir()
+        real_db = cache / "real.db"
+        real_db.touch()
+        (cache / "tokens.sqlite3").symlink_to(real_db.name)
     manager = Analytics(tmp_path, list)
     db = manager.database
-    wal = db.with_name(db.name + "-wal")
+    real_db = db.resolve()
+    wal = real_db.with_name(real_db.name + "-wal")
     title = "old-vibe-manager-wal-sentinel"
     old = (datetime.now(UTC) - timedelta(days=31)).isoformat()
     with closing(sqlite3.connect(db)) as keeper, closing(sqlite3.connect(db)) as reader:
@@ -666,5 +674,5 @@ def test_manager_retries_wal_after_reader_releases(tmp_path, retry):
         else:
             Analytics(tmp_path, list)
         assert wal.stat().st_size == 0
-        assert title.encode() not in db.read_bytes()
+        assert title.encode() not in real_db.read_bytes()
         assert keeper.execute("SELECT title,input_tokens FROM usage").fetchone() == (None, 19)

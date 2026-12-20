@@ -958,10 +958,15 @@ def test_scoped_sweep_failure_and_api_startup_expire_all_harnesses(history_sourc
         assert con.execute("SELECT COUNT(*) FROM session_token_usage").fetchone()[0] == 10
 
 
-def test_engine_expiry_retries_wal_after_reader_releases(tmp_path):
-    db = tmp_path / "engine.sqlite3"
-    build_engine_db(db)
-    wal = db.with_name(db.name + "-wal")
+@pytest.mark.parametrize("alias", [False, True], ids=["direct", "symlink"])
+def test_engine_expiry_retries_wal_after_reader_releases(tmp_path, alias):
+    real_db = tmp_path / "engine.sqlite3"
+    build_engine_db(real_db)
+    db = real_db
+    if alias:
+        db = tmp_path / "engine-alias.sqlite3"
+        db.symlink_to(real_db.name)
+    wal = real_db.with_name(real_db.name + "-wal")
     title = "old-vibe-engine-wal-sentinel"
     at = datetime.now(UTC)
     with closing(sqlite3.connect(db)) as keeper, closing(sqlite3.connect(db)) as reader:
@@ -981,12 +986,12 @@ def test_engine_expiry_retries_wal_after_reader_releases(tmp_path):
 
         assert analytics.expire_history(db, repo_root=tmp_path, at=at) == 0
         assert wal.stat().st_size == 0
-        assert title.encode() not in db.read_bytes()
+        assert title.encode() not in real_db.read_bytes()
 
         # Routine maintenance on an empty WAL does not invoke a checkpoint.
         commands = []
         keeper.set_trace_callback(commands.append)
-        analytics.retention.checkpoint_content(keeper, db)
+        analytics.retention.checkpoint_content(keeper)
         assert not any("wal_checkpoint" in command for command in commands)
 
 

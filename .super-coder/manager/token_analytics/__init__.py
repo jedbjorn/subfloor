@@ -54,14 +54,14 @@ class Analytics:
                     )
                     con.execute("PRAGMA user_version=1")
                 retention.expire_titles(con, "usage", retention.utc_now())
-            retention.checkpoint_content(con, self.database)
+            retention.checkpoint_content(con)
 
     def expire_history(self):
         """Retire cached content even if no project can be collected."""
         with closing(store.connect(self.database)) as con:
             with con:
                 expired = retention.expire_titles(con, "usage", retention.utc_now())
-            retention.checkpoint_content(con, self.database)
+            retention.checkpoint_content(con)
             return expired
 
     def read(self, name, query=None):
@@ -99,7 +99,7 @@ class Analytics:
                 retention.expire_titles(con, "usage", retention.utc_now())
                 con.execute("INSERT INTO pulls(started_at,finished_at,ok,error) VALUES (?,?,?,?)",
                             (started, store.now(), error is None, error))
-            retention.checkpoint_content(con, self.database)
+            retention.checkpoint_content(con)
         return {"ok": False, "error": error} if error else {"ok": True}
 
     def refresh(self):
