@@ -425,14 +425,15 @@ def test_maintenance_on_later_schema_preserves_original_projection(tmp_path):
     engine.mkdir()
     shutil.copy2(snapshot.ENGINE / "schema.sql", engine / "schema.sql")
     shutil.copytree(snapshot.ENGINE / "migrations", engine / "migrations")
-    (engine / "migrations" / "0305_synthetic_later_column.sql").write_text(
-        "ALTER TABLE run_agents ADD COLUMN native_launch_json TEXT;\n"
+    (engine / "migrations" / "9999_synthetic_later_column.sql").write_text(
+        "ALTER TABLE run_agents ADD COLUMN synthetic_later_agent_json TEXT;\n"
         "ALTER TABLE conversations ADD COLUMN later_example TEXT;\n"
     )
     with mock.patch.object(snapshot, "ENGINE", engine):
         _, updated = snapshot.maintain_snapshot(managed_history.OwnedCopy.attest(path), now=NOW)
     content = path.read_text()
-    assert "native_launch_json" not in content and "later_example" not in content
+    assert "synthetic_later_agent_json" not in content and "later_example" not in content
+    assert "native_launch_json" not in content
     assert "DELETE FROM conversation_retired_sessions;" not in content
     assert "DELETE FROM run_agents;" in content
     with closing(sqlite3.connect(":memory:")) as restored:
@@ -448,17 +449,17 @@ def test_maintenance_on_later_schema_preserves_original_projection(tmp_path):
     # INSERT, rather than disappearing in an older fixed-column dumper.
     later_path = tmp_path / "later-content.sql"
     with closing(sqlite3.connect(src)) as con:
-        con.executescript((engine / "migrations" / "0305_synthetic_later_column.sql").read_text())
-        con.execute("UPDATE run_agents SET native_launch_json=? WHERE run_id=41", ('{ "synthetic": true }',))
+        con.executescript((engine / "migrations" / "9999_synthetic_later_column.sql").read_text())
+        con.execute("UPDATE run_agents SET synthetic_later_agent_json=? WHERE run_id=41", ('{ "synthetic": true }',))
         con.commit()
         later_path.write_text("\n".join(snapshot._instance_lines(con, streaming=False)))
     with mock.patch.object(snapshot, "ENGINE", engine):
         snapshot.maintain_snapshot(managed_history.OwnedCopy.attest(later_path), now=NOW)
     with closing(sqlite3.connect(":memory:")) as restored:
         apply_schema(restored)
-        restored.executescript((engine / "migrations" / "0305_synthetic_later_column.sql").read_text())
+        restored.executescript((engine / "migrations" / "9999_synthetic_later_column.sql").read_text())
         snapshot.load_generated_snapshot(restored, later_path)
-        assert restored.execute("SELECT native_launch_json FROM run_agents WHERE run_id=41").fetchone()[0] == '{ "synthetic": true }'
+        assert restored.execute("SELECT synthetic_later_agent_json FROM run_agents WHERE run_id=41").fetchone()[0] == '{ "synthetic": true }'
         assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
