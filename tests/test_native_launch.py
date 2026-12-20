@@ -254,6 +254,109 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
         self.assertEqual(len(list(archive.iterdir())), native_launch._MAX_CANDIDATES + 1)
         self.assertEqual(sentinel.read_text(), "synthetic unrelated archive")
 
+    def test_codex_shared_writers_and_owned_expiry_control(self):
+        """The shipped job route cannot claim mixed Codex storage as its own."""
+        root = Path(self.env["CODEX_HOME"])
+        root.mkdir()
+        sql = root.parent / "configured-sqlite"
+        sql.mkdir()
+        self.env.update(CODEX_SQLITE_HOME=str(sql), SC_INVOCATION_CWD=str(self.root),
+                        SC_PROJECT_ENGINE=str(job.ENGINE))
+        for name in ("auth.json", "config.toml", "hooks.json"):
+            (root / name).write_text(f"synthetic {name}")
+        external = root / "archived_sessions" / "unrelated.jsonl"
+        external.parent.mkdir()
+        external.write_text("unrelated synthetic transcript")
+        for name in ("state_5.sqlite", "logs_2.sqlite", "thread_history_1.sqlite"):
+            with closing(sqlite3.connect(sql / name)) as db:
+                db.execute("CREATE TABLE content(ref TEXT, body TEXT)")
+                db.execute("INSERT INTO content VALUES('external', 'unrelated')")
+                db.commit()
+
+        supervisors = []
+
+        def detach(jobdir):
+            # Run the real supervisor in a separate process, with only the
+            # host-wide process enumeration replaced. This fake writer does
+            # not spawn strays, and the test need not observe other processes.
+            child = subprocess.Popen([
+                sys.executable, "-c",
+                ("import sys; sys.path.insert(0, sys.argv[1]); import job; "
+                 "job._processes = lambda: {}; sys.exit(job.main(sys.argv[2:]))"),
+                str(Path(job.__file__).parent), "_supervise", str(jobdir),
+            ], cwd=self.root, env=self.env, start_new_session=True)
+            supervisors.append(child)
+            return child
+
+        def newest():
+            return self.finished(job._api("GET", "/_sc/runs")["runs"][0])
+
+        brief = "CODEX_SIDECARS:1\nRESULT:synthetic"
+        with (mock.patch.dict(os.environ, self.env, clear=True),
+              mock.patch.object(job, "_detach_supervisor", side_effect=detach)):
+            try:
+                self.assertEqual(job.main(["agent", "--harness", "codex", "--model", "model-x",
+                                           "--brief", brief]), 0)
+                first = newest()
+                receipt = first["agent"]["native_launch"]
+                self.assertEqual(receipt["mode"], "shared")
+                self.assertEqual(receipt["version"], "0.178.0")
+                self.assertIsNone(receipt["store_id"])
+                self.assertEqual(receipt["reason"], "config_auth_rollouts_and_indexes_coupled")
+                primary = Path(receipt["native_path"])
+                self.assertTrue(primary.is_relative_to(root / "sessions"))
+                self.assertEqual(job.main(["continue", str(first["run_id"]), "--brief", brief]), 0)
+                second = newest()
+                self.assertEqual(second["agent"]["native_launch"], receipt)
+                boundary = datetime.fromisoformat(receipt["created_at"]) + policy.MAX_AGE
+                with (mock.patch.object(policy, "utcnow", return_value=boundary),
+                      self.assertRaisesRegex(SystemExit, "30-day retention boundary")):
+                    job.main(["continue", str(second["run_id"]), "--brief", brief])
+                self.assertEqual(len(self.starts()), 2)
+            finally:
+                for child in supervisors:
+                    self.assertEqual(child.wait(timeout=25), 0)
+
+        self.assertIn(str(sql / "state_*.sqlite*"), receipt["uncovered"])
+        for name in ("auth.json", "config.toml", "hooks.json"):
+            self.assertEqual((root / name).read_text(), f"synthetic {name}")
+        for database in sql.glob("*.sqlite"):
+            with closing(sqlite3.connect(database)) as db:
+                self.assertEqual(db.execute("SELECT ref FROM content ORDER BY ref").fetchall(),
+                                 [("external",), (receipt["session_ref"],), (receipt["session_ref"],)])
+        def shared_bytes():
+            return {path: path.read_bytes() for directory in (root, sql)
+                    for path in directory.rglob("*") if path.is_file()}
+
+        before = shared_bytes()
+
+        # A separate, explicitly exclusive synthetic writer is a positive
+        # control for the parent's byte deletion, not a real Codex route.
+        allocated = datetime.now(UTC)
+        ref = "synthetic-exclusive"
+        store_id = self.native.allocate("codex", "0.178.0", "terminal", "test-control", now=allocated)
+        with self.native.lease(store_id, harness="codex", version="0.178.0",
+                               surface="terminal", owner_ref="test-control", now=allocated) as lease:
+            subprocess.run(["codex", "exec"], cwd=self.root, input=f"SESSION:{ref}\n{brief}",
+                           text=True, check=True, stdout=subprocess.DEVNULL,
+                           env={**self.env, "CODEX_HOME": str(lease.path),
+                                "CODEX_SQLITE_HOME": str(lease.path / "sqlite")},
+                           pass_fds=(lease.fd,))
+            binding = self.native.bind_observed(lease, ref)
+            family = lease.path
+            self.assertTrue((family / "session_index.jsonl").is_file())
+            self.assertTrue((family / "sqlite" / "thread_history_1.sqlite").is_file())
+            # Represent residual sidecars from an interrupted fake writer.
+            for name in ("state_5.sqlite-wal", "state_5.sqlite-shm", "logs_2.sqlite-journal"):
+                (family / "sqlite" / name).write_bytes(b"synthetic residual bytes")
+            cutoff = datetime.fromtimestamp(binding.created_at, UTC) + policy.MAX_AGE
+            self.assertEqual(self.native.sweep(self.con, now=cutoff, dry_run=True)["live_lease"], 1)
+        self.assertEqual(self.native.sweep(self.con, now=cutoff - timedelta(microseconds=1)), {})
+        self.assertEqual(self.native.sweep(self.con, now=cutoff), {"due": 1, "removed": 1})
+        self.assertEqual(list(family.iterdir()), [])
+        self.assertEqual(shared_bytes(), before)
+        self.assertEqual(external.read_text(), "unrelated synthetic transcript")
+
     def test_codex_current_and_archive_lookup_fences(self):
         root = Path(self.env["CODEX_HOME"])
         archive = root / "archived_sessions"
@@ -271,8 +374,8 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
         }}
         content = json.dumps(metadata) + "\n"
         current.write_text(content)
-        args = dict(stores=None, harness="codex", version="0.178.0", surface="agent",
-                    owner_ref="1", cwd=self.root, env=self.env, started_at=now, now=now)
+        args = {"stores": None, "harness": "codex", "version": "0.178.0", "surface": "agent",
+                "owner_ref": "1", "cwd": self.root, "env": self.env, "started_at": now, "now": now}
 
         def observe():
             with native_launch.prepare_launch(**args) as launch:

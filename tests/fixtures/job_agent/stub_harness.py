@@ -15,6 +15,7 @@ Instructions are brief lines of the form `NAME:value`:
                   (DETACH:out: that child also works outside the worktree)
   STDERR:<text>   a line on standard error  SESSION:<ref> report this session reference
   REPLAY:1        print the output recorded for this harness in harness_controls.json
+  CODEX_SIDECARS:1 write synthetic Codex index, child rollout and SQLite content
 """
 import hashlib
 import json
@@ -86,8 +87,28 @@ def native_artifact(name, argv, instructions):
     if name in {"claude", "codex"}:
         with path.open("a") as stream:
             stream.write(json.dumps({"type": "user", "synthetic": "transcript"}) + "\n")
+        if name == "codex" and "CODEX_SIDECARS" in instructions:
+            codex_sidecars(root, path, ref, timestamp)
     else:
         (path.parent / "messages.jsonl").write_text("synthetic transcript")
+
+
+def codex_sidecars(root, primary, ref, timestamp):
+    child = primary.with_name(primary.name.replace(f"-{ref}.jsonl", f"-{ref}-child.jsonl"))
+    if not child.exists():
+        child.write_text(json.dumps({"type": "session_meta", "payload": {
+            "id": f"{ref}-child", "parent_thread_id": ref, "timestamp": timestamp,
+            "cli_version": NATIVE_VERSIONS["codex"],
+        }}) + "\n")
+    for name in ("session_index.jsonl", "history.jsonl"):
+        with (root / name).open("a") as stream:
+            stream.write(json.dumps({"id": ref, "text": "synthetic conversation"}) + "\n")
+    sqlite_home = Path(os.environ.get("CODEX_SQLITE_HOME", root))
+    sqlite_home.mkdir(parents=True, exist_ok=True)
+    for name in ("state_5.sqlite", "logs_2.sqlite", "thread_history_1.sqlite"):
+        with sqlite3.connect(sqlite_home / name) as con:
+            con.execute("CREATE TABLE IF NOT EXISTS content(ref TEXT, body TEXT)")
+            con.execute("INSERT INTO content VALUES(?, 'synthetic conversation')", (ref,))
 
 
 def main() -> int:
