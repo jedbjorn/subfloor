@@ -39,6 +39,7 @@ LOCAL_FILESYSTEMS = {
 }
 GENERATION = re.compile(r"[0-9a-f]{12}\Z")
 MARKER = ".subfloor-scratch-v1"
+ROOT_SLOTS = 8
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -123,24 +124,56 @@ def _private_fd(parent: int, name: str, *, create: bool) -> int:
     return fd
 
 
+def _publish_marker(fd: int, name: str, value: str) -> None:
+    """Publish a complete receipt without replacing an existing entry.
+
+    A crash may leave the staging file (or both names hardlinked). Neither
+    state is trusted as proof of ownership. A fixed staging name bounds the
+    number of leftovers even if publication repeatedly fails.
+    """
+    pending = name + ".pending"
+    marker = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=fd)
+    try:
+        with os.fdopen(marker, "w") as stream:
+            stream.write(value)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(pending, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+    finally:
+        os.unlink(pending, dir_fd=fd)
+    os.fsync(fd)
+
+
+def _private_marker(info: os.stat_result) -> bool:
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
+
+
 def _marker(fd: int, name: str = MARKER, *, create: str | None = None) -> str:
     """Read or exclusively create a private ownership marker."""
     try:
-        marker = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
     except FileNotFoundError:
         if create is None:
             raise ValueError("unrecognized managed scratch directory") from None
-        marker = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                         0o600, dir_fd=fd)
-        with os.fdopen(marker, "w") as stream:
-            stream.write(create)
-        return create
+        _publish_marker(fd, name, create)
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    # Reject links and special files before opening, and check the same inode
+    # again after the no-follow open in case the marker was replaced.
+    if not _private_marker(info):
+        raise ValueError("unsafe scratch ownership marker")
+    marker = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     with os.fdopen(marker, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        opened = os.fstat(stream.fileno())
+        if (not _private_marker(opened)
+                or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)):
             raise ValueError("unsafe scratch ownership marker")
         return stream.read(256).decode("ascii")
+
+
+def _mounted(path: Path, mounts: list[Path]) -> bool:
+    return path in mounts or os.path.ismount(path)
 
 
 def _cleanup(root: Path, root_fd: int, instance: str, current: str) -> None:
@@ -156,13 +189,15 @@ def _cleanup(root: Path, root_fd: int, instance: str, current: str) -> None:
         if receipt == name or name == current or not GENERATION.fullmatch(name):
             continue
         candidate = root / name
-        if any(point.is_relative_to(candidate) for point in mounts):
+        if (_mounted(root / receipt, mounts) or _mounted(candidate, mounts)
+                or any(point.is_relative_to(candidate) for point in mounts)):
             continue
         try:
             prefix, boot = _marker(root_fd, receipt).split("\n", 1)
             if prefix != instance or _digest(boot)[:12] != name:
                 continue
-            uuid.UUID(boot)
+            if str(uuid.UUID(boot)) != boot:
+                continue
             try:
                 fd = _private_fd(root_fd, name, create=False)
             except FileNotFoundError:
@@ -179,6 +214,8 @@ def _cleanup(root: Path, root_fd: int, instance: str, current: str) -> None:
                 ):
                     continue
                 # The root is private and all engine launches hold this lock.
+                # Inaccessible/read-only files may prevent removal. Keep the
+                # receipt for a later retry; never change subtree permissions.
                 shutil.rmtree(name, dir_fd=root_fd)
                 os.unlink(receipt, dir_fd=root_fd)
             finally:
@@ -188,50 +225,85 @@ def _cleanup(root: Path, root_fd: int, instance: str, current: str) -> None:
             continue
 
 
+def _root_names(instance: str) -> list[str]:
+    # Keep the original root and path length for existing installations. The
+    # remaining deterministic slots are isolated recovery locations, not names
+    # inside an unverified root. All slots carry the same full instance marker.
+    hashes = [instance[:12]] + [
+        _digest(f"{instance}/{slot}")[:12] for slot in range(1, ROOT_SLOTS)
+    ]
+    return [f"sc-{os.geteuid()}-{digest}" for digest in hashes]
+
+
+def _use_root(base_fd: int, root: Path, instance: str, boot: str, *, allocate: bool) -> Path | None:
+    """Validate and clean a known slot, allocating there only when requested."""
+    generation = _digest(boot)[:12]
+    receipt = generation + ".owner"
+    mounts = _mountpoints() if sys.platform == "linux" else []
+    if _mounted(root, mounts):
+        raise ValueError("managed scratch root is a mount point")
+    root_fd = _private_fd(base_fd, root.name, create=allocate)
+    try:
+        fcntl.flock(root_fd, fcntl.LOCK_EX)
+        if _mounted(root / MARKER, mounts):
+            raise ValueError("scratch instance marker is a mount point")
+        create_root = instance if allocate and not os.listdir(root_fd) else None
+        if _marker(root_fd, create=create_root) != instance:
+            raise ValueError("scratch instance marker mismatch")
+        # Cleanup can release disk space before publishing the next receipt.
+        # Current-boot generations, including ones in other verified slots,
+        # are always protected even if the current receipt is damaged.
+        _cleanup(root, root_fd, instance, generation)
+        if not allocate:
+            return None
+        if _mounted(root / generation, mounts) or _mounted(root / receipt, mounts):
+            raise ValueError("managed scratch generation or receipt is a mount point")
+        marker = instance + "\n" + boot
+        # Never enroll an existing generation whose receipt disappeared. Its
+        # files may be live, or may belong to an operator. Move to a fresh slot.
+        create = marker if generation not in os.listdir(root_fd) else None
+        if _marker(root_fd, receipt, create=create) != marker:
+            raise ValueError("scratch boot marker mismatch")
+        fd = _private_fd(root_fd, generation, create=True)
+        os.close(fd)
+        if not disk_backed(root / generation):
+            raise ValueError("managed scratch is not disk-backed")
+        return root / generation
+    finally:
+        os.close(root_fd)
+
+
 def managed_directory(engine: Path) -> Path:
     instance = _digest(str(engine.resolve()))
-    boot = str(uuid.UUID(process_identity.boot_id()))
-    generation = _digest(boot)[:12]
-    name = f"sc-{os.geteuid()}-{instance[:12]}"
+    try:
+        boot = str(uuid.UUID(process_identity.boot_id()))
+    except (OSError, ValueError, AttributeError) as exc:
+        raise OSError("Subfloor scratch unavailable: cannot determine a valid kernel boot UUID; "
+                      "set TMPDIR to a private disk-backed directory") from exc
+    names = _root_names(instance)
     errors = []
+    selected = None
     for base in BASES:
         try:
             base = _trusted_directory(base, private=False)
             base_fd = os.open(base, DIR_FLAGS)
             try:
-                root_fd = _private_fd(base_fd, name, create=True)
-                try:
-                    fcntl.flock(root_fd, fcntl.LOCK_EX)
+                for name in names:
                     root = base / name
-                    # Never initialize a receipt or remove data through an
-                    # unexpectedly mounted managed path.
-                    if sys.platform == "linux" and any(
-                        point in (root, root / generation) for point in _mountpoints()
-                    ):
-                        raise ValueError("managed scratch path is a mount point")
-                    if os.path.ismount(root) or os.path.ismount(root / generation):
-                        raise ValueError("managed scratch path is a mount point")
-                    create_root = instance if not os.listdir(root_fd) else None
-                    if _marker(root_fd, create=create_root) != instance:
-                        raise ValueError("scratch instance marker mismatch")
-                    marker = instance + "\n" + boot
-                    # The receipt is kept beside the scratch tree so that an
-                    # interrupted removal can still be recovered on next launch.
-                    create = marker if generation not in os.listdir(root_fd) else None
-                    if _marker(root_fd, generation + ".owner", create=create) != marker:
-                        raise ValueError("scratch boot marker mismatch")
-                    fd = _private_fd(root_fd, generation, create=True)
-                    os.close(fd)
-                    if not disk_backed(root / generation):
-                        raise ValueError("managed scratch is not disk-backed")
-                    _cleanup(root, root_fd, instance, generation)
-                    return root / generation
-                finally:
-                    os.close(root_fd)
+                    try:
+                        result = _use_root(base_fd, root, instance, boot, allocate=selected is None)
+                        if result is not None:
+                            selected = result
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        if selected is None:
+                            errors.append(f"{root}: {exc}")
             finally:
                 os.close(base_fd)
         except (OSError, ValueError, RuntimeError) as exc:
-            errors.append(f"{base}: {exc}")
+            if selected is None:
+                errors.append(f"{base}: {exc}")
+    if selected is not None:
+        return selected
     raise OSError("Subfloor scratch unavailable; set TMPDIR to a private disk-backed directory ("
                   + "; ".join(errors) + ")")
 

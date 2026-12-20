@@ -212,25 +212,37 @@ OpenCode server/shell, detached job, agent and dev-kit launch boundaries. Python
 cached temp directory in the review process is reset when the server starts.
 
 The short managed path leaves room for tools' Unix socket filenames. The same
-instance uses one scratch directory throughout a kernel boot, including after a
-review-process crash or restart and while concurrent or detached work is active.
-Pytest retains its usual bounded set of recent directories within that base.
-On each managed scratch selection, the engine locks the instance directory and
-reclaims only private, receipt-verified generations from earlier kernel boots.
-It skips unrecognized paths, symlinks used as generation directories, trees with
-mounts, and filesystems whose locality cannot be established on Linux. Symlinks
-inside a verified old tree are unlinked without traversing their targets. The
-receipt lives beside the generation so interrupted deletion can resume later.
-The current boot is preserved even if the original writer dies: background
-tools and resumed work may still need paths from it. Scratch that must survive
-a host reboot belongs in the project's deliberate persistent storage instead.
+instance normally uses one scratch directory throughout a kernel boot, including
+after a review-process crash or restart. Pytest retains its usual bounded set of
+recent directories within that base. Ownership markers and generation receipts
+are published atomically from private staging files after their contents have
+been flushed. If a marker is missing, empty, or otherwise untrustworthy and its
+associated directory contains data, Subfloor preserves the directory and selects
+a fresh verified location. Each disk base has eight deterministic instance
+locations of the same path length, including the original location. Concurrent
+launches encountering the same damaged location converge on the first usable
+location. An interrupted publication cannot turn unknown files into owned scratch.
+
+On each managed scratch selection, the engine locks known instance directories
+and reclaims only private, receipt-verified generations from earlier kernel boots,
+including those in recovery locations. It skips unrecognized paths, symlinks used
+as generation directories, mounted paths, and filesystems whose locality cannot
+be established on Linux. Symlinks inside a verified old tree are unlinked without
+traversing their targets. The receipt lives beside the generation so interrupted
+deletion can resume later. Inaccessible or read-only subtrees retain their receipt
+for later cleanup. Subfloor preserves their permissions and ownership. All
+current-boot generations are preserved even if a writer dies or its receipt is
+lost. Background tools and resumed work may still need those paths. Scratch that
+must survive a host reboot belongs in the project's deliberate persistent storage
+instead.
 
 This limits managed boot generations and moves retained temporary data off RAM.
 There is no byte quota or mid-boot age-based deletion of arbitrary tool files.
 On a long-lived host, tools that retain unbounded scratch can still exhaust disk;
 the operating system's own temporary-directory policy also applies. Creation
-failures try the other verified disk location and then report a launch error if
-neither is usable. Writes that exhaust a disk fail according to the child tool's
+failures try the bounded recovery locations and the other disk-backed base. If all
+locations are occupied by unverified data or are unusable, Subfloor reports a
+launch error and an operator can specify a private disk-backed `TMPDIR`. Writes that exhaust a disk fail according to the child tool's
 own behavior (some temp libraries may try their own fallback paths). Configure
 a private directory on a larger disk if needed. Tools that hardcode `/tmp`, set
 an explicit `--basetemp` or clear their inherited environment can bypass this
