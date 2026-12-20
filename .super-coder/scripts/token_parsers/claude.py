@@ -43,11 +43,11 @@ and meta lines skipped).
 """
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 
 from . import in_repo, norm_iso, row
+from ._records import BLANK, SCALAR, Prompt, records, title_text
 
 HARNESS = "claude"
 PARSER_VERSION = "3"  # 3: validate title provenance, same usage counts as 2
@@ -72,18 +72,24 @@ def _title_from(rec: dict) -> "str | None":
     if isinstance(content, list):
         content = next((b.get("text") for b in content
                         if isinstance(b, dict) and b.get("type") == "text"), None)
-    if not isinstance(content, str):
-        return None
-    text = content.strip()
+    text = title_text(content, TITLE_CAP)
     if not text or text.startswith("<"):  # command/caveat/meta wrappers
         return None
-    return text[:TITLE_CAP]
+    return text
 
 
 # Compact usage storage for the cache: id → [input, output, cache_read,
 # cache_write], indices aligned with the row() emission below.
 USAGE_KEYS = ("input_tokens", "output_tokens",
               "cache_read_input_tokens", "cache_creation_input_tokens")
+_FIELDS = {
+    "type": SCALAR, "cwd": SCALAR, "timestamp": SCALAR, "isMeta": SCALAR,
+    "message": {
+        "id": SCALAR, "model": SCALAR,
+        "content": Prompt(TITLE_CAP, typed_blocks=True),
+        "usage": {key: SCALAR for key in USAGE_KEYS},
+    },
+}
 
 
 def _blank_state() -> dict:
@@ -108,22 +114,16 @@ def _parse_into(path: Path, state: dict, offset: int, log) -> "int | None":
         if offset:
             fh.seek(offset)
         pos = offset
-        for raw in fh:
-            line = raw.decode("utf-8", errors="replace")
-            if not line.strip():
-                pos += len(raw)
+        for rec, end, terminated in records(fh, _FIELDS, offset):
+            if rec is BLANK:
+                pos = end
                 continue
-            try:
-                rec = json.loads(line)
-                ok = isinstance(rec, dict)
-            except json.JSONDecodeError:
-                ok, rec = False, None
-            if not ok and not raw.endswith(b"\n"):
-                # unterminated AND unparseable: a live mid-append — leave it
-                # unconsumed for the next sweep. (A finished file's last line
-                # may lack '\n' but parses fine — that one is consumed.)
+            ok = isinstance(rec, dict)
+            if not ok and not terminated:
+                # A live mid-append stays unconsumed. A valid final line
+                # without a newline is still counted, as before.
                 break
-            pos += len(raw)
+            pos = end
             if not ok:
                 bad += 1
                 continue
