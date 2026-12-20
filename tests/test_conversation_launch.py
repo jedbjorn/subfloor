@@ -230,6 +230,7 @@ def test_recovery_withholds_maintenance_paths_without_a_view_wrapper(
 
     assert not hasattr(context, "execution_prefix")
     assert context.env["SC_API_TOKEN"] == "canonical-token"
+    assert context.env["TMPDIR"] == context.env["TMP"] == context.env["TEMP"]
     assert context.env["SC_CONVERSATION_SURFACE"] == surface
     assert "SC_ROOT" not in context.env
     assert "SC_ENGINE_DIR" not in context.env

@@ -100,7 +100,8 @@ def test_live_seat_requires_instance_shell_and_process_incarnation(tmp_path, mon
     ("enter", "dev", "tui"), ("headless", "dev", "gui"),
     ("browser", "dev", "gui"), ("admin", "admin", None),
 ])
-def test_render_only_launch_plan_matches_boot(mode, flavor, expected, tmp_path, monkeypatch):
+@pytest.mark.parametrize("render_only", [True, False])
+def test_launch_plan_matches_boot(mode, flavor, expected, tmp_path, monkeypatch, render_only):
     database = tmp_path / "engine.db"
     build_engine_db(database)
     with sqlite3.connect(database) as con:
@@ -111,7 +112,20 @@ def test_render_only_launch_plan_matches_boot(mode, flavor, expected, tmp_path, 
         con.row_factory = sqlite3.Row
         return con
 
-    monkeypatch.setenv("RENDER_ONLY", "1")
+    if render_only:
+        monkeypatch.setenv("RENDER_ONLY", "1")
+    else:
+        monkeypatch.delenv("RENDER_ONLY", raising=False)
+    scratch_dir = tmp_path / "scratch"
+    scratch_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("TMPDIR", str(scratch_dir))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(run.global_pointer, "reconcile", lambda: None)
+    monkeypatch.setattr(run.seed_skills, "sync_engine_skills", lambda con: [])
+    monkeypatch.setitem(sys.modules, "analytics", SimpleNamespace(sweep=lambda **k: None))
+    monkeypatch.setattr(run.run_seat, "launch_seats", lambda *a, **k: None)
+    monkeypatch.setattr(run, "ensure_harness_path", lambda: None)
+    monkeypatch.setattr(run, "_shell_path", lambda *a: "fixture-path")
     monkeypatch.setenv("SC_SEAT", "wrong-inherited-seat")
     monkeypatch.setattr(run, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(run, "open_db", connect)
@@ -130,6 +144,8 @@ def test_render_only_launch_plan_matches_boot(mode, flavor, expected, tmp_path, 
                               headless_prompt="test" if mode in {"headless", "browser"} else None,
                               conversation_owned=mode == "browser")
     assert plan.env.get("SC_SEAT") == expected
+    if not render_only:
+        assert [plan.env[key] for key in ("TMPDIR", "TMP", "TEMP")] == [str(scratch_dir)] * 3
     assert ("## SEAT" in plan.boot_content) == (expected is not None)
     assert (tmp_path / "AGENTS.md").read_text() == plan.boot_content
     if expected is not None:

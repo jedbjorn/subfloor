@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import agent_scratch
 import db_driver
 import route_transport
 import run as run_mod
@@ -173,6 +174,7 @@ class ConversationLaunchPreparer:
             base_env["SC_ROOT"] = str(run_mod.REPO_ROOT)
         env = view.environment(base_env)
         env["PATH"] = run_mod._shell_path(worktree, env.get("PATH", ""))
+        env.update(agent_scratch.environment(env, engine=run_mod.ENGINE))
         return ConversationContext(
             worktree=worktree.resolve(),
             provider=broker_run.provider,
@@ -338,7 +340,7 @@ class ConversationLaunchPreparer:
             # Snapshot integrity failures keep their stable code so the run
             # record names the invariant that refused dispatch.
             raise ConversationLaunchError(exc.code, exc.detail) from exc
-        except (run_mod.LaunchError, SystemExit) as exc:
+        except (run_mod.LaunchError, OSError, SystemExit) as exc:
             raise ConversationLaunchError(
                 "CONVERSATION_LAUNCH_REFUSED",
                 str(exc),

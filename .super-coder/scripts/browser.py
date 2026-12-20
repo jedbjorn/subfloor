@@ -21,6 +21,7 @@ import warnings
 from contextlib import contextmanager
 from pathlib import Path
 
+import agent_scratch
 import browser_launch_guard as guard
 import instance_state
 import ports
@@ -510,6 +511,7 @@ def open_profile(*, harness: str | None = None, sandbox: bool = False) -> dict:
         guard.check(config)
         child = subprocess.Popen(
             guard.command(config, []),
+            env={**os.environ, **agent_scratch.environment(os.environ, engine=ENGINE)},
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -674,6 +676,7 @@ def start_process(name: str, command: list[str], config: dict) -> None:
             "DBUS_SESSION_BUS_ADDRESS",
         }
     }
+    env.update(agent_scratch.environment(os.environ, engine=ENGINE))
     if name == "server":
         credential, token = extension_token(config)
         if credential not in ("absent", "configured"):

@@ -53,6 +53,7 @@ import flat  # noqa: E402
 from compose import compose_boot  # noqa: E402
 
 sys.path.insert(0, str(ENGINE / "scripts"))
+import agent_scratch  # noqa: E402, RUF100
 import callable_floor  # noqa: E402
 import conversation_boot  # noqa: E402
 import db_driver  # noqa: E402
@@ -2104,6 +2105,8 @@ def prepare_launch(*, shell_id: int, harness: "str | None" = None,
         env["SC_ROOT"] = str(REPO_ROOT)
     env["PATH"] = _shell_path(work_dir, env.get("PATH", ""))
 
+    if not os.environ.get("RENDER_ONLY"):
+        env.update(agent_scratch.environment(env, engine=ENGINE))
     return LaunchPlan(argv=shell_view.command(argv), env=env, cwd=str(work_dir),
                       session_id=session_id, archive_id=archive_id,
                       harness=harness, model=session_model,
@@ -2767,6 +2770,10 @@ def main() -> None:
     # supported env var alongside SC_PROTECTED_BRANCHES and SC_SHELL_WORKTREE.
     if not headless:
         set_terminal_tab_title(full["display_name"])
+    try:
+        env.update(agent_scratch.environment(env, engine=ENGINE))
+    except OSError as exc:
+        sys.exit(f"launch: {exc}")
     # H-25: claim the pid we are ABOUT to become for this shell.
     record_launch(full["shell_id"], work_dir, harness, headless=headless)
     os.chdir(work_dir)

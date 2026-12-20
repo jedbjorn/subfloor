@@ -456,7 +456,8 @@ class RunnerTest(unittest.TestCase):
             "import json, os, sys\n"
             "print(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd(), "
             "'root': os.environ['SC_DEVKIT_ROOT'], 'seat': os.environ['SC_DEVKIT_SEAT'], "
-            "'hook': os.environ['SC_DEVKIT_HOOK']}))\n"
+            "'hook': os.environ['SC_DEVKIT_HOOK'], "
+            "'temps': [os.environ[k] for k in ('TMPDIR', 'TMP', 'TEMP')]}))\n"
         )
         tool.chmod(0o755)
         self.write(
@@ -474,6 +475,8 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(payload["root"], str(self.root.resolve()))
         self.assertEqual(payload["seat"], "host")
         self.assertEqual(payload["hook"], "test")
+        self.assertTrue(payload["temps"][0])
+        self.assertEqual(payload["temps"], [payload["temps"][0]] * 3)
         self.assertFalse((self.root / "escaped").exists())
         self.assertIn(f"dev-kit executable: {tool.resolve()}", done.stderr)
 

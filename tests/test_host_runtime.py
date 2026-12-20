@@ -84,9 +84,12 @@ class HostRuntimeFixture:
                 "SC_TEST_RUN_ARGV": str(self.run_argv),
                 "SC_TEST_SERVER_PID": str(self.engine / "run" / "server.pid"),
                 "NO_COLOR": "1",
+                # A fixture under a repo-local TMPDIR is still a standalone fork.
+                "GIT_CEILING_DIRECTORIES": str(self.root.parent),
             }
         )
-        for key in ("SC_SANDBOX", "SC_DEV_PORT", "SC_CALLER_ROOT"):
+        for key in ("SC_SANDBOX", "SC_DEV_PORT", "SC_CALLER_ROOT", "TMPDIR", "TMP",
+                    "TEMP", "SC_MANAGED_SCRATCH", "PYTEST_DEBUG_TEMPROOT"):
             self.env.pop(key, None)
 
     # -- fixture engine -------------------------------------------------------
@@ -351,6 +354,18 @@ class HostRuntimeLifecycleTest(unittest.TestCase):
         line = self._systemd_run_line()
         options = line.split(" -- ", 1)[0]
         self.assertIn(f"--setenv=XDG_STATE_HOME={state_home}", options)
+
+    def test_launch_carries_scratch_overrides_as_literal_arguments(self):
+        values = {key: str(self.fx.home / "scratch with spaces") for key in
+                  ("TMPDIR", "TMP", "TEMP", "SC_MANAGED_SCRATCH", "PYTEST_DEBUG_TEMPROOT")}
+        self.fx.env.update(values)
+        result = self.fx.run("launch")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [line] = [line for line in self.fx.calls()
+                  if line.startswith("systemd-run-argv ")]
+        argv = json.loads(line.split(" ", 1)[1])
+        for name, value in values.items():
+            self.assertIn(f"--setenv={name}={value}", argv[:argv.index("--")])
 
     CHAT_SETTINGS = (
         "SC_CHAT_COMPACT_WINDOW_CLAUDE",

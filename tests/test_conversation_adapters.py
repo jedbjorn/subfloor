@@ -2591,6 +2591,9 @@ class ConversationAdapterTest(unittest.TestCase):
             "SC_API_TOKEN": "dev-token",
             "SC_API_BASE": "http://127.0.0.1:1",
             "SC_SHELL_ID": "3",
+            "TMPDIR": "/var/tmp/scratch fixture",
+            "TMP": "/var/tmp/scratch fixture",
+            "TEMP": "/var/tmp/scratch fixture",
         })
         adapter, _native = self.build("opencode")
         adapter.start(context, "plain")
@@ -2606,14 +2609,17 @@ class ConversationAdapterTest(unittest.TestCase):
             "SC_ROOT": "/main",
             "SC_SHELL_FLAVOR": "admin",
             "SC_API_TOKEN": "admin-token",
+            "TMPDIR": "/tmp",
+            "PYTEST_DEBUG_TEMPROOT": "/tmp/old-server",
         }
         probe = subprocess.run(
             ["/bin/sh", str(wrapper), "-c",
              'echo "${SC_ENGINE_DIR-none}:${SC_ROOT-none}:'
-             '${SC_SHELL_FLAVOR-none}:$SC_API_TOKEN"'],
+             '${SC_SHELL_FLAVOR-none}:$SC_API_TOKEN:$TMPDIR:$TMP:$TEMP:${PYTEST_DEBUG_TEMPROOT-none}"'],
             env=server_env, capture_output=True, text=True, check=True,
         )
-        self.assertEqual(probe.stdout.strip(), "none:none:none:dev-token")
+        self.assertEqual(probe.stdout.strip(), "none:none:none:dev-token:"
+                         "/var/tmp/scratch fixture:/var/tmp/scratch fixture:/var/tmp/scratch fixture:none")
 
     def test_claude_resume_accepts_resolved_worktree_descendants(self) -> None:
         adapter, runner = self.build("claude")

@@ -21,6 +21,7 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
+import agent_scratch
 import harness_versions
 import opencode_config
 import route_transport
@@ -664,6 +665,7 @@ def ensure_server(*, timeout: float = 10.0) -> tuple[str, str | None]:
         port = _available_loopback_port()
         endpoint = _server_endpoint(port)
         env = server_environment()
+        env.update(agent_scratch.environment(env, engine=ENGINE))
         env["OPENCODE_SERVER_PASSWORD"] = password
         env.setdefault("OPENCODE_SERVER_USERNAME", "opencode")
         env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
@@ -1027,10 +1029,12 @@ class OpenCodeAdapter(ConversationAdapter):
         exported = {
             key: str(value)
             for key, value in context.env.items()
-            if key == "PATH" or key.startswith("SC_")
+            if key == "PATH" or key.startswith("SC_") or key in agent_scratch.ENV_VARIABLES
         }
         lines = ["#!/bin/sh"]
         absent = [name for name in WRAPPER_IDENTITY_ENV if name not in exported]
+        if "TMPDIR" in exported and "PYTEST_DEBUG_TEMPROOT" not in exported:
+            absent.append("PYTEST_DEBUG_TEMPROOT")
         if absent:
             lines.append("unset " + " ".join(absent))
         lines.extend(

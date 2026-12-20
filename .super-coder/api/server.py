@@ -87,6 +87,7 @@ _LOG_LOCK = threading.Lock()
 
 sys.path.insert(0, str(ENGINE / "scripts"))
 import active_chat_registry  # noqa: E402  (one-active-chat lookup for shell wakes)
+import agent_scratch  # noqa: E402, RUF100
 import wake_seat  # noqa: E402  (CLI recipients never get browser wake turns)
 import artifact_policy  # noqa: E402
 import run_seat
@@ -7201,6 +7202,10 @@ def main(argv):
     # A server started from inside a subagent's process tree is not that
     # subagent; every chat it launches would otherwise inherit the run id.
     os.environ.pop("SC_JOB_AGENT_RUN", None)
+    try:
+        agent_scratch.configure_process(engine=ENGINE)
+    except OSError as exc:
+        sys.exit(f"server: {exc}")
     # server.log is stdout+stderr as the dispatcher redirected them; stamp both
     # before the first line is written. basicConfig carries no time of its own
     # — the writer adds one per line, once.
