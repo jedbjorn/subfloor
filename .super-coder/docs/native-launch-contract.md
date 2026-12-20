@@ -361,7 +361,10 @@ npm launch shims), other platforms/builds, moved/updated binaries or databases,
 relocated SQLite/log routes, changed/archived/compressed rollouts, histories
 with missing or changed optional database identity, imported IDs, uncertain
 birth, any continuation registration, and any native spawned descendant,
-attachment, fork or alias. It also excludes failed or interrupted launches.
+attachment, fork or alias. It also excludes failed or interrupted launches. The first native exec on a fresh home may lazily create
+`thread_history_1.sqlite` after the initial process observation. This changes
+the optional DB identity and withholds the best-effort witness. It receives no
+retirement authority through this lane; the original job still completes normally.
 A real supported route is a direct official Linux release binary on the shared
 home with all eager DBs already in their ordinary root. The code observes the
 reported version and same executable inode/size/timestamps; the installation
@@ -395,11 +398,27 @@ restores that preserve all observable identities cannot be distinguished from
 unchanged storage by these checks. Such restores are outside the operator's
 attested lane.
 
-Before opening the app-server, the command verifies all native DBs have no
-WAL/SHM/journal files and inspects a checkpointed `state_5.sqlite` via SQLite
-`mode=ro&immutable=1`, which ignores WAL and creates no sidecars. It checks the
-exact `threads` path and millisecond birth, completed backfill, and absence of
-any inbound or outbound `thread_spawn_edges` for the root. It also checks the
+Before opening the app-server, the command verifies the witnessed native
+DB identities and the SQLite sidecars. It accepts a complete, stable WAL/SHM
+pair, including empty WALs, and refuses rollback journals, incomplete pairs,
+unsafe file aliases, malformed WAL frames or inconsistent WAL-index data. The
+bounded check validates WAL header and committed-frame checksums, salts,
+commit boundary and the corresponding SHM page map/hash tables. Old-epoch
+trailing frames may remain after a WAL reset and are excluded from the
+committed prefix. The graph is queried with SQLite `mode=ro` in one read
+transaction when a valid pair exists, including uncheckpointed frames.
+Immutable mode is reserved for a stopped WAL-mode DB whose sidecars are
+absent. It is never used with an existing WAL. A rollback-mode database with
+no journal uses a normal read-only transaction. A running WAL-mode DB must
+already have its sidecar pair. The reader can take SQLite read locks and update
+SHM coordination/recovery bookkeeping. Subfloor does not create, truncate,
+checkpoint or remove native sidecars. Main and WAL stamps and the SHM inode,
+size and committed index view are reverified across the graph read. These
+checks follow the [SQLite WAL format](https://sqlite.org/fileformat2.html#walformat),
+[Unix WAL-index format](https://sqlite.org/walformat.html) and
+[read-only WAL constraints](https://sqlite.org/wal.html#read_only_databases).
+The query checks the exact `threads` path and millisecond birth, completed
+backfill, and absence of any inbound or outbound `thread_spawn_edges` for the root. It also checks the
 complete bounded plain-rollout inventory, including header IDs, session IDs,
 parent, fork, history-base references and filename aliases. This is necessary
 because the official ancestor list joins spawn edges to thread rows and can
@@ -455,19 +474,26 @@ inconsistent run aggregates refuse apply. An explicit `no_usage` capture has
 null counters and a validated zero contribution to the aggregate. The parser
 keys Codex usage by rollout pathname and derives cumulative totals from the
 last token count. This telemetry fence supplies no ownership evidence.
-After rechecking the ledger, file and native RPC identity, apply checks the
-checkpointed graph again while its sole private app-server is open. An absent
-or zero-byte WAL and stable database identity and timestamps are mandatory
-because immutable SQLite queries ignore WAL frames. The process must still
-have no loaded threads. A private fsynced attempt marker prevents any retry by
-ID. The graph is rechecked immediately before the single `thread/delete` RPC.
+After rechecking the ledger, file and native RPC identity, inspection and
+apply both read the committed graph while the sole private app-server is open.
+The process must still have no loaded threads before apply. A private fsynced
+attempt marker prevents any retry by ID. The stable graph snapshot is rechecked
+immediately before the single `thread/delete` RPC, after its response, and
+after the server exits. Retained WAL frames are included in each query.
+The native server can create or remove a pair at its lifecycle boundaries;
+a pair present at successive observations must retain its file identities.
+SHM read marks and recovery bookkeeping may change through SQLite's read-only
+connection. Ambiguous committed views, file identity drift, noncanonical
+sidecar layouts and over-budget validation refuse the operation.
 If the operator cannot establish exclusive shared-home quiescence, the RPC's
 lack of a compare-and-delete condition makes apply unsafe. The command never
 uses direct native SQL writes or raw shared unlink.
 
 The client has a 30-second RPC deadline and an aggregate 2 MiB response limit;
 header lookups are capped at 1 MiB per line, 16 MiB per inventory, 4096 entries
-and bounded traversal depth and cooperative deadlines. The witness observes
+and bounded traversal depth and cooperative deadlines. WAL validation is
+bounded to 32 MiB across native pairs per observation, 8192 physical frames
+per WAL, four 32 KiB SHM blocks, and cooperative five-second deadlines. The witness observes
 process descriptors only in a bounded initial window. The receipt namespace
 admits at most 4096 launch receipts (one attempt per witnessed registration).
 Native operations and filesystem calls can block beyond cooperative limits;
@@ -475,8 +501,8 @@ there is no claim of a hard Rust process memory bound. On a timeout, RPC
 error, forced shutdown, partial result or failed postcheck the result is
 indeterminate. No automatic retry is authorized; the operator can investigate
 with the attempt marker and native tools. A successful response `{}` is
-followed by clean server exit, checkpoint and exact rollout/state/graph absence
-checks. An earlier successful apply cannot be repeated by ID.
+followed by exact rollout/state/graph absence checks in the committed SQLite
+view both before and after clean server exit. Persistent WAL/SHM are permitted. An earlier successful apply cannot be repeated by ID.
 
 ### Native deletion coverage and residual history
 

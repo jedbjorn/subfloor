@@ -45,26 +45,65 @@ events = [
     {'type':'event_msg','timestamp':birth,'payload':{'type':'token_count','info':{'total_token_usage':{'input_tokens':150,'cached_input_tokens':40,'output_tokens':35,'reasoning_output_tokens':8}}}},
 ]
 path.write_text(''.join(json.dumps(event)+'\\n' for event in events))
+wal_mode = os.environ.get('FAKE_NATIVE_WAL')
 con = sqlite3.connect(root / 'state_5.sqlite')
 con.executescript("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT, created_at_ms INTEGER); CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT PRIMARY KEY); CREATE TABLE backfill_state(id INTEGER PRIMARY KEY, status TEXT); INSERT INTO backfill_state VALUES(1,'complete');")
+if wal_mode:
+    con.execute('PRAGMA journal_mode=WAL')
+    con.execute('PRAGMA wal_autocheckpoint=0')
 con.execute('INSERT INTO threads VALUES(?,?,?)', (ref, str(path), round(datetime.datetime.fromisoformat(birth).timestamp()*1000)))
+if wal_mode == 'wal-child':
+    con.execute('INSERT INTO thread_spawn_edges VALUES(?,?)', (ref,'hidden-child'))
 con.commit()
-extra = [sqlite3.connect(root / name) for name in ('logs_2.sqlite','goals_1.sqlite','memories_1.sqlite','queue_1.sqlite')]
+names = ['logs_2.sqlite','goals_1.sqlite','memories_1.sqlite','queue_1.sqlite']
+if wal_mode:
+    names.append('thread_history_1.sqlite')
+extra = [sqlite3.connect(root / name) for name in names]
 for db in extra:
     db.execute('CREATE TABLE synthetic_thread_data(thread_id TEXT, body TEXT)')
+    db.commit()
+    if wal_mode:
+        db.execute('PRAGMA journal_mode=WAL')
+        db.execute('PRAGMA wal_autocheckpoint=0')
     db.executemany('INSERT INTO synthetic_thread_data VALUES(?,?)', [(ref,'owned'),('foreign','unrelated')])
     db.commit()
+if wal_mode == 'wal-reset':
+    # A reset leaves older-epoch frames physically present after mxFrame.
+    for number in range(8):
+        con.execute('UPDATE backfill_state SET status=? WHERE id=1', (f'pending-{number}',))
+        con.commit()
+    con.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchall()
+    con.execute("UPDATE backfill_state SET status='complete' WHERE id=1")
+    con.commit()
+if wal_mode == 'checkpointed':
+    # Synthetic setup only. Close after a clean checkpoint so the fake server
+    # must create the initially empty WAL/SHM pairs itself.
+    for db in [con,*extra]:
+        db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
 print(json.dumps({'type':'thread.started','thread_id':ref}), flush=True)
 sys.stdin.readline()
 time.sleep(float(os.environ.get('FAKE_WRITER_TAIL', '0')))
+if wal_mode and wal_mode != 'checkpointed':
+    os._exit(0)  # synthetic equivalent of retained WAL without a final checkpoint
 con.close()
+for db in extra: db.close()
 """
 RPC = """
 import json, os, pathlib, sqlite3, sys
 proof = json.loads(os.environ['FAKE_PROOF'])
 root = pathlib.Path(os.environ['CODEX_HOME'])
 state = open(root / 'state_5.sqlite', 'rb')
-extra = [open(root / name, 'rb') for name in ('logs_2.sqlite','goals_1.sqlite','memories_1.sqlite','queue_1.sqlite')]
+names = [name for name, identity in proof['sqlite_identity'].items() if identity is not None]
+extra = [open(root / name, 'rb') for name in names if name != 'state_5.sqlite']
+wal_mode = os.environ.get('FAKE_NATIVE_WAL')
+databases = {}
+if wal_mode:
+    for name in names:
+        db = sqlite3.connect(root / name)
+        db.execute('PRAGMA journal_mode=WAL')
+        db.execute('PRAGMA wal_autocheckpoint=0')
+        db.execute('SELECT name FROM sqlite_master').fetchall()
+        databases[name] = db
 thread = dict(id=proof['thread_id'], sessionId=proof['thread_id'], path=proof['path'], createdAt=int(__import__('datetime').datetime.fromisoformat(proof['birth']).timestamp()), cliVersion='0.178.0', source='exec', cwd=proof['cwd'], originator='codex_exec', ephemeral=False, parentThreadId=None, forkedFromId=None, status={'type':'notLoaded'})
 mode = os.environ.get('FAKE_MODE')
 for line in sys.stdin:
@@ -94,10 +133,16 @@ for line in sys.stdin:
     elif method == 'thread/loaded/list':
         result = {'data':[], 'nextCursor':None}
         if mode == 'wal-drift': (root / 'state_5.sqlite-wal').write_bytes(b'uncheckpointed')
+        if mode == 'replace-sidecar':
+            wal = root / 'state_5.sqlite-wal'
+            if not (root / 'prior-wal').exists():
+                prior = wal.rename(root / 'prior-wal')
+                wal.write_bytes(prior.read_bytes())
         if mode == 'graph-drift':
-            db = sqlite3.connect(root / 'state_5.sqlite')
+            db = databases.get('state_5.sqlite') or sqlite3.connect(root / 'state_5.sqlite')
             db.execute('INSERT OR IGNORE INTO thread_spawn_edges VALUES(?,?)', (proof['thread_id'],'hidden-child'))
-            db.commit(); db.close()
+            db.commit()
+            if not wal_mode: db.close()
     elif method == 'thread/delete':
         assert request['params'] == {'threadId':proof['thread_id']}
         if mode == 'delete-error':
@@ -105,14 +150,16 @@ for line in sys.stdin:
             continue
         if mode != 'delete-noop':
             pathlib.Path(proof['path']).unlink()  # fake native implementation, synthetic data only
-            con = sqlite3.connect(root / 'state_5.sqlite')
+            con = databases.get('state_5.sqlite') or sqlite3.connect(root / 'state_5.sqlite')
             con.execute('DELETE FROM threads WHERE id=?', (proof['thread_id'],))
             con.commit()
-            con.close()
-            for name in ('logs_2.sqlite','goals_1.sqlite','memories_1.sqlite','queue_1.sqlite'):
-                db = sqlite3.connect(root / name)
+            if not wal_mode: con.close()
+            for name in names:
+                if name == 'state_5.sqlite': continue
+                db = databases.get(name) or sqlite3.connect(root / name)
                 db.execute('DELETE FROM synthetic_thread_data WHERE thread_id=?', (proof['thread_id'],))
-                db.commit(); db.close()
+                db.commit()
+                if not wal_mode: db.close()
         result = {}
     else:
         raise AssertionError('unexpected RPC '+method)
@@ -120,11 +167,13 @@ for line in sys.stdin:
         print('oops', flush=True)
     else:
         print(json.dumps({'id':request['id'], 'result':result}), flush=True)
+if wal_mode:
+    os._exit(0)  # leave successful native changes in synthetic WALs
 """
 
 
 @pytest.fixture
-def candidate(tmp_path, monkeypatch):
+def candidate(tmp_path, monkeypatch, request):
     if sys.platform != "linux":
         pytest.skip("direct native process observation is Linux-only")
     root = tmp_path / "codex"
@@ -143,6 +192,9 @@ def candidate(tmp_path, monkeypatch):
     stores = native.NativeStores(instance_state.InstanceState("synthetic", private))
     owner = native.agent_owner_ref(1, 1, "registration")
     env = {"HOME": str(tmp_path), "CODEX_HOME": str(root), "PATH": str(binary.parent)}
+    wal_mode = getattr(request, "param", None)
+    if wal_mode:
+        env["FAKE_NATIVE_WAL"] = wal_mode
     launch = SimpleNamespace(
         harness="codex",
         version=retirement.VERSION,
@@ -774,3 +826,175 @@ def test_witness_refuses_nonregular_executable_without_probe(tmp_path, monkeypat
         )
         is None
     )
+
+
+def native_wal_files(case):
+    return [
+        case.root / (name + suffix)
+        for name, identity in case.proof["sqlite_identity"].items()
+        if identity is not None
+        for suffix in ("", "-wal")
+    ]
+
+
+@pytest.mark.parametrize(
+    "candidate", ["wal", "checkpointed", "wal-reset"], indirect=True
+)
+def test_native_apply_reads_persistent_wal(candidate):
+    """The actual SQLite reader sees committed native changes without checkpoints."""
+    capture_usage(candidate)
+    # The checkpointed case starts WAL-mode, sidecar-free. The uncheckpointed
+    # case already has committed root data in WAL on all six synthetic DBs.
+    if candidate.env["FAKE_NATIVE_WAL"] == "wal-reset":
+        snapshot = retirement.native_db_snapshot(
+            candidate.proof,
+            "state_5.sqlite",
+            [retirement.MAX_WAL_BYTES],
+            time.monotonic() + 5,
+        )
+        assert snapshot[2][0] == 1 and snapshot[0][1][2] > 4152
+    before = {
+        path: path.read_bytes() for path in native_wal_files(candidate) if path.exists()
+    }
+    result = inspect(candidate)
+    assert result["status"] == "offline_candidate"
+    assert candidate.path.exists()
+    assert all(path.read_bytes() == data for path, data in before.items())
+    for name, stamp in candidate.proof["sqlite_identity"].items():
+        if stamp is not None:
+            assert (candidate.root / (name + "-wal")).is_file()
+            assert (candidate.root / (name + "-shm")).is_file()
+    if candidate.env["FAKE_NATIVE_WAL"] == "checkpointed":
+        assert (candidate.root / "state_5.sqlite-wal").stat().st_size == 0
+    before_main = {
+        candidate.root / name: (candidate.root / name).read_bytes()
+        for name, stamp in candidate.proof["sqlite_identity"].items()
+        if stamp is not None
+    }
+    result = inspect(candidate, apply=True)
+    assert result["status"] == "native_logical_deleted"
+    assert not candidate.path.exists()
+    assert candidate.calls.read_text().splitlines().count("thread/delete") == 1
+    # The deletion committed to WAL alone. The unchanged main DBs and retained
+    # journals prove the caller never checkpointed, removed or rewrote them.
+    assert {path: path.read_bytes() for path in before_main} == before_main
+    for database in before_main:
+        assert (Path(str(database) + "-wal")).stat().st_size > 32
+        assert (Path(str(database) + "-shm")).exists()
+        with closing(
+            sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+        ) as reader:
+            if database.name == "state_5.sqlite":
+                assert reader.execute("SELECT id FROM threads").fetchall() == []
+            else:
+                assert reader.execute(
+                    "SELECT thread_id FROM synthetic_thread_data"
+                ).fetchall() == [("foreign",)]
+
+
+@pytest.mark.parametrize("candidate", ["wal-child"], indirect=True)
+def test_child_committed_to_wal_refuses_before_native_start(candidate):
+    capture_usage(candidate)
+    with pytest.raises(native.StoreRefusal, match="native_state_family_conflict"):
+        inspect(candidate, apply=True)
+    assert not candidate.calls.exists()
+    assert candidate.path.exists()
+
+
+@pytest.mark.parametrize("candidate", ["wal"], indirect=True)
+def test_child_added_to_active_wal_refuses_before_delete(candidate):
+    capture_usage(candidate)
+    candidate.env["FAKE_MODE"] = "graph-drift"
+    with pytest.raises(native.StoreRefusal, match="native_state_family_conflict"):
+        inspect(candidate, apply=True)
+    assert "thread/delete" not in candidate.calls.read_text()
+    assert candidate.path.exists()
+
+
+@pytest.mark.parametrize("candidate", ["wal"], indirect=True)
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "truncated",
+        "checksum",
+        "shm-header",
+        "shm-map",
+        "shm-hash",
+        "budget",
+        "missing-shm",
+        "journal",
+        "hardlink",
+        "symlink",
+    ],
+)
+def test_wal_sidecar_deferrals(candidate, damage):
+    capture_usage(candidate)
+    wal = candidate.root / "state_5.sqlite-wal"
+    shm = candidate.root / "state_5.sqlite-shm"
+    if damage == "truncated":
+        with wal.open("r+b") as handle:
+            handle.truncate(wal.stat().st_size - 1)
+    elif damage == "budget":
+        with wal.open("r+b") as handle:
+            handle.truncate(retirement.MAX_WAL_BYTES + 1)
+    elif damage in ("checksum", "shm-header", "shm-map", "shm-hash"):
+        target, offset = {
+            "checksum": (wal, 56),
+            "shm-header": (shm, 48),
+            "shm-map": (shm, 136),
+            "shm-hash": (shm, 16384),
+        }[damage]
+        with target.open("r+b") as handle:
+            handle.seek(offset)
+            value = handle.read(1)
+            handle.seek(offset)
+            handle.write(bytes([value[0] ^ 1]))
+    elif damage == "missing-shm":
+        shm.rename(candidate.root / "saved-shm")
+    elif damage == "journal":
+        (candidate.root / "state_5.sqlite-journal").touch()
+    elif damage == "hardlink":
+        os.link(wal, candidate.root / "alias-wal")
+    else:
+        target = wal.rename(candidate.root / "saved-wal")
+        wal.symlink_to(target)
+    with pytest.raises(
+        native.StoreRefusal, match="native_checkpoint|unsafe_native_file"
+    ):
+        inspect(candidate, apply=True)
+    assert not candidate.calls.exists()
+    assert candidate.path.exists()
+
+
+@pytest.mark.parametrize("candidate", ["wal"], indirect=True)
+def test_valid_sidecar_replacement_during_read_refuses(candidate, monkeypatch):
+    capture_usage(candidate)
+    original = retirement.native_db_snapshot
+    calls = 0
+
+    def replace_after_snapshot(proof, name, budget, deadline):
+        nonlocal calls
+        result = original(proof, name, budget, deadline)
+        if name == "state_5.sqlite":
+            calls += 1
+            if calls == 2:
+                wal = candidate.root / "state_5.sqlite-wal"
+                prior = wal.rename(candidate.root / "prior-wal")
+                wal.write_bytes(prior.read_bytes())
+        return result
+
+    monkeypatch.setattr(retirement, "native_db_snapshot", replace_after_snapshot)
+    with pytest.raises(native.StoreRefusal, match="native_checkpoint_changed"):
+        inspect(candidate, apply=True)
+    assert not candidate.calls.exists()
+    assert candidate.path.exists()
+
+
+@pytest.mark.parametrize("candidate", ["wal"], indirect=True)
+def test_active_sidecar_identity_replacement_refuses(candidate):
+    capture_usage(candidate)
+    candidate.env["FAKE_MODE"] = "replace-sidecar"
+    with pytest.raises(native.StoreRefusal, match="native_checkpoint_changed"):
+        inspect(candidate, apply=True)
+    assert "thread/delete" not in candidate.calls.read_text()
+    assert candidate.path.exists()

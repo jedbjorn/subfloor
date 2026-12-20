@@ -1,7 +1,7 @@
 """Offline native retirement of newly observed Codex 0.178.0 job roots (#854).
 
 The deletion lane requires an exclusive instance maintenance lease and an
-operator-excluded shared home. It verifies a leaf in the checkpointed native
+operator-excluded shared home. It verifies a leaf in the committed native
 spawn graph immediately before the official thread/delete RPC.
 """
 
@@ -16,6 +16,7 @@ import shutil
 import signal
 import sqlite3
 import stat
+import struct
 import subprocess
 import time
 from contextlib import closing, contextmanager
@@ -34,6 +35,8 @@ MAX_HEADER = 1024 * 1024
 MAX_SCAN_BYTES = 16 * MAX_HEADER
 MAX_RECEIPT = 16384
 MAX_RPC = 2 * 1024 * 1024
+MAX_WAL_BYTES = 32 * 1024 * 1024
+MAX_WAL_FRAMES = 8192
 RPC_SECONDS = 30
 CORE_DATABASES = (
     "state_5.sqlite",
@@ -573,55 +576,277 @@ def check_disk(proof, *, deleted=False):
     require(matches == ([] if deleted else [path]), "native_family_conflict")
 
 
-def check_native_checkpoints(proof):
-    """Require every recorded native DB to have a clean offline checkpoint."""
+# SQLite WAL and Unix WAL-index format (sqlite.org/fileformat2.html#walformat,
+# sqlite.org/walformat.html). A reader may recover the SHM index. Its read marks,
+# change counter and backfill bookkeeping can change without changing the view.
+_WAL_VERSION = 3007000
+_SHM_BLOCK = 32768
+
+
+def sqlite_stamp(info, *, shm=False):
+    require(
+        stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and info.st_uid == os.geteuid(),
+        "unsafe_native_file",
+    )
+    stamp = (info.st_dev, info.st_ino, info.st_size)
+    return stamp if shm else (*stamp, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def sqlite_at(parent, name, *, shm=False):
+    try:
+        return sqlite_stamp(
+            os.stat(name, dir_fd=parent, follow_symlinks=False), shm=shm
+        )
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def sqlite_reader(parent, name, stamp, *, shm=False):
+    fd = os.open(name, native._file_flags(read=True), dir_fd=parent)
+    with os.fdopen(fd, "rb") as handle:
+        require(
+            sqlite_stamp(os.fstat(handle.fileno()), shm=shm) == stamp,
+            "native_checkpoint_changed",
+        )
+        yield handle
+        require(
+            sqlite_stamp(os.fstat(handle.fileno()), shm=shm) == stamp,
+            "native_checkpoint_changed",
+        )
+
+
+def wal_checksum(data, order, prior=(0, 0)):
+    first, second = prior
+    for left, right in struct.iter_unpack(order + "II", data):
+        first = (first + left + second) & 0xFFFFFFFF
+        second = (second + right + first) & 0xFFFFFFFF
+    return first, second
+
+
+def validate_wal(wal, shm, wal_size, shm_size, page_size, deadline):
+    """Verify the committed prefix and the index used by SQLite's reader.
+
+    A valid previous-epoch tail may remain after a WAL reset. An incomplete
+    frame, unknown salt in the committed prefix, or current-epoch tail refuses.
+    No page content is retained or interpreted outside the checksum.
+    """
+    reason = "native_checkpoint_unverified"
+    require(
+        shm_size >= _SHM_BLOCK
+        and shm_size % _SHM_BLOCK == 0
+        and shm_size <= _SHM_BLOCK * 4,
+        reason,
+    )
+    raw = shm.read(136)
+    require(len(raw) == 136 and raw[:48] == raw[48:96], reason)
+    version, padding, _, initialized, big_endian, index_page, frames, pages, *rest = (
+        struct.unpack("=IIIBBHIIIIIIII", raw[:48])
+    )
+    require(
+        version == _WAL_VERSION
+        and padding == 0
+        and initialized == 1
+        and big_endian in (0, 1)
+        and wal_checksum(raw[:40], "=") == tuple(rest[-2:])
+        and struct.unpack_from("=I", raw, 96)[0] <= frames
+        and struct.unpack_from("=I", raw, 128)[0] <= frames,
+        reason,
+    )
+    require(index_page in (0, 1 if page_size == 65536 else page_size), reason)
+    if wal_size == 0:
+        require(frames == 0, reason)
+        return (0,)
+    header = wal.read(32)
+    require(len(header) == 32, reason)
+    magic, format_version, wal_page, _, _, _, check1, check2 = struct.unpack(
+        ">8I", header
+    )
+    require(
+        magic in (0x377F0682, 0x377F0683)
+        and format_version == _WAL_VERSION
+        and wal_page == page_size,
+        reason,
+    )
+    order = ">" if magic == 0x377F0683 else "<"
+    checksum = wal_checksum(header[:24], order)
+    require(checksum == (check1, check2), reason)
+    physical, remainder = divmod(wal_size - 32, 24 + page_size)
+    require(remainder == 0 and frames <= physical <= MAX_WAL_FRAMES, reason)
+    if frames:
+        require(
+            index_page != 0
+            and big_endian == (order == ">")
+            and raw[32:40] == header[16:24],
+            reason,
+        )
+    frame_pages = []
+    commit_pages = 0
+    for index in range(physical):
+        require(time.monotonic() < deadline, "native_checkpoint_budget")
+        frame = wal.read(24)
+        require(len(frame) == 24, reason)
+        if index >= frames:
+            require(frame[8:16] != header[16:24], reason)
+            wal.seek(page_size, os.SEEK_CUR)
+            continue
+        page, commit_pages = struct.unpack_from(">II", frame)
+        data = wal.read(page_size)
+        require(
+            page > 0 and frame[8:16] == header[16:24] and len(data) == page_size, reason
+        )
+        checksum = wal_checksum(data, order, wal_checksum(frame[:8], order, checksum))
+        require(checksum == struct.unpack_from(">II", frame, 16), reason)
+        frame_pages.append(page)
+    if frames:
+        require(
+            commit_pages == pages and pages > 0 and checksum == tuple(rest[:2]), reason
+        )
+    # The WAL-index page map and hash tables are not covered by the header
+    # checksum. Validate the active map so a corrupt index cannot hide a page.
+    shm.seek(0)
+    position = 0
+    block = 0
+    while position < frames:
+        require(time.monotonic() < deadline, "native_checkpoint_budget")
+        data = shm.read(_SHM_BLOCK)
+        require(len(data) == _SHM_BLOCK, reason)
+        offset = 136 if block == 0 else 0
+        count = min((16384 - offset) // 4, frames - position)
+        expected = frame_pages[position : position + count]
+        require(
+            tuple(expected) == struct.unpack_from(f"={count}I", data, offset), reason
+        )
+        hashes = [0] * 8192
+        for number, page in enumerate(expected, 1):
+            if number % 128 == 0:
+                require(time.monotonic() < deadline, "native_checkpoint_budget")
+            slot = (page * 383) % 8192
+            while hashes[slot]:
+                slot = (slot + 1) % 8192
+            hashes[slot] = number
+        require(tuple(hashes) == struct.unpack_from("=8192H", data, 16384), reason)
+        position += count
+        block += 1
+    return (frames, pages, checksum, header[16:24])
+
+
+def native_db_snapshot(proof, name, budget, deadline):
+    """Observe pinned main DB and an existing, structurally valid WAL pair."""
     root = Path(proof["root"])
-    for name in proof["sqlite_identity"]:
-        for suffix in ("-wal", "-shm", "-journal"):
+    with native._directory(root) as parent:
+        require(
+            list(native._identity(os.fstat(parent))) == proof["root_identity"],
+            "native_storage_changed",
+        )
+
+        def stamps():
             require(
-                not os.path.lexists(root / (name + suffix)),
+                sqlite_at(parent, name + "-journal") is None,
                 "native_checkpoint_unverified",
             )
+            return (
+                sqlite_at(parent, name),
+                sqlite_at(parent, name + "-wal"),
+                sqlite_at(parent, name + "-shm", shm=True),
+            )
+
+        before = stamps()
+        database, wal, shm = before
+        expected = proof["sqlite_identity"][name]
+        require(
+            (list(database[:2]) if database is not None else None) == expected,
+            "native_storage_changed",
+        )
+        require((wal is None) == (shm is None), "native_checkpoint_unverified")
+        if database is None:
+            require(wal is None, "native_checkpoint_unverified")
+            return None
+        require(time.monotonic() < deadline, "native_checkpoint_budget")
+        with sqlite_reader(parent, name, database) as handle:
+            header = handle.read(100)
+        require(
+            len(header) == 100 and header[:16] == b"SQLite format 3\x00",
+            "native_checkpoint_unverified",
+        )
+        page_size = int.from_bytes(header[16:18], "big")
+        page_size = 65536 if page_size == 1 else page_size
+        require(
+            512 <= page_size <= 65536
+            and page_size & (page_size - 1) == 0
+            and database[2] % page_size == 0
+            and header[18:20] in (b"\x01\x01", b"\x02\x02"),
+            "native_checkpoint_unverified",
+        )
+        wal_mode = header[18:20] == b"\x02\x02"
+        commit = None
+        if wal is not None:
+            require(wal_mode, "native_checkpoint_unverified")
+            budget[0] -= wal[2] + shm[2]
+            require(budget[0] >= 0, "native_checkpoint_budget")
+            with (
+                sqlite_reader(parent, name + "-wal", wal) as wal_file,
+                sqlite_reader(parent, name + "-shm", shm, shm=True) as shm_file,
+            ):
+                commit = validate_wal(
+                    wal_file, shm_file, wal[2], shm[2], page_size, deadline
+                )
+        require(stamps() == before, "native_checkpoint_changed")
+        return (before, wal_mode, commit)
+
+
+def check_native_databases(proof, previous=None):
+    budget = [MAX_WAL_BYTES]
+    deadline = time.monotonic() + 5
+    snapshots = {
+        name: native_db_snapshot(proof, name, budget, deadline)
+        for name in proof["sqlite_identity"]
+    }
+    seen = set()
+    for current in snapshots.values():
+        if current is None:
+            continue
+        for stamp in current[0]:
+            if stamp is not None:
+                require(stamp[:2] not in seen, "unsafe_native_file")
+                seen.add(stamp[:2])
+    if previous is not None:
+        # The official server can open a pair or remove it on clean shutdown.
+        # A pair present at both observations must retain its file identities.
+        for name, current in snapshots.items():
+            prior = previous[name]
+            if prior is not None and current is not None:
+                for old, new in zip(prior[0][1:], current[0][1:]):
+                    if old is not None and new is not None:
+                        require(old[:2] == new[:2], "native_checkpoint_changed")
+    return snapshots
 
 
 def check_offline_graph(proof, *, server_started=False, deleted=False):
-    """The official list API joins edges to thread rows and can hide orphans.
-
-    Inspect the exact pinned schema before starting the server. Immutable mode
-    opens a checkpointed file without creating sidecars or taking writer locks.
-    While our sole server is open, an empty WAL and its regular SHM sidecar
-    are permitted. A WAL with any bytes is a refusal; immutable reads ignore
-    WAL data. The operator must exclude every other writer throughout.
-    """
+    """Read one committed graph snapshot, including any valid WAL frames."""
     database = Path(proof["root"]) / "state_5.sqlite"
-    before = identity(database)
 
-    def checkpoint():
-        wal = Path(str(database) + "-wal")
-        shm = Path(str(database) + "-shm")
-        require(
-            not os.path.lexists(str(database) + "-journal"),
-            "native_checkpoint_unverified",
+    def snapshot():
+        return native_db_snapshot(
+            proof, database.name, [MAX_WAL_BYTES], time.monotonic() + 5
         )
-        if not server_started:
-            require(
-                not os.path.lexists(wal) and not os.path.lexists(shm),
-                "native_checkpoint_unverified",
-            )
-        if os.path.lexists(shm):
-            identity(shm, mutable=True)  # regular file, no content access
-        wal_identity = identity(wal) if os.path.lexists(wal) else None
-        require(
-            wal_identity is None or wal_identity[2] == 0, "native_checkpoint_unverified"
-        )
-        return wal_identity
 
-    wal_before = checkpoint()
-    with closing(
-        sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1)
-    ) as con:
+    before = snapshot()
+    stamps, wal_mode, _ = before
+    # Opening an absent WAL pair in read-only mode can create sidecars. Use
+    # immutable only on stopped, verified sidecar-free WAL-mode storage. With
+    # a running server the pair must already exist, or SQLite must use rollback mode.
+    uri = database.as_uri() + "?mode=ro"
+    if stamps[1] is None and wal_mode:
+        require(not server_started, "native_checkpoint_unverified")
+        uri += "&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as con:
         deadline = time.monotonic() + 1
         con.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        con.execute("PRAGMA query_only=ON")
+        con.execute("BEGIN")
         require(
             con.execute("SELECT status FROM backfill_state WHERE id=1").fetchone()
             == ("complete",),
@@ -657,10 +882,10 @@ def check_offline_graph(proof, *, server_started=False, deleted=False):
             ).fetchone(),
             "native_state_family_conflict",
         )
-    require(
-        checkpoint() == wal_before and identity(database) == before,
-        "native_checkpoint_changed",
-    )
+        require(snapshot() == before, "native_checkpoint_changed")
+        con.rollback()
+    require(snapshot() == before, "native_checkpoint_changed")
+    return before
 
 
 class Rpc:
@@ -944,8 +1169,11 @@ def _inspect_candidate(con, stores, run_id, *, now, env, apply):
     if apply:
         check_no_attempt(stores, proof)
     check_disk(proof)
-    check_native_checkpoints(proof)
-    check_offline_graph(proof)
+    snapshots = check_native_databases(proof)
+    require(
+        check_offline_graph(proof) == snapshots["state_5.sqlite"],
+        "native_checkpoint_changed",
+    )
     if apply:
         require(
             telemetry_ready(con, run_id, proof, now=now),
@@ -1005,6 +1233,12 @@ def _inspect_candidate(con, stores, run_id, *, now, env, apply):
                 "registration_identity_changed",
             )
             check_disk(proof)
+            snapshots = check_native_databases(proof, snapshots)
+            require(
+                check_offline_graph(proof, server_started=True)
+                == snapshots["state_5.sqlite"],
+                "native_checkpoint_changed",
+            )
             if apply:
                 require(
                     telemetry_ready(con, run_id, proof, now=now),
@@ -1024,17 +1258,31 @@ def _inspect_candidate(con, stores, run_id, *, now, env, apply):
                     "native_rpc_identity_changed",
                 )
                 verify_storage()
-                check_offline_graph(proof, server_started=True)
+                snapshots = check_native_databases(proof, snapshots)
+                graph = check_offline_graph(proof, server_started=True)
+                require(
+                    graph == snapshots["state_5.sqlite"], "native_checkpoint_changed"
+                )
                 # Record the operation before sending any destructive RPC. A
                 # timeout or partial failure requires review, never a retry by ID.
                 record_attempt(stores, proof)
-                check_offline_graph(proof, server_started=True)
+                require(
+                    check_offline_graph(proof, server_started=True) == graph,
+                    "native_checkpoint_changed",
+                )
                 attempted = True
                 require(
                     rpc.request("thread/delete", {"threadId": proof["thread_id"]})
                     == {},
                     "native_delete_response_unverified",
                 )
+                snapshots = check_native_databases(proof, snapshots)
+                require(
+                    check_offline_graph(proof, server_started=True, deleted=True)
+                    == snapshots["state_5.sqlite"],
+                    "native_checkpoint_changed",
+                )
+                check_disk(proof, deleted=True)
         except (
             OSError,
             ValueError,
@@ -1065,8 +1313,11 @@ def _inspect_candidate(con, stores, run_id, *, now, env, apply):
     if attempted:
         require(child.returncode == 0, "native_delete_outcome_indeterminate")
     try:
-        check_native_checkpoints(proof)
-        check_offline_graph(proof, deleted=apply)
+        snapshots = check_native_databases(proof, snapshots)
+        require(
+            check_offline_graph(proof, deleted=apply) == snapshots["state_5.sqlite"],
+            "native_checkpoint_changed",
+        )
         check_disk(proof, deleted=apply)
         require(
             check_ledger(con, stores, run_id, now) == proof,
