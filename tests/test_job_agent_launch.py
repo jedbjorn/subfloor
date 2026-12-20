@@ -937,12 +937,8 @@ class ContinueTest(DelegationCase, unittest.TestCase):
                 self.assertEqual(resume["cwd"], first["cwd"])
                 self.assertIn("tracked.txt", resume["worktree_listing"])
                 self.assertIn(session, resume["argv"])
-                # The session the harness reports is the one recorded. Kimi's
-                # recorded resume came from a different session than its
-                # recorded stream-json launch, so its replay reports that one.
-                self.assertEqual(
-                    second["agent"]["session_ref"],
-                    recorded["resume"]["session_ref"] if harness == "kimi" else session)
+                # The reported identity must agree with the exact resume.
+                self.assertEqual(second["agent"]["session_ref"], session)
                 self.assertEqual(second["agent"]["harness"], harness)
                 self.assertEqual(second["agent"]["requested_model"], recorded["model"])
                 self.assertEqual(second["agent"]["base_commit"], self.base)

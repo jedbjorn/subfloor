@@ -18,23 +18,68 @@ Instructions are brief lines of the form `NAME:value`:
 """
 import json
 import os
+import re
+import sqlite3
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 CONTROLS = Path(__file__).with_name("harness_controls.json")
 SESSION = {"codex": "thr-stub-0001", "kimi": "session_stub-0001", "opencode": "ses_stub0001"}
+NATIVE_VERSIONS = {"claude": "2.1.383", "codex": "0.178.0", "kimi": "2.5.3",
+                   "opencode": "1.18.9", "vibe": "2.22.0"}
 
 
 def option(argv, flag):
     return argv[argv.index(flag) + 1] if flag in argv else None
 
 
+def native_artifact(name, argv, instructions):
+    """Opt-in synthetic persistence, with native identity/creation metadata."""
+    birth = datetime.now(UTC)
+    timestamp = birth.isoformat()
+    ref = instructions.get("SESSION", SESSION.get(name, "vibe-stub-0001"))
+    if name == "claude":
+        ref = option(argv, "--session-id") or option(argv, "--resume")
+        root = Path(os.environ["CLAUDE_CONFIG_DIR"])
+        project = re.sub(r"[^A-Za-z0-9]", "-", str(Path.cwd()))
+        path = root / "projects" / project / f"{ref}.jsonl"
+        meta = {"sessionId": ref, "timestamp": timestamp, "version": NATIVE_VERSIONS[name]}
+    elif name == "codex":
+        root = Path(os.environ["CODEX_HOME"])
+        existing = list(root.glob(f"sessions/*/*/*/rollout-*-{ref}.jsonl"))
+        path = existing[0] if existing else root / "sessions" / birth.strftime("%Y/%m/%d") / f"rollout-{birth:%Y-%m-%dT%H-%M-%S}-{ref}.jsonl"
+        meta = {"type": "session_meta", "payload": {"id": ref, "timestamp": timestamp,
+                "cli_version": NATIVE_VERSIONS[name]}}
+    elif name == "kimi":
+        path = Path(os.environ["KIMI_CODE_HOME"]) / "sessions" / "wd_synthetic" / ref / "state.json"
+        meta = {"createdAt": birth.timestamp() * 1000, "id": ref}
+    elif name == "vibe":
+        path = Path(os.environ["VIBE_SESSION_LOGGING__SAVE_DIR"]) / "session_20261220_000000_vibe" / "meta.json"
+        meta = {"start_time": timestamp, "session_id": ref}
+    else:
+        path = Path(os.environ["OPENCODE_DB"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(path) as con:
+            con.execute("CREATE TABLE IF NOT EXISTS session(id TEXT PRIMARY KEY, parent_id TEXT, time_created INTEGER)")
+            con.execute("INSERT OR IGNORE INTO session VALUES(?,NULL,?)", (ref, int(birth.timestamp() * 1000)))
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        path.write_text(json.dumps(meta) + "\n")
+    if name in {"claude", "codex"}:
+        with path.open("a") as stream:
+            stream.write(json.dumps({"type": "user", "synthetic": "transcript"}) + "\n")
+    else:
+        (path.parent / "messages.jsonl").write_text("synthetic transcript")
+
+
 def main() -> int:
     name, argv = sys.argv[1], sys.argv[2:]
     if argv == ["--version"]:
-        print(f"{name} 0.0.0-stub")
+        print(NATIVE_VERSIONS[name] if os.environ.get("STUB_NATIVE_STORAGE") == "1" else f"{name} 0.0.0-stub")
         return 0
     brief = option(argv, "-p") if name == "kimi" else sys.stdin.read()
     instructions = {}
@@ -42,6 +87,8 @@ def main() -> int:
         head, _, value = line.partition(":")
         if head.isupper() and value:
             instructions[head] = value
+    if os.environ.get("STUB_NATIVE_STORAGE") == "1":
+        native_artifact(name, argv, instructions)
     record = {
         "harness": name, "argv": argv, "cwd": os.getcwd(), "brief": brief,
         "pid": os.getpid(), "pgid": os.getpgid(0),
@@ -77,7 +124,12 @@ def main() -> int:
         run = recorded["resume" if resumed else "launch"]
         if name == "kimi" and not resumed:
             run = recorded["dash_briefs"]["runs"][0]  # the stream-json launch
-        sys.stdout.write(run["stdout"])
+        stdout = run["stdout"]
+        if name == "kimi" and resumed:
+            # The captured resume and stream-json launch used different
+            # synthetic IDs. Replay the exact ID this command requested.
+            stdout = stdout.replace(run["session_ref"], option(argv, "-S"))
+        sys.stdout.write(stdout)
         if option(argv, "-o"):
             Path(option(argv, "-o")).write_text(run.get("last_message_file", ""))
         return 0

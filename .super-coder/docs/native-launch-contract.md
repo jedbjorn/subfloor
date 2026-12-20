@@ -1,0 +1,161 @@
+# Native session launch ownership
+
+Scope #854 wires the `sc job agent` and `sc job continue` supervisor to a
+shared native launch lifecycle. Browser, terminal and other headless owners
+can use the same helper. They have their own integration work ahead of them.
+The 30 UTC day cutoff is inclusive and measured from original native creation.
+The parent retention worker remains the sole deletion owner.
+
+## Callable contract
+
+`native_launch.py` exports these entry points:
+
+```python
+observed_version(harness: str, binary: str, env: Mapping[str, str],
+                 cwd: Path) -> str | None
+stores_for_launch(engine: Path) -> NativeStores | None
+
+prepare_launch(*, stores: NativeStores | None, harness: str,
+               version: str | None, surface: str, owner_ref: str,
+               cwd: Path, env: Mapping[str, str], started_at: datetime,
+               session_ref: str | None = None, prior: dict | None = None,
+               route: StorageRoute | None = None, now=None)
+# Context manager yielding NativeLaunch.
+# StorageRoute = Callable[[Path, Mapping[str, str]], dict[str, str]]
+
+NativeLaunch.pass_fds -> tuple[int, ...]
+NativeLaunch.env -> dict[str, str]
+NativeLaunch.evidence(session_ref: str | None, *, native_path: Path | None = None,
+                      now=None) -> dict
+
+vibe_session_route(path: Path, env: Mapping[str, str], *,
+                   session_prefix: str, enabled: bool) -> dict[str, str]
+```
+
+Call `observed_version` against the effective launch environment and executable.
+Supply the original engine owner's stable identity (conversation ID, original
+agent run ID, or minted terminal/headless launch ID) and timezone-aware launch
+clock. `stores_for_launch` resolves the same instance namespace as the worker
+without opening the engine DB. The caller must be in the same instance and
+filesystem namespace as the retention worker. If the private state mount or
+instance identity is unavailable, the helper reports shared coverage. A
+previously tracked owned session fails closed if its allocation is unavailable.
+
+An isolated `route` is an internal capability supplied by a launch owner after
+verifying that the exact build's native storage can be separated from auth,
+configuration, skills, hooks, telemetry and provider routing. The callback
+receives a newly allocated, empty leased path and the existing process
+environment. Return the effective environment with only the proven storage
+controls changed. The owner must also establish that every native writer,
+including children and servers, uses the route and can retain the lease.
+Credentials must stay in their existing secure storage. Do not copy auth,
+config, transcripts, or user files into the disposable directory. A callback
+must never route an existing shared session into a new allocation.
+
+Pass `launch.env` and `pass_fds=launch.pass_fds` to the process launch. Keep the
+context open through process exit, descendant cleanup and `evidence()`. Any
+writer that can outlive the supervisor must retain the descriptor or be fenced
+by a proven lifetime owner. A new process that closes its inherited descriptor
+requires that owner to remain alive until it has exited. The job supervisor
+already stops its process group and tracked strays before collecting evidence.
+The helper does not establish a new process containment mechanism on Darwin
+or Linux. An isolated route cannot be activated until its writer lifetime is
+proved on that platform.
+
+Call `evidence()` with the exact emitted/pinned native reference (or `None` if
+none was emitted). The helper matches it with bounded native birth metadata in
+the leased store and binds exact reference, primary path and creation time.
+If the reference is absent, only a single recoverable primary may be bound.
+The durable index records the original owner, version, path, inode and clock.
+A new process can recover a crashed unbound launch with the same exact ref.
+Continuation reopens the existing allocation and verifies its primary and birth
+before and after launch. A retired store, conflicting ref, changed version,
+missing route, held lease or incompatible birth fails closed. Never refresh
+birth on continuation or compaction. The optional `now` parameter supports
+synthetic UTC cutoff tests.
+
+`NativeStores` exposes these launch-facing methods in addition to the parent
+`allocate`, `lease`, and `bind` interfaces:
+
+```python
+binding(harness: str, surface: str, owner_ref: str, *,
+        session_ref: str | None = None) -> Binding | None
+bind_observed(lease: Lease, session_ref: str | None, *, now=None) -> Binding
+recover_binding(store_id: str, session_ref: str, *, now=None) -> Binding
+verify_binding(lease: Lease, binding: Binding, harness: str) -> Binding
+```
+
+`Binding` contains `store_id`, `version`, `session_ref`, `native_path` (relative
+within the store), `created_at` (UTC epoch seconds), and `status`. A retired
+binding remains a fence. Agent allocations are exclusive to the original run ID.
+Conversation owners can allocate a new family after an earlier family retires.
+
+## Real job launch coverage
+
+The supervisor calls `prepare_launch` before spawning the harness, holds any
+lease through native process cleanup, and records the returned receipt as an
+immutable `native_launch` fact. Migration 0305 retains that metadata with the
+run, independently of local result/evidence pruning. The shell uses the
+owner-authenticated `GET /_sc/runs/{id}/native-origin` endpoint to recover the
+original run and receipt on continuation. Existing registration also checks the
+oldest lineage clock. Native birth evidence can shorten the admission window.
+No shell code connects to the engine DB.
+
+The `native_launch` receipt has `mode`, `owner_ref`, `harness`, `version`,
+`session_ref`, `native_path`, `created_at`, `store_id`, `reason`, and `uncovered`.
+The `shared` mode carries no disposal authority and no store ID. `native_path`
+and native `created_at` are null when an exact artifact/birth was unavailable.
+A shared reference predating a new root launch is stale and refuses continuation.
+For verified shared artifacts, the helper checks the original ref and birth
+before continuation, including a bounded archive lookup for Codex. An effective
+shared location change refuses a tracked continuation. Pre-upgrade refs without
+receipts retain the existing lineage cutoff and native exact-resume command.
+
+The job path reports uncovered native storage at startup and exposes the receipt
+through `sc job result <run-id> --json`. The existing harness argv, auth,
+provider routing, skills, hooks, environment, telemetry and run attribution
+continue to use the normal shared native configuration for these launches.
+
+| Harness | Current real job route | Uncovered native storage and required follow-up |
+| --- | --- | --- |
+| Claude | Shared, pinned UUID and bounded first-entry metadata for the exact project transcript when present | `$CLAUDE_CONFIG_DIR` (default `~/.claude`), `projects/<encoded-cwd>/<ref>.jsonl`, project subagents, `history.jsonl`, `file-history`, `session-env`. Need a native session-only partition plus independent auth/settings/skills and telemetry ingest. Moving the config home affects login and user policy. |
+| Codex | Shared, thread ID from JSON output, exact rollout metadata if found in the creation-date directories or flat archive | `$CODEX_HOME` (default `~/.codex`), `sessions/YYYY/MM/DD/rollout-*-<ref>.jsonl`, `archived_sessions`, `session_index.jsonl`, `history.jsonl`, state and logs SQLite databases and sidecars (also `CODEX_SQLITE_HOME` or config `sqlite_home`). Need rollout/index storage separated from auth, config, hooks, skills and telemetry. |
+| Kimi | Shared, exact resume hint; bounded `wd_*` lookup of only that ref's `state.json` | `$KIMI_CODE_HOME` (default `~/.kimi-code`), `sessions/wd_*/<ref>/state.json`, agents' `wire.jsonl`, contexts and native logs. Need session-only storage separated from provider/model config, credentials and skills. |
+| OpenCode | Shared, exact reported session ID and lexical DB location. No shared DB query; native creation time is unavailable | `$XDG_DATA_HOME/opencode` (default `~/.local/share/opencode`), `opencode.db` or `OPENCODE_DB`, WAL/SHM, storage, snapshot and log directories. 1.18.9's DB includes account tokens and a credential table, so overriding only the DB can lose auth or place credentials in disposable bytes. Need separated auth and native family storage, plus telemetry integration. |
+| Vibe | Manifest has no one-shot job surface. Terminal integration is a later owner | `$VIBE_HOME/logs/session` (default `~/.vibe/logs/session`), configured `session_logging.save_dir`, native session directories and last-session pointers. 2.22.0 supports the storage-only `VIBE_SESSION_LOGGING__SAVE_DIR` override. The owner must supply the effective `session_prefix` and enabled state, because the logging table uses replace merge. Preserve telemetry discovery and prove writer lifetime before activating the route. |
+
+Shared locations are diagnostic candidates based on the launch environment and
+known layouts. Config-only storage overrides, unknown builds, other native
+sidecars, missing birth metadata, and layouts outside the bounded lookup are
+unverified. Shared evidence never enters `NativeStores.allocate` or authorizes
+file removal. OpenCode's shared auth/session DB is never opened by the helper.
+No home-wide deletion is performed. Independent analytics, backups, and the
+run evidence-log lifecycle are outside this integration.
+
+Public build references for the storage constraints and Vibe's supported path:
+
+- [Codex 0.178.0 rollout location](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/rollout/src/recorder.rs)
+  and [SQLite/config controls](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/config/src/config_toml.rs).
+- [OpenCode 1.18.9 account schema](https://github.com/anomalyco/opencode/blob/v1.18.9/packages/core/src/account/sql.ts)
+  and [credential migration](https://github.com/anomalyco/opencode/blob/v1.18.9/packages/core/src/database/migration/20260611035744_credential.ts).
+- [Vibe 2.22.0 environment layer](https://github.com/mistralai/mistral-vibe/blob/v2.22.0/vibe/core/config/layers/environment.py)
+  and [session logger](https://github.com/mistralai/mistral-vibe/blob/v2.22.0/vibe/core/session/session_logger.py).
+
+## Synthetic integration and remaining acceptance
+
+The four real job launch/continue commands use the helper in shared mode.
+`tests/test_native_launch.py` exercises these verbs with synthetic writers and
+asserts original ownership, birth evidence when available, inclusive lineage
+admission and preservation of unrelated files. A separate test runs the real
+registration and supervisor lifecycle with an explicitly injected storage-only
+capability of the synthetic Codex stub. It allocates a store in the helper,
+executes, binds native metadata, continues, refuses expiry and removes the
+isolated bytes via the parent worker. This proves the integration contract;
+it does not establish a production Codex storage-only capability. Vibe's
+storage override, inherited FD and recovery are exercised using the same
+helper and a synthetic harness writer.
+
+Full automatic 30-day removal for the four real job harnesses remains open.
+The storage/auth and telemetry separation in the table is a dependency of
+activating private storage routes. Browser and terminal launch owners require
+separate integration, including their server/child-process lifetime checks.

@@ -3,8 +3,8 @@
 A native reference in the engine ledger identifies a session, but cannot prove
 which filesystem (host/container), native home, or index owns its bytes. This
 module only removes a freshly allocated, instance-private store for one session
-family, including its descendants, indexes, archives and sidecars. It never
-opens a harness's shared home or edits its database.
+family, including its descendants, indexes, archives and sidecars. The
+retention worker never opens a harness's shared home or edits its database.
 
 Launch owners must route all of a family's native persistence into that store
 and hold its lease for every writer (including lingering children). See the
@@ -27,7 +27,7 @@ import uuid
 from collections import Counter
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import conversation_retention as policy
@@ -67,6 +67,24 @@ class Lease:
 
     # Pass fd in Popen(pass_fds=(lease.fd,)) if the child can outlive its
     # supervisor. Closing this descriptor never unlocks an inherited copy.
+
+
+@dataclass(frozen=True)
+class ArtifactDirectory:
+    """Descriptor for metadata observation, without allocation or lease authority."""
+
+    path: Path
+    fd: int
+
+
+@dataclass(frozen=True)
+class Binding:
+    store_id: str
+    version: str
+    session_ref: str | None
+    native_path: str | None
+    created_at: float
+    status: str
 
 
 @contextmanager
@@ -282,8 +300,10 @@ def _walk(fd: int, mount: str, budget: list[int], depth: int, *, remove: bool) -
                 raise StoreRefusal("link_or_special_entry")
 
 
-def _native_path(lease: Lease, harness: str, ref: str, path: Path) -> str:
-    """Verify the observed primary native artifact is inside the minted home.
+def _native_path(
+    lease: Lease | ArtifactDirectory, harness: str, ref: str, path: Path
+) -> str:
+    """Verify the primary native artifact's layout inside an opened directory.
 
     The producer supplies the path from the launch, not from a cwd search.
     The family can subsequently move between native archives or add children
@@ -320,7 +340,13 @@ def _native_path(lease: Lease, harness: str, ref: str, path: Path) -> str:
             and parts[3] == "state.json"
         )
     elif harness == "vibe":
-        valid = parts == ("logs", "session", ref, "meta.json")
+        # Vibe 2.22 names the directory with a prefix, creation clock and
+        # shortened ID. The full ID is in meta.json, not the directory name.
+        valid = (
+            len(parts) == 4
+            and parts[:2] == ("logs", "session")
+            and parts[-1] == "meta.json"
+        )
     else:  # OpenCode private XDG_DATA_HOME, one family in its own database.
         valid = parts == ("opencode", "opencode.db")
     if not valid:
@@ -372,9 +398,11 @@ def _timestamp(value, *, milliseconds=False) -> float:
 
 
 def _metadata(
-    lease: Lease, path: Path, harness: str, version: str
+    lease: Lease | ArtifactDirectory, path: Path, harness: str, version: str
 ) -> tuple[str, float]:
-    """Read only bounded primary birth metadata in the already minted store."""
+    """Read bounded primary birth metadata through the opened directory."""
+    if harness == "opencode" and not isinstance(lease, Lease):
+        raise StoreRefusal("shared_native_database_unavailable")
     parts = path.relative_to(lease.path).parts
     parent = os.dup(lease.fd)
     mount = _mount(lease.fd)
@@ -439,10 +467,12 @@ def _metadata(
                         meta = json.loads(raw)
                         if isinstance(meta, dict):
                             if harness == "kimi":
-                                return parts[-2], _timestamp(
+                                return meta.get("id", parts[-2]), _timestamp(
                                     meta.get("createdAt"), milliseconds=True
                                 )
-                            return parts[-2], _timestamp(meta.get("start_time"))
+                            return meta.get("session_id", parts[-2]), _timestamp(
+                                meta.get("start_time")
+                            )
             except (ValueError, UnicodeError):
                 pass
         raise StoreRefusal("unverified_native_birth")
@@ -477,7 +507,7 @@ def _primary_candidate(harness: str, parts: tuple[str, ...]) -> bool:
     return parts == ("opencode", "opencode.db")
 
 
-def _recovery_artifact(lease: Lease, harness: str):
+def _recovery_artifact(lease: Lease, harness: str, *, ref=None, version=None):
     """Find a unique primary in a preflight-validated private directory.
 
     No cwd inference or unbounded list of entries. A successful search for an
@@ -505,9 +535,22 @@ def _recovery_artifact(lease: Lease, harness: str):
                 else:
                     has_files = True
                     if _primary_candidate(harness, parts):
+                        path = lease.path.joinpath(*parts)
+                        if ref is not None:
+                            if harness == "claude" and parts[-1] != f"{ref}.jsonl":
+                                continue
+                            if harness == "codex" and not parts[-1].endswith(
+                                f"-{ref}.jsonl"
+                            ):
+                                continue
+                            if harness == "kimi" and parts[-2] != ref:
+                                continue
+                            actual_ref, _ = _metadata(lease, path, harness, version)
+                            if actual_ref != ref:
+                                continue
                         if found is not None:
                             raise StoreRefusal("ambiguous_unbound_family")
-                        found = lease.path.joinpath(*parts)
+                        found = path
 
     visit(lease.fd, ())
     if found is None and has_files:
@@ -560,6 +603,7 @@ CREATE INDEX IF NOT EXISTS stores_due ON stores(retry_at,created_at)
     WHERE status<>'removed';
 CREATE INDEX IF NOT EXISTS stores_age ON stores(created_at) WHERE status<>'removed';
 CREATE INDEX IF NOT EXISTS stores_reference ON stores(harness,session_ref);
+CREATE INDEX IF NOT EXISTS stores_owner ON stores(surface,owner_ref,harness,session_ref);
 PRAGMA user_version=2;
 """
 
@@ -659,6 +703,15 @@ class NativeStores:
                         version = 2
                     if version not in ({1, 2} if read_only else {2}):
                         raise StoreRefusal("unknown_index_version")
+                    if (
+                        not read_only
+                        and not con.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='stores_owner'"
+                        ).fetchone()
+                    ):
+                        con.execute(
+                            "CREATE INDEX IF NOT EXISTS stores_owner ON stores(surface,owner_ref,harness,session_ref)"
+                        )
                     yield con
 
     def allocate(
@@ -677,7 +730,19 @@ class NativeStores:
         now = policy.utcnow() if now is None else now
         policy.cutoff(now)
         store_id = uuid.uuid4().hex
-        with self._index(create=True) as con, _directory(self.root) as root:
+        with (
+            self._index(create=True) as con,
+            _directory(self.root) as root,
+            db_driver.write_transaction(con, "native.allocate", max_wait_seconds=1),
+        ):
+            if (
+                surface == "agent"
+                and con.execute(
+                    "SELECT 1 FROM stores WHERE surface='agent' AND owner_ref=? LIMIT 1",
+                    (owner_ref,),
+                ).fetchone()
+            ):
+                raise StoreRefusal("owner_already_allocated")
             os.mkdir(store_id, 0o700, dir_fd=root)
             with _directory(self.root / store_id) as fd:
                 info = _private(fd)
@@ -698,7 +763,6 @@ class NativeStores:
                         now.timestamp() + policy.MAX_AGE.total_seconds(),
                     ),
                 )
-                con.commit()
         return store_id
 
     def _row(self, con, store_id: str):
@@ -714,6 +778,140 @@ class NativeStores:
         if row["surface"] not in SURFACES:
             raise StoreRefusal("invalid_owner")
         return row
+
+    def binding(
+        self,
+        harness: str,
+        surface: str,
+        owner_ref: str,
+        *,
+        session_ref: str | None = None,
+    ) -> Binding | None:
+        """Find the original owner's allocation, including retirement tombstones."""
+        try:
+            with self._index(read_only=True) as con:
+                # Conversation owners may create a fresh family after a previous
+                # one retired. An agent's original run ID owns one family only.
+                query = (
+                    "SELECT * FROM stores WHERE harness=? AND surface=? AND owner_ref=?"
+                )
+                args = (harness, surface, owner_ref)
+                if surface == "agent":
+                    query = "SELECT * FROM stores WHERE surface=? AND owner_ref=?"
+                    args = (surface, owner_ref)
+                elif surface == "conversation":
+                    query += " AND (session_ref=? OR (session_ref IS NULL AND status='owned'))"
+                    args += (session_ref,)
+                rows = con.execute(query + " LIMIT 2", args).fetchall()
+                if len(rows) > 1:
+                    raise StoreRefusal("ambiguous_owner_allocation")
+                if rows:
+                    row = self._row(con, rows[0]["store_id"])
+                    if row["harness"] != harness:
+                        raise StoreRefusal("session_identity_mismatch")
+                    return Binding(
+                        *(
+                            row[key]
+                            for key in (
+                                "store_id",
+                                "version",
+                                "session_ref",
+                                "native_path",
+                                "created_at",
+                                "status",
+                            )
+                        )
+                    )
+        except FileNotFoundError:
+            pass
+        return None
+
+    def bind_observed(
+        self, lease: Lease, session_ref: str | None, *, now=None
+    ) -> Binding:
+        """Identify a primary in the leased store and bind native birth metadata."""
+        with self._index() as con:
+            row = self._row(con, lease.store_id)
+        _walk(lease.fd, _mount(lease.fd), [_MAX_ENTRIES], 0, remove=False)
+        path = _recovery_artifact(
+            lease, row["harness"], ref=session_ref, version=row["version"]
+        )
+        if path is None:
+            raise StoreRefusal("missing_native_reference")
+        ref, birth = _metadata(lease, path, row["harness"], row["version"])
+        if session_ref is not None and ref != session_ref:
+            raise StoreRefusal("session_identity_mismatch")
+        self.bind(
+            lease,
+            ref,
+            path,
+            created_at=datetime.fromtimestamp(birth, UTC),
+            now=now,
+        )
+        return Binding(
+            lease.store_id,
+            row["version"],
+            ref,
+            str(path.relative_to(lease.path)),
+            birth,
+            "owned",
+        )
+
+    def verify_binding(self, lease: Lease, binding: Binding, harness: str) -> Binding:
+        """Verify a resume's primary still exists with its original native birth."""
+        _walk(lease.fd, _mount(lease.fd), [_MAX_ENTRIES], 0, remove=False)
+        path = _recovery_artifact(
+            lease, harness, ref=binding.session_ref, version=binding.version
+        )
+        if path is None:
+            raise StoreRefusal("missing_native_reference")
+        ref, birth = _metadata(lease, path, harness, binding.version)
+        relative = _native_path(lease, harness, ref, path)
+        if ref != binding.session_ref or birth != binding.created_at:
+            raise StoreRefusal("session_identity_mismatch")
+        if harness == "opencode":
+            _opencode_family(lease, ref)
+        return Binding(
+            binding.store_id, binding.version, ref, relative, birth, binding.status
+        )
+
+    def recover_binding(self, store_id: str, session_ref: str, *, now=None) -> Binding:
+        """Recover a crashed launch only when its primary agrees with the resume ID."""
+        now = policy.utcnow() if now is None else now
+        with self._index() as con:
+            row = self._row(con, store_id)
+            if (
+                row["status"] != "owned"
+                or row["created_at"] <= policy.cutoff(now).timestamp()
+            ):
+                raise StoreRefusal("session_retired")
+            with self._locked(row) as lease:
+                row = self._row(con, store_id)
+                if row["session_ref"] is None and not row["recovered"]:
+                    _walk(lease.fd, _mount(lease.fd), [_MAX_ENTRIES], 0, remove=False)
+                    path = _recovery_artifact(lease, row["harness"])
+                    if (
+                        path is None
+                        or _metadata(lease, path, row["harness"], row["version"])[0]
+                        != session_ref
+                    ):
+                        raise StoreRefusal("session_identity_mismatch")
+                    row = self._recover(con, row, lease, now=now, dry_run=False)
+                if row["session_ref"] != session_ref:
+                    raise StoreRefusal("session_identity_mismatch")
+                return Binding(
+                    *(
+                        row[key]
+                        for key in (
+                            "store_id",
+                            "version",
+                            "session_ref",
+                            "native_path",
+                            "created_at",
+                            "status",
+                        )
+                    )
+                )
 
     @contextmanager
     def _locked(self, row):
@@ -805,7 +1003,9 @@ class NativeStores:
             ):
                 raise StoreRefusal("invalid_creation_evidence")
             relative = _native_path(lease, row["harness"], session_ref, native_path)
-            if row["version"] in _LAYOUT_PROOF_BUILDS.get(row["harness"], ()):
+            if row["version"] in _LAYOUT_PROOF_BUILDS.get(row["harness"], ()) or (
+                row["harness"] == "vibe" and Path(relative).parts[-2] != session_ref
+            ):
                 actual_ref, birth = _metadata(
                     lease, native_path, row["harness"], row["version"]
                 )

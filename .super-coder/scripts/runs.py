@@ -45,7 +45,7 @@ _AGENT_REQUEST = frozenset({
     "branch", "adapter_version", "brief_bytes", "launched_from_run",
     "continues_run_id",
 })
-_AGENT_FACTS = ("session_ref", "provider_model", "result_bytes", "worktree_removed_at")
+_AGENT_FACTS = ("session_ref", "provider_model", "result_bytes", "worktree_removed_at", "native_launch")
 _AGENT_OUTCOME = frozenset({"head_commit", "uncommitted"})
 
 
@@ -524,7 +524,53 @@ class RunStore:
         out.pop("run_id")
         if out["usage_json"]:
             out["usage_json"] = json.loads(out["usage_json"])
+        native_launch = out.pop("native_launch_json", None)
+        if native_launch:
+            out["native_launch"] = json.loads(native_launch)
         return out
+
+    def native_origin(self, run_id: int, owner: int | None) -> dict:
+        """The immutable root of a continuation, through the authenticated API."""
+        if self.get(run_id, owner)["kind"] != "agent":
+            raise ValueError("native origin requires an agent run")
+        row = self.con.execute(
+            """WITH RECURSIVE lineage(id) AS (
+                   SELECT ? UNION SELECT a.continues_run_id FROM run_agents a
+                   JOIN lineage l ON a.run_id=l.id WHERE a.continues_run_id IS NOT NULL
+               )
+               SELECT a.run_id,a.harness,a.session_ref,a.native_launch_json,
+                   COALESCE(r.started_at,r.created_at) AS started_at
+               FROM run_agents a JOIN lineage l ON a.run_id=l.id JOIN runs r USING(run_id)
+               WHERE a.continues_run_id IS NULL AND (? IS NULL OR r.owner_shell_id=?)""",
+            (run_id, owner, owner),
+        ).fetchone()
+        if row is None:
+            raise ValueError("native origin is unavailable")
+        origin = dict(row)
+        raw = origin.pop("native_launch_json")
+        receipt = json.loads(raw) if raw else None
+        # A legacy root may gain evidence in a continuation. Consult the
+        # whole original family so resuming from a sibling cannot bypass it.
+        # A root with an established native birth or allocation stays fixed.
+        if origin["session_ref"] and (receipt is None or (
+            receipt["mode"] == "shared" and receipt["created_at"] is None
+        )):
+            observed = self.con.execute(
+                """WITH RECURSIVE family(id) AS (
+                       SELECT ? UNION SELECT a.run_id FROM run_agents a
+                       JOIN family f ON a.continues_run_id=f.id
+                   )
+                   SELECT a.native_launch_json FROM run_agents a JOIN family f ON a.run_id=f.id
+                   WHERE a.session_ref=? AND a.native_launch_json IS NOT NULL
+                   ORDER BY CASE WHEN json_extract(a.native_launch_json,'$.mode')='owned' THEN 0
+                       WHEN json_extract(a.native_launch_json,'$.created_at') IS NOT NULL THEN 1
+                       ELSE 2 END, a.run_id LIMIT 1""",
+                (origin["run_id"], origin["session_ref"]),
+            ).fetchone()
+            if observed:
+                receipt = json.loads(observed[0])
+        origin["native_launch"] = receipt
+        return origin
 
     def _agent_request(self, data: dict) -> dict:
         """Validate what a subagent launch asks for; no state is read."""
@@ -674,19 +720,27 @@ class RunStore:
         # references until the native store's own provenance is available.
         from conversation_retention import cutoff_stamp
 
+        boundary = cutoff_stamp()
         expired = self.con.execute(
             "WITH RECURSIVE lineage(id) AS (SELECT ? UNION SELECT a.continues_run_id "
             "FROM run_agents a JOIN lineage l ON a.run_id=l.id "
             "WHERE a.continues_run_id IS NOT NULL) "
             "SELECT 1 FROM runs r JOIN lineage l ON r.run_id=l.id "
             "WHERE COALESCE(julianday(COALESCE(r.started_at,r.created_at)),0)<=julianday(?) LIMIT 1",
-            (earlier_id, cutoff_stamp()),
+            (earlier_id, boundary),
         ).fetchone()
         if expired:
             raise ValueError(
                 f"cannot continue run {earlier_id}: its native session reached the "
                 "30-day retention boundary. Launch a fresh subagent."
             )
+        receipt = self.native_origin(earlier_id, owner)["native_launch"] or {}
+        if receipt.get("created_at") and _stamp(receipt["created_at"]) <= _stamp(boundary):
+            raise ValueError(
+                "cannot continue: the native creation clock reached the 30-day retention boundary"
+            )
+        if receipt.get("reason") == "shared_reference_predates_launch":
+            raise ValueError("cannot continue: the shared native reference predates its claimed launch")
         discarded = self.con.execute(
             "SELECT run_id FROM run_agents WHERE worktree=? AND worktree_discarded_at IS NOT NULL "
             "ORDER BY run_id LIMIT 1", (facts["worktree"],),
@@ -934,25 +988,82 @@ class RunStore:
                 datetime.fromisoformat(data["worktree_removed_at"].replace("Z", "+00:00"))
             except (AttributeError, TypeError, ValueError) as exc:
                 raise ValueError("worktree_removed_at must be a timestamp") from exc
+        if "native_launch" in data:
+            self._validate_native_launch(run_id, owner, row, data)
         with db_driver.write_transaction(self.con, "runs.facts"):
             stored = self._agent(run_id)
             if stored is None:
                 raise ValueError("agent run has no facts row")
             for key, value in data.items():
-                if stored[key] is not None and stored[key] != value:
+                if stored.get(key) is not None and stored[key] != value:
                     raise ValueError(f"conflicting agent fact: {key}")
             # One fixed statement: no column name is ever taken from the request.
             self.con.execute(
                 "UPDATE run_agents SET session_ref=COALESCE(?,session_ref),"
                 "provider_model=COALESCE(?,provider_model),"
                 "result_bytes=COALESCE(?,result_bytes),"
-                "worktree_removed_at=COALESCE(?,worktree_removed_at) WHERE run_id=?",
+                "worktree_removed_at=COALESCE(?,worktree_removed_at),"
+                "native_launch_json=COALESCE(?,native_launch_json) WHERE run_id=?",
                 (
                     data.get("session_ref"), data.get("provider_model"),
-                    data.get("result_bytes"), data.get("worktree_removed_at"), run_id,
+                    data.get("result_bytes"), data.get("worktree_removed_at"),
+                    json.dumps(data["native_launch"], sort_keys=True) if "native_launch" in data else None,
+                    run_id,
                 ),
             )
         return self.get(run_id, owner)
+
+    def _validate_native_launch(self, run_id: int, owner: int, row: dict, data: dict) -> None:
+        receipt = data["native_launch"]
+        origin = self.native_origin(run_id, owner)
+        fields = {
+            "mode", "harness", "owner_ref", "version", "session_ref", "native_path",
+            "created_at", "store_id", "reason", "uncovered",
+        }
+        if not isinstance(receipt, dict) or set(receipt) != fields:
+            raise ValueError("invalid native launch receipt")
+        if (
+            receipt["owner_ref"] != str(origin["run_id"])
+            or receipt["harness"] != origin["harness"]
+            or receipt["session_ref"] != data.get("session_ref", row["agent"]["session_ref"])
+        ):
+            raise ValueError("native launch identity mismatch")
+        mode, store_id = receipt["mode"], receipt["store_id"]
+        if mode == "owned":
+            if not isinstance(store_id, str) or not re.fullmatch(r"[0-9a-f]{32}", store_id):
+                raise ValueError("invalid native store ID")
+        elif mode != "shared" or store_id is not None:
+            raise ValueError("invalid native launch mode")
+        prior = origin["native_launch"] or {}
+        if prior.get("mode") == "owned" and (mode != "owned" or store_id != prior["store_id"]):
+            raise ValueError("native store identity mismatch")
+        if prior.get("created_at") and receipt["created_at"] not in (None, prior["created_at"]):
+            raise ValueError("native creation clock changed")
+        for field, pattern in (("version", r"\d+\.\d+\.\d+"), ("reason", r"[a-z_]+")):
+            value = receipt[field]
+            if value is not None and (
+                not isinstance(value, str) or len(value) > 128 or not re.fullmatch(pattern, value)
+            ):
+                raise ValueError("invalid native launch metadata")
+        paths = receipt["uncovered"]
+        if not isinstance(paths, list) or len(paths) > 12 or (mode == "owned" and paths):
+            raise ValueError("invalid native launch coverage")
+        primary = receipt["native_path"]
+        if primary is not None and (not isinstance(primary, str) or not primary.startswith("/")):
+            raise ValueError("invalid native primary path")
+        for path in paths if primary is None else [*paths, primary]:
+            if (
+                not isinstance(path, str) or len(path) > 4096
+                or (not path.startswith("/") and path != ":memory:")
+                or any(ord(c) < 32 for c in path)
+            ):
+                raise ValueError("invalid native launch path")
+        if receipt["created_at"] is not None:
+            try:
+                from conversation_retention import cutoff
+                cutoff(datetime.fromisoformat(receipt["created_at"]))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("invalid native creation clock") from exc
 
     def result(self, run_id: int, owner: int | None) -> dict:
         """A subagent's final message, bounded, with its recorded facts."""

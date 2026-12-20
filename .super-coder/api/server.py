@@ -4552,6 +4552,8 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 3 and not post:
                 return self._send(200, row)
             action = parts[3] if len(parts) == 4 else ''
+            if action == 'native-origin' and not post:
+                return self._send(200, store.native_origin(rid, sid))
             if action == 'tail' and not post:
                 # Only the registered engine path is read, never caller input.
                 log = Path(row['evidence_path'])
