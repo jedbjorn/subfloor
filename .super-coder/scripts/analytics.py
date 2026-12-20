@@ -217,7 +217,7 @@ def _expire_cache(con, repo_root, at):
                     (claude.CACHE_VERSION, clean))
 
 
-def expire_history(database=None, *, repo_root=None, at=None) -> int:
+def expire_history(database=None, *, repo_root=None, at=None, max_wait_seconds=1) -> int:
     """Scheduled cleanup seam. Opens only the analytics database.
 
     Safe to call for a stopped instance and without any installed harnesses.
@@ -227,7 +227,7 @@ def expire_history(database=None, *, repo_root=None, at=None) -> int:
     database = database if database is not None else (DB_PATH or instance_state.active_database_path(ENGINE))
     con = db_driver.connect(database)
     try:
-        with db_driver.write_transaction(con, "analytics history expiry", max_wait_seconds=1):
+        with db_driver.write_transaction(con, "analytics history expiry", max_wait_seconds=max_wait_seconds):
             expired = retention.expire_titles(con, "session_token_usage", at, engine=True)
             _expire_cache(con, repo_root or REPO_ROOT, at)
         retention.checkpoint_content(con)
@@ -442,7 +442,7 @@ def sweep(only: "str | None" = None, quiet: bool = False,
 
     # Independent of the selected parser, its watermark, and any source
     # failure. Persist expiry even when the subsequent sweep fails.
-    expire_history()
+    expire_history(max_wait_seconds=db_driver.DEFAULT_WRITE_WAIT_SECONDS)
     con = db_driver.connect(DB_PATH or instance_state.active_database_path(ENGINE))
     try:
         con.execute("PRAGMA secure_delete=ON")

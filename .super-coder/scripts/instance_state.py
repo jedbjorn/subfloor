@@ -123,8 +123,9 @@ PRODUCTION_CONSUMERS = (
             ".super-coder/scripts/conversation_reaper.py",
             ".super-coder/scripts/sprint_runtime.py",
             ".super-coder/scripts/sprint_pr_watcher.py",
+            ".super-coder/scripts/owned_history_scheduler.py",
         ),
-        "API lifetime and daemon DB-path injection",
+        "API lifetime, daemon DB-path injection and owned-history maintenance",
     ),
     StateConsumer(
         "db_driver",
