@@ -14,12 +14,14 @@ import os
 import re
 import selectors
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NoReturn
@@ -369,6 +371,7 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
     observations only the group is signalled.
     """
     import job_agent as agent
+    import native_launch
 
     plan = meta['agent']
     run_id = meta['run_id']
@@ -382,6 +385,20 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
                     spawn_error=payload['spawn_error'])
         write_meta(jobdir, meta)
         notify(meta)
+
+    origin = {'run_id': run_id, 'started_at': meta['started_at'], 'native_launch': None,
+              'ownership_ref': plan.get('ownership_ref')}
+    if continues:
+        try:
+            origin = _api('GET', f"/_sc/runs/{run_id}/native-origin")
+            if origin['harness'] != plan['harness'] or origin['session_ref'] != plan['session_ref']:
+                raise ValueError('native origin identity mismatch')
+        except (urllib.error.URLError, OSError, ValueError, KeyError):
+            not_started({'exit_code': 127, 'spawn_error': 'native continuation origin unavailable or mismatched'})
+            return 127
+    started_at = datetime.fromisoformat(origin['started_at'].replace('Z', '+00:00'))
+    if started_at.tzinfo is None:
+        started_at = started_at.replace(tzinfo=timezone.utc)
 
     # A continue works in the earlier run's worktree; one removed as unchanged
     # is recreated at the same path, where the harness session was first run.
@@ -400,68 +417,109 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
                 number, lambda received, _frame: stopped_by.append(received))
         except ValueError:
             pass  # not the main thread: the caller keeps its own handlers
+
+    def startup_cancelled():
+        return bool(stopped_by or (jobdir / 'kill_requested').exists())
+
+    def check_startup():
+        if startup_cancelled():
+            raise ValueError('startup cancelled before harness spawn')
     child = None
     rc = 127
     timed_out = False
     spawn_error = None
     log = open(jobdir / 'log', 'ab', buffering=0)
     errors = open(jobdir / agent.STDERR_FILE, 'ab', buffering=0)
-    try:
+    launch = None
+    native_receipt = None
+    with ExitStack() as stack:
         try:
-            argv, brief = agent.materialize_argv(meta['cmd'], jobdir, plan)
-            with (open(brief, 'rb') if brief else open(os.devnull, 'rb')) as stdin:
-                # The brief is attached before the process starts. Standard
-                # output is the harness's report and goes to the log alone, so
-                # it can be parsed; standard error is appended when the run ends.
-                child_environment = agent.child_environment(run_id, plan=plan)
-                child_environment.update(agent_scratch.environment(child_environment, engine=ENGINE))
-                child = subprocess.Popen(
-                    argv, cwd=str(worktree),
-                    env=child_environment,
-                    stdout=log, stderr=errors, stdin=stdin, start_new_session=True)
-        except (OSError, ValueError) as exc:
-            spawn_error = f'subagent not started: {exc}'[:256]
-        if child is not None:
-            meta['pid'] = child.pid
-            meta['start_ticks'] = _start_ticks(child.pid)
-            write_meta(jobdir, meta)
             try:
-                _api('POST', f"/_sc/runs/{run_id}/running", {
-                    k: meta.get(k) for k in ('pid', 'start_ticks', 'supervisor_pid',
-                                            'supervisor_start_ticks', 'boot_id', 'started_at')})
-            except (urllib.error.URLError, OSError):
-                pass  # local identity is durable; the runtime pulse recovers it
-            timeout = meta.get('timeout')
-            deadline = time.monotonic() + timeout if timeout else None
-            strays: dict[int, int] = {}
-            while True:
+                argv, brief = agent.materialize_argv(meta['cmd'], jobdir, plan)
+                env = agent.child_environment(run_id, plan=plan)
+                env.update(agent_scratch.environment(env, engine=ENGINE))
+                check_startup()
+                version = native_launch.observed_version(
+                    plan['harness'], argv[0], env, worktree, cancelled=startup_cancelled)
+                check_startup()
+                launch = stack.enter_context(native_launch.prepare_launch(
+                    stores=native_launch.stores_for_launch(jobdir.parents[2]),
+                    harness=plan['harness'],
+                    version=version,
+                    surface='agent', owner_ref=str(origin['run_id']), cwd=worktree, env=env,
+                    ownership_ref=origin['ownership_ref'],
+                    started_at=started_at, session_ref=plan.get('session_ref') if continues else None,
+                    prior=origin['native_launch'], cancelled=startup_cancelled))
+                meta['native_coverage'] = {'mode': 'owned' if launch.lease else 'shared',
+                                           'reason': launch.reason}
+                write_meta(jobdir, meta)
+                with (open(brief, 'rb') if brief else open(os.devnull, 'rb')) as stdin:
+                    check_startup()
+                    # The brief is attached before the process starts. Standard
+                    # output is the harness's report and goes to the log alone, so
+                    # it can be parsed; standard error is appended when the run ends.
+                    child = subprocess.Popen(
+                        argv, cwd=str(worktree),
+                        env=launch.env, pass_fds=launch.pass_fds,
+                        stdout=log, stderr=errors, stdin=stdin, start_new_session=True)
+            except sqlite3.Error:
+                spawn_error = 'subagent not started: native ownership index unavailable'
+            except (OSError, ValueError) as exc:
+                spawn_error = f'subagent not started: {exc}'[:256]
+                if stopped_by:
+                    rc = -stopped_by[0]
+            if child is not None:
+                meta['pid'] = child.pid
+                meta['start_ticks'] = _start_ticks(child.pid)
+                write_meta(jobdir, meta)
                 try:
-                    rc = child.wait(timeout=POLL)
-                    break
-                except subprocess.TimeoutExpired:
-                    timed_out = bool(deadline and time.monotonic() >= deadline)
-                    if timed_out or stopped_by or (jobdir / 'kill_requested').exists():
+                    _api('POST', f"/_sc/runs/{run_id}/running", {
+                        k: meta.get(k) for k in ('pid', 'start_ticks', 'supervisor_pid',
+                                                'supervisor_start_ticks', 'boot_id', 'started_at')})
+                except (urllib.error.URLError, OSError):
+                    pass  # local identity is durable; the runtime pulse recovers it
+                timeout = meta.get('timeout')
+                deadline = time.monotonic() + timeout if timeout else None
+                strays: dict[int, int] = {}
+                while True:
+                    if startup_cancelled() or timed_out:
                         strays = _descendants(child.pid)
                         _kill_group(child.pid, child)
                         rc = child.wait()
                         break
-            # The leader is gone; whatever it left in its group goes with it,
-            # and so does what it started outside the group: its descendants
-            # read before the stop, and any process of this run (its run id in
-            # the environment) still working in the worktree.
-            _kill_group(child.pid)
-            marker = f'{agent.RUN_VARIABLE}={int(run_id)}'.encode()
-            _stop_strays({**strays, **_in_worktree(worktree, marker)})
-    finally:
-        for number, handler in previous.items():
-            signal.signal(number, handler)
-        errors.close()
+                    try:
+                        rc = child.wait(timeout=POLL)
+                        break
+                    except subprocess.TimeoutExpired:
+                        timed_out = bool(deadline and time.monotonic() >= deadline)
+                # The leader is gone; whatever it left in its group goes with it,
+                # and so does what it started outside the group: its descendants
+                # read before the stop, and any process of this run (its run id in
+                # the environment) still working in the worktree.
+                _kill_group(child.pid)
+                marker = f'{agent.RUN_VARIABLE}={int(run_id)}'.encode()
+                _stop_strays({**strays, **_in_worktree(worktree, marker)})
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+            errors.close()
 
-    message, reported = agent.read_report(
-        plan['result'], plan['session'], jobdir / 'log', jobdir, plan.get('session_ref'))
-    # A reference that could not be an argument of a later resume is not
-    # reported; the run then has none, and a continue is refused.
-    session = agent.usable_session(reported or plan.get('session_ref'))
+        message, reported = agent.read_report(
+            plan['result'], plan['session'], jobdir / 'log', jobdir, plan.get('session_ref'))
+        # A reference that could not be an argument of a later resume is not
+        # reported; the run then has none, and a continue is refused.
+        session = agent.usable_session(reported or plan.get('session_ref')) if child is not None else None
+        mismatched = continues and reported is not None and reported != plan['session_ref']
+        if mismatched:
+            session = None
+            rc = rc or 1
+        if launch is not None:
+            native_receipt = launch.evidence(session)
+            if mismatched:
+                native_receipt.update(session_ref=None, native_path=None, created_at=None,
+                                      reason='session_identity_mismatch')
+            session = agent.usable_session(native_receipt['session_ref'])
+            native_receipt['session_ref'] = session
     result_bytes = agent.write_result(jobdir, message)
     stderr_path = jobdir / agent.STDERR_FILE
     if stderr_path.stat().st_size:
@@ -480,7 +538,7 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
             pass  # kept; `sc job clean` removes it
     facts = {k: v for k, v in {
         'session_ref': session, 'result_bytes': result_bytes,
-        'worktree_removed_at': removed_at}.items() if v is not None}
+        'worktree_removed_at': removed_at, 'native_launch': native_receipt}.items() if v is not None}
     # Persisted first: the terminal route recovers them if this post is lost.
     agent.write_facts(jobdir, facts)
     try:
@@ -495,6 +553,8 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
     meta = read_meta(jobdir) or meta
     meta.update(finished_at=_now(), exit_code=rc, timed_out=timed_out,
                 agent_outcome=outcome)
+    if native_receipt is not None:
+        meta['native_coverage'] = {key: native_receipt[key] for key in ('mode', 'reason')}
     if (jobdir / 'kill_requested').exists():
         meta['killed'] = True
     if spawn_error:
@@ -894,9 +954,12 @@ def _launch_agent(args, *, harness, model, effort, base_commit, branch, label,
                   continues=None, resume_session=None) -> int:
     """Register, then detach the supervisor that creates the worktree and runs the harness."""
     import job_agent as agent
+    from native_session_retention import agent_owner_ref
 
     if not (SC_API_TOKEN and SC_API_BASE):
         die('authenticated shell API is required; nothing was registered or started')
+    if (continues is None) != (resume_session is None):
+        die('native resume requires an authenticated continuation; nothing was registered or started')
     if args.timeout is not None and args.timeout <= 0:
         die('--timeout must be positive seconds; nothing was registered or started')
     try:
@@ -932,7 +995,9 @@ def _launch_agent(args, *, harness, model, effort, base_commit, branch, label,
         # The supervisor is another process: the positions of the engine's
         # tokens travel with the command, so it never searches argv for them.
         'agent': {**agent.spawn_plan(command), 'base_commit': facts['base_commit'],
-                  'branch': facts['branch'], 'continues_run_id': continues},
+                  'branch': facts['branch'], 'continues_run_id': continues,
+                  'ownership_ref': agent_owner_ref(registered['run_id'], registered['owner_shell_id'],
+                                                   registered['registration_key'])},
     })
     _detach_supervisor(jobdir)
     end = time.monotonic() + AGENT_START_WAIT
@@ -948,6 +1013,10 @@ def _launch_agent(args, *, harness, model, effort, base_commit, branch, label,
     if started.get('finished_at') and started.get('spawn_error'):
         die(f"run {job_id} ended before the subagent started: {started['spawn_error']}. "
             f"Its wake states the same; `sc job status {job_id}`")
+    coverage = started.get('native_coverage') or {}
+    if coverage.get('mode') == 'shared':
+        print(f"job: native retention uncovered for {harness} ({coverage['reason']}); "
+              f"session evidence will be available in `sc job result {job_id} --json`.")
     notice = _version_notice(harness)
     if notice:
         print(f'job: {notice}')

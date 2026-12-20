@@ -499,7 +499,7 @@ class ClaudeAdapter(ConversationAdapter):
         )
         # The transcript position is read before the spawn: anything the child
         # appends belongs to this turn and must survive a lost pipe.
-        transcript = self._session_path(session_ref, worktree)
+        transcript = self._session_path(session_ref, worktree, env)
         transcript_offset = (
             transcript.stat().st_size if transcript.is_file() else 0
         )
@@ -1548,7 +1548,7 @@ class ClaudeAdapter(ConversationAdapter):
         path = (
             Path(str(recorded))
             if recorded
-            else self._session_path(turn.session_ref, context.checked_worktree())
+            else self._session_path(turn.session_ref, context.checked_worktree(), merged_env(self.manifest, context))
         )
         offset = turn.metadata.get("transcript_offset")
         return path, offset if isinstance(offset, int) and offset > 0 else 0
@@ -1685,11 +1685,24 @@ class ClaudeAdapter(ConversationAdapter):
         signal_owned_process(process, signal.SIGINT)
         return InterruptResult(True)
 
-    def _session_path(self, session_ref: str, worktree: Path) -> Path:
-        root = (
-            self.config_dir
-            or Path(os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude")).expanduser()
-        )
+    def _session_path(self, session_ref: str, worktree: Path, env: Mapping[str, str] | None = None) -> Path:
+        # Inspect the same effective home the native process received. A
+        # transcript path guessed from the broker's home is unreliable when
+        # the per-launch environment overrides it.
+        env = os.environ if env is None else env
+        home = Path(env.get("HOME") or Path.home())
+        if self.config_dir is not None:
+            root = self.config_dir
+        else:
+            configured = env.get("CLAUDE_CONFIG_DIR") or str(home / ".claude")
+            if configured == "~":
+                root = home
+            elif configured.startswith("~/"):
+                root = home / configured[2:]
+            else:
+                root = Path(configured)
+            if not root.is_absolute():
+                root = worktree / root
         # Claude maps the absolute cwd to a project directory by replacing
         # every non-alphanumeric character independently. In particular,
         # ``/.sc-worktrees`` becomes ``--sc-worktrees``; replacing separators
@@ -1732,7 +1745,7 @@ class ClaudeAdapter(ConversationAdapter):
         stand in for that run's own reply.
         """
         worktree = context.checked_worktree()
-        path = self._session_path(session_ref, worktree)
+        path = self._session_path(session_ref, worktree, merged_env(self.manifest, context))
         if not path.is_file():
             return SessionInspection(session_ref, False, "missing")
         last: Mapping[str, Any] | None = None
@@ -1876,7 +1889,7 @@ class ClaudeAdapter(ConversationAdapter):
             # Inputs whose read is already stored: a reply before the entry
             # of any of them answers none, and one missing or split leaves
             # the turn unproven. Only a reply after the last one counts.
-            path = self._session_path(turn.session_ref, context.checked_worktree())
+            path = self._session_path(turn.session_ref, context.checked_worktree(), merged_env(self.manifest, context))
             since, found = self._past_inputs(path, since, durable)
         inspection = self._inspect_since(turn.session_ref, context, since)
         transcript_terminal = inspection.metadata.get("terminal")

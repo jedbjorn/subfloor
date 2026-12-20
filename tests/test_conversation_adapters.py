@@ -791,6 +791,7 @@ class FakeCodexRpc:
         self.turn_number = 0
         self.read_status = "completed"
         self.resume_ref_override: str | None = None
+        self.transcript_path: str | None = None
         self.closed = False
 
     def request(self, method: str, params: Mapping[str, Any]) -> Any:
@@ -800,6 +801,7 @@ class FakeCodexRpc:
                 "thread": {
                     "id": self.session_ref,
                     "cwd": params["cwd"],
+                    "path": self.transcript_path,
                 }
             }
         if method == "thread/resume":
@@ -807,6 +809,7 @@ class FakeCodexRpc:
                 "thread": {
                     "id": self.resume_ref_override or params["threadId"],
                     "cwd": params["cwd"],
+                    "path": self.transcript_path,
                 }
             }
         if method == "turn/start":
@@ -1207,6 +1210,27 @@ class ConversationAdapterTest(unittest.TestCase):
             / "-home-j3d1-Repos-dos-app--sc-worktrees-pln1"
             / "b6321ad5-9363-4529-980d-93a959000968.jsonl",
         )
+
+    def test_claude_transcript_uses_effective_launch_home(self) -> None:
+        runner = FakeClaudeRunner()
+        adapter = ClaudeAdapter(runner=runner)
+        context = ConversationContext(
+            worktree=self.root,
+            env={"HOME": str(self.root / "native-home"), "CLAUDE_CONFIG_DIR": "~/overridden"},
+        )
+        turn = adapter.start(context, "hello")
+        path = Path(turn.metadata["transcript_path"])
+        self.assertEqual(path.parents[2], self.root / "native-home" / "overridden")
+        self.assertEqual(path.name, f"{turn.session_ref}.jsonl")
+
+    def test_codex_transcript_path_is_reported_by_exact_thread(self) -> None:
+        adapter, rpc = self.build("codex")
+        rpc.transcript_path = str(self.root / "native-home" / "rollout.jsonl")
+        turn = adapter.start(self.context, "hello")
+        self.assertEqual(turn.metadata["transcript_path"], rpc.transcript_path)
+        rpc.transcript_path = "ambiguous-relative-path"
+        resumed = adapter.resume(turn.session_ref, self.context, "again")
+        self.assertIsNone(resumed.metadata["transcript_path"])
 
     def test_claude_success_result_prose_cannot_assert_interruption(self) -> None:
         adapter, _runner = self.build("claude")
@@ -3304,6 +3328,8 @@ class ConversationAdapterTest(unittest.TestCase):
         self.assertRegex(first.run_ref, r"^kimi-\d+-\d+$")
         self.assertIsNone(first.opaque.poll())
         wire = Path(first.metadata["wire_path"])
+        self.assertEqual(first.metadata["transcript_path"], str(wire))
+        self.assertEqual(first.metadata["transcript_offset"], first.metadata["prompt_offset"])
         with wire.open("rb") as stream:
             stream.seek(first.metadata["prompt_offset"])
             prompt = json.loads(stream.readline())
