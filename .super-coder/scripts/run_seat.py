@@ -42,7 +42,14 @@ FnB reads your replies in the web UI, and each turn ends when you stop.
 - **Watching.** The engine's wakes are your watcher. PR events for PRs you
   opened arrive on their own; for any other PR use one `sc job watch pr`.
   Never loop on `gh` in your turn.
-- **Orchestration.** Delegate through `sc job agent`."""
+- **Orchestration.** Delegate through `sc job agent`.
+- **Files for the FnB.** Write a report, screenshot, video or PDF to a file
+  inside your own worktree, not `/tmp` and not a temporary agent checkout
+  (copy it over first). Check it exists (`test -f`), then link it with a label
+  and its absolute path, spaces as `%20`:
+  `[Open report](/abs/worktree/shared/Release%20review.html)`. Pages, images,
+  video and PDF open in a new tab with scripts blocked; code and Markdown open
+  in the source viewer, and `path:line[:column]` selects the line."""
 
 CLI_SEAT = """## SEAT — CLI
 

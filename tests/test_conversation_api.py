@@ -1729,7 +1729,24 @@ class ConversationResourceTest(ConversationApiCase):
         first = self.create(title="API")
         second = self.create(title="API")
         self.assertEqual(first, second)
-        self.assertNotIn("worktree", first)
+        # The worktree is the chat's root, not a native identity: the
+        # transcript resolves relative file links against it (flag #903).
+        with closing(self.connect()) as con:
+            stored = con.execute(
+                "SELECT worktree FROM conversations WHERE conversation_id=?",
+                (first["conversation_id"],),
+            ).fetchone()[0]
+        self.assertEqual(first["worktree"], stored)
+        status, _, detail = self.request(
+            "GET", f"/api/conversations/{first['conversation_id']}")
+        self.assertEqual(status, 200, detail)
+        self.assertEqual(detail["worktree"], stored)
+        status, _, page = self.request("GET", "/api/conversations?limit=5")
+        self.assertEqual(status, 200, page)
+        self.assertEqual(
+            [item["worktree"] for item in page["items"]
+             if item["conversation_id"] == first["conversation_id"]],
+            [stored])
         self.assertNotIn("harness_session_ref", json.dumps(first))
         self.assertNotIn("mode", first)
         self.assertEqual(first["route"]["harness"], "codex")

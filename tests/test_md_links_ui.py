@@ -155,3 +155,123 @@ def test_the_client_suffix_list_matches_the_server_allowlist():
         assert js.search("/x/y" + suffix), suffix
     for suffix in (".py", ".md", ".json", ".txt", ".js", ".css", ".key"):
         assert not js.search("/x/y" + suffix), suffix
+
+
+def test_a_path_destination_with_unescaped_spaces_is_one_link():
+    """CommonMark ends a destination at a space, so `[Open](/a b.html)` used to
+    render as literal brackets. A disk-path destination is now taken whole;
+    web URLs, titles and code are not touched."""
+    got = run_js(r"""
+console.log(JSON.stringify([
+  "[Open](/repo/out/Release review.html)",
+  "[Open](/repo/out/Release%20review.html)",
+  "[Rel](shared/Weekly and the Team Review/Weekly and the Team Review.html)",
+  "[Dot](./shared/a b.png) after",
+  "[File](file:///repo/a b.pdf)",
+  "[Cite](/repo/my dir/app.py:12:3)",
+  "[Web](https://example.com/a b)",
+  "[T](/repo/a.html \"Title\")",
+  "[Angle](</repo/a b.html>)",
+  "`[Code](/repo/a b.html)`",
+  "```\n[Fence](/repo/a b.html)\n```",
+  "[Words](not a path)",
+  "![Shot](/repo/a b.png)",
+].map((s) => marked.parse(s))));
+""")
+    assert 'href="/repo/out/Release%20review.html">Open</a>' in got[0]
+    assert 'href="/repo/out/Release%20review.html">Open</a>' in got[1]
+    assert ('href="shared/Weekly%20and%20the%20Team%20Review/'
+            'Weekly%20and%20the%20Team%20Review.html">Rel</a>') in got[2]
+    assert 'href="./shared/a%20b.png">Dot</a> after' in got[3]
+    assert 'href="file:///repo/a%20b.pdf">File</a>' in got[4]
+    assert 'href="/repo/my%20dir/app.py:12:3">Cite</a>' in got[5]
+    assert "[Web](" in got[6]                      # marked's own handling
+    assert 'href="/repo/a.html" title="Title"' in got[7]
+    assert 'href="/repo/a%20b.html">Angle</a>' in got[8]
+    assert "<code>[Code](/repo/a b.html)</code>" in got[9]
+    assert "<a" not in got[10]
+    assert "<a" not in got[11]
+    # A spaced image embed is not turned into an image (that would fetch the
+    # file unasked) nor half into a link.
+    assert got[12] == "<p>![Shot](/repo/a b.png)</p>\n"
+
+
+def test_chat_path_hrefs_for_each_place_a_path_is_written():
+    """`chatPathHref(raw, worktree, kind)`: served pages and media go to the
+    file route, code and citations stay for the source viewer, relative paths
+    resolve against the chat's worktree, and everything ambiguous is null."""
+    cases = [
+        # absolute, in prose
+        ("/repo/shared/report.html", "text", "/api/local-file/repo/shared/report.html"),
+        ("file:///repo/shared/report.html", "text", "/api/local-file/repo/shared/report.html"),
+        ("file://localhost/repo/a.png", "text", "/api/local-file/repo/a.png"),
+        ("/repo/a%20b.html", "text", "/api/local-file/repo/a%20b.html"),
+        ("/repo/Team Review/Team Review.html", "text",
+         "/api/local-file/repo/Team%20Review/Team%20Review.html"),
+        ("/repo/app.py:42", "text", "/repo/app.py:42"),
+        ("/repo/app.py:42:7", "text", "/repo/app.py:42:7"),
+        ("/repo/docs/guide.md", "text", "/repo/docs/guide.md"),
+        ("/repo/report.html:12", "text", "/repo/report.html:12"),
+        # relative, against the worktree
+        ("shared/report.html", "text", "/api/local-file/wt/shared/report.html"),
+        ("./shared/report.html", "text", "/api/local-file/wt/shared/report.html"),
+        ("shared/report.html", "code", "/api/local-file/wt/shared/report.html"),
+        ("./src/app.py:3", "code", "/wt/src/app.py:3"),
+        ("docs/guide.md", "link", "/wt/docs/guide.md"),
+        ("report.html", "link", "/api/local-file/wt/report.html"),
+        ("shared/a b.html", "link", "/api/local-file/wt/shared/a%20b.html"),
+        # refused
+        ("/usr/bin", "text", None),
+        ("/2.png", "text", None),
+        ("//cdn.example/x.png", "text", None),
+        ("/api/local-file/repo/a.html", "text", None),
+        ("/vendor/x.svg", "text", None),
+        ("/repo/../etc/a.html", "text", None),
+        ("../secret/a.html", "link", None),
+        ("./../a.html", "link", None),
+        ("javascript:alert(1)", "link", None),
+        ("data:text/html,x.html", "link", None),
+        ("https://example.com/a.html", "text", None),
+        ("example.com/shared/a.html", "text", None),
+        ("shared/notes.py", "text", None),
+        ("shared/notes.py", "code", None),
+        ("report.html", "text", None),
+        ("report.html", "code", None),
+        ("shared/a b.html", "text", None),
+        ("/repo/app notes.py", "text", None),
+        ("/repo/a.html --flag", "code", None),
+        ("/repo/a.html /repo/b.html", "code", None),
+        ("cat /repo/a.html | wc", "code", None),
+        ("/repo/a\n.html", "text", None),
+    ]
+    raws = json.dumps([[raw, kind] for raw, kind, _ in cases])
+    got = run_js(f"console.log(JSON.stringify({raws}.map(([raw, kind]) => "
+                 "chatPathHref(raw, '/wt', kind))));")
+    assert got == [want for _, _, want in cases]
+    # No worktree in the projection: relative paths are not guessed.
+    got = run_js("console.log(JSON.stringify([chatPathHref('shared/report.html', '', 'link'),"
+                 " chatPathHref('/repo/a.html', '', 'text')]));")
+    assert got == [None, "/api/local-file/repo/a.html"]
+
+
+def test_bare_paths_stop_at_punctuation_and_prose():
+    got = run_js(r"""
+const at = (text) => {
+  const start = text.search(/(?:file:\/\/|\.?\/|\w+\/)/);
+  const found = chatBarePathAt(text, start, "/wt");
+  return found && text.slice(start, start + found.length);
+};
+console.log(JSON.stringify([
+  "/repo/a.html.", "/repo/a.html,", "/repo/a.html)", "/repo/shot (1).png",
+  "/repo/a.html\"", "/repo/app.py:42.", "/repo/a.html and b.html",
+  "/repo/Team Review/Team Review.html is ready",
+  "/repo/Team Review/Team Review.html.",
+  "/repo/a b /repo/c.html", "and/or 24/7 x.html", "/repo/notes",
+].map(at)));
+""")
+    # A download-style `shot (1).png` is one file; its `)` is balanced.
+    assert got == ["/repo/a.html", "/repo/a.html", "/repo/a.html", "/repo/shot (1).png",
+                   "/repo/a.html", "/repo/app.py:42", "/repo/a.html",
+                   "/repo/Team Review/Team Review.html",
+                   "/repo/Team Review/Team Review.html",
+                   None, None, None]

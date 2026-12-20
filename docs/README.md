@@ -687,9 +687,25 @@ alone. Long histories page: **Load earlier messages** walks backwards, a `↓`
 button jumps to the latest, and when the window is trimmed the view says so
 rather than pretending the history is gone — nothing durable is deleted. A
 failed prompt gets a **Retry** that refills the composer with the original
-text. Absolute file paths in output become links: clicking one opens the file
-read-only, with the cited line selected and centred, or rendered as Markdown for
-`.md` files.
+text.
+
+**File links.** File paths in a chat become links, whether the shell wrote a
+labelled link, a bare absolute path, an `inline code` path or a `file:///` URL.
+Paths may contain spaces or `%20`, and may sit next to punctuation. A relative
+path such as `shared/report.html` or `./shared/report.html` resolves against
+the chat's own worktree. HTML pages, images, video and PDF open in a new tab
+through the signed-in `/api/local-file/` route. They must be inside the
+directory Subfloor runs from, and their scripts are blocked. Code and Markdown
+open read-only in the source viewer. A `path:line[:column]` citation selects
+and centres that line. Paths inside fenced code, code snippets, existing links
+and ordinary prose such as `and/or` stay text. Nothing is fetched until you
+click. This applies to live replies, streamed updates, reloaded chats and older
+messages.
+
+To hand a result to you, a shell writes it to a file inside its own worktree
+and checks that the file exists. It then replies with a labelled Markdown link,
+such as `[Open report]`, whose destination is the file's absolute path with
+spaces written as `%20`: `/work/project/shared/Release%20review.html`.
 
 **Diff** is a read-only projection of the same conversation's live worktree,
 branch, or pull request. Switching to Diff does not stop the run or open a

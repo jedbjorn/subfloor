@@ -603,11 +603,16 @@ def _conversation_projection(row) -> dict:
         native_option_id = binding.get("native_option_id")
     # The compact button's state needs columns only the single-chat read
     # carries; a list row has none and its chats show no button.
+    columns = row.keys()
     detail = (
         {"compaction": _compaction_controls(row)}
-        if "pending_compaction_message_id" in row.keys()
+        if "pending_compaction_message_id" in columns
         else {}
     )
+    # The chat's own root: the transcript resolves a shell's relative file
+    # links (`shared/report.html`) against it, never against the page URL.
+    if "worktree" in columns:
+        detail["worktree"] = row["worktree"]
     return {
         "conversation_id": row["conversation_id"],
         "shell": {
@@ -1813,7 +1818,7 @@ def _list_conversations(con, operator: dict, query):
     rows = con.execute(
         "SELECT c.conversation_id,c.shell_id,c.owner_user_id,c.harness,"
         "c.provider,c.model,c.effort,c.route_contract_version,c.route_binding,"
-        "c.state,c.title,c.starred,"
+        "c.worktree,c.state,c.title,c.starred,"
         "c.conversation_scope,c.created_at,"
         "c.last_activity_at,c.closed_at,c.version,s.display_name,s.shortname,"
         "CASE WHEN c.state!='closed' THEN ("

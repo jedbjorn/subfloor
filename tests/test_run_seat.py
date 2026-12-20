@@ -48,6 +48,12 @@ def test_explicit_launch_seat_overrides_inherited_seat(flavor, headless, expecte
         assert "Do not schedule in-session timers" in block
         assert 'sc mem title "' in block and "35 chars max" in block
         assert "your own bounded monitors" not in block
+        # The report handoff (flag #903): a persistent in-worktree file,
+        # checked, linked with a label and an encoded absolute path.
+        assert "inside your own worktree, not `/tmp`" in block
+        assert "`test -f`" in block
+        assert "[Open report](/abs/worktree/shared/Release%20review.html)" in block
+        assert "Files for the FnB" not in run_seat.CLI_SEAT
 
 
 @pytest.mark.parametrize("receipt,expected", [
