@@ -55,9 +55,17 @@ serves those installer layers from cache indefinitely. Hence the epoch.
 
 `SC_HARNESS_EPOCH` is the **cache key on the image's harness layers**. It is
 referenced in the harness installation layers, so changing it re-runs the
-vendor installers (which resolve "latest" themselves — the epoch is an expiry,
-never a version pin). It sits below the node/playwright/pip layers, so rolling
+vendor installers. It sits below the node/playwright/pip layers, so rolling
 it costs the harness downloads and nothing else.
+
+OpenCode is pinned to **1.19.5** for managed installs and refreshes. The v2
+server returns HTML on the v1 discovery routes and its CLI changed how model
+variants are passed. If `./sc harness-status` shows OpenCode 2.x after updating
+Subfloor, rebuild the sandbox with `./sc restart`. On a host runtime,
+`./sc update-harnesses` runs all installers and replaces the user-level
+OpenCode binary. An ordinary engine update leaves existing host CLIs alone.
+Check `./sc harness-status` again, then run `./sc models refresh` and
+`./sc models list opencode` to verify fresh routes.
 
 | | |
 |---|---|
@@ -81,9 +89,8 @@ it costs the harness downloads and nothing else.
 
 ## Routine cadence
 
-Nothing to remember. A normal restart is the convergence boundary: it asks each
-official installer for current, finishes the image build, and only then tears
-down the running sandbox.
+On a normal restart Subfloor runs the official installers and finishes the
+image build before it tears down the running sandbox.
 
 ```
 subfloor update             # update the engine floor

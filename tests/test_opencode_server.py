@@ -115,6 +115,7 @@ class OpenCodeServerTest(unittest.TestCase):
         env = spawn.call_args.kwargs["env"]
         self.assertEqual(env["OPENCODE_SERVER_PASSWORD"], "server-secret")
         self.assertEqual(env["OPENCODE_DISABLE_CLAUDE_CODE"], "1")
+        self.assertEqual(env["OPENCODE_DISABLE_AUTOUPDATE"], "1")
         self.assertTrue(spawn.call_args.kwargs["start_new_session"])
 
         opencode.stop_server()
@@ -331,6 +332,30 @@ class OpenCodeServerTest(unittest.TestCase):
         self.assertEqual(got[0]["native_variant_ids"], {})
         self.assertNotEqual(got[0]["id"], "openai/gpt-retired")
         self.assertNotEqual(got[0]["provider"], "not-connected")
+
+    def test_large_public_catalogue_only_projects_connected_providers(self):
+        state = {
+            "connected": ["local"],
+            "all": [
+                {"id": f"public-{i}", "models": {"other": {}}} for i in range(330)
+            ] + [{"id": "local", "models": {"live": {}}}],
+        }
+        self.assertEqual([m["id"] for m in opencode.connected_models(state)], ["local/live"])
+
+    def test_provider_limits_apply_independently(self):
+        for field, limit in (
+            ("connected", opencode.MAX_CONNECTED_PROVIDERS),
+            ("all", opencode.MAX_CATALOG_PROVIDERS),
+        ):
+            state = {"connected": [], "all": []}
+            state[field] = [
+                f"provider-{i}" if field == "connected" else {"id": str(i)}
+                for i in range(limit + 1)
+            ]
+            with self.subTest(field=field), self.assertRaisesRegex(
+                opencode.AdapterError, "too many providers"
+            ):
+                opencode.connected_models(state)
 
     def test_connected_models_preserves_exact_native_variants_in_source_order(self):
         got = opencode.connected_models({

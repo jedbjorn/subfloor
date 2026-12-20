@@ -93,6 +93,8 @@ def server_environment(source: Mapping[str, str] | None = None) -> dict[str, str
     }
 
 
+# /provider includes the entire public catalogue, even before sign-in.
+MAX_CATALOG_PROVIDERS = 2_048
 MAX_CONNECTED_PROVIDERS = 256
 MAX_CONNECTED_MODELS = 2_000
 MAX_NATIVE_OPTIONS = 256
@@ -669,6 +671,7 @@ def ensure_server(*, timeout: float = 10.0) -> tuple[str, str | None]:
         env["OPENCODE_SERVER_PASSWORD"] = password
         env.setdefault("OPENCODE_SERVER_USERNAME", "opencode")
         env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+        env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
         SERVER_LOG.parent.mkdir(parents=True, exist_ok=True)
         _SERVER_LOG_HANDLE = SERVER_LOG.open("a")
         try:
@@ -810,7 +813,7 @@ def connected_models(state: Mapping[str, Any] | None = None) -> list[dict[str, A
         raise _native_projection_error("connected and all must be arrays")
     if (
         len(connected_rows) > MAX_CONNECTED_PROVIDERS
-        or len(provider_rows) > MAX_CONNECTED_PROVIDERS
+        or len(provider_rows) > MAX_CATALOG_PROVIDERS
     ):
         raise _native_projection_error("too many providers")
     connected_list = [
