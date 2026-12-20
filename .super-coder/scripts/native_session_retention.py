@@ -57,6 +57,10 @@ _HEADER_BYTES = 1024 * 1024
 _PLATFORM = sys.platform
 _MAX_DEPTH = 32
 _RETRY_SECONDS = 3600
+_MAX_RETRY_SECONDS = 86400
+_INDEX_LOCK_SECONDS = 1.0
+_INDEX_LOCK_RETRY_SECONDS = 0.02
+_INDEX_VERSION = 3
 _LEDGER_QUERY_SECONDS = 0.25
 
 
@@ -305,24 +309,15 @@ def _walk(fd: int, mount: str, budget: list[int], depth: int, *, remove: bool) -
                 raise StoreRefusal("link_or_special_entry")
 
 
-def _native_path(
-    lease: Lease | ArtifactDirectory, harness: str, ref: str, path: Path
-) -> str:
-    """Verify the primary native artifact's layout inside an opened directory.
-
-    The producer supplies the path from the launch, not from a cwd search.
-    The family can subsequently move between native archives or add children
-    because the entire dedicated store has the same lifetime and lease.
-    """
-    try:
-        rel = path.relative_to(lease.path)
-    except ValueError:
-        raise StoreRefusal("native_path_outside_store") from None
+def _native_layout(harness: str, ref: str, rel: Path) -> None:
+    """Check the recorded relative layout without requiring an extant file."""
     parts = rel.parts
     if (
         not parts
+        or rel.is_absolute()
         or ".." in parts
         or not isinstance(ref, str)
+        or len(ref) > 512
         or not re.fullmatch(r"[A-Za-z0-9_-]+", ref)
     ):
         raise StoreRefusal("invalid_native_path")
@@ -356,6 +351,23 @@ def _native_path(
         valid = parts == ("opencode", "opencode.db")
     if not valid:
         raise StoreRefusal("unknown_native_layout")
+
+
+def _native_path(
+    lease: Lease | ArtifactDirectory, harness: str, ref: str, path: Path
+) -> str:
+    """Verify the observed primary native artifact is inside the minted home.
+
+    The producer supplies the path from the launch, not from a cwd search.
+    The family can subsequently move between native archives or add children
+    because the entire dedicated store has the same lifetime and lease.
+    """
+    try:
+        rel = path.relative_to(lease.path)
+    except ValueError:
+        raise StoreRefusal("native_path_outside_store") from None
+    _native_layout(harness, ref, rel)
+    parts = rel.parts
     # Descend from the leased inode, not a second resolution of its pathname.
     parent = os.dup(lease.fd)
     mount = _mount(lease.fd)
@@ -602,13 +614,18 @@ CREATE TABLE IF NOT EXISTS stores (
     recovered INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'owned' CHECK(status IN ('owned','retiring','removed')),
     retry_at REAL NOT NULL DEFAULT 0,
-    deferral TEXT
+    deferral TEXT,
+    deferral_attempts INTEGER NOT NULL DEFAULT 0,
+    orphaned INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS stores_due ON stores(retry_at,created_at)
     WHERE status<>'removed';
 CREATE INDEX IF NOT EXISTS stores_age ON stores(created_at) WHERE status<>'removed';
 CREATE INDEX IF NOT EXISTS stores_reference ON stores(harness,session_ref);
-PRAGMA user_version=2;
+CREATE INDEX IF NOT EXISTS stores_instance ON stores(instance_id);
+CREATE INDEX IF NOT EXISTS stores_owner_due ON stores(instance_id,(deferral IS NOT NULL),retry_at,created_at)
+    WHERE status<>'removed';
+PRAGMA user_version=3;
 """
 
 
@@ -738,7 +755,7 @@ def _initialize_index(root: int, name: str, empty: os.stat_result | None) -> Non
             # Include BEGIN/COMMIT explicitly so schema and version are one
             # transaction, even if a statement or the process fails halfway.
             con.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + "\nCOMMIT;")
-            if _index_version(con) != 2:
+            if _index_version(con) != _INDEX_VERSION:
                 raise StoreRefusal("unknown_index_version")
         current = _index_info(root, stage)
         if (
@@ -781,9 +798,9 @@ def _initialize_index(root: int, name: str, empty: os.stat_result | None) -> Non
 
 
 def _index_version(con) -> int:
-    """Recognize the two shipped schema versions before any upgrade/write."""
+    """Recognize the shipped schema versions before any upgrade/write."""
     version = con.execute("PRAGMA user_version").fetchone()[0]
-    if version not in {1, 2}:
+    if version not in {1, 2, _INDEX_VERSION}:
         raise StoreRefusal("unknown_index_version")
 
     def normalized(sql):
@@ -804,12 +821,28 @@ def _index_version(con) -> int:
         if definition.startswith("CREATETABLEstores(")
     )
     common = definitions - {table}
-    legacy = table.replace("recoveredINTEGERNOTNULLDEFAULT0,", "")
-    expected = (
-        [common | {legacy}]
-        if version == 1
-        else [definitions, common | {legacy[:-1] + ",recoveredINTEGERNOTNULLDEFAULT0)"}]
+    old_indexes = {
+        definition
+        for definition in common
+        if not definition.startswith(
+            ("CREATEINDEXstores_instance", "CREATEINDEXstores_owner_due")
+        )
+    }
+    v2 = table.replace(
+        ",deferral_attemptsINTEGERNOTNULLDEFAULT0,orphanedINTEGERNOTNULLDEFAULT0", ""
     )
+    v1 = v2.replace("recoveredINTEGERNOTNULLDEFAULT0,", "")
+    migrated_v2 = v1[:-1] + ",recoveredINTEGERNOTNULLDEFAULT0)"
+    migrated_v3 = (
+        migrated_v2[:-1]
+        + ",deferral_attemptsINTEGERNOTNULLDEFAULT0,orphanedINTEGERNOTNULLDEFAULT0)"
+    )
+    if version == 1:
+        expected = [old_indexes | {v1}]
+    elif version == 2:
+        expected = [old_indexes | {v2}, old_indexes | {migrated_v2}]
+    else:
+        expected = [definitions, common | {migrated_v3}]
     actual = {
         normalized(sql)
         for (sql,) in con.execute(
@@ -820,6 +853,128 @@ def _index_version(con) -> int:
     if actual not in expected:
         raise StoreRefusal("unknown_index_schema")
     return version
+
+
+def _index_lock(root: int) -> None:
+    """Wait a bounded time for initialization/short allocations to leave."""
+    deadline = time.monotonic() + _INDEX_LOCK_SECONDS
+    while True:
+        try:
+            fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise StoreRefusal("index_lock_busy") from None
+            time.sleep(min(remaining, _INDEX_LOCK_RETRY_SECONDS))
+
+
+def _foreign_instance(con, instance_id: str, version: int) -> bool:
+    # The v3 full index covers historical tombstones too. Two range probes
+    # avoid SQLite's full scan for <> even if every row belongs to this floor.
+    if version < 3:
+        return (
+            con.execute(
+                "SELECT 1 FROM stores WHERE instance_id<>? LIMIT 1", (instance_id,)
+            ).fetchone()
+            is not None
+        )
+    return any(
+        con.execute(query, (instance_id,)).fetchone() is not None
+        for query in (
+            "SELECT 1 FROM stores INDEXED BY stores_instance WHERE instance_id<? LIMIT 1",
+            "SELECT 1 FROM stores INDEXED BY stores_instance WHERE instance_id>? LIMIT 1",
+        )
+    )
+
+
+def _upgrade_index(con, version: int) -> None:
+    with db_driver.write_transaction(con, "native.index.upgrade", max_wait_seconds=1):
+        if version == 1:
+            con.execute(
+                "ALTER TABLE stores ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0"
+            )
+        con.execute(
+            "ALTER TABLE stores ADD COLUMN deferral_attempts INTEGER NOT NULL DEFAULT 0"
+        )
+        con.execute("ALTER TABLE stores ADD COLUMN orphaned INTEGER NOT NULL DEFAULT 0")
+        con.execute("CREATE INDEX stores_instance ON stores(instance_id)")
+        con.execute(
+            "CREATE INDEX stores_owner_due ON stores(instance_id,(deferral IS NOT NULL),retry_at,created_at) WHERE status<>'removed'"
+        )
+        con.execute("PRAGMA user_version=3")
+
+
+_DUE_LANE = "SELECT * FROM stores INDEXED BY stores_owner_due WHERE status<>'removed' AND instance_id=? AND (deferral IS NOT NULL)=? AND retry_at<=? AND created_at<=? ORDER BY retry_at,created_at LIMIT ?"
+
+
+def _due_batch(index, instance_id: str, now: float, boundary: float, limit: int):
+    fresh, retry = (
+        index.execute(_DUE_LANE, (instance_id, lane, now, boundary, limit)).fetchall()
+        for lane in (0, 1)
+    )
+    if not fresh or not retry:
+        return fresh or retry
+    if limit == 1:
+        return fresh if fresh[0]["retry_at"] <= retry[0]["retry_at"] else retry
+    # Keep one slot for retries when both lanes have work; never let a
+    # recurring deferral backlog consume every fresh/progress slot.
+    selected = fresh[: limit - 1]
+    return selected + retry[: limit - len(selected)]
+
+
+def _retry_delay(reason: str, row) -> tuple[int, int]:
+    if reason in {
+        "live_lease",
+        "live_agent_run",
+        "live_conversation_run",
+        "store_io_or_database_busy",
+        "ledger_query_budget",
+    }:
+        return 1, _RETRY_SECONDS
+    attempts = min(row["deferral_attempts"] + 1, 6) if row["deferral"] == reason else 1
+    return attempts, min(_RETRY_SECONDS * 2 ** (attempts - 1), _MAX_RETRY_SECONDS)
+
+
+def _positive_binding(row, now) -> bool:
+    """An orphan must have a prior successful explicit native binding."""
+    if (
+        row["launched"] != 1
+        or dict(row).get("recovered", 0)
+        or not row["session_ref"]
+        or not row["native_path"]
+    ):
+        return False
+    try:
+        _native_layout(row["harness"], row["session_ref"], Path(row["native_path"]))
+        allocated = row["allocated_at"]
+        created = row["created_at"]
+        return (
+            math.isfinite(allocated)
+            and allocated > 0
+            and math.isfinite(created)
+            and math.floor(allocated) <= created <= policy.cutoff(now).timestamp()
+        )
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _unverified_chat_reference(engine, owner, ref) -> bool:
+    # The usual joins cannot name an identity if a restored/corrupt engine
+    # has dangling children. Inspect raw references as well, including the
+    # owner ID independently of the session ID and harness.
+    return (
+        engine.execute(
+            "SELECT 1 FROM conversation_runs r LEFT JOIN conversations c USING(conversation_id) "
+            "WHERE c.conversation_id IS NULL AND (r.conversation_id=? OR r.harness_session_before=? OR r.harness_session_after=?) "
+            "UNION ALL SELECT 1 FROM conversation_retired_sessions t LEFT JOIN conversations c USING(conversation_id) "
+            "WHERE c.conversation_id IS NULL AND (t.conversation_id=? OR t.session_ref=?) "
+            "UNION ALL SELECT 1 FROM active_shell_chats a LEFT JOIN conversations c ON c.conversation_id=a.chat_id "
+            "WHERE c.conversation_id IS NULL AND a.chat_id=? LIMIT 1",
+            (owner, ref, ref, owner, ref, owner),
+        ).fetchone()
+        is not None
+    )
 
 
 class NativeStores:
@@ -874,18 +1029,24 @@ class NativeStores:
                     # migration across processes, and the short allocation
                     # write. Ordinary readers/leases release before yielding
                     # so a launch holding a lease can bind recursively.
-                    fcntl.flock(root, fcntl.LOCK_EX)
+                    _index_lock(root)
                     locked = True
                     try:
                         info = _index_info(root, self.index.name)
-                        sidecars = [
+                        for suffix in _SQLITE_SIDECARS:
                             _index_info(root, self.index.name + suffix)
-                            for suffix in _SQLITE_SIDECARS
-                        ]
-                        if info is None and not create:
-                            if any(sidecars):
-                                raise StoreRefusal("unproven_index_initialization")
-                            raise FileNotFoundError(self.index.name)
+                        if info is None:
+                            # An absent DB with allocated directories or
+                            # other provenance is an incident, not an empty
+                            # installation. Check without inventing ownership.
+                            try:
+                                _initialization_namespace(root, self.index.name, None)
+                            except StoreRefusal:
+                                raise StoreRefusal(
+                                    "missing_index_with_stores"
+                                ) from None
+                            if not create:
+                                raise FileNotFoundError(self.index.name)
                         if not read_only and (info is None or info.st_size == 0):
                             _initialize_index(root, self.index.name, info)
                         con = stack.enter_context(
@@ -893,25 +1054,14 @@ class NativeStores:
                         )
                         con.row_factory = sqlite3.Row
                         version = _index_version(con)
-                        # Never append fresh provenance to an index copied
-                        # from another instance or upgrade its schema.
-                        if (create or (version == 1 and not read_only)) and con.execute(
-                            "SELECT 1 FROM stores WHERE instance_id<>? LIMIT 1",
-                            (self.state.instance_id,),
-                        ).fetchone():
+                        # A one-time old-schema scan is allowed during upgrade;
+                        # established indexes use two covering range probes.
+                        if (
+                            create or (version < _INDEX_VERSION and not read_only)
+                        ) and _foreign_instance(con, self.state.instance_id, version):
                             raise StoreRefusal("foreign_index")
-                        if version == 1 and not read_only:
-                            with db_driver.write_transaction(
-                                con, "native.index.upgrade", max_wait_seconds=1
-                            ):
-                                if (
-                                    con.execute("PRAGMA user_version").fetchone()[0]
-                                    == 1
-                                ):
-                                    con.execute(
-                                        "ALTER TABLE stores ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0"
-                                    )
-                                    con.execute("PRAGMA user_version=2")
+                        if version < _INDEX_VERSION and not read_only:
+                            _upgrade_index(con, version)
                         if not create:
                             fcntl.flock(root, fcntl.LOCK_UN)
                             locked = False
@@ -1259,6 +1409,11 @@ class NativeStores:
             row[k] for k in ("harness", "session_ref", "owner_ref", "surface")
         )
         recovered = dict(row).get("recovered", 0)
+        orphaned = dict(row).get("orphaned", 0)
+        if orphaned and (
+            row["status"] != "retiring" or surface not in {"conversation", "agent"}
+        ):
+            return "invalid_orphan_provenance"
         if (not ref or not row["native_path"]) and not recovered:
             return "missing_native_reference"
         # A conflicting reference is ambiguous even if its owner is currently
@@ -1288,20 +1443,50 @@ class NativeStores:
             # been reported, and every descendant of the original run.
             try:
                 root_id = int(owner)
+                if not 0 < root_id <= 2**63 - 1 or str(root_id) != owner:
+                    return "invalid_agent_owner"
             except ValueError:
                 return "invalid_agent_owner"
             chain = "WITH RECURSIVE family(id) AS (SELECT ? UNION SELECT a.run_id FROM run_agents a JOIN family f ON a.continues_run_id=f.id) "
             root = engine.execute(
-                "SELECT harness,session_ref,continues_run_id FROM run_agents WHERE run_id=?",
+                "SELECT a.harness,a.session_ref,a.continues_run_id,r.kind,r.created_at "
+                "FROM run_agents a LEFT JOIN runs r USING(run_id) WHERE a.run_id=?",
                 (root_id,),
             ).fetchone()
+            if root is None:
+                if agents:
+                    return "conflicting_agent_reference"
+                if (
+                    engine.execute(
+                        "SELECT 1 FROM runs WHERE run_id=?", (root_id,)
+                    ).fetchone()
+                    or engine.execute(
+                        "SELECT 1 FROM run_agents WHERE continues_run_id=? LIMIT 1",
+                        (root_id,),
+                    ).fetchone()
+                ):
+                    return "missing_agent_provenance"
+                if _unverified_chat_reference(engine, None, ref):
+                    return "unverified_conversation_reference"
+                return (
+                    "orphan_ready"
+                    if _positive_binding(row, now)
+                    else "missing_agent_provenance"
+                )
+            if orphaned:
+                return "reused_agent_owner"
             if (
-                root is None
+                root[3] != "agent"
                 or root[0] != harness
                 or root[2] is not None
                 or (root[1] != ref and not (recovered and root[1] is None))
             ):
                 return "missing_agent_provenance"
+            if engine.execute(
+                "SELECT COALESCE(julianday(?)>julianday(?, 'unixepoch'),1)",
+                (root[4], row["allocated_at"]),
+            ).fetchone()[0]:
+                return "reused_agent_owner"
             if engine.execute(
                 chain
                 + "SELECT 1 FROM run_agents a WHERE a.harness=? AND a.session_ref=? AND a.run_id NOT IN family LIMIT 1",
@@ -1321,6 +1506,13 @@ class NativeStores:
             ).fetchone():
                 return "live_agent_run"
         if surface == "conversation":
+            if (
+                orphaned
+                and engine.execute(
+                    "SELECT 1 FROM conversations WHERE conversation_id=?", (owner,)
+                ).fetchone()
+            ):
+                return "reused_conversation_owner"
             if not chats and recovered:
                 # No reference was reported before the initial launch died.
                 # The minted owner must still exist and be quiescent. A
@@ -1328,18 +1520,41 @@ class NativeStores:
                 chat = engine.execute(
                     "SELECT conversation_id,harness_session_ref,"
                     + policy.quiescent_sql("c.conversation_id")
-                    + " FROM conversations c WHERE conversation_id=? AND harness=?",
+                    + ",c.created_at FROM conversations c WHERE conversation_id=? AND harness=?",
                     (owner, harness),
                 ).fetchone()
                 if chat is None:
                     return "missing_conversation_provenance"
                 if not chat[2]:
                     return "live_conversation_run"
+                if engine.execute(
+                    "SELECT COALESCE(julianday(?)>julianday(?, 'unixepoch'),1)",
+                    (chat[3], row["allocated_at"]),
+                ).fetchone()[0]:
+                    return "reused_conversation_owner"
                 return None
             if not chats:
-                return "missing_conversation_provenance"
+                # A rolled back engine may predate the mint. Absence is
+                # sufficient only together with the independent bound store
+                # and the full reference/liveness fence under its lease.
+                if engine.execute(
+                    "SELECT 1 FROM conversations WHERE conversation_id=?", (owner,)
+                ).fetchone():
+                    return "missing_conversation_provenance"
+                if not re.fullmatch(r"cv_[0-9a-f]{32}", owner) or not _positive_binding(
+                    row, now
+                ):
+                    return "missing_conversation_provenance"
+                if _unverified_chat_reference(engine, owner, ref):
+                    return "unverified_conversation_reference"
+                return "orphan_ready"
             if not chats[0][2]:
                 return "live_conversation_run"
+            if engine.execute(
+                "SELECT COALESCE(julianday(created_at)>julianday(?, 'unixepoch'),1) FROM conversations WHERE conversation_id=?",
+                (row["allocated_at"], owner),
+            ).fetchone()[0]:
+                return "reused_conversation_owner"
             if chats[0][1] == ref:
                 if not dry_run and not policy.retire_native_session_in_transaction(
                     engine, owner, ref, now=now
@@ -1374,7 +1589,7 @@ class NativeStores:
                 _opencode_family(lease, ref)
         if not dry_run:
             index.execute(
-                "UPDATE stores SET recovered=1,session_ref=?,native_path=?,created_at=?,retry_at=? "
+                "UPDATE stores SET recovered=1,session_ref=?,native_path=?,created_at=?,retry_at=?,deferral=NULL,deferral_attempts=0 "
                 "WHERE store_id=? AND recovered=0 AND session_ref IS NULL",
                 (
                     ref,
@@ -1392,6 +1607,14 @@ class NativeStores:
             "created_at": birth,
         }
 
+    def _budgeted_fence(self, engine, row, *, now, dry_run):
+        deadline = time.monotonic() + _LEDGER_QUERY_SECONDS
+        engine.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        try:
+            return self._fence(engine, row, now=now, dry_run=dry_run)
+        finally:
+            engine.set_progress_handler(None, 0)
+
     def _process(self, engine, index, row, *, now, dry_run: bool) -> str:
         row = self._row(index, row["store_id"])
         if row["status"] == "removed":
@@ -1408,6 +1631,13 @@ class NativeStores:
                 _walk(lease.fd, mount, [_MAX_ENTRIES], 0, remove=False)
             if not row["session_ref"] and not dict(row).get("recovered", 0):
                 row = self._recover(index, row, lease, now=now, dry_run=dry_run)
+            try:
+                if not math.isfinite(row["created_at"]) or not math.isfinite(
+                    row["allocated_at"]
+                ):
+                    return "invalid_creation_evidence"
+            except TypeError:
+                return "invalid_creation_evidence"
             if row["created_at"] > policy.cutoff(now).timestamp():
                 return "fresh_recovered"
             if index.execute(
@@ -1423,30 +1653,28 @@ class NativeStores:
                 _opencode_family(lease, row["session_ref"])
             # Old ledgers may lack native-reference lookup indexes. Bound
             # even a full metadata scan and defer rather than hold the writer.
-            deadline = time.monotonic() + _LEDGER_QUERY_SECONDS
-            engine.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             try:
                 if dry_run:
-                    return self._fence(engine, row, now=now, dry_run=True) or "ready"
+                    reason = self._budgeted_fence(engine, row, now=now, dry_run=True)
+                    return "ready" if reason in {None, "orphan_ready"} else reason
                 with db_driver.write_transaction(
                     engine, "native.retention", max_wait_seconds=1
                 ):
-                    reason = self._fence(engine, row, now=now, dry_run=False)
-                    if reason:
+                    # Start the query budget only after acquiring the writer.
+                    reason = self._budgeted_fence(engine, row, now=now, dry_run=False)
+                    if reason and reason != "orphan_ready":
                         return reason
             except sqlite3.OperationalError as exc:
-                if exc.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT:
+                if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
                     return "ledger_query_budget"
                 raise
-            finally:
-                engine.set_progress_handler(None, 0)
-            if row["surface"] == "conversation":
+            if row["surface"] == "conversation" and reason != "orphan_ready":
                 from conversation_broker import notify_commit
 
                 notify_commit()
             index.execute(
-                "UPDATE stores SET status='retiring' WHERE store_id=?",
-                (row["store_id"],),
+                "UPDATE stores SET status='retiring',orphaned=MAX(orphaned,?) WHERE store_id=?",
+                (int(reason == "orphan_ready"), row["store_id"]),
             )
             index.commit()
             # A crash during removal leaves a durable tombstone and the same
@@ -1456,14 +1684,14 @@ class NativeStores:
             except _BatchComplete:
                 os.fsync(lease.fd)
                 index.execute(
-                    "UPDATE stores SET retry_at=?,deferral=NULL WHERE store_id=?",
+                    "UPDATE stores SET retry_at=?,deferral=NULL,deferral_attempts=0 WHERE store_id=?",
                     (now.timestamp() + policy.SWEEP_SECONDS, row["store_id"]),
                 )
                 index.commit()
                 return "progress"
             os.fsync(lease.fd)
             index.execute(
-                "UPDATE stores SET status='removed',deferral=NULL WHERE store_id=?",
+                "UPDATE stores SET status='removed',deferral=NULL,deferral_attempts=0 WHERE store_id=?",
                 (row["store_id"],),
             )
             index.commit()
@@ -1480,22 +1708,25 @@ class NativeStores:
         counts = Counter()
         try:
             with self._index(read_only=dry_run) as index:
+                version = index.execute("PRAGMA user_version").fetchone()[0]
+                if _foreign_instance(index, self.state.instance_id, version):
+                    # One diagnostic per mixed index. Foreign rows are never
+                    # mutated and cannot occupy all local work slots.
+                    counts["unowned_store"] += 1
+                    counts["deferred"] += 1
                 if dry_run:
                     counts["total_due"] = index.execute(
-                        "SELECT COUNT(*) FROM stores WHERE status<>'removed' AND created_at<=?",
-                        (boundary,),
+                        "SELECT COUNT(*) FROM stores WHERE status<>'removed' AND instance_id=? AND created_at<=?",
+                        (self.state.instance_id, boundary),
                     ).fetchone()[0]
                     rows = index.execute(
-                        "SELECT * FROM stores WHERE status<>'removed' AND created_at<=? "
-                        "ORDER BY created_at LIMIT ?",
-                        (boundary, limit),
+                        "SELECT * FROM stores WHERE status<>'removed' AND instance_id=? AND created_at<=? ORDER BY created_at LIMIT ?",
+                        (self.state.instance_id, boundary, limit),
                     ).fetchall()
                 else:
-                    rows = index.execute(
-                        "SELECT * FROM stores WHERE status<>'removed' AND retry_at<=? AND created_at<=? "
-                        "ORDER BY retry_at,created_at LIMIT ?",
-                        (now.timestamp(), boundary, limit),
-                    ).fetchall()
+                    rows = _due_batch(
+                        index, self.state.instance_id, now.timestamp(), boundary, limit
+                    )
                 for row in rows:
                     counts["due"] += 1
                     try:
@@ -1515,18 +1746,24 @@ class NativeStores:
                     }:
                         counts["deferred"] += 1
                         if not dry_run and row["instance_id"] == self.state.instance_id:
+                            attempts, delay = _retry_delay(result, row)
                             index.execute(
-                                "UPDATE stores SET retry_at=?,deferral=? WHERE store_id=?",
+                                "UPDATE stores SET retry_at=?,deferral=?,deferral_attempts=? WHERE store_id=? AND status<>'removed'",
                                 (
-                                    now.timestamp() + _RETRY_SECONDS,
+                                    now.timestamp() + delay,
                                     result,
+                                    attempts,
                                     row["store_id"],
                                 ),
                             )
                             index.commit()
         except FileNotFoundError:
             pass  # No isolated stores have been allocated on this instance.
-        except (OSError, sqlite3.Error, StoreRefusal):
+        except StoreRefusal as exc:
+            counts["index_unavailable"] += 1
+            if str(exc) in {"index_lock_busy", "missing_index_with_stores"}:
+                counts[str(exc)] += 1
+        except (OSError, sqlite3.Error):
             counts["index_unavailable"] += 1
         return dict(counts)
 
@@ -1543,6 +1780,8 @@ def legacy_deferrals(
     boundary = policy.cutoff_stamp(now)
     counts = Counter()
     with _optional_index(stores) as index:
+        if isinstance(index, str):
+            return {"legacy_audit_index_unavailable": 1, index: 1}
         for chat, harness, _worktree, ref, _retired in policy.retired_sessions(engine):
             if not _registered(index, harness, ref, "conversation", chat):
                 counts[
@@ -1570,8 +1809,16 @@ def _optional_index(stores):
         if stores is not None:
             try:
                 index = stack.enter_context(stores._index(read_only=True))
-            except (OSError, sqlite3.Error, StoreRefusal):
+            except FileNotFoundError:
                 pass
+            except StoreRefusal as exc:
+                index = (
+                    str(exc)
+                    if str(exc) in {"index_lock_busy", "missing_index_with_stores"}
+                    else "index_unavailable"
+                )
+            except (OSError, sqlite3.Error):
+                index = "index_unavailable"
         yield index
 
 

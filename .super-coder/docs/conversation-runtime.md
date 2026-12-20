@@ -868,8 +868,9 @@ removal. A recovered birth still inside the retention window is indexed at
 its original expiry. An exact recovered reference can be leased while fresh,
 using its original store and owner identity. Empty recovered stores and
 retired stores refuse further launch leases.
-The ownership index upgrades locally from schema 1 to 2 on its next writable
-open. Read-only dry runs can inspect either schema. First-use initialization
+The ownership index upgrades locally from schema 1 or 2 to schema 3 on its
+next writable open. Existing rows and tombstones remain intact. Read-only dry
+runs can inspect any of those schemas. First-use initialization
 is serialized by a lock on the private store directory. The schema and its
 version are committed in one SQLite transaction in a uniquely named staging
 database. After closing and syncing it, Linux and Darwin publish it through
@@ -883,6 +884,24 @@ It is relocated under a reserved empty-placeholder name, preserving its inode.
 Existing nonempty indexes are never reinitialized. Unknown schemas, corrupt
 files and foreign provenance defer without replacing the index. The lock is
 released before ordinary lease bodies so nested binding can proceed.
+Index-lock acquisition retries for at most one second. A busy index defers
+the native pass without waiting indefinitely for another allocator, and an
+absent database alongside existing stores is reported as missing provenance.
+Mixed-instance allocation checks use two covering index range probes,
+including historical tombstones. Foreign rows are reported without occupying
+the local deletion batch or receiving retry mutations.
+
+A restored engine database can predate an explicitly bound private store.
+After the original age reaches the cutoff, the independent instance index,
+recorded primary layout, verified build, original minted inode and exclusive
+lease can authorize expiry if the owning chat or agent row is absent. The
+engine writer transaction still checks current, historical, retired and
+dangling native references and live/lingering owner links. Reused owner IDs,
+continuation rows, incomplete identities and conflicting references defer
+removal. An orphan retirement marker is durable before byte removal. Each
+partial-deletion retry repeats the fence and defers if its former owner
+reappears. Unbound or recovered-only stores with an absent owner remain
+deferred because they lack the original explicit binding.
 
 The pass checks the engine's exact current and retired chat references, live
 and lingering process links, and agent run and continuation ledgers. A
@@ -897,13 +916,18 @@ directory under the cooperating launch lease. The Darwin implementation is
 covered by synthetic platform mocks on Linux and still requires an Apple
 Silicon validation of the ABI, filesystem mount and WAL/locking behavior.
 
-The worker checks up to four indexed due stores per minute. Before retirement
+The worker checks up to four indexed due stores per minute. Fresh/progress
+work and deferred retries use separate indexed lanes, with at least one slot
+for each when both have eligible work. Repeated ambiguous deferrals back off
+from one hour up to 24 hours; transient lease, process and database contention
+retain the hourly retry. The ledger reference-query budget starts only after
+the writer transaction is acquired. Before retirement
 it streams the tree with bounded memory and a depth limit of 32, outside the
 engine writer transaction. Removal advances in batches of at most 4,096
 entries with descriptor identity and mount checks on every entry. Large
 OpenCode families are counted through a read-only recursive SQLite query
 with disk-backed temporary storage, including disconnected-cycle detection.
-Progress retries on the next sweep. Other deferrals retry hourly. A crash
+Progress retries on the next sweep. A crash
 after retirement leaves the same store tombstone for retry, and further
 batches recheck engine liveness and conflicting references. The small empty
 retired directory and identity record remain to fence subsequent access.
