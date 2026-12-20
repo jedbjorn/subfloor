@@ -554,10 +554,18 @@ class KimiAdapter(ConversationAdapter):
         wire: Path,
         *,
         start_offset: int = 0,
+        skip_partial_start: bool = False,
     ) -> Iterator[tuple[int, Mapping[str, Any]]]:
         try:
             with wire.open("rb") as stream:
                 stream.seek(start_offset)
+                if skip_partial_start and start_offset:
+                    stream.seek(start_offset - 1)
+                    preceding = stream.read(1)
+                    stream.seek(start_offset)
+                    if preceding != b"\n":
+                        # The preceding record began before the boundary.
+                        stream.readline()
                 while True:
                     offset = stream.tell()
                     line = stream.readline()
@@ -603,10 +611,12 @@ class KimiAdapter(ConversationAdapter):
         cls, wire: Path, *, start_offset: int,
     ) -> set[tuple[int, int]]:
         markers: set[tuple[int, int]] = set()
-        for offset, raw in cls._iter_wire_records(wire):
-            # Only markers at/after the resume boundary could match its
-            # discovery scan, including concurrent appends before spawn.
-            if offset < start_offset or raw.get("type") != "turn.prompt":
+        for offset, raw in cls._iter_wire_records(
+            wire, start_offset=start_offset, skip_partial_start=True,
+        ):
+            # Include concurrent appends before spawn, ignoring the tail of
+            # any record that began before the resume boundary.
+            if raw.get("type") != "turn.prompt":
                 continue
             prompt_time = raw.get("time")
             if isinstance(prompt_time, int) and not isinstance(
@@ -895,45 +905,51 @@ class KimiAdapter(ConversationAdapter):
         message = ensure_nonempty_message(message)
         env, root = self._environment(context)
         command = self._command(context, message, None)
-        with ExitStack() as stack:
-            existing = _SessionSnapshot(root, stack)
+        process = None
+        stack = ExitStack()
+        try:
             try:
-                for parent, name in self._session_dirs(root):
-                    existing.add(parent, name)
-            except (OSError, sqlite3.Error) as exc:
-                raise AdapterError(
-                    "HARNESS_SESSION_DISCOVERY_FAILED",
-                    f"cannot snapshot Kimi session store: {exc}",
-                    retryable=True,
-                ) from exc
-            process = self.runner.spawn(command, cwd=worktree, env=env)
-            try:
-                session_dir, prompt_time, prompt_offset = self._discover_start(
-                    root,
-                    existing,
-                    worktree,
-                    message,
-                    process,
+                existing = _SessionSnapshot(root, stack)
+                try:
+                    for parent, name in self._session_dirs(root):
+                        existing.add(parent, name)
+                except (OSError, sqlite3.Error) as exc:
+                    raise AdapterError(
+                        "HARNESS_SESSION_DISCOVERY_FAILED",
+                        f"cannot snapshot Kimi session store: {exc}",
+                        retryable=True,
+                    ) from exc
+                process = self.runner.spawn(command, cwd=worktree, env=env)
+                try:
+                    session_dir, prompt_time, prompt_offset = self._discover_start(
+                        root, existing, worktree, message, process,
+                    )
+                except sqlite3.Error as exc:
+                    raise AdapterError(
+                        "HARNESS_SESSION_DISCOVERY_FAILED",
+                        f"cannot read Kimi session snapshot: {exc}",
+                        retryable=True,
+                    ) from exc
+                turn = self._native_turn(
+                    process, worktree, session_dir, prompt_time, prompt_offset,
+                    command, resumed=False,
                 )
-            except sqlite3.Error as exc:
-                self._cleanup_process(process, self.identity_timeout)
-                raise AdapterError(
-                    "HARNESS_SESSION_DISCOVERY_FAILED",
-                    f"cannot read Kimi session snapshot: {exc}",
-                    retryable=True,
-                ) from exc
-            except Exception:
-                self._cleanup_process(process, self.identity_timeout)
+            except BaseException as exc:
+                try:
+                    stack.close()
+                except BaseException as cleanup_error:
+                    exc.add_note(f"Kimi snapshot cleanup failed: {cleanup_error}")
                 raise
-        return self._native_turn(
-            process,
-            worktree,
-            session_dir,
-            prompt_time,
-            prompt_offset,
-            command,
-            resumed=False,
-        )
+            stack.close()
+        except BaseException as exc:
+            # Ownership transfers only after discovery AND scratch cleanup.
+            if process is not None:
+                try:
+                    self._cleanup_process(process, self.identity_timeout)
+                except BaseException as cleanup_error:
+                    exc.add_note(f"Kimi process cleanup failed: {cleanup_error}")
+            raise
+        return turn
 
     def resume(
         self,

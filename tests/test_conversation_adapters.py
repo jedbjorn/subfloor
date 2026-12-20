@@ -3697,6 +3697,69 @@ class ConversationAdapterTest(unittest.TestCase):
         self.assertGreater(resumed.metadata["prompt_offset"], turn.metadata["prompt_offset"])
         self.assertEqual(resumed.metadata["prompt_time"], 7)
 
+    def test_kimi_snapshot_cleanup_failure_reaps_child(self) -> None:
+        original_exit = tempfile.TemporaryDirectory.__exit__
+
+        def faulty_exit(directory, *args):
+            original_exit(directory, *args)
+            raise OSError("snapshot cleanup fault")
+
+        for ambiguous in (False, True):
+            with self.subTest(ambiguous=ambiguous):
+                adapter, runner = self.build("kimi")
+                root = runner.sessions_root
+                runner.write_session(
+                    root, runner.session_ref(), self.root, "old", prompt_time=1,
+                )
+                if ambiguous:
+                    runner.queue(candidate_worktrees=[self.root, self.root])
+                error = AdapterError if ambiguous else OSError
+                detail = "multiple new Kimi sessions" if ambiguous else "snapshot cleanup fault"
+                with (
+                    mock.patch.object(kimi_adapter._SessionSnapshot, "MEMORY_PATHS", 0),
+                    mock.patch.object(tempfile.TemporaryDirectory, "__exit__", faulty_exit),
+                    self.assertRaisesRegex(error, detail),
+                ):
+                    adapter.start(self.context, "target")
+                self.assertTrue(runner.processes[-1].terminated)
+                self.assertTrue(runner.processes[-1].waited)
+                self.assertEqual(list(root.parent.glob(".sc-kimi-discovery-*")), [])
+
+    def test_kimi_snapshot_cleanup_failure_before_spawn_preserves_error(self) -> None:
+        adapter, runner = self.build("kimi")
+        runner.write_session(
+            runner.sessions_root, runner.session_ref(), self.root, "old", prompt_time=1,
+        )
+        original_exit = tempfile.TemporaryDirectory.__exit__
+
+        def faulty_exit(directory, *args):
+            original_exit(directory, *args)
+            raise OSError("snapshot cleanup fault")
+
+        with (
+            mock.patch.object(kimi_adapter._SessionSnapshot, "MEMORY_PATHS", 0),
+            mock.patch.object(kimi_adapter.sqlite3, "connect", side_effect=OSError("open fault")),
+            mock.patch.object(tempfile.TemporaryDirectory, "__exit__", faulty_exit),
+            self.assertRaisesRegex(AdapterError, "open fault"),
+        ):
+            adapter.start(self.context, "target")
+        self.assertEqual(runner.calls, [])
+
+    def test_kimi_resume_marker_scan_skips_partial_prefix(self) -> None:
+        wire = self.root / "wire.jsonl"
+        prompt = b'{"type":"turn.prompt","time":7,"input":[{"type":"text","text":"target"}]}\n'
+        # A JSON-looking suffix of a malformed pre-boundary line is not a
+        # pre-spawn marker, but the next complete line is.
+        prefix = b'invalid '
+        wire.write_bytes(prompt * 100 + prefix)
+        offset = wire.stat().st_size
+        with wire.open("ab") as stream:
+            stream.write(prompt + prompt + prompt[:-1])
+        self.assertEqual(
+            KimiAdapter._prompt_markers(wire, start_offset=offset),
+            {(7, offset + len(prompt))},
+        )
+
     def test_kimi_resume_excludes_matching_prompt_seen_before_spawn(self) -> None:
         adapter, runner = self.build("kimi")
         first = adapter.start(self.context, "first")
