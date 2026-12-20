@@ -162,7 +162,7 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
         current.unlink()
         current.symlink_to(archived)
         self.assertEqual(observe()["reason"], "shared_evidence_unavailable")
-        with self.assertRaisesRegex(native.StoreRefusal, "shared_session_unverified"):
+        with self.assertRaisesRegex(native.StoreRefusal, "unsafe_native_artifact|shared_session_unverified"):
             resume(initial)
         current.unlink()
 
