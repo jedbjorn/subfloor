@@ -7,7 +7,6 @@ import os
 import shutil
 import sys
 from contextlib import contextmanager
-from fcntl import LOCK_EX, LOCK_UN, flock
 from pathlib import Path
 
 import instance_state
@@ -101,16 +100,14 @@ def devkit_log_root(repo_root: Path | None = None) -> Path:
 
 
 @contextmanager
-def content_write_lock():
+def content_write_lock(*, repo_root=None, blocking=True):
     """Serialize snapshot + flat-render pairs across API and CLI processes."""
-    path = instance_state.active_snapshot_lock_path(REPO_ROOT)
+    from managed_history import copy_lock
+
+    path = instance_state.active_snapshot_lock_path(repo_root or REPO_ROOT)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+") as handle:
-        flock(handle.fileno(), LOCK_EX)
-        try:
-            yield
-        finally:
-            flock(handle.fileno(), LOCK_UN)
+    with copy_lock(path, blocking=blocking):
+        yield
 
 
 def _copy_file_once(source: Path, destination: Path) -> bool:

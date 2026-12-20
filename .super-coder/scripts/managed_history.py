@@ -10,21 +10,82 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import sqlite3
 import stat
 import tempfile
+import time
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from fcntl import LOCK_EX, LOCK_NB, flock
 from pathlib import Path
 
+import agent_evidence_retention
 import conversation_retention as policy
 
 MIGRATIONS = Path(__file__).parent.parent / "migrations"
 MARKER = policy.EXPIRED_BODY
 CODE = policy.EXPIRED_CODE
+
+
+# Scheduled maintenance has a cooperative time budget. Foreground creation
+# and restore retain their existing ability to finish large copies.
+_CANCELLED = ContextVar("copy_retention_cancelled", default=None)
+
+
+@contextmanager
+def maintenance_budget(stop, seconds):
+    deadline = time.monotonic() + seconds
+    token = _CANCELLED.set(lambda: stop.is_set() or time.monotonic() >= deadline)
+    try:
+        yield
+    finally:
+        _CANCELLED.reset(token)
+
+
+def check_budget():
+    cancelled = _CANCELLED.get()
+    if cancelled is not None and cancelled():
+        raise TimeoutError("copy maintenance budget exhausted")
+
+
+def configure_maintenance(con):
+    cancelled = _CANCELLED.get()
+    if cancelled is not None:
+        con.set_progress_handler(cancelled, 1000)
+        con.execute("PRAGMA busy_timeout=0")
+    con.execute("PRAGMA cache_size=-2048")
+    con.execute("PRAGMA temp_store=FILE")
+
+
+def copy_bytes(source, output):
+    while True:
+        check_budget()
+        chunk = source.read(128 * 1024)
+        if not chunk:
+            return
+        output.write(chunk)
+
+
+def check_statement_size(size):
+    if _CANCELLED.get() is not None and size > 8 * 1024 * 1024:
+        raise ValueError("snapshot statement exceeds scheduled size limit")
+
+
+def snapshot_lines(handle):
+    if _CANCELLED.get() is None:
+        yield from handle
+        return
+    # A single malformed or oversized line must not allocate the entire SQL
+    # file in the background worker. Foreground recovery can still inspect it.
+    while True:
+        check_budget()
+        line = handle.readline(8 * 1024 * 1024 + 1)
+        check_statement_size(len(line))
+        if not line:
+            return
+        yield line
 
 
 def columns(con, table):
@@ -141,6 +202,7 @@ def scrub(con, *, now=None, dry_run=False):
     params = dict(
         boundary=policy.cutoff_stamp(now),
         stamp=now.astimezone(UTC).isoformat(),
+        agent_boundary=policy.cutoff(now).isoformat(timespec="microseconds"),
         marker=MARKER,
         code=CODE,
     )
@@ -179,6 +241,15 @@ def scrub(con, *, now=None, dry_run=False):
             # The opaque per-harness payload can contain arbitrarily old
             # titles even if the last parse was recent. Usage rows survive.
             targets.append(("analytics_parse_cache", "1", None))
+        for table, sql, args in agent_evidence_retention.detached_wake_rows(con):
+            # Keep candidate IDs on disk, including on old floors without link
+            # indexes. Never consult captured PIDs, directories or delivery locks.
+            temp = f"temp.retention_{table}"
+            con.execute(f"CREATE TABLE {temp}(message_id INTEGER PRIMARY KEY, age TEXT, replacement TEXT)")
+            con.execute(f"INSERT INTO {temp} " + sql, args)
+            targets.append((table,
+                            f"message_id IN (SELECT message_id FROM {temp} WHERE age<=:agent_boundary)",
+                            f"body=(SELECT replacement FROM {temp} WHERE message_id={table}.message_id)"))
         for table, predicate, _ in targets:
             count = con.execute(
                 f"SELECT count(*) FROM {table} WHERE {predicate}", params
@@ -280,6 +351,8 @@ def scrub(con, *, now=None, dry_run=False):
     finally:
         if con.in_transaction:
             con.rollback()
+        for table, _, _ in agent_evidence_retention.WAKE_OWNERSHIP:
+            con.execute(f"DROP TABLE IF EXISTS temp.retention_{table}")
         if has_chat and not modern:
             con.execute(
                 "DROP VIEW IF EXISTS temp.conversation_retention_event_metadata"
@@ -304,6 +377,22 @@ def safe_file(path: Path):
     ):
         raise ValueError("unsafe copy file")
     return info
+
+
+@contextmanager
+def copy_lock(path: Path, *, blocking=True):
+    """Use one safe advisory lock for operations on a managed destination."""
+    safe_directory(path.parent)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o022):
+            raise ValueError("unsafe managed copy lock")
+        flock(fd, LOCK_EX | (0 if blocking else LOCK_NB))
+        yield
+    finally:
+        os.close(fd)
 
 
 def fsync_dir(path):
@@ -461,7 +550,7 @@ class OwnedCopy:
 
 
 def maintain_database(
-    entry: OwnedCopy, *, now=None, dry_run=False, compact=False, before_publish=None
+    entry: OwnedCopy, *, now=None, dry_run=False, compact=False, before_publish=None, checked_until=None
 ):
     """One inventoried offline backup per call. Retry independently on failure.
 
@@ -475,19 +564,26 @@ def maintain_database(
     with closing(
         sqlite3.connect(entry.path.as_uri() + "?mode=ro&immutable=1", uri=True)
     ) as con:
+        configure_maintenance(con)
         counts = scrub(con, now=now, dry_run=True)
+        if checked_until is not None and not any(counts.values()) and not compact:
+            checked_until(next_snapshot_check(con))
     entry.check()
     if dry_run or (not compact and not any(counts.values())):
         return counts, entry
     with staging(entry.path) as candidate:
         with entry.open() as source, candidate.open("xb") as output:
-            shutil.copyfileobj(source, output, length=128 * 1024)
+            copy_bytes(source, output)
         with closing(sqlite3.connect(candidate)) as con:
+            configure_maintenance(con)
             scrub(con, now=now)
             con.execute("PRAGMA journal_mode=DELETE")
             con.execute("VACUUM")
+            if checked_until is not None:
+                checked_until(next_snapshot_check(con))
         os.chmod(candidate, 0o600)
         os.utime(candidate, ns=(info.st_atime_ns, info.st_mtime_ns))
+        check_budget()
         entry.check()
         if before_publish is not None:
             before_publish(candidate)
@@ -549,10 +645,21 @@ def next_snapshot_check(con):
     """).fetchone()[0]
     if value is not None:
         earliest = value if earliest is None else min(earliest, value)
+    if columns(con, "session_token_usage"):
+        value = con.execute("SELECT min(COALESCE(julianday(started_at),0)) FROM session_token_usage WHERE title IS NOT NULL").fetchone()[0]
+        if value is not None:
+            earliest = value if earliest is None else min(earliest, value)
+    for _, sql, args in agent_evidence_retention.detached_wake_rows(con):
+        value = con.execute(f"SELECT min(julianday(age)) FROM ({sql})", args).fetchone()[0]
+        if value is not None:
+            earliest = value if earliest is None else min(earliest, value)
     if earliest is None:
         return datetime.max.replace(tzinfo=UTC)
     if earliest <= 0:
         return datetime.min.replace(tzinfo=UTC)
-    return datetime.fromtimestamp(
-        int((earliest - 2440587.5) * 86400) - 1, UTC
-    ) + policy.MAX_AGE
+    try:
+        return datetime.fromtimestamp(
+            int((earliest - 2440587.5) * 86400) - 1, UTC
+        ) + policy.MAX_AGE
+    except (OverflowError, OSError, ValueError):
+        return datetime.max.replace(tzinfo=UTC)

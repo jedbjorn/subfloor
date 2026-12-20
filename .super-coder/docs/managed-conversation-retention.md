@@ -38,7 +38,15 @@ restored or relocated has no bearing on its content age.
   authority gates continue to apply.
 
 The copy scrub removes old message bodies, nonstructural event payloads, titles,
-boot bytes and free-form run/outbox/steer/wake errors. The event metadata view
+boot bytes and free-form run/outbox/steer/wake errors. It also redacts standalone
+agent terminal result bodies in `shell_messages` and `wake_message` at the
+message's own age. The same sender, receiver, dedupe key and unique run-link
+ownership predicates as live agent evidence retention apply. A captured process
+or delivery claim cannot defer detached-copy redaction; detached maintenance
+runs SQL only and never deletes agent files or probes processes. Non-agent and
+ambiguous results, message identifiers, delivery fields, run ledgers and
+unrelated shell memory survive. Current and pre-0305 floors use a disk-backed
+unique link inventory, so the historical inbox index is unnecessary. The event metadata view
 from migration 0304 preserves token and process metadata. The native session
 pointer is retired when its binding or boot becomes old, while historical
 session references, run IDs and transcript-path evidence remain. Copied native
@@ -58,15 +66,54 @@ on the old floor; a newer rebuild applies the current retention projection.
 
 ## Periodic integration interface
 
-The lifecycle owner must schedule this independent of new backup or snapshot
-creation, including when a restore point has not been used for months. Use the
-existing maintenance authority and instance content-write lock as appropriate,
-serialize against other copy and restore operations, and pass an explicit
-inventory of **detached** copies. A sweep can process one copy per invocation,
-with a round-robin cursor, retrying failures independently and catching up after
-any downtime. Ensure the entire inventoried set is visited within the retention
-worker's maintenance cadence, sized to the number and size of saved copies.
-Never pass the canonical live database or any harness/user export to these APIs.
+The API starts `conversation_retention.RetentionService` after the listener
+binds, under the existing shared runtime maintenance lease. The same worker
+runs owned-history catch-up on startup and each recurring 60-second sweep,
+without waiting for a backup, snapshot, agent launch or analytics harvest.
+Shutdown signals the worker and joins it before releasing the runtime lease.
+All passes are serialized within that worker. Chat, attachment and native
+retention keep their existing ownership and dispatch paths.
+
+Each owned-history tick scans one 32-row agent ledger page using `run_id`
+keyset pagination. The high-water mark is fixed at the start of a pass so
+continuous non-agent or agent registrations cannot prevent revisiting a
+previously deferred row. A failed page retries at the next tick, and a
+completed pass starts again at zero. The same tick calls `analytics.expire_history`
+against the explicitly bound database and repository, without harvesting
+native sessions. Both owners retry WAL truncation with zero reader wait.
+Old oversized Claude parse caches are disposable; the accounting ledger and
+session identity remain intact.
+
+Copy maintenance interleaves the approved backup directory streams and exact
+reserved generated snapshot paths. At most 32 directory entries and one
+maintenance attempt are processed per tick, with a cooperative 12-second
+budget and an 8 MiB per SQL statement/line limit for background parsing.
+SQLite progress handlers, file chunks and statement iteration observe the
+budget and the shutdown signal. The bound is cooperative: an uninterruptible
+filesystem call or a single SQLite/Python operation may overrun it. A large
+or malformed copy can exhaust this budget, then the cursor advances to other
+copies; the exhausted copy needs a later successful pass or existing offline
+owner maintenance. The number of ledger rows and inventoried copies determines
+the catch-up interval. At the nominal cadence, a 32-row agent page covers
+about 46,000 ledger rows per day before retry overhead. A single directory
+entry consumes a discovery slot even if it is unrelated. Each directory gets
+one slot per round so a shared directory cannot monopolize discovery.
+
+A bounded in-memory cache of 256 verified inode/size/mtime/ctime identities
+uses deadlines calculated from the validated copy, never an arbitrary saved
+header. A changed identity or expired deadline forces revalidation. Unknown
+legacy deadlines fall back to the next minute. No persistent cursor or new
+service is required; restart starts discovery and ledger paging afresh.
+
+Backup creation and count pruning share the destination directory's advisory
+`.sc-backup.lock` with maintenance. Snapshot maintenance uses the existing
+instance content-write lock shared by API and CLI serialization. Both worker
+locks are nonblocking; contention, damaged or unverifiable candidates advance
+the inventory cursor and are revisited on a subsequent round. Exclusive
+maintenance for update, migration, rollback, rebuild and removal continues to
+serialize with the runtime lease. Owner, path and copy identity are rechecked
+under the relevant lock before mutation. Diagnostics contain aggregate counts
+and exception classes only.
 
 Python interfaces (from `scripts/`):
 
@@ -141,17 +188,32 @@ Earlier relocation copies under the private `db_backups/legacy` directory and
 removed-instance backups require inventory by their respective lifecycle owners.
 Do not infer ownership of matching filenames in a shared directory.
 
-Inventory current and older local generated snapshots, including the former
-`.sc-state/content.sql` and `.super-coder/snapshot/content.sql` locations where
-appropriate. Preserve independently authored or tracked source files and user
+The worker inventories the active generated snapshot, the former
+`.sc-state/local/content.sql`, `.sc-state/content.sql` and
+`.super-coder/snapshot/content.sql` locations, accepting only the known generated
+header and validated SQL grammar at those explicit paths. A Git index check
+protects tracked files, including historical tracked snapshots. Repo-local
+copies are deferred if Git ownership cannot be checked (including an unavailable
+Git mount in a sandbox). The worker maintains registered backups in the active
+configured directories and examines historical home, repo-local and private
+relocation directories for still-valid receipts. Unsigned legacy backups are
+adopted only inside the validated canonical private instance backup directory,
+with the lifecycle filename, existing restore-owner gate and a recognized
+engine migration ledger; initial adoption compacts them once. Shared or
+repo-local unsigned matches, moved legacy receipts whose identity no longer
+verifies, nested relocation directories, obsolete overrides, removed-instance
+archives and host-only paths inaccessible to the Docker runtime require
+independent lifecycle inventory. A stage is eligible for cleanup only when its
+receipt names an independently verified destination in the inventoried directory.
+Missing, ambiguous, or interrupted hardlinked publications whose owner cannot
+be proved require recovery by the lifecycle owner. Preserve independently authored or tracked source files and user
 exports. Unknown historical schema or SQL grammar, damaged copies, linked
 files, foreign owner receipts, or outstanding SQLite sidecars require owner
 recovery/verification before maintenance. They are reported for retry and are
 never deleted to achieve retention. A restored pre-0304 runtime lacks ongoing
 live retention enforcement; the integration owner must promptly return to a
 retention-capable runtime or arrange the existing offline maintenance policy.
-Native stores, uploads, analytics outside managed copies, launch/worker
-scheduling and external filesystem/storage snapshots remain with their own
-retention owners. SQLite vacuum and atomic replacement remove accessible old
+Native stores, uploads, Manager analytics and external filesystem/storage
+snapshots remain with their respective retention owners. SQLite vacuum and atomic replacement remove accessible old
 content from managed copies; forensic recovery of released storage blocks is
 outside this lifecycle guarantee.

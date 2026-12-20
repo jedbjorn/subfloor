@@ -629,8 +629,9 @@ _SPRINT_UPDATE = re.compile(rf"UPDATE sprints SET lifecycle='(?:armed|paused|com
 
 def _statements(handle):
     pieces = []
+    size = 0
     quoted = False
-    for line in handle:
+    for line in managed_history.snapshot_lines(handle):
         if not quoted and not pieces and (not line.strip() or line.lstrip().startswith("--")):
             continue
         start = 0
@@ -638,12 +639,17 @@ def _statements(handle):
             if match.group() == "'":
                 quoted = not quoted
             elif not quoted:
+                size += match.end() - start
+                managed_history.check_statement_size(size)
                 pieces.append(line[start:match.end()])
                 yield "".join(pieces).strip()
                 pieces.clear()
+                size = 0
                 start = match.end()
         remainder = line[start:]
         if quoted or pieces or remainder.strip():
+            size += len(remainder)
+            managed_history.check_statement_size(size)
             pieces.append(remainder)
     if quoted or pieces:
         raise ValueError("snapshot: incomplete statement")
@@ -659,7 +665,7 @@ _EXPIRY_COLUMNS = {
 _REDACTED_TABLES = {
     "conversations", "conversation_messages", "conversation_events", "conversation_runs",
     "conversation_outbox", "conversation_boot_snapshots", "conversation_steers",
-    "active_shell_chats", "engine_wake_receipts", "runs",
+    "active_shell_chats", "engine_wake_receipts", "runs", "shell_messages", "wake_message",
 }
 
 
@@ -862,9 +868,10 @@ def next_maintenance_check(entry: managed_history.OwnedCopy):
 
 
 def _load_snapshot_copy(con, entry, now):
-    con.execute("PRAGMA temp_store=FILE")
+    managed_history.configure_maintenance(con)
     con.executescript((ENGINE / "schema.sql").read_text())
     for migration in sorted((ENGINE / "migrations").glob("*.sql")):
+        managed_history.check_budget()
         con.executescript(migration.read_text())
     projection, unmarked = _load_generated_snapshot(con, entry.path, ownership=entry)
     _restore_legacy_markers(con, unmarked, now)
@@ -901,7 +908,7 @@ def _check_snapshot_unchanged(entry, original):
         raise ValueError("snapshot: source changed during maintenance")
 
 
-def maintain_snapshot(entry: managed_history.OwnedCopy, *, now=None, dry_run=False):
+def maintain_snapshot(entry: managed_history.OwnedCopy, *, now=None, dry_run=False, checked_until=None):
     """One inventoried generated snapshot, without opening the live DB."""
     original = entry.check()
     now = managed_history.policy.utcnow() if now is None else now
@@ -909,12 +916,15 @@ def maintain_snapshot(entry: managed_history.OwnedCopy, *, now=None, dry_run=Fal
         with closing(sqlite3.connect(candidate.parent / "copy.db", cached_statements=0)) as con:
             projection = _load_snapshot_copy(con, entry, now)
             counts = managed_history.scrub(con, now=now, dry_run=dry_run)
+            if checked_until is not None and not dry_run:
+                checked_until(managed_history.next_snapshot_check(con))
             if dry_run or not any(counts.values()):
                 _check_snapshot_unchanged(entry, original)
                 return counts, entry
             if con.execute("PRAGMA foreign_key_check").fetchone():
                 raise ValueError("snapshot: foreign-key check failed")
             _write_projected_snapshot(con, entry, candidate, projection)
+        managed_history.check_budget()
         _check_snapshot_unchanged(entry, original)
         managed_history.publish(candidate, entry.path, replace=True)
     return counts, managed_history.OwnedCopy.attest(entry.path)

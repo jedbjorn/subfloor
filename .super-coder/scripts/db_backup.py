@@ -310,34 +310,44 @@ def require_restore_owner(path: Path, owner: Path, repo_root: Path) -> managed_h
     )
 
 
+def backup_lock(directory: Path, *, blocking=True):
+    return managed_history.copy_lock(directory / ".sc-backup.lock", blocking=blocking)
+
+
 def prune_owned(directory: Path, prefix: str, owner: Path, keep: int) -> None:
     if keep < 1:
         raise ValueError("keep must preserve at least one backup")
-    backups = [path for path in directory.glob(f"{prefix}.*.db")
-               if registered_backup(path, owner) is not None]
-    backups.sort(key=lambda path: (path.stat().st_mtime_ns, path.name))
-    for path in backups[:-keep]:
-        if registered_backup(path, owner) is not None:
-            path.unlink()
-            _receipt(path).unlink(missing_ok=True)
+    if not directory.exists():
+        return
+    with backup_lock(directory):
+        backups = [path for path in directory.glob(f"{prefix}.*.db")
+                   if registered_backup(path, owner) is not None]
+        backups.sort(key=lambda path: (path.stat().st_mtime_ns, path.name))
+        for path in backups[:-keep]:
+            if registered_backup(path, owner) is not None:
+                path.unlink()
+                _receipt(path).unlink(missing_ok=True)
 
 
 def write_backup(src: Path, dst: Path, *, owner: Path | None = None) -> None:
     """WAL-safe, scrubbed copy, published only after SQLite closes it."""
     managed_history.safe_file(src)
-    if dst.exists() or dst.is_symlink() or _receipt(dst).exists() or _receipt(dst).is_symlink():
-        raise FileExistsError(f"backup destination already exists: {dst.name}")
-    with managed_history.staging(dst) as candidate:
-        with closing(sqlite3.connect(src.absolute().as_uri() + "?mode=ro", uri=True)) as con:
-            managed_history.copy_connection(con, candidate)
-        # Install the creation receipt before publishing the DB. A crash can
-        # leave a receipt without a file, but cannot leave an unsigned copy.
-        _write_receipt(dst, owner or src, [_identity(candidate)])
-        managed_history.publish(candidate, dst)
+    managed_history.safe_directory(dst.parent)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with backup_lock(dst.parent):
+        if dst.exists() or dst.is_symlink() or _receipt(dst).exists() or _receipt(dst).is_symlink():
+            raise FileExistsError(f"backup destination already exists: {dst.name}")
+        with managed_history.staging(dst) as candidate:
+            with closing(sqlite3.connect(src.absolute().as_uri() + "?mode=ro", uri=True)) as con:
+                managed_history.copy_connection(con, candidate)
+            # Install the creation receipt before publishing the DB. A crash can
+            # leave a receipt without a file, but cannot leave an unsigned copy.
+            _write_receipt(dst, owner or src, [_identity(candidate)])
+            managed_history.publish(candidate, dst)
 
 
 def maintain_backup(entry: managed_history.OwnedCopy, owner: Path, *, now=None,
-                    dry_run=False, compact=False):
+                    dry_run=False, compact=False, checked_until=None):
     """Maintain a single registered or independently attested restore point."""
     def before_publish(candidate):
         # Both identities are valid across a crash between receipt and DB
@@ -346,7 +356,7 @@ def maintain_backup(entry: managed_history.OwnedCopy, owner: Path, *, now=None,
 
     counts, updated = managed_history.maintain_database(
         entry, now=now, dry_run=dry_run, compact=compact,
-        before_publish=before_publish,
+        before_publish=before_publish, checked_until=checked_until,
     )
     if not dry_run and (updated != entry or registered_backup(entry.path, owner) is None):
         register_backup(updated, owner)

@@ -8,6 +8,7 @@ policy/ownership interface.
 from __future__ import annotations
 
 import threading
+import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -445,6 +446,9 @@ class RetentionService(threading.Thread):
         self.db_path = db_path
         self.repo_root = repo_root
         self.stopping = threading.Event()
+        from owned_history_scheduler import OwnedHistoryScheduler
+
+        self.owned_history = OwnedHistoryScheduler(db_path, repo_root, self.stopping)
 
     def stop(self) -> None:
         self.stopping.set()
@@ -455,6 +459,8 @@ class RetentionService(threading.Thread):
         from conversation_uploads import sweep
 
         while not self.stopping.is_set():
+            sweep_started = time.monotonic()
+            owned_ticked = False
             try:
                 totals = dict.fromkeys(_TARGETS, 0)
                 with closing(db_driver.connect(self.db_path)) as con:
@@ -467,6 +473,12 @@ class RetentionService(threading.Thread):
                         if max(counts.values()) < BATCH_SIZE:
                             break
                         self.stopping.wait(0.1)
+                        # A long chat backlog must not indefinitely postpone
+                        # the independent agent, analytics and copy owners.
+                        if time.monotonic() - sweep_started >= SWEEP_SECONDS:
+                            self.owned_history.tick(utcnow())
+                            owned_ticked = True
+                            sweep_started = time.monotonic()
                     # Scrub committed SQLite pages, then attempt to remove the
                     # old WAL frames. Active readers may delay truncation.
                     con.execute("PRAGMA busy_timeout=0")
@@ -493,7 +505,10 @@ class RetentionService(threading.Thread):
                     f"conversation-retention: sweep failed ({type(exc).__name__})",
                     flush=True,
                 )
+            if not owned_ticked or time.monotonic() - sweep_started >= SWEEP_SECONDS:
+                self.owned_history.tick(utcnow())
             self.stopping.wait(SWEEP_SECONDS)
+        self.owned_history.close()
 
 
 _SERVICE: RetentionService | None = None

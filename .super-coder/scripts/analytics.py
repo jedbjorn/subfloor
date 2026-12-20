@@ -53,7 +53,7 @@ import instance_state  # noqa: E402
 import token_parsers  # noqa: E402
 import analytics_retention as retention
 
-DB_PATH = instance_state.active_database_path(ENGINE)
+DB_PATH = None  # Resolve the canonical target only when a caller omits it.
 
 WORKTREES = ".sc-worktrees"
 AGENT_WORKTREE = re.compile(r"agent-([0-9]+)")
@@ -194,6 +194,10 @@ def _expire_cache(con, repo_root, at):
     con.execute(f"DELETE FROM analytics_parse_cache WHERE harness IN ({marks}) AND "
                 "NOT (harness='claude' AND parser_version IN (?, ?))",
                 (*token_parsers.HARNESSES, claude.CACHE_VERSION, claude.TITLE_ONLY_PREVIOUS_VERSION))
+    # Old cache rows are disposable replay accelerators. Bound the one-time
+    # JSON conversion so an inactive engine with years of cache cannot OOM.
+    con.execute("DELETE FROM analytics_parse_cache WHERE harness='claude' AND parser_version=? "
+                "AND length(CAST(payload AS BLOB))> ?", (claude.TITLE_ONLY_PREVIOUS_VERSION, 8 * 1024 * 1024))
     legacy = con.execute(
         "SELECT CAST(payload AS BLOB) FROM analytics_parse_cache WHERE harness='claude' AND parser_version=?",
         (claude.TITLE_ONLY_PREVIOUS_VERSION,)).fetchone()
@@ -220,10 +224,10 @@ def expire_history(database=None, *, repo_root=None, at=None) -> int:
     No native history scan or token re-aggregation is required.
     """
     at = at or retention.utc_now()
-    database = database if database is not None else DB_PATH
+    database = database if database is not None else (DB_PATH or instance_state.active_database_path(ENGINE))
     con = db_driver.connect(database)
     try:
-        with db_driver.write_transaction(con, "analytics history expiry"):
+        with db_driver.write_transaction(con, "analytics history expiry", max_wait_seconds=1):
             expired = retention.expire_titles(con, "session_token_usage", at, engine=True)
             _expire_cache(con, repo_root or REPO_ROOT, at)
         retention.checkpoint_content(con)
@@ -439,7 +443,7 @@ def sweep(only: "str | None" = None, quiet: bool = False,
     # Independent of the selected parser, its watermark, and any source
     # failure. Persist expiry even when the subsequent sweep fails.
     expire_history()
-    con = db_driver.connect(DB_PATH)
+    con = db_driver.connect(DB_PATH or instance_state.active_database_path(ENGINE))
     try:
         con.execute("PRAGMA secure_delete=ON")
         captured_at = _now_iso()

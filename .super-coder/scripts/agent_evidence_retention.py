@@ -171,23 +171,72 @@ def _files(row, engine, boundary, counts):
         counts["unsafe"] += 1
 
 
+# The same link and sender/receiver/dedupe proof is used for live and detached
+# content. A standalone result must belong to exactly one ledger row.
+WAKE_OWNERSHIP = (
+    ("shell_messages", "inbox_message_id",
+     "m.from_shell_id=r.owner_shell_id AND m.to_shell_id=r.owner_shell_id "
+     "AND m.kind='result' AND m.dedupe_key='run-'||r.run_id||'-terminal'"),
+    ("wake_message", "message_id",
+     "m.sender_shell_id IS NULL AND m.receiver_shell_id=r.owner_shell_id "
+     "AND m.sprint_id IS NULL AND m.message_kind='result' "
+     "AND m.idempotency_key='run-'||r.run_id||'-terminal'"),
+)
+
+
+def detached_wake_rows(con):
+    """SQL-only ownership inventory. Captured process/delivery state is stale.
+
+    Group all links (including non-agent rows) once, even on pre-0305 floors
+    lacking the inbox index. The caller uses disk-backed temporary storage.
+    Yield only body candidates, with normalized timestamps and placeholders.
+    """
+    def normalized(value):
+        stamp = _stamp(value)
+        return stamp.astimezone(UTC).isoformat(timespec="microseconds") if stamp else None
+
+    con.create_function("agent_retention_stamp", 1, normalized, deterministic=True)
+    for table, link, ownership in WAKE_OWNERSHIP:
+        required = {
+            "runs": {"run_id", "kind", "cwd", "state", "terminal_json", "finished_at", "owner_shell_id", link},
+            "run_agents": {"run_id", "harness", "worktree"},
+            table: {"message_id", "body", "created_at"} | (
+                {"from_shell_id", "to_shell_id", "kind", "dedupe_key"} if table == "shell_messages"
+                else {"sender_shell_id", "receiver_shell_id", "sprint_id", "message_kind", "idempotency_key"}),
+        }
+        if any(not cols <= {row[1] for row in con.execute(f"PRAGMA table_info({name})")}
+               for name, cols in required.items()):
+            continue
+        placeholder = "'Run '||r.run_id||' ('||r.state||'): '||?"
+        terminal = ",".join("'" + state + "'" for state in sorted(TERMINAL))
+        sql = f"""
+            SELECT m.message_id,agent_retention_stamp(m.created_at) AS age,
+                   {placeholder} AS replacement
+            FROM (SELECT min(run_id) AS run_id FROM runs WHERE {link} IS NOT NULL
+                  GROUP BY {link} HAVING count(*)=1) owned
+            JOIN runs r USING(run_id) JOIN run_agents a USING(run_id)
+            JOIN {table} m ON m.message_id=r.{link}
+            WHERE r.kind='agent' AND r.state IN ({terminal}) AND r.terminal_json<>''
+              AND agent_retention_stamp(r.finished_at) IS NOT NULL
+              AND a.harness<>'' AND a.worktree=r.cwd AND {ownership}
+              AND m.body<>replacement AND age IS NOT NULL
+        """
+        yield table, sql, (conversation_retention.EXPIRED_BODY,)
+
+
 def _wake_candidates(con, row, boundary, counts):
     """Find due standalone payloads with unambiguous ownership and delivery."""
     rid, owner = row["run_id"], row["owner_shell_id"]
-    key = f"run-{rid}-terminal"
     placeholder = f"Run {rid} ({row['state']}): {conversation_retention.EXPIRED_BODY}"
     candidates = []
-    for table, link, ownership in (
-        ("shell_messages", "inbox_message_id", "from_shell_id=? AND to_shell_id=? AND kind='result' AND dedupe_key=?"),
-        ("wake_message", "message_id", "sender_shell_id IS NULL AND receiver_shell_id=? AND sprint_id IS NULL AND message_kind='result' AND idempotency_key=?"),
-    ):
-        params = (owner, owner, key) if table == "shell_messages" else (owner, key)
+    for table, link, ownership in WAKE_OWNERSHIP:
         message_id = row[link]
         if message_id is None:
             continue
         message = con.execute(
-            f"SELECT body=?,created_at FROM {table} WHERE message_id=? AND {ownership}",
-            (placeholder, message_id, *params),
+            f"SELECT m.body=?,m.created_at FROM {table} m JOIN runs r ON r.run_id=? "
+            f"WHERE m.message_id=? AND {ownership}",
+            (placeholder, rid, message_id),
         ).fetchone()
         if message is None:
             counts["unsafe"] += 1
@@ -248,7 +297,7 @@ def _has_live_continuation(con, row):
     ).fetchone() is not None
 
 
-def run_batch(con, engine: Path, *, now=None, after_run_id=0, limit=BATCH_SIZE):
+def run_batch(con, engine: Path, *, now=None, after_run_id=0, limit=BATCH_SIZE, stop=None):
     """Scan at most limit ledger rows, returning counts and a keyset cursor.
 
     Pass next_after_run_id back on the next call. None means end of this pass;
@@ -274,6 +323,10 @@ def run_batch(con, engine: Path, *, now=None, after_run_id=0, limit=BATCH_SIZE):
     ids = [row[0] for row in page if row[1] == "agent"]
     con.execute("PRAGMA secure_delete=ON")
     for rid in ids:
+        if stop is not None and stop.is_set():
+            counts["scanned"] = sum(item[0] < rid for item in page)
+            counts["next_after_run_id"] = rid - 1
+            break
         row = _candidate(con, rid)
         if row is None:
             continue

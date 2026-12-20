@@ -7126,11 +7126,6 @@ def _run_server(port: int) -> int:
     if not DB_PATH.exists():
         sys.exit(f"server: no DB at {DB_PATH} — run `./sc rebuild` first.")
     require_current_schema(DB_PATH)
-    try:
-        analytics.expire_history(DB_PATH)
-    except Exception:  # noqa: BLE001 — analytics maintenance can retry independently of API startup
-        logging.getLogger(__name__).warning(
-            "Analytics history expiry deferred. Retry on the next analytics sweep or scheduled cleanup.")
     # Provision API keys at startup: every shell needs an api_key to reach this
     # server's token-scoped routes, but shells created before migration 0027 (or
     # on a fork that never ran the one-off backfill) come up NULL-keyed and would
