@@ -4,13 +4,14 @@ import os
 import sqlite3
 import sys
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from test_conversation_schema import MIGRATIONS, apply_schema
 
 sys.path.insert(0, str(MIGRATIONS.parent / "scripts"))
 import agent_evidence_retention as retention
+import conversation_retention as policy
 import migrate
 import snapshot
 from runs import RunStore
@@ -82,10 +83,15 @@ def agent(store, engine, rid, harness="codex", *, end=OLD, start=OLD,
 
 
 @pytest.mark.parametrize("harness", ["claude", "codex", "kimi", "opencode"])
-def test_boundary_owned_files_and_wakes_preserve_ledger(store, harness):
+def test_boundary_owned_files_and_wakes_preserve_ledger(store, harness, monkeypatch):
     ledger, engine = store
     path = agent(ledger, engine, 1, harness)
     before = ledger.get(1)
+    continuation = {"continues_run_id": 1, "harness": harness, "requested_model": "model"}
+    # Continuation and cleanup must use the same synthetic clock.
+    monkeypatch.setattr(policy, "utcnow", lambda: NOW - timedelta(seconds=1))
+    assert ledger._continued(1, continuation, frozenset())["session_ref"] == "session-1"
+    monkeypatch.setattr(policy, "utcnow", lambda: NOW)
     # Fresh mtimes do not change known creation time.
     os.utime(path / "brief.md", (NOW.timestamp(), NOW.timestamp()))
     counts = retention.run_batch(ledger.con, engine, now=NOW)
@@ -98,8 +104,9 @@ def test_boundary_owned_files_and_wakes_preserve_ledger(store, harness):
     assert ledger.get(1) == before
     assert not ledger.result(1, 1)["available"]
     assert ledger.result(1, 1)["result_bytes"] == 123
-    assert ledger._continued(1, {"continues_run_id": 1, "harness": harness,
-                                 "requested_model": "model"}, frozenset())["session_ref"] == "session-1"
+    # The ledger still identifies the session, but its lifetime has ended.
+    with pytest.raises(ValueError, match="30-day retention boundary"):
+        ledger._continued(1, continuation, frozenset())
     assert ledger.con.execute("SELECT system_prompt FROM shells").fetchone()[0] == "durable memory"
     for table in ("shell_messages", "wake_message"):
         assert "Expired conversation content" in ledger.con.execute(f"SELECT body FROM {table}").fetchone()[0]
