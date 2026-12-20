@@ -42,6 +42,158 @@ VIBE_ROUTE = partial(
 )
 
 
+def test_kimi_exact_probe_legacy_deadline_and_invalid_evidence(tmp_path):
+    cwd = tmp_path / "worktree"
+    cwd.mkdir()
+    root = tmp_path / "kimi"
+    ref = "session_1234abcd"
+    path = root / "sessions" / "wd_original" / ref / "state.json"
+    path.parent.mkdir(parents=True)
+    now = datetime.now(UTC).replace(microsecond=0)
+    metadata = {"id": ref, "cwd": str(cwd), "createdAt": now.timestamp() * 1000}
+    path.write_text(json.dumps(metadata))
+    args = {
+        "stores": None,
+        "harness": "kimi",
+        "version": "2.5.3",
+        "surface": "agent",
+        "owner_ref": "1",
+        "cwd": cwd,
+        "env": {"HOME": str(tmp_path), "KIMI_CODE_HOME": str(root)},
+        "started_at": now,
+        "now": now,
+    }
+
+    def observe(**overrides):
+        with native_launch.prepare_launch(**{**args, **overrides}) as launch:
+            return launch.evidence(ref, now=now)
+
+    def resume(prior=None, **overrides):
+        with native_launch.prepare_launch(
+            **{**args, **overrides}, session_ref=ref, prior=prior
+        ) as launch:
+            return launch.evidence(ref, now=now)
+
+    initial = observe()
+    assert initial["native_path"] == str(path)
+    assert initial["created_at"] == now.isoformat()
+    assert resume(initial) == initial
+    assert resume()["created_at"] == initial["created_at"]
+
+    # A legacy Kimi state has previously been accepted without an explicit
+    # ID or cwd. It still requires a unique exact directory and valid birth.
+    path.write_text(json.dumps({"createdAt": now.isoformat()}))
+    legacy = observe(version="0.33.0")
+    assert legacy["created_at"] == now.isoformat()
+    assert resume(legacy, version="0.33.0") == legacy
+    assert observe()["reason"] == "shared_evidence_unavailable"
+
+    for bad in (
+        {**metadata, "id": "different-session"},
+        {**metadata, "cwd": str(tmp_path / "other")},
+        {**metadata, "workDir": str(tmp_path / "other")},
+        {**metadata, "createdAt": -1e300},
+        {key: value for key, value in metadata.items() if key != "id"},
+    ):
+        path.write_text(json.dumps(bad))
+        assert observe()["reason"] == "shared_evidence_unavailable"
+        with pytest.raises(native.StoreRefusal, match="unverified_native_birth"):
+            resume(initial)
+        with pytest.raises(native.StoreRefusal, match="unverified_native_birth"):
+            resume()
+    path.write_text("[" * 2000 + "0" + "]" * 2000)
+    assert observe()["reason"] == "shared_evidence_unavailable"
+    with pytest.raises(native.StoreRefusal, match="unverified_native_birth"):
+        resume(initial)
+
+    # A hit with missing or linked state is an invalid hit, never a miss.
+    path.unlink()
+    with pytest.raises(native.StoreRefusal, match="shared_session_unverified"):
+        resume(initial)
+    other = tmp_path / "unrelated-state.json"
+    other.write_text(json.dumps(metadata))
+    path.symlink_to(other)
+    assert observe()["reason"] == "shared_evidence_unavailable"
+    with pytest.raises(native.StoreRefusal, match="unsafe_native_artifact|shared_session_unverified"):
+        resume(initial)
+    path.unlink()
+    path.write_text(json.dumps(metadata))
+    duplicate_bucket = root / "sessions" / "wd_duplicate"
+    duplicate_bucket.mkdir()
+    (duplicate_bucket / ref).symlink_to(path.parent, target_is_directory=True)
+    with pytest.raises(native.StoreRefusal, match="unsafe_native_artifact"):
+        resume(initial)
+    (duplicate_bucket / ref).unlink()
+    duplicate_bucket.rmdir()
+    duplicate = duplicate_bucket / ref / "state.json"
+    duplicate.parent.mkdir(parents=True)
+    duplicate.write_text(json.dumps({**metadata, "createdAt": metadata["createdAt"] - 1000}))
+    ambiguous = observe()
+    assert ambiguous["reason"] == "shared_evidence_unavailable"
+    with pytest.raises(native.StoreRefusal, match="ambiguous_shared_reference"):
+        resume()
+    with pytest.raises(native.StoreRefusal, match="shared_session_unverified"):
+        resume(ambiguous)
+    duplicate.unlink()
+    duplicate.parent.rmdir()
+    duplicate_bucket.rmdir()
+    duplicate_bucket.symlink_to(path.parent.parent, target_is_directory=True)
+    with pytest.raises(native.StoreRefusal, match="unsafe_native_artifact"):
+        resume(initial)
+    duplicate_bucket.unlink()
+
+    # Expiry applies even when the ledger has no prior native receipt.
+    path.write_text(json.dumps({**metadata, "createdAt": (now - timedelta(days=31)).timestamp() * 1000}))
+    with pytest.raises(native.StoreRefusal, match="session_retired"):
+        resume()
+    assert observe()["reason"] == "shared_reference_predates_launch"
+    path.write_text(json.dumps(metadata))
+
+    # A deadline or cancellation after the only hit still invalidates the
+    # entire scan. A partial scan can neither admit a legacy resume nor
+    # return an otherwise valid receipt.
+    with mock.patch.object(native_launch.time, "monotonic", side_effect=[0, 0, 0, 6]):
+        assert observe()["reason"] == "shared_evidence_unavailable"
+    with (
+        mock.patch.object(native_launch.time, "monotonic", side_effect=[0, 0, 0, 6]),
+        pytest.raises(native.StoreRefusal, match="shared_lookup_budget"),
+    ):
+        resume(initial)
+    with (
+        mock.patch.object(native_launch.time, "monotonic", side_effect=[0, 0, 0, 6]),
+        pytest.raises(native.StoreRefusal, match="shared_lookup_budget"),
+    ):
+        resume()
+    cancelled = iter((False, False, True))
+    with pytest.raises(native.StoreRefusal, match="shared_lookup_cancelled"):
+        resume(initial, cancelled=lambda: next(cancelled))
+    assert resume(initial) == initial
+
+
+def test_kimi_workspace_probe_only_fully_validates_exact_hit(tmp_path):
+    root = tmp_path / "home"
+    sessions = root / "sessions"
+    sessions.mkdir(parents=True)
+    for n in range(5000):
+        (sessions / f"wd_unrelated_{n:012x}").mkdir()
+    cwd = tmp_path / "worktree"
+    cwd.mkdir()
+    now = datetime.now(UTC).replace(microsecond=0)
+    ref = "session_1234abcd"
+    path = sessions / "wd_original" / ref / "state.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"id": ref, "cwd": str(cwd), "createdAt": now.timestamp() * 1000}))
+    with (
+        mock.patch.object(native, "_native_path", wraps=native._native_path) as validate,
+        mock.patch.object(native, "_metadata", wraps=native._metadata) as metadata,
+    ):
+        assert native_launch._shared_primary("kimi", "2.5.3", root, ref, cwd, now, None) == (
+            path, now.timestamp()
+        )
+        validate.assert_called_once()
+        metadata.assert_called_once()
+
+
 class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -194,6 +346,52 @@ class NativeJobLaunchTest(DelegationCase, unittest.TestCase):
         with self.assertRaisesRegex(native.StoreRefusal, "shared_lookup_budget"):
             resume(initial)
         self.assertEqual(resume(moved)["created_at"], initial["created_at"])
+
+    def test_kimi_detached_lookup_and_continuation_across_many_workspaces(self):
+        sessions = Path(self.env["KIMI_CODE_HOME"]) / "sessions"
+        sessions.mkdir(parents=True)
+        for n in range(4097):
+            (sessions / f"wd_unrelated_{n:012x}").mkdir()
+        unrelated = sessions / "wd_unrelated_000000000000" / "session_other" / "state.json"
+        unrelated.parent.mkdir()
+        unrelated.write_text("unrelated invalid metadata must never be opened")
+        ref = "session_1234abcd"
+        first = self.finished(self.launch(f"SESSION:{ref}\nRESULT:first", harness="kimi"))
+        receipt = first["agent"]["native_launch"]
+        self.assertEqual(receipt["version"], "2.5.3")
+        self.assertEqual(receipt["session_ref"], ref)
+        self.assertIsNotNone(receipt["created_at"], receipt)
+        path = Path(receipt["native_path"])
+        original = json.loads(path.read_text())
+        self.assertEqual(original["cwd"], self.starts()[0]["cwd"])
+        self.assertEqual(path.parent.name, ref)
+        self.assertRegex(path.parent.parent.name, r"^wd_agent-\d+_[0-9a-f]{12}$")
+        continued = self.finished(self.continue_run(first, "RESULT:continued"))
+        self.assertEqual(continued["agent"]["native_launch"], receipt)
+        self.assertEqual(len(self.starts()), 2)
+
+        duplicate = sessions / "wd_conflicting_ffffffffffff" / ref / "state.json"
+        duplicate.parent.mkdir(parents=True)
+        duplicate.write_text(json.dumps({**original, "createdAt": original["createdAt"] - 1000}))
+        denied = self.cli("continue", str(continued["run_id"]), "--brief", "RESULT:no")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("ambiguous_shared_reference", denied.stderr)
+        self.assertEqual(len(self.starts()), 2)
+        duplicate.unlink()
+        duplicate.parent.rmdir()
+        duplicate.parent.parent.rmdir()
+
+        path.write_text(json.dumps({**original, "createdAt": original["createdAt"] + 1000}))
+        denied = self.cli("continue", str(continued["run_id"]), "--brief", "RESULT:no")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("shared_session_identity_changed", denied.stderr)
+        self.assertEqual(len(self.starts()), 2)
+        path.write_text(json.dumps({**original, "cwd": str(self.root / "other")}))
+        denied = self.cli("continue", str(continued["run_id"]), "--brief", "RESULT:no")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("unverified_native_birth", denied.stderr)
+        self.assertEqual(len(self.starts()), 2)
+        self.assertEqual(unrelated.read_text(), "unrelated invalid metadata must never be opened")
 
     def test_malformed_shared_metadata_preserves_result_and_refuses_resume(self):
         for harness, malformed in (("claude", "1"), ("kimi", "clock")):

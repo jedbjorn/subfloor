@@ -448,7 +448,7 @@ def supervise_agent(jobdir: Path, meta: dict, notify) -> int:
                     surface='agent', owner_ref=str(origin['run_id']), cwd=worktree, env=env,
                     ownership_ref=origin['ownership_ref'],
                     started_at=started_at, session_ref=plan.get('session_ref') if continues else None,
-                    prior=origin['native_launch']))
+                    prior=origin['native_launch'], cancelled=startup_cancelled))
                 meta['native_coverage'] = {'mode': 'owned' if launch.lease else 'shared',
                                            'reason': launch.reason}
                 write_meta(jobdir, meta)
