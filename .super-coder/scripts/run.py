@@ -571,6 +571,12 @@ def headless_command(
     if managed_mcp:
         cmd += list(managed_mcp.get("launch_args") or [])
     if model:
+        if adapter.get("harness") == "opencode" and transport is not None and transport.native_variant_id:
+            import harness_versions
+            observed = harness_versions.probe("opencode") or ""
+            match = harness_versions.SEMVER_TOKEN.search(observed)
+            if match and int(match.group(2).split(".")[0]) == 2:
+                model += "#" + transport.native_variant_id
         cmd += [hcfg["model_flag"], model]
     cmd += (
         list(transport.argument_tail)

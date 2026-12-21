@@ -24,6 +24,7 @@ from typing import Any
 import agent_scratch
 import harness_versions
 import opencode_config
+from .opencode_v2 import V2Transport
 import route_transport
 
 from .base import (
@@ -115,7 +116,7 @@ class _OpenCodeProjection:
         # never passed on: the chat shows the compaction marker instead.
         self.summary_messages: set[str] = set()
         self.run_started = False
-        self.last_usage: tuple[tuple[str, int | float], ...] | None = None
+        self.last_usage: Any = None
         self.last_context_tokens: int | None = None
 
     def _flush_text(self, part_id: str, native_type: str) -> list[NormalizedEvent]:
@@ -209,6 +210,52 @@ class _OpenCodeProjection:
     def normalize(self, raw: Mapping[str, Any]) -> list[NormalizedEvent]:
         event = OpenCodeAdapter._event_payload(raw)
         native_type = event.get("type")
+        data = event.get("data")
+        if isinstance(data, dict) and isinstance(native_type, str):
+            lifecycle = {
+                "session.execution.started": "run.started",
+                "session.execution.succeeded": "run.completed",
+                "session.execution.failed": "run.failed",
+                "session.execution.interrupted": "run.interrupted",
+                "session.compaction.failed": "run.failed",
+            }
+            if native_type in lifecycle:
+                return [NormalizedEvent(lifecycle[native_type], dict(data), native_type,
+                    "native" if lifecycle[native_type] == "run.interrupted" else None)]
+            if native_type in {"session.text.delta", "session.reasoning.delta"}:
+                return [NormalizedEvent("assistant.delta", {"text": data["delta"],
+                    "segment": "reasoning" if "reasoning" in native_type else "answer"}, native_type)]
+            if native_type in {"session.tool.called", "session.tool.success", "session.tool.failed"}:
+                return self._tool_events(data["id"], None,
+                    {"session.tool.called": "running", "session.tool.success": "completed",
+                     "session.tool.failed": "error"}[native_type], native_type)
+            if native_type == "session.step.ended":
+                return self._message_updated({"info": {"role": "assistant",
+                    "id": data.get("assistantMessageID"), "tokens": data.get("tokens")}}, native_type)
+            if native_type == "session.compaction.ended":
+                events = [compaction_event(trigger=data.get("reason", "unknown"),
+                    tokens_before=self.last_context_tokens, native_type=native_type)]
+                # Summary usage measures its own request, never the chat's
+                # context before or after compaction. Keep its cache usage too.
+                tokens = data.get("tokens")
+                if isinstance(tokens, dict):
+                    safe = {k: token_count(tokens.get(k)) for k in ("input", "output", "reasoning")}
+                    safe = {k: v for k, v in safe.items() if v is not None}
+                    cache = tokens.get("cache")
+                    if isinstance(cache, dict):
+                        counts = {k: token_count(cache.get(k)) for k in ("read", "write")}
+                        counts = {k: v for k, v in counts.items() if v is not None}
+                        if counts:
+                            safe["cache"] = counts
+                    if safe:
+                        events.append(usage_event(safe, native_type, scope="request"))
+                return events
+            if native_type == "permission.asked":
+                return [NormalizedEvent("permission.requested", dict(data), native_type)]
+            if native_type == "form.created":
+                return [NormalizedEvent("input.requested", dict(data), native_type)]
+            # Legacy status/idle events must not terminate a v2 execution.
+            return []
         if not isinstance(native_type, str):
             return []
         props = event.get("properties")
@@ -341,14 +388,27 @@ class _OpenCodeProjection:
         tokens = info.get("tokens")
         if not isinstance(tokens, dict):
             return events
-        safe = {
-            key: value
-            for key, value in tokens.items()
-            if isinstance(value, (int, float)) and not isinstance(value, bool)
-        }
-        if not safe or not any(safe.values()):
-            return events
-        usage = tuple(sorted(safe.items()))
+        if native_type == "session.step.ended":
+            safe = {key: token_count(tokens.get(key))
+                    for key in ("input", "output", "reasoning")}
+            safe = {key: value for key, value in safe.items() if value is not None}
+            cache = tokens.get("cache")
+            if isinstance(cache, dict):
+                counts = {key: token_count(cache.get(key)) for key in ("read", "write")}
+                counts = {key: value for key, value in counts.items() if value is not None}
+                if counts:
+                    safe["cache"] = counts
+            if not safe:
+                return events
+            usage = tuple((key, tuple(sorted(value.items())) if isinstance(value, dict) else value)
+                          for key, value in sorted(safe.items()))
+        else:
+            # Keep v1 accounting and deduplication semantics.
+            safe = {key: value for key, value in tokens.items()
+                    if isinstance(value, (int, float)) and not isinstance(value, bool)}
+            if not safe or not any(safe.values()):
+                return events
+            usage = tuple(sorted(safe.items()))
         if usage == self.last_usage:
             return events
         self.last_usage = usage
@@ -543,9 +603,27 @@ def _reap_orphan_server(pid: int) -> None:
         pass
 
 
+def _server_log_level() -> str:
+    observed = harness_versions.probe("opencode") or ""
+    match = harness_versions.SEMVER_TOKEN.search(observed)
+    return "warn" if match and int(match.group(2).split(".")[0]) >= 2 else "WARN"
+
+
+def _http_transport(*args, **kwargs):
+    transport = UrlHttpTransport(*args, **kwargs)
+    observed = harness_versions.probe("opencode") or ""
+    match = harness_versions.SEMVER_TOKEN.search(observed)
+    if match and int(match.group(2).split(".")[0]) >= 2:
+        version = tuple(map(int, match.group(2).split(".")))
+        if not (version >= (2, 6, 3) and version < (2, 7, 0)):
+            raise AdapterError("HARNESS_VERSION_UNSUPPORTED", "OpenCode v2 protocol requires >=2.6.3,<2.7.0")
+        return V2Transport(transport)
+    return transport
+
+
 def _server_healthy(endpoint: str, password: str | None) -> bool:
     try:
-        health = UrlHttpTransport(
+        health = _http_transport(
             endpoint,
             password=password,
             timeout=1.0,
@@ -562,7 +640,7 @@ def _server_healthy(endpoint: str, password: str | None) -> bool:
 def _server_version(endpoint: str, password: str | None) -> str | None:
     """Read the exact version of one healthy managed execution seat."""
     try:
-        health = UrlHttpTransport(
+        health = _http_transport(
             endpoint,
             password=password,
             timeout=1.0,
@@ -684,7 +762,7 @@ def ensure_server(*, timeout: float = 10.0) -> tuple[str, str | None]:
                     "--port",
                     str(port),
                     "--log-level",
-                    "WARN",
+                    _server_log_level(),
                 ],
                 stdin=subprocess.DEVNULL,
                 stdout=_SERVER_LOG_HANDLE,
@@ -754,7 +832,7 @@ def stop_server() -> None:
 def provider_state() -> dict[str, Any]:
     """Return OpenCode's authoritative provider/model connection projection."""
     endpoint, password = ensure_server()
-    transport = UrlHttpTransport(
+    transport = _http_transport(
         endpoint,
         password=password,
         timeout=10.0,
@@ -916,7 +994,7 @@ class OpenCodeAdapter(ConversationAdapter):
         if transport is not None:
             self.transport = transport
         elif endpoint is not None:
-            self.transport = UrlHttpTransport(
+            self.transport = _http_transport(
                 endpoint,
                 password=password,
                 timeout=TURN_TIMEOUT_SECONDS,
@@ -930,7 +1008,7 @@ class OpenCodeAdapter(ConversationAdapter):
         if self.transport is not None:
             return
         endpoint, password = ensure_server()
-        self.transport = UrlHttpTransport(
+        self.transport = _http_transport(
             endpoint,
             password=password,
             timeout=TURN_TIMEOUT_SECONDS,
@@ -1052,6 +1130,8 @@ class OpenCodeAdapter(ConversationAdapter):
         temporary.chmod(0o700)
         os.replace(temporary, wrapper)
 
+        if isinstance(self.transport, V2Transport):
+            return wrapper
         try:
             opencode_config.merge_json(
                 worktree,
@@ -1116,6 +1196,10 @@ class OpenCodeAdapter(ConversationAdapter):
         context: ConversationContext,
         message: str,
     ) -> Any:
+        if isinstance(self.transport, V2Transport):
+            self.transport.inner.request("PUT", f"/api/session/{session_ref}/environment",
+                body={"variables": {k: str(v) for k, v in context.env.items()
+                    if k == "PATH" or k.startswith("SC_") or k in agent_scratch.ENV_VARIABLES}})
         body: dict[str, Any] = {
             "parts": [{"type": "text", "text": message}],
         }
@@ -1317,6 +1401,9 @@ class OpenCodeAdapter(ConversationAdapter):
         agent's model need not be the chat's); failing that, the newest
         operator message's ``model``. A session with neither is unknown.
         """
+        if isinstance(self.transport, V2Transport):
+            session = self.transport.request("GET", f"/session/{session_ref}", query=self._query(worktree))
+            return self._named_model(session.get("model"))
         try:
             messages = self.transport.request(
                 "GET",
@@ -1349,26 +1436,40 @@ class OpenCodeAdapter(ConversationAdapter):
         route: tuple[str, str] | None = None,
     ) -> Any:
         provider, model = route or self._route(context)
+        body = {"providerID": provider, "modelID": model}
+        if isinstance(self.transport, V2Transport):
+            binding = context.route_binding
+            if (isinstance(binding, Mapping)
+                and binding.get("control_state") == "controlled"
+                and binding.get("contract_version") == route_transport.route_bindings.LIVE_NATIVE_CONTRACT_VERSION):
+                # Explicit routes also clear a previously persisted variant.
+                body["variant"] = binding.get("native_option_id")
         return self.transport.request(
             "POST",
             f"/session/{session_ref}/summarize",
             query=self._query(context.checked_worktree()),
-            body={"providerID": provider, "modelID": model},
+            body=body,
         )
 
     @staticmethod
     def _event_payload(raw: Mapping[str, Any]) -> Mapping[str, Any]:
+        if isinstance(raw, str):
+            raw = json.loads(raw)
         payload = raw.get("payload")
         return payload if isinstance(payload, dict) else raw
 
     @classmethod
     def _session_of(cls, raw: Mapping[str, Any]) -> str | None:
         event = cls._event_payload(raw)
-        props = event.get("properties")
+        props = event.get("properties") or event.get("data")
         if isinstance(props, dict):
             value = props.get("sessionID") or props.get("sessionId")
             if isinstance(value, str):
                 return value
+            form = props.get("form")
+            if event.get("type") == "form.created" and isinstance(form, dict):
+                value = form.get("sessionID")
+                return value if isinstance(value, str) else None
             info = props.get("info")
             if isinstance(info, dict):
                 value = info.get("sessionID") or info.get("sessionId")
@@ -1588,6 +1689,7 @@ class OpenCodeAdapter(ConversationAdapter):
         prompt_allowed.set()
 
         observed_activity = False
+        compact_completed = False
         prompt_done = False
         # A manual compaction is bounded end to end: this long for the
         # summarise request to answer, then the settle wait for idle.
@@ -1618,6 +1720,9 @@ class OpenCodeAdapter(ConversationAdapter):
                         continue
                     # The summarise request answered and the session never
                     # reported idle: the wait is bounded, the run ends here.
+                    if isinstance(self.transport, V2Transport):
+                        failure = AdapterError("HARNESS_COMPACT_TIMEOUT", "v2 compaction completion was not observed")
+                        continue
                     terminal = NormalizedEvent(
                         "run.completed",
                         {"status": "completed", "compaction_wait": "elapsed"},
@@ -1661,10 +1766,14 @@ class OpenCodeAdapter(ConversationAdapter):
                 if kind != "sse.raw" or not isinstance(value, Mapping):
                     continue
                 event_session = self._session_of(value)
+                if isinstance(self.transport, V2Transport) and event_session != turn.session_ref:
+                    # Native v2 conversation events always declare their owner.
+                    continue
                 if event_session and event_session != turn.session_ref:
                     continue
                 for event in self._normalize(value, projection):
                     if compacting and event.type == "context.compacted":
+                        compact_completed = True
                         # OpenCode states no trigger; the engine asked.
                         event = compaction_event(
                             trigger="manual",
@@ -1682,6 +1791,11 @@ class OpenCodeAdapter(ConversationAdapter):
                         # keeps it as the compaction's cost.
                         observed_activity = True
                         continue
+                    if (compacting and isinstance(self.transport, V2Transport)
+                            and event.type == "run.completed" and not compact_completed):
+                        failure = AdapterError("HARNESS_COMPACT_INCOMPLETE",
+                            "v2 execution succeeded without compaction completion")
+                        break
                     if event.type == "run.completed" and not observed_activity:
                         continue
                     if event.type == "run.completed":

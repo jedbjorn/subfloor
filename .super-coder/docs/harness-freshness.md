@@ -58,14 +58,25 @@ referenced in the harness installation layers, so changing it re-runs the
 vendor installers. It sits below the node/playwright/pip layers, so rolling
 it costs the harness downloads and nothing else.
 
-OpenCode is pinned to **1.19.5** for managed installs and refreshes. The v2
-server returns HTML on the v1 discovery routes and its CLI changed how model
-variants are passed. If `./sc harness-status` shows OpenCode 2.x after updating
-Subfloor, rebuild the sandbox with `./sc restart`. On a host runtime,
+OpenCode managed installs and explicit refreshes remain pinned to **1.19.5**.
+Runtime support is separate: the v1 envelope is **>=1.18.9,<1.20.0** and the
+v2 protocol envelope is **>=2.6.3,<2.7.0**. Earlier v2 and 2.7+/3+ fail closed
+pending protocol validation. A supported 2.6.3 installation does not require
+a downgrade merely because it is v2. See [OpenCode 2 support](opencode-v2.md)
+for the API routes, variant syntax and validation limits.
+
+An ordinary engine update leaves existing host CLIs alone. Explicit host
 `./sc update-harnesses` runs all installers and replaces the user-level
-OpenCode binary. An ordinary engine update leaves existing host CLIs alone.
-Check `./sc harness-status` again, then run `./sc models refresh` and
-`./sc models list opencode` to verify fresh routes.
+OpenCode binary with the managed 1.19.5 default. Sandbox rebuilds install that
+same pinned default; they do not upgrade OpenCode to v2. Choose a refresh with
+that effect in mind, rather than treating it as recovery for every v2 binary.
+
+Check `./sc harness-status` in the active runtime, then run
+`./sc models refresh` and `./sc models list opencode` to verify fresh routes.
+Installed 2.6.3 discovery and native create/prompt/read execution were validated;
+the successful minimal real-model smoke used native API polling. Patched
+browser SSE, live tools, interruption and compaction remain unverified. Protocol
+fixtures cover these browser contracts; 2.6.3 is not a maintained live canary.
 
 | | |
 |---|---|

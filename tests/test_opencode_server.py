@@ -78,9 +78,25 @@ class OpenCodeServerTest(unittest.TestCase):
         spawn.assert_not_called()
 
     def test_managed_server_uses_private_dynamic_loopback_port(self):
+        self._assert_managed_server_launch("1.18.9", "WARN")
+
+    def test_managed_server_v2_uses_lowercase_log_level(self):
+        self._assert_managed_server_launch("opencode v2.6.3", "warn")
+
+    def test_server_log_level_parses_observed_versions(self):
+        for observed, expected in (("1.18.9", "WARN"), ("opencode v1.18.9", "WARN"),
+                                   ("2.6.3", "warn"), ("opencode v2.6.3", "warn"),
+                                   (None, "WARN"), ("unparseable", "WARN")):
+            with self.subTest(observed=observed), mock.patch.object(
+                opencode.harness_versions, "probe", return_value=observed
+            ):
+                self.assertEqual(opencode._server_log_level(), expected)
+
+    def _assert_managed_server_launch(self, observed, log_level):
         process = FakeProcess()
         checks = iter([False, True])
-        with mock.patch.dict(os.environ, {}, clear=False), \
+        with mock.patch.object(opencode.harness_versions, "probe", return_value=observed), \
+                mock.patch.dict(os.environ, {}, clear=False), \
                 mock.patch.object(
                     opencode, "_server_healthy",
                     side_effect=lambda _endpoint, _password: next(checks),
@@ -109,7 +125,7 @@ class OpenCodeServerTest(unittest.TestCase):
                 "--port",
                 "43210",
                 "--log-level",
-                "WARN",
+                log_level,
             ],
         )
         env = spawn.call_args.kwargs["env"]
