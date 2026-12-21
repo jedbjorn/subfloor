@@ -32,11 +32,18 @@ Routes (all JSON `{ok, ...}`):
                                 to the guest's Windows-MCP port (idempotent)
     POST /mcp/down              close it (idempotent)
     GET  /mcp/status            {ok, running, pid, socket}
+    GET  /lease                 who holds the host-wide lease on this domain
+    POST /lease/take {task?,minutes?}  claim or extend it for this fork
+    POST /lease/give {note?}    release this fork's lease
     GET  /remote/<name>/status  broker-held-key SSH readiness
     POST /remote/<name>/exec    execute one remote command
     POST /remote/<name>/push    copy one repo-contained file to the remote
     POST /remote/<name>/pull    copy into the repo or .sc-state/local
 
+Every verb that can change the guest first claims the host-wide domain lease
+for this fork (vm_lease.py), so forks sharing one domain cannot interleave.
+A refused claim answers 409 `vm_leased` and names the holder. Stop, reset
+--off and bake release the lease when they succeed.
 Verbs act on the SAVED `vm` block; `/validate` tests the CANDIDATE block in the
 body (the wizard, before save). The socket is fs-perm gated (0600) — reachable
 only by processes sharing the bind mount; no network surface, no auth token.
@@ -60,6 +67,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import remote  # noqa: E402  (named remote host verbs share this broker)
 import vm  # noqa: E402  (config + checks + loop verbs + socket path)
+import vm_lease  # noqa: E402  (host-wide lease shared by forks on one domain)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -146,6 +154,51 @@ class Handler(BaseHTTPRequestHandler):
             lock.release()
         return self._send(200, result)
 
+    def _claim(self, task: str, minutes: int = vm_lease.IDLE_MINUTES,
+               replace_task: bool = False) -> tuple[str | None, bool]:
+        """Claim the domain lease for this fork. (domain, ok); a refusal is sent."""
+        domain = (vm.read() or {}).get("domain")
+        if not domain:
+            return None, True  # not linked: the verb reports that itself
+        ok, lease = vm_lease.claim(
+            domain, vm_lease.fork_owner(), task, minutes, replace_task
+        )
+        if not ok:
+            self._log("vm_leased", holder=lease["owner"])
+            self._send(409, {
+                "ok": False,
+                "error": "vm_leased",
+                "holder": lease["owner"],
+                "output": (
+                    f"{domain} is in use by {vm_lease.describe(lease)}. Wait, or "
+                    "ask the operator. Never stop or reset another fork's session."
+                ),
+            })
+        return domain, ok
+
+    def _lease_state(self, domain: str | None) -> dict:
+        return {
+            "ok": bool(domain),
+            "domain": domain,
+            "owner": vm_lease.fork_owner(),
+            "lease": vm_lease.read(domain) if domain else None,
+            **({} if domain else {"error": "vm_not_linked"}),
+        }
+
+    def _leased(self, task: str, action, release=None) -> None:
+        """Run a mutating verb under this fork's lease; maybe release after."""
+        domain, ok = self._claim(task)
+        if not ok:
+            return None
+
+        def run():
+            result = action()
+            if domain and release and result.get("ok") and release(result):
+                vm_lease.give(domain, vm_lease.fork_owner(), f"after {task}")
+            return result
+
+        return self._mutate(run)
+
     def do_GET(self) -> None:
         self._guard(self._do_get)
 
@@ -166,6 +219,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"vm": vm.read()})
         if self.path == "/mcp/status":
             return self._send(200, vm.mcp_status())
+        if self.path == "/lease":
+            return self._send(200, self._lease_state((vm.read() or {}).get("domain")))
         remote_route = self._remote_route()
         if remote_route and remote_route[1] == "status":
             return self._send(200, remote.do_status(remote_route[0]))
@@ -203,24 +258,31 @@ class Handler(BaseHTTPRequestHandler):
             )
         if self.path == "/exec":
             b = self._body()
-            return self._mutate(
-                lambda: vm.do_exec(b.get("command", ""), b.get("timeout", 120))
+            return self._leased(
+                "sc vm exec",
+                lambda: vm.do_exec(b.get("command", ""), b.get("timeout", 120)),
             )
         if self.path == "/start":
-            return self._mutate(vm.do_start)
+            return self._leased("sc vm start", vm.do_start)
         if self.path == "/stop":
             force = self._body().get("force", False)
             if not isinstance(force, bool):
                 return self._send(400, {"ok": False, "error": "force must be boolean"})
-            return self._mutate(lambda: vm.do_stop(force=force))
+            return self._leased(
+                "sc vm stop", lambda: vm.do_stop(force=force), release=lambda r: True
+            )
         if self.path == "/restart":
-            return self._mutate(vm.do_restart)
+            return self._leased("sc vm restart", vm.do_restart)
         if self.path == "/snapshot/create":
             name = self._body().get("name", "")
-            return self._mutate(lambda: vm.do_snapshot_create(name))
+            return self._leased(
+                "sc vm snapshot create", lambda: vm.do_snapshot_create(name)
+            )
         if self.path == "/snapshot/delete":
             name = self._body().get("name", "")
-            return self._mutate(lambda: vm.do_snapshot_delete(name))
+            return self._leased(
+                "sc vm snapshot delete", lambda: vm.do_snapshot_delete(name)
+            )
         if self.path == "/bake":
             # A broker verb since spec #232 (decision #372): the guest is a
             # disposable test box, so a shell that just provisioned it may
@@ -228,7 +290,9 @@ class Handler(BaseHTTPRequestHandler):
             name = self._body().get("name")
             if name is not None and not isinstance(name, str):
                 return self._send(400, {"ok": False, "error": "name must be a string"})
-            return self._mutate(lambda: vm.do_bake(name))
+            return self._leased(
+                "sc vm bake", lambda: vm.do_bake(name), release=lambda r: True
+            )
         if self.path == "/reset":
             # {"running": false} ends a run clean + powered OFF (frees host
             # RAM); true leaves the restored domain running to START a run.
@@ -238,29 +302,53 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(
                     400, {"ok": False, "error": "running must be boolean"}
                 )
-            return self._mutate(
-                lambda: vm.do_reset(running=running, snapshot=body.get("snapshot"))
+            return self._leased(
+                "sc vm reset",
+                lambda: vm.do_reset(running=running, snapshot=body.get("snapshot")),
+                release=lambda r: not running,
             )
         if self.path == "/push":
             b = self._body()
-            return self._mutate(
-                lambda: vm.do_push(b.get("src", ""), b.get("dest"))
+            return self._leased(
+                "sc vm push", lambda: vm.do_push(b.get("src", ""), b.get("dest"))
             )
         if self.path == "/pull":
             b = self._body()
-            return self._mutate(
-                lambda: vm.do_pull(b.get("src", ""), b.get("dest", ""))
+            return self._leased(
+                "sc vm pull", lambda: vm.do_pull(b.get("src", ""), b.get("dest", ""))
             )
         if self.path == "/capture":
             command = self._body().get("command")
-            return self._mutate(lambda: vm.do_capture(command))
+            return self._leased("sc vm capture", lambda: vm.do_capture(command))
         if self.path == "/mcp/up":
             # The GUI seam (#263): forward run/vm-mcp.sock to the guest's
             # Windows-MCP. Target port comes from the SAVED block, never
             # the caller — the sandbox names an action, not a destination.
+            if not self._claim("sc vm mcp up", vm_lease.SESSION_MINUTES)[1]:
+                return None
             return self._send(200, vm.do_mcp_up())
         if self.path == "/mcp/down":
             return self._send(200, vm.do_mcp_down())
+        if self.path == "/lease/take":
+            body = self._body()
+            minutes = body.get("minutes", vm_lease.SESSION_MINUTES)
+            if isinstance(minutes, bool) or not isinstance(minutes, int):
+                return self._send(400, {"ok": False, "error": "minutes must be an integer"})
+            domain, ok = self._claim(
+                str(body.get("task") or "sc vm lease take"), minutes, replace_task=True
+            )
+            if not ok:
+                return None
+            return self._send(200, self._lease_state(domain))
+        if self.path == "/lease/give":
+            domain = (vm.read() or {}).get("domain")
+            note = str(self._body().get("note") or "")
+            if domain and not vm_lease.give(domain, vm_lease.fork_owner(), note):
+                return self._send(409, {
+                    "ok": False, "error": "vm_leased",
+                    "output": "another fork holds this lease",
+                })
+            return self._send(200, self._lease_state(domain))
         if self.path.startswith("/validate/"):
             r = vm.validate(self.path.rsplit("/", 1)[1], self._body().get("vm") or {})
             if r is None:

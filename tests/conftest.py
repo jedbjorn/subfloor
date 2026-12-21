@@ -73,3 +73,9 @@ def _isolated_broker_policy(tmp_path: Path):
     broker_policy.STORE = tmp_path / "broker-policy.json"
     yield
     broker_policy.STORE = saved
+
+
+@pytest.fixture(autouse=True)
+def _isolated_vm_lease(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Brokers under test claim VM leases; keep them out of the host-wide directory."""
+    monkeypatch.setenv("SC_VM_LEASE_DIR", str(tmp_path_factory.mktemp("vm-lease")))
