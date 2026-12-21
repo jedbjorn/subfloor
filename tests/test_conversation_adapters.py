@@ -2601,7 +2601,7 @@ class ConversationAdapterTest(unittest.TestCase):
                     return_value=("http://127.0.0.1:12345", "password"),
                 ) as ensure_server, mock.patch.object(
                     opencode_adapter,
-                    "UrlHttpTransport",
+                    "_http_transport",
                     return_value=native,
                 ):
                     opencode = OpenCodeAdapter()

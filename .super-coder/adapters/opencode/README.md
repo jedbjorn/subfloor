@@ -98,6 +98,19 @@ automatically; auth stays manual.
 
 ## Conversation capability
 
+The supported envelopes are v1 **>=1.18.9,<1.20.0** and v2
+**>=2.6.3,<2.7.0**. See [OpenCode 2 support](../../docs/opencode-v2.md) for
+the v2 routes, model variants, compaction and evidence limits. Its successful
+minimal real-model smoke used native API polling; live patched browser SSE
+remains unverified. Managed install/refresh defaults remain 1.19.5; see the
+[harness freshness runbook](../../docs/harness-freshness.md) before refreshing.
+
+### Historical v1 conversation contract and probe evidence
+
+The following routes and live probes describe v1. The v2 bridge uses the
+version-specific contract linked above; these v1 observations are retained
+as historical evidence.
+
 Feature #24 selected `opencode serve` as the conversation driver. The broker
 creates a session through the local authenticated HTTP API, stores the returned
 opaque `id`, submits later turns to that exact session, consumes `/event` SSE,
@@ -118,7 +131,7 @@ behaviour holds. `verified_cli_version` stays `1.18.9` because the probe above
 was not repeated; an installed 1.19.5 reports `supported`. CI still installs
 `opencode-ai@1.18.9`.
 
-### Compaction and the context meter (Feature #95, spec #272)
+### Historical v1 compaction and context meter (Feature #95, spec #272)
 
 - `session.compacted` is mapped to one `context.compacted`. OpenCode names the
   session and nothing else, so the trigger is `unknown` and the size after

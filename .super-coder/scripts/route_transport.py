@@ -11,6 +11,7 @@ ENGINE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ENGINE / "api"))
 
 import opencode_config
+import harness_versions
 import route_bindings
 
 
@@ -102,12 +103,18 @@ def project(
                 if model_default
                 else ("--variant", value["native_option_id"])
             )
+            cli_model = model
+            observed = harness_versions.probe("opencode") or ""
+            match = harness_versions.SEMVER_TOKEN.search(observed)
+            if match and int(match.group(2).split(".")[0]) == 2:
+                cli_model = model if model_default else model + "#" + value["native_option_id"]
+                variant_arguments = ()
             return TransportProjection(
                 harness,
                 model,
                 effort,
                 argument_tail=(
-                    ("--model", model, *variant_arguments)
+                    ("--model", cli_model, *variant_arguments)
                     if interface == "interactive"
                     else variant_arguments if interface == "headless" else ()
                 ),
@@ -138,6 +145,13 @@ def project(
             )
         else:
             arguments = ()
+        observed = harness_versions.probe("opencode") or ""
+        match = harness_versions.SEMVER_TOKEN.search(observed)
+        if match and int(match.group(2).split(".")[0]) == 2 and not model_default:
+            if interface == "interactive":
+                arguments = ("--model", model + "#" + value["native_variant_id"], "--agent", agent)
+            elif interface == "headless":
+                arguments = ("--agent", agent)
         return TransportProjection(
             harness,
             model,

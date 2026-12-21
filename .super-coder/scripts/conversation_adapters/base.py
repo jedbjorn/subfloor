@@ -119,6 +119,10 @@ class VersionCompatibility:
 def checked_version_compatibility(
     *, harness: str, compatibility: Mapping[str, Any], version: str,
 ) -> VersionCompatibility:
+    for candidate in compatibility.get("additional_cli_ranges", []):
+        if version_tuple(candidate["minimum_cli_version"]) <= version_tuple(version) < version_tuple(candidate["maximum_cli_version_exclusive"]):
+            compatibility = candidate
+            break
     minimum = compatibility.get("minimum_cli_version")
     maximum = compatibility.get("maximum_cli_version_exclusive")
     verified = compatibility.get("verified_cli_version")
@@ -679,6 +683,11 @@ class _SSEIterator:
                     "HARNESS_PROTOCOL_ERROR",
                     "SSE event contained invalid JSON",
                 ) from exc
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except json.JSONDecodeError as exc:
+                    raise AdapterError("HARNESS_PROTOCOL_ERROR", "invalid encoded SSE event") from exc
             if isinstance(value, dict):
                 return value
         raise StopIteration

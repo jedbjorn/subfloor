@@ -1,6 +1,8 @@
 {
   "harness": "opencode",
-  "launch": ["opencode"],
+  "launch": [
+    "opencode"
+  ],
   "surfaces": {
     "terminal": true,
     "one_shot": true,
@@ -8,9 +10,17 @@
     "sprint": true
   },
   "boot_artifact": "AGENTS.md",
-  "emit": ["opencode.json"],
-  "skill_dirs": [".claude/skills", ".opencode/skills"],
-  "env": { "OPENCODE_DISABLE_CLAUDE_CODE": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1" },
+  "emit": [
+    "opencode.json"
+  ],
+  "skill_dirs": [
+    ".claude/skills",
+    ".opencode/skills"
+  ],
+  "env": {
+    "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+    "OPENCODE_DISABLE_AUTOUPDATE": "1"
+  },
   "mcp": {
     "streamable_http": {
       "supported": true,
@@ -52,21 +62,41 @@
       ]
     }
   },
-  "model": { "file": "opencode.json", "key": "model" },
+  "model": {
+    "file": "opencode.json",
+    "key": "model"
+  },
   "headless": {
-    "launch": ["opencode", "run"],
+    "launch": [
+      "opencode",
+      "run"
+    ],
     "model_flag": "--model",
-    "effort": { "flag": "--variant" },
+    "effort": {
+      "flag": "--variant"
+    },
     "agent": {
-      "brief": { "delivery": "stdin" },
+      "brief": {
+        "delivery": "stdin"
+      },
       "result": {
-        "flags": ["--format", "json"],
+        "flags": [
+          "--format",
+          "json"
+        ],
         "source": "stdout_jsonl",
-        "select": { "type": "text" },
+        "select": {
+          "type": "text"
+        },
         "field": "part.text"
       },
-      "session": { "source": "event", "field": "sessionID" },
-      "resume": { "flag": "-s" }
+      "session": {
+        "source": "event",
+        "field": "sessionID"
+      },
+      "resume": {
+        "flag": "-s"
+      }
     }
   },
   "conversation": {
@@ -75,10 +105,22 @@
     "maximum_cli_version_exclusive": "1.20.0",
     "verified_cli_version": "1.18.9",
     "driver": "opencode-server",
-    "session_ref": { "source": "session.create", "field": "id" },
-    "stream": { "transport": "sse", "path": "/event" },
-    "interrupt": { "method": "POST", "path": "/session/{session_ref}/abort" },
-    "inspect": { "method": "GET", "path": "/session/{session_ref}" },
+    "session_ref": {
+      "source": "session.create",
+      "field": "id"
+    },
+    "stream": {
+      "transport": "sse",
+      "path": "/event"
+    },
+    "interrupt": {
+      "method": "POST",
+      "path": "/session/{session_ref}/abort"
+    },
+    "inspect": {
+      "method": "GET",
+      "path": "/session/{session_ref}"
+    },
     "permission_policy": "opencode-config-and-permission-events",
     "execution_permissions": {
       "requirement": "worktree-command-access",
@@ -106,12 +148,21 @@
       "interactive_permission_response": true,
       "server_backed": true,
       "session_inspection": true
-    }
+    },
+    "additional_cli_ranges": [
+      {
+        "minimum_cli_version": "2.6.3",
+        "maximum_cli_version_exclusive": "2.7.0",
+        "verified_cli_version": "2.6.3"
+      }
+    ]
   },
   "sandbox": {
     "merge_json": {
       "opencode.json": {
-        "permission": { "bash": "allow" }
+        "permission": {
+          "bash": "allow"
+        }
       }
     }
   }
