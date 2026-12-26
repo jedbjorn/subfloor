@@ -1,54 +1,54 @@
 {
   "anj-cloud": {
-    "checked_on_utc": "2026-12-25",
-    "unique_cloners_14d": 77
+    "checked_on_utc": "2026-12-26",
+    "unique_cloners_14d": 79
   },
   "drive-it": {
-    "checked_on_utc": "2026-12-25",
-    "unique_cloners_14d": 212
+    "checked_on_utc": "2026-12-26",
+    "unique_cloners_14d": 203
   },
   "fai-browser": {
-    "checked_on_utc": "2026-12-25",
-    "unique_cloners_14d": 71
+    "checked_on_utc": "2026-12-26",
+    "unique_cloners_14d": 48
   },
   "gantt-it": {
-    "checked_on_utc": "2026-12-25",
-    "unique_cloners_14d": 98
+    "checked_on_utc": "2026-12-26",
+    "unique_cloners_14d": 116
   },
   "md-converter": {
-    "checked_on_utc": "2026-12-25",
-    "unique_cloners_14d": 54
+    "checked_on_utc": "2026-12-26",
+    "unique_cloners_14d": 71
   },
   "pick-it": {
-    "checked_on_utc": "2026-12-25",
-    "unique_cloners_14d": 73
+    "checked_on_utc": "2026-12-26",
+    "unique_cloners_14d": 71
   },
   "plasma-live-wallpapers": {
-    "checked_on_utc": "2026-12-25",
-    "unique_cloners_14d": 22
+    "checked_on_utc": "2026-12-26",
+    "unique_cloners_14d": 24
   },
   "rst-c": {
-    "checked_on_utc": "2026-12-25",
-    "unique_cloners_14d": 136
+    "checked_on_utc": "2026-12-26",
+    "unique_cloners_14d": 132
   },
   "sc-cachy": {
-    "checked_on_utc": "2026-12-25",
-    "unique_cloners_14d": 12
+    "checked_on_utc": "2026-12-26",
+    "unique_cloners_14d": 14
   },
   "splash-it": {
-    "checked_on_utc": "2026-12-25",
-    "unique_cloners_14d": 99
+    "checked_on_utc": "2026-12-26",
+    "unique_cloners_14d": 101
   },
   "storybench": {
-    "checked_on_utc": "2026-12-25",
-    "unique_cloners_14d": 87
+    "checked_on_utc": "2026-12-26",
+    "unique_cloners_14d": 69
   },
   "storybench-next": {
-    "checked_on_utc": "2026-12-25",
-    "unique_cloners_14d": 430
+    "checked_on_utc": "2026-12-26",
+    "unique_cloners_14d": 434
   },
   "subfloor": {
-    "checked_on_utc": "2026-12-25",
+    "checked_on_utc": "2026-12-26",
     "unique_cloners_14d": 656
   }
 }
