@@ -1,54 +1,54 @@
 {
   "anj-cloud": {
-    "checked_on_utc": "2027-01-01",
+    "checked_on_utc": "2027-01-02",
     "unique_cloners_14d": 14
   },
   "drive-it": {
-    "checked_on_utc": "2027-01-01",
-    "unique_cloners_14d": 142
+    "checked_on_utc": "2027-01-02",
+    "unique_cloners_14d": 125
   },
   "fai-browser": {
-    "checked_on_utc": "2027-01-01",
-    "unique_cloners_14d": 240
+    "checked_on_utc": "2027-01-02",
+    "unique_cloners_14d": 279
   },
   "gantt-it": {
-    "checked_on_utc": "2027-01-01",
-    "unique_cloners_14d": 60
+    "checked_on_utc": "2027-01-02",
+    "unique_cloners_14d": 62
   },
   "md-converter": {
-    "checked_on_utc": "2027-01-01",
-    "unique_cloners_14d": 39
+    "checked_on_utc": "2027-01-02",
+    "unique_cloners_14d": 69
   },
   "pick-it": {
-    "checked_on_utc": "2027-01-01",
-    "unique_cloners_14d": 19
+    "checked_on_utc": "2027-01-02",
+    "unique_cloners_14d": 21
   },
   "plasma-live-wallpapers": {
-    "checked_on_utc": "2027-01-01",
+    "checked_on_utc": "2027-01-02",
     "unique_cloners_14d": 14
   },
   "rst-c": {
-    "checked_on_utc": "2027-01-01",
-    "unique_cloners_14d": 57
+    "checked_on_utc": "2027-01-02",
+    "unique_cloners_14d": 65
   },
   "sc-cachy": {
-    "checked_on_utc": "2027-01-01",
+    "checked_on_utc": "2027-01-02",
     "unique_cloners_14d": 10
   },
   "splash-it": {
-    "checked_on_utc": "2027-01-01",
-    "unique_cloners_14d": 56
+    "checked_on_utc": "2027-01-02",
+    "unique_cloners_14d": 60
   },
   "storybench": {
-    "checked_on_utc": "2027-01-01",
-    "unique_cloners_14d": 22
+    "checked_on_utc": "2027-01-02",
+    "unique_cloners_14d": 24
   },
   "storybench-next": {
-    "checked_on_utc": "2027-01-01",
+    "checked_on_utc": "2027-01-02",
     "unique_cloners_14d": 239
   },
   "subfloor": {
-    "checked_on_utc": "2027-01-01",
+    "checked_on_utc": "2027-01-02",
     "unique_cloners_14d": 576
   }
 }
